@@ -61,6 +61,7 @@ class MainWindow(QMainWindow):
         self.log: FlightLog | None = None
         self._derived: dict[str, Signal] = {}
         self._worker: AnalysisWorker | None = None
+        self._log_path: Path | None = None
         self._tasks: dict[int, tuple] = {}  # tag -> (task, on_done, on_failed, on_finish)
         self._task_counter = 0
         self._open_generation = 0
@@ -107,6 +108,11 @@ class MainWindow(QMainWindow):
         self.open_action.setShortcut(QKeySequence.StandardKey.Open)
         self.open_action.triggered.connect(self._choose_log)
         file_menu.addAction(self.open_action)
+        self.reanalyse_action = QAction("&Re-analyse", self)
+        self.reanalyse_action.setShortcut(QKeySequence("F5"))
+        self.reanalyse_action.setEnabled(False)  # until a log has been opened
+        self.reanalyse_action.triggered.connect(self.reanalyse)
+        file_menu.addAction(self.reanalyse_action)
         file_menu.addSeparator()
         quit_action = QAction("&Quit", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -196,9 +202,16 @@ class MainWindow(QMainWindow):
         if name:
             self.open_log(name)
 
-    def open_log(self, path: str | Path) -> None:
+    def reanalyse(self) -> None:
+        """Analyse the open log again, ignoring its cached results."""
+        if self._log_path is not None:
+            self.open_log(self._log_path, use_cache=False)
+
+    def open_log(self, path: str | Path, use_cache: bool = True) -> None:
         """Analyse a log in the background (or reuse its cached results), then show it."""
         path = Path(path)
+        self._log_path = path
+        self.reanalyse_action.setEnabled(True)
         self._open_generation += 1
         generation = self._open_generation
         self._stop_worker()
@@ -213,7 +226,7 @@ class MainWindow(QMainWindow):
         worker.progress.connect(self._on_progress)
         worker.finished.connect(lambda found, g=generation: self._on_analysed(g, path, found))
         worker.failed.connect(lambda text, g=generation: self._on_failed(g, text))
-        worker.start(path)
+        worker.start(path, use_cache)
 
     def _stop_worker(self) -> None:
         if self._worker is not None:

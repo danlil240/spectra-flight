@@ -386,3 +386,21 @@ def test_closing_while_a_task_runs_is_safe(window, qtbot, results_file, log, mon
     assert shown == []  # late result ignored
     assert QApplication.overrideCursor() is None
     qtbot.waitUntil(lambda: not worker_module._active_tasks, timeout=3000)  # task released
+
+
+def test_reanalyse_bypasses_the_cache_for_the_open_log(window, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        main_window_module.AnalysisWorker, "start",
+        lambda self, path, use_cache=True: calls.append((path, use_cache)),
+    )
+    assert not window.reanalyse_action.isEnabled()  # nothing open yet
+    window.reanalyse()
+    assert calls == []
+    ulg = tmp_path / "quad.ulg"
+    ulg.write_bytes(b"x")
+    window.open_log(ulg)
+    assert window.reanalyse_action.isEnabled()
+    assert window.reanalyse_action.shortcut().toString() == "F5"
+    window.reanalyse_action.trigger()
+    assert calls == [(ulg, True), (ulg, False)]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import os
 import shutil
@@ -43,10 +45,38 @@ def default_cache_root() -> Path:
     return Path(location)
 
 
+@functools.cache
+def engine_fingerprint() -> str:
+    """Identifies the engine sources while the version string says "dev", else "".
+
+    A development version number never changes, so a fix to the engine would otherwise keep
+    serving results from before it. The fingerprint hashes the relative path, size and mtime of
+    every `*.py` under `spectra_flight/engine` and of `cli.py`; computed once per process.
+    """
+    if "dev" not in __version__:
+        return ""
+    root = Path(__file__).resolve().parents[1]
+    sources = sorted([*(root / "engine").rglob("*.py"), root / "cli.py"])
+    digest = hashlib.sha256()
+    for path in sources:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        digest.update(f"{rel}:{stat.st_size}:{stat.st_mtime_ns};".encode())
+    return digest.hexdigest()[:12]
+
+
 def cache_dir_for(log_path: Path, cache_root: Path) -> Path:
-    """`<cache>/results/<stem>-<size>-<mtime_ns>/`; changes when the log file changes."""
+    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>]/`.
+
+    Changes when the log file changes, and (development versions only) when the engine does.
+    """
     stat = log_path.stat()
-    return Path(cache_root) / "results" / f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
+    name = f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
+    fingerprint = engine_fingerprint()
+    return Path(cache_root) / "results" / (f"{name}-{fingerprint}" if fingerprint else name)
 
 
 def cached_results(directory: Path, stem: str) -> Path | None:
@@ -95,8 +125,11 @@ class AnalysisWorker(QObject):
         self._done_path: Path | None = None
         self._settled = False
 
-    def start(self, log_path: str | Path) -> None:
-        """Analyse `log_path`, or reuse the cached results; connect the signals first."""
+    def start(self, log_path: str | Path, use_cache: bool = True) -> None:
+        """Analyse `log_path`, or reuse the cached results; connect the signals first.
+
+        `use_cache=False` always runs the analysis (and replaces the cached results).
+        """
         log_path = Path(log_path)
         self._settled = False
         self._done_path = None
@@ -106,7 +139,7 @@ class AnalysisWorker(QObject):
         except OSError as exc:
             self._fail(f"cannot read the log file {log_path}: {exc}")
             return
-        cached = cached_results(directory, log_path.stem)
+        cached = cached_results(directory, log_path.stem) if use_cache else None
         if cached is not None:
             self._settled = True
             self.finished.emit(cached)

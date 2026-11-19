@@ -242,3 +242,45 @@ def test_real_cli_run_then_cache_reuse(qtbot, quad_log_path, tmp_path):
     second.start(quad_log_path)
     assert again["finished"] == [path]
     assert again["progress"] == []
+
+
+# --- development cache invalidation ------------------------------------------------------------
+def test_engine_fingerprint_is_stable_and_only_for_dev_versions(monkeypatch):
+    worker_module.engine_fingerprint.cache_clear()
+    first = worker_module.engine_fingerprint()
+    assert first == worker_module.engine_fingerprint()
+    assert len(first) == 12 and int(first, 16) >= 0
+    monkeypatch.setattr(worker_module, "__version__", "1.2.3")
+    worker_module.engine_fingerprint.cache_clear()
+    try:
+        assert worker_module.engine_fingerprint() == ""
+    finally:
+        monkeypatch.undo()
+        worker_module.engine_fingerprint.cache_clear()
+
+
+def test_a_changed_fingerprint_gives_another_cache_folder_and_misses(
+    qtbot, tmp_path, log, monkeypatch
+):
+    monkeypatch.setattr(worker_module, "engine_fingerprint", lambda: "aaaa")
+    old = cache_dir_for(log, tmp_path / "c")
+    write_cached(old)
+    assert cached_results(old, "a") is not None
+    monkeypatch.setattr(worker_module, "engine_fingerprint", lambda: "bbbb")
+    new = cache_dir_for(log, tmp_path / "c")
+    assert new != old and new.name.endswith("-bbbb")
+    body = "p = write()\nemit({'done': str(p)})"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    run(qtbot, w, log, w.finished)  # the engine ran: the old entry was not served
+    assert events["finished"] == [new / "a.results.json"]
+
+
+def test_start_without_the_cache_runs_the_analysis_even_with_a_valid_entry(qtbot, tmp_path, log):
+    write_cached(cache_dir_for(log, tmp_path / "c"))
+    body = "emit({'stage': 'again', 'fraction': 0.5})\np = write()\nemit({'done': str(p)})"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    with qtbot.waitSignal(w.finished, timeout=30000):
+        w.start(log, use_cache=False)
+    assert events["progress"] == [("again", 0.5)]
