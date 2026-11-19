@@ -1,0 +1,41 @@
+"""Entry point of `spectra-flight-app [LOG]`."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+
+from PySide6.QtCore import QCoreApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
+
+from spectra_flight.app.spectra_loader import SpectraNotFound, load_spectra
+
+EXIT_SPECTRA_MISSING = 3
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = argparse.ArgumentParser(prog="spectra-flight-app", description="PX4 flight log viewer")
+    args.add_argument("log", nargs="?", help="a .ulg file to open")
+    options = args.parse_args(None if argv is None else list(argv))
+
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    QCoreApplication.setOrganizationName("spectra-flight")
+    QCoreApplication.setApplicationName("spectra-flight")
+    try:
+        load_spectra()
+    except SpectraNotFound as exc:
+        QMessageBox.critical(None, "Spectra not found", str(exc))
+        return EXIT_SPECTRA_MISSING
+
+    from spectra_flight.app.main_window import MainWindow
+
+    window = MainWindow()
+    window.show()
+    if options.log:
+        window.open_log(options.log)
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

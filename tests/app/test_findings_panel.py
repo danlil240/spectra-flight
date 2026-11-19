@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import pytest
+from PySide6.QtCore import Qt
+
+from spectra_flight.app.findings_panel import NOT_APPLICABLE, FindingsPanel
+from spectra_flight.engine.results import Finding, Results
+
+
+def make_results(findings, not_applicable=(), summary=None) -> Results:
+    return Results(
+        log={"path": "x.ulg", "duration_s": 10.0, "start_time_utc": None},
+        vehicle={},
+        segments=[],
+        findings=list(findings),
+        plots=[],
+        measures={},
+        summary=summary or {},
+        not_applicable=list(not_applicable),
+    )
+
+
+def finding(fid, job, level, title=None, **kw) -> Finding:
+    return Finding(id=fid, job=job, level=level, title=title or fid, **kw)
+
+
+@pytest.fixture
+def panel(qtbot):
+    p = FindingsPanel()
+    qtbot.addWidget(p)
+    return p
+
+
+def top_rows(panel):
+    model = panel.tree.model()
+    return [model.index(r, 0) for r in range(model.rowCount())]
+
+
+def children(panel, parent):
+    model = panel.tree.model()
+    return [model.index(r, 0, parent) for r in range(model.rowCount(parent))]
+
+
+def text(index, column=0):
+    return index.siblingAtColumn(column).data()
+
+
+def test_groups_follow_job_order_and_skip_empty_jobs(panel):
+    panel.set_results(
+        make_results(
+            [
+                finding("a", "tuning", "pass"),
+                finding("b", "summary", "info"),
+                finding("c", "drag", "pass"),
+            ]
+        )
+    )
+    assert [text(i) for i in top_rows(panel)] == ["Summary", "Tuning", "Drag"]
+
+
+def test_group_shows_worst_level_and_children_sort_failures_first(panel):
+    panel.set_results(
+        make_results(
+            [
+                finding("p", "tuning", "pass", "p"),
+                finding("w", "tuning", "warning", "w"),
+                finding("f", "tuning", "fail", "f"),
+                finding("i", "tuning", "info", "i"),
+            ]
+        )
+    )
+    (group,) = top_rows(panel)
+    assert text(group, 1) == "fail"
+    assert [text(c) for c in children(panel, group)] == ["f", "w", "i", "p"]
+    assert [text(c, 1) for c in children(panel, group)] == ["fail", "warning", "info", "pass"]
+
+
+def test_level_has_marker_and_word(panel):
+    panel.set_results(make_results([finding("f", "tuning", "fail")]))
+    (group,) = top_rows(panel)
+    (child,) = children(panel, group)
+    cell = child.siblingAtColumn(1)
+    assert cell.data() == "fail"
+    assert not cell.data(Qt.ItemDataRole.DecorationRole).isNull()
+
+
+def test_value_and_limit_columns(panel):
+    panel.set_results(
+        make_results(
+            [
+                finding(
+                    "a", "tuning", "warning", value=0.5, unit="rad/s", limit=0.4, limit_kind="max"
+                ),
+                finding("b", "tuning", "pass", value=12.0, unit="V", limit=10.0, limit_kind="min"),
+                finding("c", "tuning", "info"),
+            ]
+        )
+    )
+    (group,) = top_rows(panel)
+    rows = {text(c): (text(c, 2), text(c, 3)) for c in children(panel, group)}
+    assert rows == {
+        "a": ("0.5 rad/s", "<= 0.4 rad/s"),
+        "b": ("12 V", ">= 10 V"),
+        "c": ("", ""),
+    }
+
+
+def test_selection_emits_the_finding(panel, qtbot):
+    target = finding("tuning.b", "tuning", "warning", "B")
+    panel.set_results(make_results([finding("tuning.a", "tuning", "fail"), target]))
+    with qtbot.waitSignal(panel.finding_selected) as blocker:
+        assert panel.select_finding("tuning.b")
+    assert blocker.args == [target]
+    assert not panel.select_finding("nope")
+
+
+def test_clicking_a_group_or_not_applicable_row_emits_nothing(panel):
+    panel.set_results(
+        make_results(
+            [finding("a", "tuning", "pass")],
+            not_applicable=[{"analyzer": "crash", "reason": "no crash topics"}],
+        )
+    )
+    emitted = []
+    panel.finding_selected.connect(emitted.append)
+    for group in top_rows(panel):
+        panel.tree.setCurrentIndex(group)
+        if text(group) == NOT_APPLICABLE:
+            for child in children(panel, group):
+                panel.tree.setCurrentIndex(child)
+    assert emitted == []
+
+
+def test_not_applicable_group_is_last_with_reasons(panel):
+    panel.set_results(
+        make_results(
+            [finding("a", "tuning", "pass"), finding("s", "summary", "pass")],
+            not_applicable=[
+                {"analyzer": "crash", "reason": "no crash topics"},
+                {"analyzer": "drag", "reason": "not a fixed wing"},
+            ],
+        )
+    )
+    last = top_rows(panel)[-1]
+    assert text(last) == NOT_APPLICABLE
+    assert [text(c) for c in children(panel, last)] == [
+        "crash: no crash topics",
+        "drag: not a fixed wing",
+    ]
+
+
+def test_no_not_applicable_group_without_entries(panel):
+    panel.set_results(make_results([finding("a", "tuning", "pass")]))
+    assert NOT_APPLICABLE not in [text(i) for i in top_rows(panel)]
+
+
+def test_summary_block_lists_label_value_unit(panel):
+    panel.show()
+    panel.set_results(
+        make_results(
+            [],
+            summary={
+                "duration": {"label": "Flight time", "value": 61.25, "unit": "s"},
+                "fw": {"label": "Firmware", "value": "v1.14.0", "unit": ""},
+            },
+        )
+    )
+    form = panel._summary_form
+    pairs = [
+        (
+            form.itemAt(r, form.ItemRole.LabelRole).widget().text(),
+            form.itemAt(r, form.ItemRole.FieldRole).widget().text(),
+        )
+        for r in range(form.rowCount())
+    ]
+    assert pairs == [("Flight time:", "61.25 s"), ("Firmware:", "v1.14.0")]
+    assert panel._summary_box.isVisible()
+
+
+def test_set_results_replaces_previous_content(panel):
+    summary = {"k": {"label": "K", "value": 1, "unit": ""}}
+    panel.set_results(make_results([finding("a", "tuning", "fail")], summary=summary))
+    panel.set_results(make_results([finding("b", "summary", "pass")]))
+    assert [text(i) for i in top_rows(panel)] == ["Summary"]
+    assert panel._summary_form.rowCount() == 0
+    assert not panel.select_finding("a")
