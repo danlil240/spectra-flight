@@ -25,6 +25,8 @@ def _write(text: str, stream=None) -> None:
 
 
 def _number(value: float) -> str:
+    if float(value).is_integer() and abs(value) < 1e9:
+        return str(int(value))
     return f"{value:.4g}"
 
 
