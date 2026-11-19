@@ -17,6 +17,10 @@ AXES = ("roll", "pitch", "yaw")
 # A setpoint that barely moves cannot show a delay: the correlation peak would be noise's.
 MIN_EXCITATION_RAD_S = 0.05  # standard deviation of the setpoint in air (task brief)
 MAX_DELAY_S = 0.3  # delay search range 0..0.3 s (task brief)
+# A delay is reported only when the setpoint and the response look alike at the best lag. Both
+# limits are Pearson coefficients; the synthetic flights reach 0.98 with prominence 0.26.
+MIN_PEAK_COEFF = 0.5
+MIN_PEAK_PROMINENCE = 0.1  # peak minus the median over the searched lags
 # Warning when the RMS error exceeds max(0.15 rad/s, 25% of the setpoint RMS) (task brief).
 WARN_ABS_RAD_S = 0.15
 WARN_REL = 0.25
@@ -30,36 +34,65 @@ def _air_samples(t: np.ndarray, spans: list[Span]) -> np.ndarray:
     return labels(t, spans) >= 0
 
 
-def _delay_s(sp: Signal, meas: Signal, spans: list[Span], fs: float) -> float | None:
-    """Lag, 0..MAX_DELAY_S, at which the measured rate best matches the setpoint.
+def _segment_curve(
+    sp: Signal, meas: Signal, t0: float, t1: float, fs: float, n_lags: int
+) -> np.ndarray | None:
+    """Normalised cross-correlation (Pearson, 1 = identical shape) of one in-air span at lags
+    0..n_lags-1 samples, the span resampled to a uniform grid at `fs`; None when it is too short
+    or one signal is flat."""
+    n = int(math.floor((t1 - t0) * fs)) + 1
+    if n <= n_lags:
+        return None
+    grid = t0 + np.arange(n) / fs
+    x = np.interp(grid, sp.t, sp.y.astype(np.float64))
+    y = np.interp(grid, meas.t, meas.y.astype(np.float64))
+    x, y = x - x.mean(), y - y.mean()
+    norm = math.sqrt(float(x @ x) * float(y @ y))
+    if norm <= 0.0:
+        return None
+    full = correlate(y, x, mode="full", method="fft")  # index n-1+k: sum y[i+k] x[i]
+    return full[n - 1:n - 1 + n_lags] / norm
 
-    Each in-air span is resampled to a uniform grid at `fs` and cross-correlated on its own, so
-    no lag is ever measured across the gap between two flights; the per-span correlations are
-    summed, which weights each span by its length and excitation. The peak is refined by a
-    parabola through it and its two neighbours. A peak at either end of the search range is not a
-    peak (the true lag lies outside it, or the signals are too slow to tell), so None.
+
+def _delay_s(
+    sp: Signal, meas: Signal, spans: list[Span], fs: float
+) -> tuple[float | None, float, float]:
+    """(delay, peak coefficient, peak minus median coefficient) of the lag, 0..MAX_DELAY_S, at
+    which the measured rate best matches the setpoint; delay is None when it cannot be trusted.
+
+    Each in-air span is resampled and correlated on its own, so no lag is ever measured across
+    the gap between two flights. Only spans whose correlation passes the quality gate are kept
+    (peak coefficient at least MIN_PEAK_COEFF, standing out of the median over the searched
+    range by at least MIN_PEAK_PROMINENCE, and not at either end of the range, where the true
+    lag lies outside or the signals are too slow to tell); the survivors are averaged weighted
+    by span length and the peak of the average is refined by a parabola through it and its two
+    neighbours.
     """
     n_lags = int(math.floor(MAX_DELAY_S * fs)) + 1
-    total = np.zeros(n_lags)
+    kept: list[tuple[float, np.ndarray]] = []
+    best = (0.0, -math.inf)  # (peak, prominence) of the best span, for the report
     for t0, t1 in spans:
-        n = int(math.floor((t1 - t0) * fs)) + 1
-        if n <= n_lags:
+        curve = _segment_curve(sp, meas, t0, t1, fs, n_lags)
+        if curve is None:
             continue
-        grid = t0 + np.arange(n) / fs
-        x = np.interp(grid, sp.t, sp.y.astype(np.float64))
-        y = np.interp(grid, meas.t, meas.y.astype(np.float64))
-        x, y = x - x.mean(), y - y.mean()
-        full = correlate(y, x, mode="full", method="fft")  # index n-1+k: sum y[i+k] x[i]
-        total += full[n - 1:n - 1 + n_lags]
-    if not np.any(total):
-        return None
-    k = int(np.argmax(total))
+        k = int(np.argmax(curve))
+        peak, prominence = float(curve[k]), float(curve[k] - np.median(curve))
+        if peak > best[0]:
+            best = (peak, prominence)
+        if 0 < k < n_lags - 1 and peak >= MIN_PEAK_COEFF and prominence >= MIN_PEAK_PROMINENCE:
+            kept.append((t1 - t0, curve))
+    if not kept:
+        return None, best[0], best[1]
+    weights = np.array([w for w, _ in kept])
+    mean = np.average(np.stack([c for _, c in kept]), axis=0, weights=weights)
+    k = int(np.argmax(mean))
+    peak, prominence = float(mean[k]), float(mean[k] - np.median(mean))
     if k == 0 or k == n_lags - 1:
-        return None
-    a, b, c = total[k - 1], total[k], total[k + 1]
+        return None, peak, prominence
+    a, b, c = mean[k - 1], mean[k], mean[k + 1]
     denom = a - 2.0 * b + c
     offset = 0.5 * (a - c) / denom if denom < 0 else 0.0
-    return float((k + offset) / fs)
+    return float((k + offset) / fs), peak, prominence
 
 
 def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Span, float]:
@@ -108,7 +141,7 @@ def _axis(
     if excited:
         dt = np.diff(t[inside])
         fs = 1.0 / float(np.median(dt[dt > 0]))
-        delay = _delay_s(sp, meas, spans, fs)
+        delay, _, _ = _delay_s(sp, meas, spans, fs)
 
     window, _ = _worst_window(t, sq, spans)
     limit = max(WARN_ABS_RAD_S, WARN_REL * sp_rms)
@@ -118,10 +151,10 @@ def _axis(
         detail += f" and {delay * 1000:.0f} ms delay."
     elif excited:
         detail += (
-            f"; no delay between 0 and {MAX_DELAY_S * 1000:.0f} ms stands out in the correlation."
+            "; setpoint and response not similar enough to measure delay."
         )
     else:
-        detail += "; the setpoint has too little excitation in flight to measure the delay."
+        detail += "; setpoint too quiet to measure delay."
     fid = f"tuning.rate.{axis}"
     derived_ref = f"derived:rate.{axis}.error"
     finding = Finding(

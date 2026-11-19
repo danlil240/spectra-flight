@@ -111,14 +111,24 @@ def test_flat_setpoint_gives_no_delay_number():
     out = _analyze(quad_hover_log(flat_setpoint=True))
     for axis in AXES:
         assert f"rate.{axis}.delay_s" not in out.measures
-        assert "too little excitation" in _finding(out, axis).detail
+        assert "setpoint too quiet to measure delay" in _finding(out, axis).detail
         assert f"rate.{axis}.tracking_error_rms" in out.measures
 
 
 def test_a_delay_beyond_the_search_range_is_not_reported():
     out = _analyze(quad_hover_log(rate_delay_s=0.4))
     assert "rate.roll.delay_s" not in out.measures
-    assert "no delay between 0 and 300 ms" in _finding(out, "roll").detail
+    assert "not similar enough" in _finding(out, "roll").detail
+
+
+def test_a_response_that_is_mostly_unrelated_noise_gives_no_delay():
+    out = _analyze(quad_hover_log(rate_noise=1.0))  # noise std 1 rad/s over doublets of ~0.7
+    for axis in AXES:
+        assert f"rate.{axis}.delay_s" not in out.measures
+        assert "setpoint and response not similar enough to measure delay" in (
+            _finding(out, axis).detail
+        )
+        assert f"rate.{axis}.tracking_error_rms" in out.measures
 
 
 # --- findings and plots ------------------------------------------------------------------------
@@ -228,8 +238,9 @@ def _check_real(out, expected):
 
 
 # Values measured when the analyzer was written (see the task 5 report). The quad's setpoint
-# barely moves in flight (std 0.04 rad/s) so it has no delay; the octo's yaw correlation peaks at
-# the end of the search range and its roll setpoint is under the excitation limit.
+# barely moves in flight (std 0.04 rad/s) so it has no delay; the octo's roll setpoint is under the
+# excitation limit, and its pitch and yaw correlations are flat (peak minus median 0.03 and 0.02,
+# under the 0.1 gate), so no real log reports a delay.
 QUAD_EXPECTED = {
     "roll": (0.0434, None, "info", 1236.0),
     "pitch": (0.0382, None, "info", 7.0),
@@ -237,7 +248,7 @@ QUAD_EXPECTED = {
 }
 OCTO_EXPECTED = {
     "roll": (0.0459, None, "info", 1522.4),
-    "pitch": (0.0641, 0.1955, "info", 1522.4),
+    "pitch": (0.0641, None, "info", 1522.4),
     "yaw": (0.0868, None, "info", 679.1),
 }
 
