@@ -36,6 +36,13 @@ LINK_LOSS_LIMIT_S = 0.0
 BATTERY_MIN_VALID_V = 1.0  # readings at or below this are "no battery", not a voltage
 WINDOW_HALF_S = 5.0  # evidence window: this far either side of the moment a finding is about
 MAX_LISTED_PARAMS = 20  # task brief
+# Estimator resets are routine near a takeoff or a landing (EKF2 yaw alignment, height-source
+# switching: both real logs show them within about 10 s of one). A horizontal position or
+# velocity reset in the air further than this from every takeoff and landing is not routine and
+# raises the finding to a warning.
+RESET_ROUTINE_S = 30.0
+# Repeated identical messages closer together than this are one timeline event with a count.
+MESSAGE_MERGE_GAP_S = 60.0
 
 _BAD_MESSAGE_LEVELS = ("warning", "error", "critical", "alert", "emergency")
 _RESET_COUNTERS = {
@@ -44,7 +51,7 @@ _RESET_COUNTERS = {
     "vxy": "estimator.vxy_reset_counter",
     "vz": "estimator.vz_reset_counter",
     "heading": "estimator.heading_reset_counter",
-    "attitude": "estimator.quat_reset_counter",
+    "quat": "estimator.quat_reset_counter",
 }
 _CLIP_AXES = ("imu.accel_clipping0", "imu.accel_clipping1", "imu.accel_clipping2")
 
@@ -362,28 +369,43 @@ def _clipping(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
 
 
 def _resets(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
-    found: dict[str, tuple[str, int, float | None]] = {}  # kind -> (ref, resets in flight, first)
+    # kind -> (reference, times of the resets that happened in flight)
+    found: dict[str, tuple[str, list[float]]] = {}
     for kind, canonical in _RESET_COUNTERS.items():
         sig = _sig(ctx, canonical)
         if sig is None:
             continue
         step = np.diff(sig.y.astype(np.int64)) % 256  # the counters are uint8 and wrap
         hit = (step > 0) & _within(_labels(sig.t, air))
-        found[kind] = (sig.name, int(hit.sum()), _first_hit(sig, hit))
+        found[kind] = (sig.name, [float(t) for t in sig.t[1:][hit]])
     if not found:
         return None
-    count = sum(c for _, c, _ in found.values())
-    firsts = [f for _, _, f in found.values() if f is not None]
-    window = _around(ctx, min(firsts)) if firsts else _hull(ctx)
-    refs = [ref for ref, _, _ in found.values()]
-    parts = ", ".join(f"{c} {kind}" for kind, (_, c, _) in found.items() if c)
+    end = float(ctx.log.duration_s)
+    # takeoffs, and landings (a span that runs to the log's end did not land)
+    anchors = [t0 for t0, _ in air] + [t1 for _, t1 in air if t1 < end - 1e-6]
+    odd = sorted(
+        t for kind in ("xy", "vxy") if kind in found for t in found[kind][1]
+        if all(abs(t - a) > RESET_ROUTINE_S for a in anchors)
+    )
+    every = sorted(t for _, times in found.values() for t in times)
+    count = len(every)
+    focus = odd[0] if odd else (every[0] if every else None)
+    window = _around(ctx, focus) if focus is not None else _hull(ctx)
+    refs = [ref for ref, _ in found.values()]
+    parts = ", ".join(f"{len(times)} {kind}" for kind, (_, times) in found.items())
+    detail = f"Estimator resets in flight: {parts}."
+    if odd:
+        detail += (
+            f" A horizontal reset at {odd[0]:.1f} s is more than {RESET_ROUTINE_S:g} s from "
+            "every takeoff and landing."
+        )
+    elif count:
+        detail += " None is a horizontal reset away from a takeoff or landing."
     fid = "summary.estimator_resets"
     return _Check(
         [Finding(
-            fid, "summary", "warning" if count else "pass", "Estimator resets",
-            f"The estimator reset in flight: {parts}." if count
-            else "The estimator did not reset in flight.",
-            float(count), "count", 0.0, "max", window, refs, f"{fid}.plot",
+            fid, "summary", "warning" if odd else "info", "Estimator resets", detail,
+            float(count), "count", None, None, window, refs, f"{fid}.plot",
         )],
         [_plot(fid, "Estimator reset counters", "Reset counter", refs, window)],
     )

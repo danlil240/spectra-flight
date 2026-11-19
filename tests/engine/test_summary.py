@@ -243,17 +243,53 @@ def test_dropouts():
     assert big.measures["summary.dropout_total_s"] == pytest.approx(0.7)
 
 
-def test_estimator_resets_count_only_in_the_air():
+def _reset_log(topic, field, *times):
+    """The synthetic flight with `field` of `topic` stepping by one at each of `times` (s)."""
     log = quad_hover_log()
-    n = len(log.topics[("vehicle_attitude", 0)]["timestamp"])
-    counter = np.zeros(n, np.uint8)
-    counter[int(2.0 * 250):] = 1  # a reset at 2 s, on the ground
-    counter[int(30.0 * 250):] = 2  # and one at 30 s, in the air
-    out = _analyze(_edit(log, "vehicle_attitude", quat_reset_counter=counter))
+    t = log.topics[(topic, 0)]["timestamp"]
+    counter = np.zeros(len(t), np.uint8)
+    for when in times:
+        counter[t >= when] += 1
+    return _edit(log, topic, **{field: counter})
+
+
+def test_estimator_resets_count_only_in_the_air_and_are_info():
+    out = _analyze(_reset_log("vehicle_attitude", "quat_reset_counter", 2.0, 30.0))
     finding = _finding(out, "summary.estimator_resets")
-    assert finding.level == "warning" and finding.value == 1.0
+    assert finding.level == "info" and finding.value == 1.0  # the reset at 2 s was on the ground
     assert finding.window[0] <= 30.0 <= finding.window[1]
     assert "vehicle_attitude.quat_reset_counter" in finding.signals
+    assert "1 quat" in finding.detail and "0 xy" in finding.detail
+
+
+def test_horizontal_reset_far_from_takeoff_and_landing_is_a_warning():
+    log = _reset_log("vehicle_local_position", "xy_reset_counter", 50.0)
+    out = _analyze(log)
+    finding = _finding(out, "summary.estimator_resets")
+    assert finding.level == "warning" and finding.value == 1.0
+    assert finding.window[0] <= 50.0 <= finding.window[1]
+    assert "1 xy" in finding.detail and "50.0 s" in finding.detail
+    far = _analyze(_reset_log("vehicle_local_position", "vxy_reset_counter", 70.0))
+    assert _finding(far, "summary.estimator_resets").level == "warning"
+
+
+def test_resets_near_takeoff_or_landing_stay_info():
+    limit = EVENTS["takeoff"] + summary.RESET_ROUTINE_S  # exactly at the limit is still routine
+    near = _reset_log("vehicle_local_position", "xy_reset_counter", limit)
+    assert _finding(_analyze(near), "summary.estimator_resets").level == "info"
+    landing = _reset_log("vehicle_local_position", "vxy_reset_counter", 105.0)
+    assert _finding(_analyze(landing), "summary.estimator_resets").level == "info"
+
+
+def test_vertical_and_heading_resets_never_warn_however_far_from_the_ends():
+    for field in ("z_reset_counter", "vz_reset_counter", "heading_reset_counter"):
+        out = _analyze(_reset_log("vehicle_local_position", field, 60.0))
+        assert _finding(out, "summary.estimator_resets").level == "info", field
+
+
+def test_no_resets_is_info_with_zero_counts():
+    finding = _finding(_analyze(quad_hover_log()), "summary.estimator_resets")
+    assert finding.level == "info" and finding.value == 0.0
 
 
 def test_gps_quality():
@@ -491,7 +527,7 @@ def test_quad_log_summary(quad_log_path):
     levels = {f.id: f.level for f in out.findings}
     assert levels["summary.vibration"] == "pass"
     assert levels["summary.accel_clipping"] == "pass"
-    assert levels["summary.estimator_resets"] == "warning"
+    assert levels["summary.estimator_resets"] == "info"
     assert levels["summary.data_link_loss"] == "warning"
     assert "summary.gps.eph" not in levels  # the RTK receiver reports eph 0
     assert out.summary["vehicle_class"]["value"] == "multicopter"
@@ -511,6 +547,7 @@ def test_octo_log_summary_covers_both_flights(octo_log_path):
     assert out.summary["battery_used_pct"]["value"] == pytest.approx(OCTO_USED_PCT, rel=0.02)
     levels = {f.id: f.level for f in out.findings}
     assert levels["summary.vibration"] == "warning"
+    assert levels["summary.estimator_resets"] == "info"
     assert levels["summary.gps.eph"] == "pass"
     assert levels["summary.rc_loss"] == "pass"
     takeoffs = [e["t"] for e in out.events if e["text"] == "Takeoff"]
