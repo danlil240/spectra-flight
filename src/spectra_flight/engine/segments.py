@@ -11,13 +11,13 @@ from .results import Segment
 from .signals import FlightLog, Signal
 
 REQUIRED_TOPICS: set[str] = topic_map.topics_for([
-    "status.nav_state", "status.arming_state", "status.failsafe", "status.attitude_failure",
-    "land.landed",
+    "status.nav_state", "status.arming_state", "status.failure_detector", "land.landed",
 ])
 
 ABNORMAL_END_WINDOW_S = 10.0
 MIN_SEGMENT_S = 0.2  # shorter state changes are noise and merge into the previous segment
 _ARMED = 2  # vehicle_status.arming_state ARMING_STATE_ARMED
+_FAILURE_ATTITUDE_MASK = 0b11  # failure_detector_status FAILURE_ROLL (1) | FAILURE_PITCH (2)
 
 _Run = tuple[float, float, int]  # (t0, t1, state value)
 _Span = tuple[float, float]
@@ -105,10 +105,11 @@ def _segments(kind: str, spans: list[_Span]) -> list[Segment]:
 
 
 def _first_in_air(flag: Signal | None, in_air: list[_Span], end: float) -> float | None:
-    """Start of the first span in which `flag` is set while in the air."""
+    """Start of the first span in which a roll/pitch failure bit is set while in the air."""
     if flag is None:
         return None
-    hits = _intersect(_true_spans(flag, flag.y != 0, end), in_air)
+    failed = (flag.y.astype(np.int64) & _FAILURE_ATTITUDE_MASK) != 0
+    hits = _intersect(_true_spans(flag, failed, end), in_air)
     return hits[0][0] if hits else None
 
 
@@ -147,17 +148,12 @@ def segment_flight(log: FlightLog) -> FlightSegments:
         landing_t=in_air[-1][1] if in_air and not ends_in_air else None,
     )
 
-    # Candidate abnormal ends as (moment, cause); the earliest one is reported.
-    candidates: list[tuple[float, str]] = []
-    for cause, canonical in (("attitude_failure", "status.attitude_failure"),
-                             ("failsafe", "status.failsafe")):
-        moment = _first_in_air(topic_map.get(log, canonical), in_air, end)
-        if moment is not None:
-            candidates.append((moment, cause))
-    if ends_in_air:
-        candidates.append((in_air[-1][1], "log_ends_in_air"))
-    if candidates:
-        moment, cause = min(candidates, key=lambda c: c[0])
+    # Attitude failure (failure detector roll/pitch) takes precedence over the log ending in air.
+    moment = _first_in_air(topic_map.get(log, "status.failure_detector"), in_air, end)
+    cause = "attitude_failure"
+    if moment is None and ends_in_air:
+        moment, cause = in_air[-1][1], "log_ends_in_air"
+    if moment is not None:
         result.abnormal_end = Segment(
             "abnormal_end", cause, max(0.0, moment - ABNORMAL_END_WINDOW_S), moment
         )

@@ -53,7 +53,8 @@ def _build() -> dict[str, list[str]]:
     table["status.vehicle_type"] = ["vehicle_status.vehicle_type"]
     table["status.is_vtol"] = ["vehicle_status.is_vtol"]
     table["status.failsafe"] = ["vehicle_status.failsafe"]
-    table["status.attitude_failure"] = ["failsafe_flags.attitude_invalid"]
+    # Failure detector bitmask (VehicleStatus.msg FAILURE_*): ROLL=1, PITCH=2, ALT=4, EXT=8, ...
+    table["status.failure_detector"] = ["vehicle_status.failure_detector_status"]
     table["land.landed"] = ["vehicle_land_detected.landed"]
 
     for i in range(3):

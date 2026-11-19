@@ -110,57 +110,77 @@ def test_missing_nav_state_gives_no_modes():
     assert len(seg.armed) == 1
 
 
-def test_failsafe_in_air_is_abnormal_end():
+def test_failsafe_then_normal_landing_is_not_abnormal():
     log = quad_hover_log()
     t = log.topics[("vehicle_status", 0)]["timestamp"]
     failsafe = ((t >= 50.0) & (t < 55.0)).astype(np.int8)
     seg = segment_flight(_edit(log, "vehicle_status", failsafe=failsafe))
-    ab = seg.abnormal_end
-    assert ab is not None and ab.name == "failsafe"
-    assert ab.t1 == pytest.approx(50.0, abs=TOL)
-    assert ab.t1 - ab.t0 == pytest.approx(ABNORMAL_END_WINDOW_S)
-
-
-def test_failsafe_on_ground_is_not_abnormal():
-    log = quad_hover_log()
-    t = log.topics[("vehicle_status", 0)]["timestamp"]
-    failsafe = ((t >= 6.0) & (t < 7.0)).astype(np.int8)  # armed, still landed
-    assert segment_flight(_edit(log, "vehicle_status", failsafe=failsafe)).abnormal_end is None
+    assert seg.abnormal_end is None
+    assert seg.landing_t == pytest.approx(EVENTS["land"], abs=TOL)
 
 
 def test_attitude_failure_in_air_is_abnormal_end():
-    log = quad_hover_log()
-    t = log.topics[("failsafe_flags", 0)]["timestamp"]
-    flag = ((t >= 70.0) & (t < 72.0)).astype(np.int8)
-    seg = segment_flight(_edit(log, "failsafe_flags", attitude_invalid=flag))
+    seg = segment_flight(quad_hover_log(failure_roll_s=70.0))
     ab = seg.abnormal_end
     assert ab is not None and ab.name == "attitude_failure"
+    assert ab.kind == "abnormal_end"
     assert ab.t1 == pytest.approx(70.0, abs=TOL)
+    assert ab.t1 - ab.t0 == pytest.approx(ABNORMAL_END_WINDOW_S)
+
+
+def test_pitch_bit_also_counts_and_other_bits_do_not():
+    log = quad_hover_log()
+    n = len(log.topics[("vehicle_status", 0)]["timestamp"])
+    t = log.topics[("vehicle_status", 0)]["timestamp"]
+    pitch = np.where(t >= 40.0, 2, 0).astype(np.uint16)
+    assert segment_flight(
+        _edit(log, "vehicle_status", failure_detector_status=pitch)
+    ).abnormal_end.name == "attitude_failure"
+    other = np.where(t >= 40.0, 4 | 8 | 128, 0).astype(np.uint16)  # ALT | EXT | MOTOR
+    assert n == len(other)
+    assert segment_flight(
+        _edit(log, "vehicle_status", failure_detector_status=other)
+    ).abnormal_end is None
+
+
+def test_attitude_failure_takes_precedence_over_log_ends_in_air():
+    log = quad_hover_log(end_in_air=True, failure_roll_s=70.0)
+    ab = segment_flight(log).abnormal_end
+    assert ab.name == "attitude_failure"
+    assert ab.t1 == pytest.approx(70.0, abs=TOL)
+    assert ab.t1 - ab.t0 == pytest.approx(ABNORMAL_END_WINDOW_S)
+
+
+def test_failure_on_ground_is_not_abnormal():
+    log = quad_hover_log()
+    t = log.topics[("vehicle_status", 0)]["timestamp"]
+    flag = ((t >= 6.0) & (t < 7.0)).astype(np.uint16)  # armed, still landed
+    seg = segment_flight(_edit(log, "vehicle_status", failure_detector_status=flag))
+    assert seg.abnormal_end is None
 
 
 def test_abnormal_window_is_clipped_to_zero():
-    log = quad_hover_log()
-    t = log.topics[("failsafe_flags", 0)]["timestamp"]
-    flag = ((t >= 9.0) & (t < 10.0)).astype(np.int8)
-    ab = segment_flight(_edit(log, "failsafe_flags", attitude_invalid=flag)).abnormal_end
+    ab = segment_flight(quad_hover_log(failure_roll_s=9.0)).abnormal_end
     assert ab.t0 == 0.0
     assert ab.t1 == pytest.approx(9.0, abs=TOL)
 
 
-def test_missing_attitude_flag_is_skipped_quietly():
-    log = _drop_field(quad_hover_log(), "failsafe_flags", "attitude_invalid")
+def test_missing_failure_detector_field_is_skipped_quietly():
+    log = quad_hover_log(failure_roll_s=70.0)
+    log = _drop_field(log, "vehicle_status", "failure_detector_status")
     assert segment_flight(log).abnormal_end is None
 
 
-def test_short_failsafe_blip_is_ignored():
+def test_short_failure_blip_is_ignored():
     log = quad_hover_log()
-    failsafe = np.zeros_like(log.topics[("vehicle_status", 0)]["failsafe"])
-    failsafe[500] = 1  # a single 0.1 s sample at 50 s
-    assert segment_flight(_edit(log, "vehicle_status", failsafe=failsafe)).abnormal_end is None
+    flag = np.zeros_like(log.topics[("vehicle_status", 0)]["failure_detector_status"])
+    flag[500] = 1  # a single 0.1 s sample at 50 s
+    seg = segment_flight(_edit(log, "vehicle_status", failure_detector_status=flag))
+    assert seg.abnormal_end is None
 
 
 def test_required_topics_come_from_the_topic_map():
-    assert {"vehicle_status", "vehicle_land_detected", "failsafe_flags"} <= segments.REQUIRED_TOPICS
+    assert {"vehicle_status", "vehicle_land_detected"} <= segments.REQUIRED_TOPICS
 
 
 @pytest.mark.reallog
@@ -172,6 +192,7 @@ def test_real_quad_log(quad_log):
     assert seg.takeoff_t < seg.landing_t
     assert seg.modes
     assert all(s.t1 > s.t0 for s in seg.all())
+    assert seg.abnormal_end is None  # an RTL failsafe and a normal landing are not an abnormal end
 
 
 @pytest.mark.reallog

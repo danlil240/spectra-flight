@@ -37,6 +37,7 @@ DEFAULTS: dict[str, float | int | bool] = {
     "vehicle_type": 1,  # vehicle_status.vehicle_type: 1 rotary wing, 2 fixed wing
     "is_vtol": False,
     "never_armed": False,  # True: the vehicle never arms or flies; the log is a bench recording
+    "failure_roll_s": 0.0,  # > 0: failure detector roll bit raised from this time (s) on
     "mode_flicker": False,  # True: one 0.1 s nav_state blip (AUTO_LOITER) at 30 s
 }
 
@@ -183,6 +184,9 @@ def quad_hover_log(
         nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
     n10 = len(t10)
+    failure_detector = np.where(
+        (float(opts["failure_roll_s"]) > 0) & (t10 >= float(opts["failure_roll_s"])), 1, 0
+    ).astype(np.uint16)  # FAILURE_ROLL = 1
 
     current = 1.0 + 48.0 * np.interp(t10, t, mean_throttle)
     voltage = np.linspace(16.4, 14.9, n10) + rng.normal(0.0, 0.003, n10)
@@ -219,7 +223,8 @@ def quad_hover_log(
             t10, nav_state=nav_state, arming_state=arming_state,
             vehicle_type=np.full(n10, int(opts["vehicle_type"]), np.uint8),
             is_vtol=np.full(n10, int(bool(opts["is_vtol"])), np.int8),
-            failsafe=zeros(n10, np.int8), system_type=np.full(n10, 2, np.uint8)),
+            failsafe=zeros(n10, np.int8), failure_detector_status=failure_detector,
+            system_type=np.full(n10, 2, np.uint8)),
         ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
         ("vehicle_imu_status", 0): _topic(
             t10,
@@ -234,8 +239,7 @@ def quad_hover_log(
         ("input_rc", 0): _topic(
             t10, rc_lost=zeros(n10, np.int8), rc_failsafe=zeros(n10, np.int8)),
         ("failsafe_flags", 0): _topic(
-            t10, manual_control_signal_lost=zeros(n10, np.int8),
-            attitude_invalid=zeros(n10, np.int8)),
+            t10, manual_control_signal_lost=zeros(n10, np.int8)),
     }
 
     params = {
