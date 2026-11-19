@@ -1,0 +1,34 @@
+{
+  "source": "spike/logs/34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg",
+  "points_per_series": 512876,
+  "data_load_s": 1.869,
+  "series_setup_s": 0.007,
+  "window_first_show_s": 0.314,
+  "frames": 120,
+  "render_per_canvas_ms": {
+    "median": 1.07,
+    "p95": 2.77,
+    "max": 3.61
+  },
+  "qt_paint_ms": {
+    "median": 0.87,
+    "p95": 3.31,
+    "max": 3.84
+  },
+  "frame_two_canvases_ms": {
+    "median": 3.18,
+    "p95": 7.75,
+    "max": 9.43
+  },
+  "link_test": {
+    "top_view_s": [
+      1526.301,
+      1528.605
+    ],
+    "bottom_view_s": [
+      1526.301,
+      1528.605
+    ],
+    "linked": true
+  }
+}

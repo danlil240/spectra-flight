@@ -1,0 +1,34 @@
+{
+  "source": "synthetic 1200 s at 1 kHz",
+  "points_per_series": 1200000,
+  "data_load_s": 0.544,
+  "series_setup_s": 0.019,
+  "window_first_show_s": 0.428,
+  "frames": 120,
+  "render_per_canvas_ms": {
+    "median": 1.12,
+    "p95": 6.36,
+    "max": 10.79
+  },
+  "qt_paint_ms": {
+    "median": 1.47,
+    "p95": 3.01,
+    "max": 4.46
+  },
+  "frame_two_canvases_ms": {
+    "median": 3.66,
+    "p95": 14.7,
+    "max": 19.94
+  },
+  "link_test": {
+    "top_view_s": [
+      301.004,
+      308.684
+    ],
+    "bottom_view_s": [
+      301.004,
+      308.684
+    ],
+    "linked": true
+  }
+}

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spectra-flight"
+version = "0.1.0.dev0"
+description = "PX4 flight log analysis: saved checks, findings with evidence, and an identified vehicle model"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "pyulog>=1.1",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# spectra-plot is not listed: until a Windows build of its embed library is
+# published, the app finds Spectra through SPECTRA_ROOT (see app/spectra_loader.py).
+app = ["PySide6>=6.6", "flatbuffers"]
+dev = ["pytest>=7", "pytest-qt>=4", "ruff"]
+
+[project.scripts]
+spectra-flight = "spectra_flight.cli:main"
+spectra-flight-app = "spectra_flight.app.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spectra_flight"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "reallog: needs the public PX4 logs (SPECTRA_FLIGHT_TEST_LOGS, default spike/logs); skipped when absent",
+    "gui: needs a display and the Spectra embed library; skipped when absent",
+]
+qt_api = "pyside6"
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

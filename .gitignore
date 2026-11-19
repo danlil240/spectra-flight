@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.superpowers/
+
+# Flight logs are never committed (private or large). Public test logs are fetched, not stored.
+*.ulg
+spike/logs/
+spike/*.png
+
+# Engine output written next to a log
+*.results.json
+*.derived.npz
