@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -54,11 +55,32 @@ def test_a_failing_finding_exits_1(log_file, monkeypatch, capsys):
     assert "Stub failed" in capsys.readouterr().out
 
 
-def test_non_ascii_finding_text_does_not_crash(log_file, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "ALL", [_stub("info", "Gyro ° — ok")])
-    assert cli.main(["analyze", str(log_file)]) == 0
-    text = capsys.readouterr().out
-    assert "Gyro" in text
+@pytest.mark.parametrize("encoding", ["ascii", "cp1252"])
+def test_write_replaces_characters_the_stream_cannot_encode(encoding):
+    stream = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    cli._write("Gyro " + chr(0x2014) + chr(0x5E9) + " ok", stream)
+    stream.flush()
+    out = stream.buffer.getvalue().decode(encoding)
+    assert "Gyro" in out and "?" in out and out.endswith(chr(10))
+
+
+def _explode(*args, **kwargs):
+    raise RuntimeError("boom")
+
+
+def test_internal_error_exits_3(log_file, monkeypatch, capsys):
+    monkeypatch.setattr(pipeline, "run_analyzers", _explode)
+    assert cli.main(["analyze", str(log_file)]) == 3
+    assert "internal error: RuntimeError: boom" in capsys.readouterr().err
+
+
+def test_internal_error_in_progress_mode_has_no_done_line(log_file, monkeypatch, capsys):
+    monkeypatch.setattr(pipeline, "run_analyzers", _explode)
+    assert cli.main(["analyze", str(log_file), "--progress-json"]) == 3
+    captured = capsys.readouterr()
+    objs = [json.loads(line) for line in captured.out.splitlines()]
+    assert objs and all("stage" in o for o in objs)
+    assert "internal error: RuntimeError: boom" in captured.err
 
 
 def test_missing_file_exits_2(tmp_path, capsys):

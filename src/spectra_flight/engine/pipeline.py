@@ -27,6 +27,10 @@ _LOAD_END = 0.6
 _ANALYZE_END = 0.95
 
 
+class InputError(ValueError):
+    """The log file cannot be used (not a readable ULog); a problem with the input, not a bug."""
+
+
 def _firmware_finding(firmware: str) -> Finding | None:
     match = _VERSION.match(firmware or "")
     if match is None or (int(match[1]), int(match[2])) >= MIN_FIRMWARE:
@@ -115,7 +119,10 @@ def analyze(
     report("load", 0.0)
     topics = required_topics(analyzers)
     topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
-    log = load_ulog(path, topics)
+    try:
+        log = load_ulog(path, topics)
+    except ValueError as exc:
+        raise InputError(str(exc)) from exc
     report("segment", _LOAD_END)
     results, derived = analyze_log(log, [tracked(a) for a in analyzers])
     results.log["path"] = path.as_posix()

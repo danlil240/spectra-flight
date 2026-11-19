@@ -81,11 +81,20 @@ def test_unknown_vehicle_gets_an_info_finding():
     assert found.level == "info"
 
 
-def test_analyzer_subset():
-    only_summary = [a for a in ALL if a.job == "summary"]
-    results, _ = analyze_log(quad_hover_log(), only_summary)
-    assert {f.job for f in results.findings if f.id.startswith("summary")} <= {"summary"}
-    assert not any(f.job == "tuning" for f in results.findings)
+def test_analyzer_subset(tmp_path, monkeypatch):
+    kept = [a for a in ALL if a.job == "summary"]
+    dropped = [a for a in ALL if a.job != "summary"]
+    assert kept and dropped
+    results, _ = analyze_log(quad_hover_log(), kept)
+    assert not any(f.job in {a.job for a in dropped} for f in results.findings)
+    assert not any(n["analyzer"] in {a.name for a in dropped} for n in results.not_applicable)
+
+    src = tmp_path / "s.ulg"
+    src.write_bytes(b"")
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: quad_hover_log())
+    stages: list[str] = []
+    analyze(src, analyzers=kept, progress=lambda s, f: stages.append(s))
+    assert not set(stages) & {a.name for a in dropped}
 
 
 def test_failing_stub_analyzer_is_reported():

@@ -10,10 +10,10 @@ from pathlib import Path
 
 from spectra_flight import __version__
 from spectra_flight.engine.analyzers import ALL
-from spectra_flight.engine.pipeline import analyze
+from spectra_flight.engine.pipeline import InputError, analyze
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 
-EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_INTERNAL = 0, 1, 2, 3
 
 
 def _write(text: str, stream=None) -> None:
@@ -84,7 +84,12 @@ def format_results(results: Results, json_path: Path) -> list[str]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="spectra-flight", description="PX4 flight log analysis")
+    parser = argparse.ArgumentParser(
+        prog="spectra-flight",
+        description="PX4 flight log analysis",
+        epilog="exit codes: 0 no failing finding; 1 at least one finding of level fail; "
+        "2 usage or input error (missing or unreadable log); 3 internal error",
+    )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("analyze", help="analyze a ULog file and write its results file")
@@ -110,11 +115,14 @@ def _analyze(args: argparse.Namespace) -> int:
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
         json_path = analyze(args.log, out_dir, analyzers=ALL, progress=progress)
-    except (OSError, ValueError) as exc:
+        results = read_results(json_path)
+    except (OSError, InputError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug; keep it apart from "a finding failed"
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
 
-    results = read_results(json_path)
     if args.progress_json:
         _write(json.dumps({"done": str(json_path)}))
     elif args.quiet:
