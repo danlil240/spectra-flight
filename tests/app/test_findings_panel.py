@@ -184,3 +184,36 @@ def test_set_results_replaces_previous_content(panel):
     assert [text(i) for i in top_rows(panel)] == ["Summary"]
     assert panel._summary_form.rowCount() == 0
     assert not panel.select_finding("a")
+
+
+def _crowded_results():
+    words = "accelerometer clipping; estimator resets; gps quality; rc link " * 7
+    summary = {
+        f"k{i}": {"label": f"Row {i}", "value": float(i) + 0.5, "unit": "m"} for i in range(14)
+    }
+    summary["not_checked"] = {"label": "Not checked (data missing)", "value": words[:400]}
+    findings = [finding(f"f{i}", "summary", "info") for i in range(20)]
+    return make_results(findings, summary=summary)
+
+
+def test_a_long_summary_value_does_not_widen_the_panel(qtbot, panel):
+    panel.set_results(_crowded_results())
+    panel.resize(420, 800)
+    panel.show()
+    qtbot.waitExposed(panel)
+    assert panel.minimumSizeHint().width() < 520
+    assert panel.width() == 420  # the layout did not force it wider
+    row = panel._summary_form.itemAt(14, panel._summary_form.ItemRole.FieldRole).widget()
+    assert row.wordWrap() and len(row.text()) == 400
+
+
+def test_the_summary_is_capped_and_the_tree_gets_the_larger_share(qtbot, panel):
+    panel.set_results(_crowded_results())
+    panel.resize(420, 900)
+    panel.show()
+    qtbot.waitExposed(panel)
+    summary_h = panel._summary_scroll.height()
+    assert summary_h <= panel.height() // 3 + 2
+    assert panel.tree.height() > 1.5 * summary_h
+    bar = panel._summary_scroll.verticalScrollBar()
+    assert bar.maximum() > 0  # the rest of the summary scrolls

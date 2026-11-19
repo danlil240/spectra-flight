@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from PySide6.QtCore import QModelIndex, Qt
 from PySide6.QtCore import Signal as QtSignal
-from PySide6.QtGui import QColor, QIcon, QPixmap, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QIcon, QPixmap, QResizeEvent, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFormLayout,
     QGroupBox,
     QLabel,
+    QScrollArea,
+    QSizePolicy,
     QTreeView,
     QVBoxLayout,
     QWidget,
@@ -22,6 +24,8 @@ COLUMNS = ("Finding", "Level", "Value", "Limit")
 _LEVEL_COLORS = {"fail": "#c62828", "warning": "#e08a00", "info": "#1565c0", "pass": "#2e7d32"}
 NOT_APPLICABLE = "Not applicable"
 _MARKER_SIZE = 10
+_SUMMARY_SHARE = 3  # the summary block takes at most 1/_SUMMARY_SHARE of the panel's height
+_SUMMARY_MIN_HEIGHT = 72
 
 
 class FindingsPanel(QWidget):
@@ -36,7 +40,17 @@ class FindingsPanel(QWidget):
 
         self._summary_box = QGroupBox("Summary")
         self._summary_form = QFormLayout(self._summary_box)
-        self._summary_box.hide()
+        self._summary_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        self._summary_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
+        # Many rows, so the block scrolls inside a capped height (see resizeEvent) and the
+        # findings tree keeps the rest of the panel.
+        self._summary_scroll = QScrollArea()
+        self._summary_scroll.setWidgetResizable(True)
+        self._summary_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._summary_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._summary_scroll.setSizeAdjustPolicy(QScrollArea.SizeAdjustPolicy.AdjustToContents)
+        self._summary_scroll.setWidget(self._summary_box)
+        self._summary_scroll.hide()
 
         self._model = QStandardItemModel(self)
         self._model.setHorizontalHeaderLabels(list(COLUMNS))
@@ -52,8 +66,14 @@ class FindingsPanel(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._summary_box)
+        layout.addWidget(self._summary_scroll)
         layout.addWidget(self.tree, 1)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._summary_scroll.setMaximumHeight(
+            max(_SUMMARY_MIN_HEIGHT, self.height() // _SUMMARY_SHARE)
+        )
 
     # ── Public API ───────────────────────────────────────────────────────
 
@@ -103,7 +123,7 @@ class FindingsPanel(QWidget):
         self._items.clear()
         while self._summary_form.rowCount():
             self._summary_form.removeRow(0)
-        self._summary_box.hide()
+        self._summary_scroll.hide()
 
     def select_finding(self, finding_id: str) -> bool:
         """Select a finding by id (emits finding_selected); False when there is no such id."""
@@ -118,9 +138,11 @@ class FindingsPanel(QWidget):
     def _fill_summary(self, results: Results) -> None:
         for entry in results.summary.values():
             value = QLabel(entry_text(entry))
+            value.setWordWrap(True)  # a long "not checked" list wraps instead of widening the panel
+            value.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._summary_form.addRow(f"{entry['label']}:", value)
-        self._summary_box.setVisible(bool(results.summary))
+        self._summary_scroll.setVisible(bool(results.summary))
 
     def _marker(self, level: str) -> QIcon:
         icon = self._icons.get(level)
