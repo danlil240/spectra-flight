@@ -15,6 +15,11 @@ class SpectraNotFound(RuntimeError):
     """Spectra or its embed library could not be located."""
 
 
+def spectra_root() -> Path:
+    """The Spectra source checkout: env SPECTRA_ROOT, else `Spectra` beside this repository."""
+    return Path(os.environ.get("SPECTRA_ROOT") or REPO_ROOT.parent / "Spectra")
+
+
 def _embed_lib_in(root: Path) -> Path:
     if sys.platform == "win32":
         return root / "build-win" / "spectra_embed.dll"
@@ -49,7 +54,7 @@ def load_spectra() -> ModuleType:
     ok, note = _installed_spectra_has_library()
     tried.append(note)
     if not ok:
-        root = Path(os.environ.get("SPECTRA_ROOT") or REPO_ROOT.parent / "Spectra")
+        root = spectra_root()
         package = root / "python" / "spectra"
         lib = Path(os.environ.get("SPECTRA_EMBED_LIB") or _embed_lib_in(root))
         found = "found" if package.is_dir() else "missing"

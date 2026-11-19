@@ -11,17 +11,22 @@ from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
+    QDockWidget,
     QFileDialog,
     QLabel,
     QMainWindow,
     QProgressBar,
     QSplitter,
     QStackedWidget,
+    QToolBar,
     QWidget,
 )
 
+from spectra_flight.app import px4_handoff
 from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.plot_panel import PlotView
+from spectra_flight.app.signal_browser import SignalBrowser
+from spectra_flight.app.timeline import TimelineWidget
 from spectra_flight.app.worker import AnalysisWorker, BackgroundTask
 from spectra_flight.engine.reader import ensure_topics, load_ulog
 from spectra_flight.engine.results import (
@@ -34,6 +39,7 @@ from spectra_flight.engine.results import (
 )
 from spectra_flight.engine.signals import FlightLog, Signal, parse_ref
 
+_LOADING = "Loading signals..."
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
@@ -87,6 +93,8 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self._progress)
 
         self._build_menus()
+        self._build_docks()
+        self._wire_docks()
         self.findings_panel.finding_selected.connect(self.show_finding)
         self.setAcceptDrops(True)
         self.setWindowTitle("spectra-flight")
@@ -113,6 +121,73 @@ class MainWindow(QMainWindow):
         view_menu.addAction(self.whole_flight_action)
 
     # ── Opening a log ────────────────────────────────────────────────────
+
+    def _build_docks(self) -> None:
+        """Timeline (bottom), signal browser (right), the spectra-px4 action, View toggles."""
+        self.timeline = TimelineWidget()
+        self.timeline_dock = QDockWidget("Timeline", self)
+        self.timeline_dock.setObjectName("timeline_dock")
+        self.timeline_dock.setWidget(self.timeline)
+        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.timeline_dock)
+        self.signal_browser = SignalBrowser(self.run_with_topics)
+        self.signal_browser_dock = QDockWidget("Signals", self)
+        self.signal_browser_dock.setObjectName("signal_browser_dock")
+        self.signal_browser_dock.setWidget(self.signal_browser)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.signal_browser_dock)
+        self.resizeDocks([self.timeline_dock], [250], Qt.Orientation.Vertical)
+        self.resizeDocks([self.signal_browser_dock], [300], Qt.Orientation.Horizontal)
+
+        self.px4_action = QAction("Open in spectra-&px4", self)
+        self.px4_action.triggered.connect(self._open_in_px4)
+        self.menuBar().addMenu("&Tools").addAction(self.px4_action)
+        toolbar = QToolBar("Tools", self)
+        toolbar.setObjectName("tools_toolbar")
+        toolbar.addAction(self.px4_action)
+        self.addToolBar(toolbar)
+        view_menu = next(a.menu() for a in self.menuBar().actions() if a.text() == "&View")
+        view_menu.addSeparator()
+        view_menu.addAction(self.timeline_dock.toggleViewAction())
+        view_menu.addAction(self.signal_browser_dock.toggleViewAction())
+        self._update_px4_action()
+
+    def _wire_docks(self) -> None:
+        self.timeline.time_selected.connect(self._centre_on)
+        self.timeline.range_selected.connect(self.plot_view.set_time_range)
+        self.plot_view.time_range_changed.connect(self.timeline.set_view_range)
+        self.signal_browser.signal_activated.connect(self.add_signal)
+        self.results_loaded.connect(self._show_in_docks)
+
+    def _show_in_docks(self, results: Results) -> None:
+        self.timeline.set_results(results)
+        self.signal_browser.set_log(self.log)
+        self._update_px4_action()
+
+    def _centre_on(self, t: float) -> None:
+        """Centre the plots on `t`, keeping the span they show now."""
+        t0, t1 = self.plot_view.time_range()
+        half = (t1 - t0) / 2
+        self.plot_view.set_time_range(t - half, t + half)
+
+    def add_signal(self, ref: str) -> None:
+        """Add a signal to the plot once its topic is in memory (never loads on the GUI thread)."""
+
+        def add() -> None:
+            self._center.setCurrentWidget(self.plot_view)
+            self.plot_view.add_signal(ref)
+
+        self.run_with_topics([ref], add)
+
+    def _update_px4_action(self) -> None:
+        path = self.log.path if self.log is not None else None
+        _exe, enabled, tip = px4_handoff.action_state(path)
+        self.px4_action.setEnabled(enabled)
+        self.px4_action.setToolTip(tip)
+
+    def _open_in_px4(self) -> None:
+        path = self.log.path if self.log is not None else None
+        exe, enabled, _tip = px4_handoff.action_state(path)
+        if enabled and not px4_handoff.open_in_spectra_px4(exe, Path(path)):
+            self.statusBar().showMessage(f"Could not start {exe}")
 
     def _choose_log(self) -> None:
         name, _ = QFileDialog.getOpenFileName(
@@ -200,6 +275,9 @@ class MainWindow(QMainWindow):
         self.results, self.log, self._derived = None, None, {}
         self.plot_view.clear()
         self.findings_panel.clear()
+        self.timeline.clear()
+        self.signal_browser.set_log(None)
+        self._update_px4_action()
 
     def _show_message(self, text: str) -> None:
         self._message.setText(text)
@@ -267,9 +345,14 @@ class MainWindow(QMainWindow):
                 callback()  # the plot then shows "signal not in this log" for what is missing
             self.statusBar().showMessage(f"Could not load signals: {text}")
 
+        def finished() -> None:
+            self._busy(-1)
+            if self.statusBar().currentMessage() == _LOADING:
+                self.statusBar().clearMessage()  # the handlers below may set a message of their own
+
         self._busy(+1)
-        self.statusBar().showMessage("Loading signals...")
-        self._run_task(load, done, failed, on_finish=lambda: self._busy(-1))
+        self.statusBar().showMessage(_LOADING)
+        self._run_task(load, done, failed, on_finish=finished)
 
     def _run_task(
         self,
