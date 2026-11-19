@@ -114,11 +114,13 @@ class PlotView(QWidget):
             self._range = (window[0] - pad, window[1] + pad)
         else:
             self._range = self._full
+        self._label_time_axis()
         self._apply_range(None, reset_y=True)
         self.time_range_changed.emit(*self._range)
 
     def add_signal(self, ref: str) -> None:
         """Append a signal to the last panel (or start a panel when there is none)."""
+        was_empty = not self._specs
         if self._specs:
             last = self._specs[-1]
             last.signals.append(ref)
@@ -135,7 +137,13 @@ class PlotView(QWidget):
         spans = [s for p in self._panels for s in p.spans]
         if spans:
             self._full = _span_of(spans)
-        self._apply_range(None, reset_y=True)
+        self._label_time_axis()
+        if was_empty and spans:
+            self._range = self._full
+            self._apply_range(None, reset_y=True)
+            self.time_range_changed.emit(*self._range)
+        else:
+            self._apply_range(None, reset_y=True)
 
     def set_time_range(self, t0: float, t1: float) -> None:
         """Show [t0, t1] on every canvas and emit time_range_changed once."""
@@ -175,11 +183,9 @@ class PlotView(QWidget):
         for sig, label in zip(signals, labels, strict=True):
             axes.line(sig.t, sig.y, label=label)  # numpy arrays go straight to Spectra
         axes.set_ylabel(spec.ylabel)
-        if index == len(self._specs) - 1:
-            axes.set_xlabel(_TIME_LABEL)
         axes.show_legend(len(signals) > 1)
         ylim = _y_limits(signals)
-        if self._highlight is not None:
+        if self._highlight is not None and self._highlight[1] > self._highlight[0]:
             _shade(axes, self._highlight[0], self._highlight[1], *ylim)
         # Explicit y limits: with the shading bar on the axes Spectra's autoscale misbehaves.
         axes.set_ylim(*ylim)
@@ -204,6 +210,12 @@ class PlotView(QWidget):
         label = QLabel(text)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         return _Panel(label)
+
+    def _label_time_axis(self) -> None:
+        """The time label goes under the last canvas only (a notice panel has no axes)."""
+        real = [p for p in self._panels if p.axes is not None]
+        for panel in real:
+            panel.axes.set_xlabel(_TIME_LABEL if panel is real[-1] else "")
 
     # ── Linking ──────────────────────────────────────────────────────────
 

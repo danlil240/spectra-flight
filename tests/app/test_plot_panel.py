@@ -234,3 +234,47 @@ def test_shade_covers_the_range_and_never_puts_the_baseline_above_zero(lo, hi):
     assert baseline + height == pytest.approx(hi)
     assert axes.bar_args[0] == [4.5]
     assert axes.series.calls["set_bar_width"] == (3.0,)
+
+
+def test_add_signal_to_an_empty_view_fits_the_signal_and_emits_once(view, log):
+    emitted: list[tuple[float, float]] = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    view.add_signal(MEAS)
+    render(view)
+    sig = log.signal(MEAS)
+    assert view.time_range() == (sig.t[0], sig.t[-1])
+    assert emitted == [(sig.t[0], sig.t[-1])]
+    assert view._panels[0].view == pytest.approx((sig.t[0], sig.t[-1]), abs=1e-3)
+
+
+def test_programmatic_range_does_not_ease_through_intermediate_views(view):
+    view.show_plot(three_panel_spec())
+    render(view)
+    emitted: list[tuple[float, float]] = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    view.set_time_range(60.0, 80.0)
+    for _ in range(30):
+        for panel in view._panels:
+            panel.widget.surface.update(1 / 60)
+        render(view)
+    assert emitted == [(60.0, 80.0)]
+    for panel in view._panels:
+        assert panel.view == pytest.approx((60.0, 80.0), abs=1e-3)
+
+
+def test_backwards_highlight_is_not_shaded(view, monkeypatch):
+    calls = []
+    monkeypatch.setattr(plot_panel, "_shade", lambda *a: calls.append(a))
+    view.show_plot(three_panel_spec(), highlight=(40.0, 30.0))
+    assert calls == []
+
+
+def test_time_label_moves_to_the_last_real_canvas_when_the_last_panel_is_a_notice(view):
+    labels = []
+    spec = PlotSpec("t", "tuning", "x", [PlotPanel("rad/s", [SP]), PlotPanel("m", ["no.pe"])])
+    view.show_plot(spec)
+    for panel in view._panels:
+        if panel.axes is not None:
+            panel.axes = type("A", (), {"set_xlabel": lambda self, t: labels.append(t)})()
+    view._label_time_axis()
+    assert labels == ["time since log start (s)"]

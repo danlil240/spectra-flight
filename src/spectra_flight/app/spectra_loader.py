@@ -70,4 +70,7 @@ def load_spectra() -> ModuleType:
     os.environ.setdefault("QT_API", "pyside6")
     from importlib import import_module
 
-    return import_module("spectra.backends.backend_qtagg")
+    try:
+        return import_module("spectra.backends.backend_qtagg")
+    except OSError as exc:  # the embed library exists but cannot be loaded
+        raise SpectraNotFound(f"Spectra's embed library could not be loaded: {exc}") from exc
