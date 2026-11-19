@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .. import topic_map
-from . import summary
+from . import rate_tracking, summary
 from .base import Analyzer
 
-ALL: list[Analyzer] = [summary.ANALYZER]
+ALL: list[Analyzer] = [summary.ANALYZER, rate_tracking.ANALYZER]
 
 
 def required_topics(analyzers: Iterable[Analyzer]) -> set[str]:

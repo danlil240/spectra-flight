@@ -11,6 +11,10 @@ import numpy as np
 from .. import topic_map
 from ..results import Finding, PlotPanel, PlotSpec
 from ..signals import Signal, parse_ref
+from ._common import Span as _Span
+from ._common import air as _air
+from ._common import labels as _labels
+from ._common import sig as _sig
 from .base import AnalysisContext, Analyzer, AnalyzerOutput
 
 # --- thresholds ------------------------------------------------------------------------------
@@ -53,8 +57,6 @@ CANONICALS = (
     "rc.signal_lost", "link.gcs_lost", "status.failsafe", *_RESET_COUNTERS.values(),
 )
 
-_Span = tuple[float, float]
-
 
 @dataclass
 class _Check:
@@ -64,26 +66,6 @@ class _Check:
 
 
 # --- helpers ---------------------------------------------------------------------------------
-def _sig(ctx: AnalysisContext, canonical: str) -> Signal | None:
-    """The canonical signal, None when absent or all-NaN (unused motor outputs look like that)."""
-    sig = topic_map.get(ctx.log, canonical)
-    if sig is None or not np.isfinite(sig.y.astype(np.float64)).any():
-        return None
-    return sig
-
-
-def _air(ctx: AnalysisContext) -> list[_Span]:
-    return [(s.t0, s.t1) for s in ctx.segments.in_air]
-
-
-def _labels(t: np.ndarray, spans: list[_Span]) -> np.ndarray:
-    """Index of the span each time lies in, -1 outside every span."""
-    out = np.full(len(t), -1, dtype=np.int64)
-    for i, (t0, t1) in enumerate(spans):
-        out[(t >= t0) & (t <= t1)] = i
-    return out
-
-
 def _within(labels: np.ndarray) -> np.ndarray:
     """For each sample interval (i, i+1): True when both ends lie in the same span."""
     return (labels[:-1] >= 0) & (labels[:-1] == labels[1:])

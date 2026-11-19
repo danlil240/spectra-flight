@@ -39,6 +39,9 @@ DEFAULTS: dict[str, float | int | bool] = {
     "never_armed": False,  # True: the vehicle never arms or flies; the log is a bench recording
     "failure_roll_s": 0.0,  # > 0: failure detector roll bit raised from this time (s) on
     "mode_flicker": False,  # True: one 0.1 s nav_state blip (AUTO_LOITER) at 30 s
+    "rate_osc_hz": 0.0,  # > 0: a roll-rate oscillation of this frequency between 30 and 40 s
+    "rate_osc_amp": 1.0,  # rad/s, amplitude of that oscillation
+    "flat_setpoint": False,  # True: the rate setpoints stay at zero (no excitation)
     "accel_clip_s": 0.0,  # > 0: IMU 0 accel_clipping[0] counter steps from 0 to 7 at this time (s)
 }
 
@@ -130,6 +133,8 @@ def quad_hover_log(
     dt = 1.0 / rate_hz
     last_doublet_s = duration_s - 3.0 if end_in_air else land - 12.0
     setpoint = _rate_setpoints(t, rate_hz, last_doublet_s, rng)
+    if opts["flat_setpoint"]:
+        setpoint = np.zeros_like(setpoint)
     wn, zeta = float(opts["natural_freq"]), float(opts["damping"])
     # Zero-order hold of a piecewise-constant input is exact at the sample instants, so the
     # response is the continuous one sampled; its first numerator coefficient is 0 (y[k]
@@ -140,6 +145,11 @@ def quad_hover_log(
     ])
     response = lfilter(num.ravel(), den, delayed, axis=1)
     measured = response + rng.normal(0.0, float(opts["rate_noise"]), response.shape)
+    if float(opts["rate_osc_hz"]) > 0:
+        burst = (t >= 30.0) & (t < 40.0)
+        measured[0] += burst * float(opts["rate_osc_amp"]) * np.sin(
+            2 * np.pi * float(opts["rate_osc_hz"]) * t
+        )
 
     angles = np.cumsum(measured, axis=1) * dt
     q = _euler_to_quaternion(*angles)
