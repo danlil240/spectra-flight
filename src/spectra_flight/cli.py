@@ -10,6 +10,7 @@ from pathlib import Path
 
 from spectra_flight import __version__
 from spectra_flight.engine.analyzers import ALL
+from spectra_flight.engine.formatting import entry_text, limit_text, value_text
 from spectra_flight.engine.pipeline import InputError, analyze
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 
@@ -22,29 +23,6 @@ def _write(text: str, stream=None) -> None:
     encoding = getattr(stream, "encoding", None) or "ascii"
     stream.write(text.encode(encoding, errors="replace").decode(encoding, errors="replace") + "\n")
     stream.flush()
-
-
-def _number(value: float) -> str:
-    if float(value).is_integer() and abs(value) < 1e9:
-        return str(int(value))
-    return f"{value:.4g}"
-
-
-def _scalar(value: float | str) -> str:
-    return value if isinstance(value, str) else _number(value)
-
-
-def _value(f: Finding) -> str:
-    if f.value is None:
-        return ""
-    return f"{_number(f.value)} {f.unit}".strip()
-
-
-def _limit(f: Finding) -> str:
-    if f.limit is None:
-        return ""
-    sign = {"max": "<= ", "min": ">= "}.get(f.limit_kind or "", "")
-    return f"{sign}{_number(f.limit)} {f.unit}".strip()
 
 
 def _window(f: Finding) -> str:
@@ -63,10 +41,7 @@ def format_results(results: Results, json_path: Path) -> list[str]:
     lines = [f"Results: {json_path}", ""]
     if results.summary:
         lines.append("Summary")
-        rows = [
-            (e["label"], f"{_scalar(e['value'])} {e.get('unit', '')}".strip())
-            for e in results.summary.values()
-        ]
+        rows = [(e["label"], entry_text(e)) for e in results.summary.values()]
         lines += ["  " + line for line in _table(rows)]
         lines.append("")
     for job in JOBS:
@@ -75,7 +50,7 @@ def format_results(results: Results, json_path: Path) -> list[str]:
             continue
         lines.append(f"{job.capitalize()} findings")
         rows = [("level", "finding", "value", "limit", "window")]
-        rows += [(f.level, f.title, _value(f), _limit(f), _window(f)) for f in found]
+        rows += [(f.level, f.title, value_text(f), limit_text(f), _window(f)) for f in found]
         lines += ["  " + line for line in _table(rows)]
         lines.append("")
     for item in results.not_applicable:

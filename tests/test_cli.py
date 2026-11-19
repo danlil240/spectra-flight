@@ -43,6 +43,19 @@ def test_analyze_prints_a_table_and_exits_0(log_file, tmp_path, capsys):
     assert (out / "flight.results.json").is_file()
 
 
+def test_numbers_in_the_table_never_use_an_exponent(log_file, monkeypatch, capsys):
+    def run(ctx):
+        return AnalyzerOutput(
+            findings=[Finding("stub.f", "summary", "info", "Charge", value=10675.4, unit="mAh")],
+            summary={"c": {"label": "Charge", "value": 10675.4, "unit": "mAh"}},
+        )
+
+    monkeypatch.setattr(cli, "ALL", [Analyzer("stub", "summary", ("*",), (), run)])
+    assert cli.main(["analyze", str(log_file)]) == 0
+    text = capsys.readouterr().out
+    assert text.count("10675 mAh") == 2 and "e+04" not in text
+
+
 def test_quiet_prints_only_the_path(log_file, tmp_path, capsys):
     assert cli.main(["analyze", str(log_file), "--quiet"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()

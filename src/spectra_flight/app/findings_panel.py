@@ -15,33 +15,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.engine.formatting import entry_text, limit_text, value_text
 from spectra_flight.engine.results import JOBS, LEVELS, Finding, Results
 
 COLUMNS = ("Finding", "Level", "Value", "Limit")
 _LEVEL_COLORS = {"fail": "#c62828", "warning": "#e08a00", "info": "#1565c0", "pass": "#2e7d32"}
 NOT_APPLICABLE = "Not applicable"
 _MARKER_SIZE = 10
-
-
-def _number(value: float) -> str:
-    if float(value).is_integer() and abs(value) < 1e9:
-        return str(int(value))
-    return f"{value:.4g}"
-
-
-def _scalar(value: float | str) -> str:
-    return value if isinstance(value, str) else _number(value)
-
-
-def value_text(f: Finding) -> str:
-    return "" if f.value is None else f"{_number(f.value)} {f.unit}".strip()
-
-
-def limit_text(f: Finding) -> str:
-    if f.limit is None:
-        return ""
-    sign = {"max": "<= ", "min": ">= "}.get(f.limit_kind or "", "")
-    return f"{sign}{_number(f.limit)} {f.unit}".strip()
 
 
 class FindingsPanel(QWidget):
@@ -137,8 +117,7 @@ class FindingsPanel(QWidget):
 
     def _fill_summary(self, results: Results) -> None:
         for entry in results.summary.values():
-            text = f"{_scalar(entry['value'])} {entry.get('unit', '')}".strip()
-            value = QLabel(text)
+            value = QLabel(entry_text(entry))
             value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             self._summary_form.addRow(f"{entry['label']}:", value)
         self._summary_box.setVisible(bool(results.summary))
