@@ -177,3 +177,11 @@ def test_clear_empties_everything_and_ignores_clicks(qtbot, timeline):
 def test_mode_colors_are_stable_per_name():
     assert mode_color("POSCTL") == mode_color("POSCTL")
     assert len({mode_color(n).name() for n in ("POSCTL", "AUTO_MISSION", "ALTCTL", "RTL")}) > 1
+
+
+def test_the_kind_column_fits_a_level_and_a_count(timeline, results):
+    run = {"t": 20.0, "kind": "message", "text": "NTRIP", "level": "warning",
+           "count": 1234, "t_last": 80.0}
+    timeline.set_results(replace(results, events=[run]))
+    needed = timeline.table.fontMetrics().horizontalAdvance("message (warning) x1234")
+    assert timeline.table.columnWidth(1) >= needed

@@ -352,6 +352,7 @@ class TimelineWidget(QWidget):
     def set_results(self, results: Results | None) -> None:
         self.strip.set_results(results)
         self.model.set_events([] if results is None else results.events)
+        self.table.resizeColumnToContents(1)  # "message (warning) x184" must not be cut off
 
     def clear(self) -> None:
         self.set_results(None)
