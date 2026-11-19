@@ -1,0 +1,44 @@
+"""Shared fixtures: the two public PX4 logs and the quad log loaded once per session."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import pytest
+
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.signals import FlightLog
+from spectra_flight.engine.topic_map import CANONICAL, topics_for
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+QUAD_LOG_NAME = "47d788e6-2ce2-44d3-a9ff-fc62a00c3a3f.ulg"  # 60 MB, 21 min quadrotor
+OCTO_LOG_NAME = "34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg"  # 228 MB, 30 min octorotor
+
+
+def log_dir() -> Path:
+    override = os.environ.get("SPECTRA_FLIGHT_TEST_LOGS")
+    return Path(override) if override else REPO_ROOT / "spike" / "logs"
+
+
+def _require(name: str) -> Path:
+    path = log_dir() / name
+    if not path.is_file():
+        pytest.skip(f"public test log not found: {path}")
+    return path
+
+
+@pytest.fixture(scope="session")
+def quad_log_path() -> Path:
+    return _require(QUAD_LOG_NAME)
+
+
+@pytest.fixture(scope="session")
+def octo_log_path() -> Path:
+    return _require(OCTO_LOG_NAME)
+
+
+@pytest.fixture(scope="session")
+def quad_log(quad_log_path: Path) -> FlightLog:
+    """The quadrotor log, loaded once with every topic the canonical set needs."""
+    return load_ulog(quad_log_path, topics_for(CANONICAL))

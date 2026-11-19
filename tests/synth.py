@@ -1,0 +1,265 @@
+"""Synthetic flight logs with known answers, shared by every analyzer test.
+
+Import as `from tests.synth import quad_hover_log`. Nothing is written to disk: builders return
+an in-memory FlightLog. Everything is vectorised; the only Python loops run over the dozens of
+rate-setpoint doublets, never over samples.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+import numpy as np
+from scipy.signal import cont2discrete, lfilter
+
+from spectra_flight.engine.signals import FlightLog, LogMessage
+
+# Times (s from log start) of the flight events in quad_hover_log. With end_in_air=True the
+# vehicle never lands or disarms, so "land" and "disarm" do not happen.
+EVENTS = {"arm": 5.0, "takeoff": 8.0, "mission": 60.0, "land": 110.0, "disarm": 112.0}
+
+NAV_POSCTL = 2
+NAV_AUTO_MISSION = 3
+ARMING_DISARMED = 1
+ARMING_ARMED = 2
+
+START_TIME_UTC = "2026-01-01T12:00:00Z"
+
+# Knobs a test may override, with their defaults.
+DEFAULTS: dict[str, float | int | bool] = {
+    "rate_delay_s": 0.020,  # delay between rate setpoint and the vehicle responding to it
+    "natural_freq": 40.0,  # rad/s, second-order rate response
+    "damping": 0.6,
+    "rate_noise": 0.01,  # rad/s, measurement noise on the angular velocity
+    "end_in_air": False,  # True: no landing and no disarm before the log ends
+    "vehicle_type": 1,  # vehicle_status.vehicle_type: 1 rotary wing, 2 fixed wing
+    "is_vtol": False,
+}
+
+_HOVER_THROTTLE = 0.5
+_IDLE_THROTTLE = 0.1
+_ARM_LENGTH = 0.15  # m, rotor offset from the centre in x and y
+# PX4 quad-X rotor order: front right, rear left, front left, rear right (x forward, y right).
+_ROTOR_XY = [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)]
+_ROTOR_KM = [0.05, 0.05, -0.05, -0.05]
+_DOUBLET_AXIS_AMPLITUDE = (0.9, 0.9, 0.5)  # rad/s, roll pitch yaw
+_DOUBLET_LENGTH_S = 0.5
+_DOUBLET_SPACING_S = 3.0
+
+
+def _grid(duration_s: float, rate_hz: float) -> np.ndarray:
+    # Division (not multiplication by dt) keeps integer-second instants exactly representable.
+    return np.arange(int(round(duration_s * rate_hz))) / rate_hz
+
+
+def _topic(t: np.ndarray, **fields: np.ndarray) -> dict[str, np.ndarray]:
+    return {"timestamp": t, **fields}
+
+
+def _euler_to_quaternion(roll: np.ndarray, pitch: np.ndarray, yaw: np.ndarray) -> np.ndarray:
+    cr, sr = np.cos(roll / 2), np.sin(roll / 2)
+    cp, sp = np.cos(pitch / 2), np.sin(pitch / 2)
+    cy, sy = np.cos(yaw / 2), np.sin(yaw / 2)
+    return np.stack([
+        cr * cp * cy + sr * sp * sy,
+        sr * cp * cy - cr * sp * sy,
+        cr * sp * cy + sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+    ])
+
+
+def _rate_setpoints(t: np.ndarray, rate_hz: float, last_s: float, rng) -> np.ndarray:
+    """Roll/pitch/yaw rate setpoints: zero, with a +a/-a doublet on one axis every 3 s."""
+    sp = np.zeros((3, len(t)))
+    n_doublets = int((last_s - 12.0) // _DOUBLET_SPACING_S)
+    for k in range(n_doublets):
+        axis = k % 3
+        amplitude = _DOUBLET_AXIS_AMPLITUDE[axis] * rng.uniform(0.6, 1.0) * (-1) ** (k // 3)
+        i0 = int(round((12.0 + _DOUBLET_SPACING_S * k) * rate_hz))
+        half = int(round(_DOUBLET_LENGTH_S * rate_hz))
+        sp[axis, i0:i0 + half] = amplitude
+        sp[axis, i0 + half:i0 + 2 * half] = -amplitude
+    return sp
+
+
+def _velocity_profile(t: np.ndarray, end_in_air: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """NED velocity: climb 8..16 s, cruise in x/y, descend 102..110 s."""
+    vz = np.interp(t, [8.0, 9.0, 15.0, 16.0], [0.0, -1.5, -1.5, 0.0], left=0.0, right=0.0)
+    if not end_in_air:
+        vz = vz + np.interp(t, [102.0, 103.0, 109.0, 110.0], [0.0, 1.5, 1.5, 0.0],
+                            left=0.0, right=0.0)
+    envelope = np.interp(t, [16.0, 18.0, 98.0, 100.0], [0.0, 1.0, 1.0, 0.0], left=0.0, right=0.0)
+    vx = 3.0 * np.sin(2 * np.pi * (t - 16.0) / 40.0) * envelope
+    vy = 2.0 * np.sin(2 * np.pi * (t - 16.0) / 25.0) * envelope
+    return vx, vy, vz
+
+
+def quad_hover_log(
+    duration_s: float = 120.0,
+    rate_hz: float = 250.0,
+    seed: int = 1,
+    **overrides: float | int | bool,
+) -> FlightLog:
+    """A quadrotor flight with known answers.
+
+    Arms at 5 s, takes off at 8 s, flies POSCTL then AUTO_MISSION (switch at 60 s), lands at
+    110 s and disarms at 112 s (see EVENTS). Rate setpoints are doublets; the measured rate is
+    the setpoint through a second-order response (natural_freq, damping) delayed by exactly
+    rate_delay_s, plus noise. Overrides: the keys of DEFAULTS. `duration_s` must be at least
+    113 s unless end_in_air=True.
+    """
+    unknown = set(overrides) - set(DEFAULTS)
+    if unknown:
+        raise TypeError(f"unknown override(s) {sorted(unknown)}; known: {sorted(DEFAULTS)}")
+    opts = {**DEFAULTS, **overrides}
+    end_in_air = bool(opts["end_in_air"])
+    if not end_in_air and duration_s < EVENTS["disarm"] + 1.0:
+        raise ValueError("duration_s must be at least 113 s unless end_in_air=True")
+    rng = np.random.default_rng(seed)
+    arm, takeoff, mission = EVENTS["arm"], EVENTS["takeoff"], EVENTS["mission"]
+    land, disarm = EVENTS["land"], EVENTS["disarm"]
+
+    # --- rates ---------------------------------------------------------------------------
+    t = _grid(duration_s, rate_hz)
+    dt = 1.0 / rate_hz
+    last_doublet_s = duration_s - 3.0 if end_in_air else land - 12.0
+    setpoint = _rate_setpoints(t, rate_hz, last_doublet_s, rng)
+    wn, zeta = float(opts["natural_freq"]), float(opts["damping"])
+    # Zero-order hold of a piecewise-constant input is exact at the sample instants, so the
+    # response is the continuous one sampled; its first numerator coefficient is 0 (y[k]
+    # reflects u[k-1]), which is the physics, not an extra delay.
+    num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), dt, method="zoh")
+    delayed = np.stack([
+        np.interp(t - float(opts["rate_delay_s"]), t, sp, left=0.0) for sp in setpoint
+    ])
+    response = lfilter(num.ravel(), den, delayed, axis=1)
+    measured = response + rng.normal(0.0, float(opts["rate_noise"]), response.shape)
+
+    angles = np.cumsum(measured, axis=1) * dt
+    q = _euler_to_quaternion(*angles)
+    q_d = _euler_to_quaternion(*(np.cumsum(setpoint, axis=1) * dt))
+
+    # --- motors --------------------------------------------------------------------------
+    armed_fast = (t >= arm) if end_in_air else (t >= arm) & (t < disarm)
+    if end_in_air:
+        profile = np.interp(
+            t, [arm, takeoff, takeoff + 1.0], [_IDLE_THROTTLE, _IDLE_THROTTLE, _HOVER_THROTTLE]
+        )
+    else:
+        profile = np.interp(
+            t,
+            [arm, takeoff, takeoff + 1.0, land - 1.0, land, disarm],
+            [_IDLE_THROTTLE, _IDLE_THROTTLE, _HOVER_THROTTLE, _HOVER_THROTTLE,
+             _IDLE_THROTTLE, _IDLE_THROTTLE],
+        )
+    rate_error = setpoint - measured
+    controls = np.full((12, len(t)), np.nan)
+    for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
+        mix = 0.12 * (-sy * rate_error[0] + sx * rate_error[1]) + 0.3 * km * rate_error[2]
+        controls[i] = np.where(armed_fast, np.clip(profile + mix, 0.0, 1.0), 0.0)
+    mean_throttle = np.nanmean(controls[:4], axis=0)
+
+    # --- local position (50 Hz) ----------------------------------------------------------
+    t_pos = _grid(duration_s, 50.0)
+    vx, vy, vz = _velocity_profile(t_pos, end_in_air)
+    x, y, z = (np.cumsum(v) / 50.0 for v in (vx, vy, vz))
+    n_pos = len(t_pos)
+
+    # --- slow topics (10 Hz) -------------------------------------------------------------
+    t10 = _grid(duration_s, 10.0)
+    armed = (t10 >= arm) if end_in_air else (t10 >= arm) & (t10 < disarm)
+    landed = (t10 < takeoff) if end_in_air else (t10 < takeoff) | (t10 >= land)
+    nav_state = np.where(t10 >= mission, NAV_AUTO_MISSION, NAV_POSCTL).astype(np.uint8)
+    arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
+    n10 = len(t10)
+
+    current = 1.0 + 48.0 * np.interp(t10, t, mean_throttle)
+    voltage = np.linspace(16.4, 14.9, n10) + rng.normal(0.0, 0.003, n10)
+    discharged_mah = np.cumsum(current) * 0.1 / 3.6
+    capacity_mah = 5000.0
+
+    t5 = _grid(duration_s, 5.0)
+    start_utc = datetime.fromisoformat(START_TIME_UTC.replace("Z", "+00:00"))
+    utc_us = (int(start_utc.timestamp() * 1e6) + np.round(t5 * 1e6)).astype(np.uint64)
+
+    def zeros(n: int, dtype) -> np.ndarray:
+        return np.zeros(n, dtype=dtype)
+
+    topics: dict[tuple[str, int], dict[str, np.ndarray]] = {
+        ("vehicle_angular_velocity", 0): _topic(
+            t, **{f"xyz[{i}]": measured[i] for i in range(3)}),
+        ("vehicle_rates_setpoint", 0): _topic(
+            t, roll=setpoint[0], pitch=setpoint[1], yaw=setpoint[2]),
+        ("vehicle_attitude", 0): _topic(
+            t, **{f"q[{i}]": q[i] for i in range(4)}, quat_reset_counter=zeros(len(t), np.uint8)),
+        ("vehicle_attitude_setpoint", 0): _topic(t, **{f"q_d[{i}]": q_d[i] for i in range(4)}),
+        ("actuator_motors", 0): _topic(t, **{f"control[{i}]": controls[i] for i in range(12)}),
+        ("vehicle_local_position", 0): _topic(
+            t_pos, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz,
+            xy_valid=np.ones(n_pos, np.int8), z_valid=np.ones(n_pos, np.int8),
+            dist_bottom=np.maximum(-z, 0.0),
+            xy_reset_counter=zeros(n_pos, np.uint8), z_reset_counter=zeros(n_pos, np.uint8),
+            vxy_reset_counter=zeros(n_pos, np.uint8), vz_reset_counter=zeros(n_pos, np.uint8),
+            heading_reset_counter=zeros(n_pos, np.uint8)),
+        ("battery_status", 0): _topic(
+            t10, voltage_v=voltage, current_a=current, discharged_mah=discharged_mah,
+            remaining=np.clip(1.0 - discharged_mah / capacity_mah, 0.0, 1.0)),
+        ("vehicle_status", 0): _topic(
+            t10, nav_state=nav_state, arming_state=arming_state,
+            vehicle_type=np.full(n10, int(opts["vehicle_type"]), np.uint8),
+            is_vtol=np.full(n10, int(bool(opts["is_vtol"])), np.int8),
+            failsafe=zeros(n10, np.int8), system_type=np.full(n10, 2, np.uint8)),
+        ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
+        ("vehicle_imu_status", 0): _topic(
+            t10,
+            **{f"accel_clipping[{i}]": zeros(n10, np.uint32) for i in range(3)},
+            accel_vibration_metric=0.2 + np.abs(rng.normal(0.0, 0.02, n10)),
+            gyro_vibration_metric=0.01 + np.abs(rng.normal(0.0, 0.002, n10)),
+            delta_angle_coning_metric=np.abs(rng.normal(0.0, 1e-4, n10))),
+        ("vehicle_gps_position", 0): _topic(
+            t5, fix_type=np.full(len(t5), 3, np.uint8),
+            satellites_used=np.full(len(t5), 12, np.uint8),
+            eph=0.8 + np.abs(rng.normal(0.0, 0.05, len(t5))), time_utc_usec=utc_us),
+        ("input_rc", 0): _topic(
+            t10, rc_lost=zeros(n10, np.int8), rc_failsafe=zeros(n10, np.int8)),
+        ("failsafe_flags", 0): _topic(t10, manual_control_signal_lost=zeros(n10, np.int8)),
+    }
+
+    params = {
+        "SYS_AUTOSTART": 4001.0,
+        "MAV_TYPE": 2.0,
+        "CA_ROTOR_COUNT": 4.0,
+        "MC_ROLLRATE_P": 0.15, "MC_ROLLRATE_I": 0.2, "MC_ROLLRATE_D": 0.003,
+        "MC_PITCHRATE_P": 0.15, "MC_PITCHRATE_I": 0.2, "MC_PITCHRATE_D": 0.003,
+        "MC_YAWRATE_P": 0.2, "MC_YAWRATE_I": 0.1, "MC_YAWRATE_D": 0.0,
+    }
+    for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
+        params[f"CA_ROTOR{i}_PX"] = sx * _ARM_LENGTH
+        params[f"CA_ROTOR{i}_PY"] = sy * _ARM_LENGTH
+        params[f"CA_ROTOR{i}_PZ"] = 0.0
+        params[f"CA_ROTOR{i}_KM"] = km
+
+    messages = [
+        LogMessage(arm, "info", "[commander] Armed by RC switch"),
+        LogMessage(takeoff, "info", "[commander] Takeoff detected"),
+        LogMessage(mission, "info", "[commander] Switched to AUTO_MISSION"),
+    ]
+    if not end_in_air:
+        messages += [
+            LogMessage(land, "info", "[commander] Landing detected"),
+            LogMessage(disarm, "info", "[commander] Disarmed by landing"),
+        ]
+
+    return FlightLog(
+        path=None,
+        duration_s=float(duration_s),
+        start_time_utc=START_TIME_UTC,
+        topics=topics,
+        logged_topics=sorted(topics),
+        params=params,
+        default_params={},
+        changed_params=[],
+        messages=messages,
+        info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
+        dropouts=[],
+    )

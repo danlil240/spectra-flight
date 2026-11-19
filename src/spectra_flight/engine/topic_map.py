@@ -1,0 +1,138 @@
+"""Canonical signal names mapped to the (topic, field) pairs PX4 logs them under.
+
+Analyzers ask for canonical names ("rate.roll.measured"); this table is the only place that
+knows where PX4 puts them, so a firmware rename is a one-line change here. Each canonical name
+has a list of candidate signal references (see signals.parse_ref), tried in order.
+
+Field names are the flattened names pyulog produces: array fields are "name[i]".
+Verified against PX4 1.14+ logs (a quadrotor and an octorotor on v1.16-era firmware).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+
+from .signals import FlightLog, Signal, parse_ref
+
+AXES = ("roll", "pitch", "yaw")
+
+
+def _build() -> dict[str, list[str]]:
+    table: dict[str, list[str]] = {}
+
+    for i, axis in enumerate(AXES):
+        table[f"rate.{axis}.measured"] = [f"vehicle_angular_velocity.xyz[{i}]"]
+        table[f"rate.{axis}.setpoint"] = [f"vehicle_rates_setpoint.{axis}"]
+
+    for i in range(4):
+        table[f"attitude.q{i}"] = [f"vehicle_attitude.q[{i}]"]
+        table[f"attitude_setpoint.q{i}"] = [f"vehicle_attitude_setpoint.q_d[{i}]"]
+
+    # vehicle_local_position, NED frame
+    for axis in "xyz":
+        table[f"position.{axis}"] = [f"vehicle_local_position.{axis}"]
+        table[f"velocity.{axis}"] = [f"vehicle_local_position.v{axis}"]
+    table["position.xy_valid"] = ["vehicle_local_position.xy_valid"]
+    table["position.z_valid"] = ["vehicle_local_position.z_valid"]
+    table["position.dist_bottom"] = ["vehicle_local_position.dist_bottom"]
+
+    table["battery.voltage"] = ["battery_status.voltage_v"]
+    table["battery.current"] = ["battery_status.current_a"]
+    table["battery.remaining"] = ["battery_status.remaining"]
+    table["battery.discharged_mah"] = ["battery_status.discharged_mah"]
+
+    # Normalised motor commands first; PWM outputs are only a fallback (different units).
+    for i in range(12):
+        table[f"motors.output{i}"] = [
+            f"actuator_motors.control[{i}]",
+            f"actuator_outputs.output[{i}]",
+        ]
+
+    table["status.nav_state"] = ["vehicle_status.nav_state"]
+    table["status.arming_state"] = ["vehicle_status.arming_state"]
+    table["status.vehicle_type"] = ["vehicle_status.vehicle_type"]
+    table["status.is_vtol"] = ["vehicle_status.is_vtol"]
+    table["status.failsafe"] = ["vehicle_status.failsafe"]
+    table["land.landed"] = ["vehicle_land_detected.landed"]
+
+    for i in range(3):
+        table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]
+    table["imu.accel_vibration_metric"] = ["vehicle_imu_status.accel_vibration_metric"]
+    table["imu.gyro_vibration_metric"] = ["vehicle_imu_status.gyro_vibration_metric"]
+    table["imu.delta_angle_coning_metric"] = ["vehicle_imu_status.delta_angle_coning_metric"]
+
+    table["gps.fix_type"] = ["vehicle_gps_position.fix_type", "sensor_gps.fix_type"]
+    table["gps.satellites"] = ["vehicle_gps_position.satellites_used", "sensor_gps.satellites_used"]
+    table["gps.eph"] = ["vehicle_gps_position.eph", "sensor_gps.eph"]
+
+    # No RC link in the log is not the same as a lost one; failsafe_flags is the fallback for
+    # setups where RC arrives as MAVLink manual control and input_rc is not logged.
+    table["rc.signal_lost"] = [
+        "input_rc.rc_lost",
+        "failsafe_flags.manual_control_signal_lost",
+    ]
+
+    # Estimator reset counters: they step by one every time the estimator resets that state.
+    for name in ("xy", "z", "vxy", "vz", "heading"):
+        table[f"estimator.{name}_reset_counter"] = [f"vehicle_local_position.{name}_reset_counter"]
+    table["estimator.quat_reset_counter"] = ["vehicle_attitude.quat_reset_counter"]
+
+    return table
+
+
+CANONICAL: dict[str, list[str]] = _build()
+
+# PX4 1.14+ vehicle_status.nav_state (VehicleStatus.msg NAVIGATION_STATE_*).
+NAV_STATES: dict[int, str] = {
+    0: "MANUAL",
+    1: "ALTCTL",
+    2: "POSCTL",
+    3: "AUTO_MISSION",
+    4: "AUTO_LOITER",
+    5: "AUTO_RTL",
+    6: "POSITION_SLOW",
+    10: "ACRO",
+    12: "DESCEND",
+    13: "TERMINATION",
+    14: "OFFBOARD",
+    15: "STAB",
+    17: "AUTO_TAKEOFF",
+    18: "AUTO_LAND",
+    19: "AUTO_FOLLOW_TARGET",
+    20: "AUTO_PRECLAND",
+    21: "ORBIT",
+    22: "AUTO_VTOL_TAKEOFF",
+    **{23 + i: f"EXTERNAL{i + 1}" for i in range(8)},
+}
+
+
+def nav_state_name(value: int) -> str:
+    """Name of a nav_state value; unknown values become "NAV_<n>"."""
+    return NAV_STATES.get(int(value), f"NAV_{int(value)}")
+
+
+def _present(log: FlightLog, ref: str) -> bool:
+    _, topic, multi_id, field_name = parse_ref(ref)
+    return log.has(topic, multi_id) and field_name in log.topics[(topic, multi_id)]
+
+
+def resolve(log: FlightLog, canonical: str) -> str | None:
+    """First candidate reference of `canonical` that the log holds, else None.
+
+    Raises KeyError for a name that is not in CANONICAL (a bug in the caller, not in the log).
+    """
+    for ref in CANONICAL[canonical]:
+        if _present(log, ref):
+            return ref
+    return None
+
+
+def get(log: FlightLog, canonical: str) -> Signal | None:
+    """The canonical signal as a Signal named by the reference that was found, or None."""
+    ref = resolve(log, canonical)
+    return None if ref is None else log.signal(ref)
+
+
+def topics_for(canonicals: Iterable[str]) -> set[str]:
+    """Every topic name any candidate of the given canonical names refers to."""
+    return {parse_ref(ref)[1] for name in canonicals for ref in CANONICAL[name]}
