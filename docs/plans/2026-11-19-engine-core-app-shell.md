@@ -670,3 +670,54 @@ emits an ordered range, bracket follows `set_view_range`); table rows match
 `results.events`; browser lists topics of the synthetic log, filter narrows them,
 activation emits the right signal reference including a non-zero instance (`topic#1.field`);
 spectra-px4 lookup with a monkeypatched PATH (found, not found).
+
+## Amendments made during execution
+
+These supersede the task text above where they differ.
+
+- Task 3: a failsafe is not an abnormal end (a normal RTL failsafe followed by a safe landing
+  was being flagged). Abnormal end is `log_ends_in_air` or `attitude_failure`
+  (`vehicle_status.failure_detector_status` roll or pitch bit while in the air), the latter
+  taking precedence. Failsafes are timeline events.
+- Task 4: battery used sums all battery instances; minimum voltage is taken in the air across
+  instances; estimator resets are `info` with per-kind counts and warn only on an xy or vxy
+  reset in the air more than 30 s from every takeoff and landing; repeated messages (same
+  text and level, gap under 60 s) collapse into one event with `count` and `t_last`.
+- Task 5: the delay tests compare against the generator's noise-free reference lag, because
+  the correlation lag includes the response's own phase lag. A delay is reported only when
+  the correlation peak passes a quality gate (coefficient at least 0.5, prominence at least
+  0.1, not at the edge of the 0 to 0.3 s range). Neither public log reports a delay.
+- Task 6: exit code 3 is an internal error; 2 stays input or usage error.
+- Task 7: the widget is `PlotView`. Shaded windows use a translucent bar with its baseline at
+  min(y_lo, 0), because Spectra draws nothing for a bar whose baseline is above zero.
+- Task 8: the first `fail`, else the first `warning`, finding is selected after load. Whole
+  flight is Ctrl+Home. Results are cached atomically; development versions add a fingerprint
+  of the engine sources to the cache key; File > Re-analyse (F5) bypasses the cache.
+- Number formatting is shared by the CLI and the app (`engine/formatting.py`).
+
+## Deferred
+
+Found in review and left for later, roughly by value:
+
+- Rate-loop delay needs a better estimator (deconvolution or whitened correlation); it comes
+  with the step-response work in the tuning milestone.
+- Vibration verdict uses a single-sample peak; a percentile or time above the limit would be
+  steadier. Distance on a hover is integrated velocity noise.
+- Every first click on a finding re-parses the log for its topics (2 to 3 s on a 228 MB
+  log); preload the topics the results reference in one pass after analysis.
+- `read_results` raises TypeError on an unknown key, which the main window does not catch.
+- Re-opening a log right after cancelling can collide on the fixed temporary folder name.
+- One missing axis makes rate tracking not applicable for all three.
+- On a pyulog without the private subscription hook, a filtered load lists only the
+  requested topics, so the signal browser would be incomplete (pinned to pyulog 1.3 to 2).
+- Vehicle fallbacks behind `vehicle_status`: MAV_TYPE 3 is a coaxial helicopter, default
+  `CA_AIRFRAME` 0 reads as multicopter, `CA_ROTOR_COUNT` 0. Failure-detector bit meanings
+  are from memory of `VehicleStatus.msg`; no public log exercises them.
+- The derived file stores the same time array once per rate axis. The results cache is
+  never pruned.
+- Timeline: a click near the ends does not clamp the view to the log; the browser filter
+  misses fields of topics not yet expanded.
+- `summary.py` and `main_window.py` are large; split them when the tuning milestone adds code.
+- Spectra follow-ups: shaded span primitive, bars with a baseline above zero, an axes-limit
+  getter, sparse x ticks with a bar present, legend placement, idle rendering at 60 fps,
+  light theme to match Qt widgets.
