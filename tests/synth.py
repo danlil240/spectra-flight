@@ -20,6 +20,8 @@ EVENTS = {"arm": 5.0, "takeoff": 8.0, "mission": 60.0, "land": 110.0, "disarm": 
 
 NAV_POSCTL = 2
 NAV_AUTO_MISSION = 3
+NAV_AUTO_LOITER = 4
+MODE_FLICKER_S = 30.0
 ARMING_DISARMED = 1
 ARMING_ARMED = 2
 
@@ -34,6 +36,8 @@ DEFAULTS: dict[str, float | int | bool] = {
     "end_in_air": False,  # True: no landing and no disarm before the log ends
     "vehicle_type": 1,  # vehicle_status.vehicle_type: 1 rotary wing, 2 fixed wing
     "is_vtol": False,
+    "never_armed": False,  # True: the vehicle never arms or flies; the log is a bench recording
+    "mode_flicker": False,  # True: one 0.1 s nav_state blip (AUTO_LOITER) at 30 s
 }
 
 _HOVER_THROTTLE = 0.5
@@ -141,6 +145,8 @@ def quad_hover_log(
 
     # --- motors --------------------------------------------------------------------------
     armed_fast = (t >= arm) if end_in_air else (t >= arm) & (t < disarm)
+    if opts["never_armed"]:
+        armed_fast = np.zeros_like(armed_fast)
     if end_in_air:
         profile = np.interp(
             t, [arm, takeoff, takeoff + 1.0], [_IDLE_THROTTLE, _IDLE_THROTTLE, _HOVER_THROTTLE]
@@ -169,7 +175,12 @@ def quad_hover_log(
     t10 = _grid(duration_s, 10.0)
     armed = (t10 >= arm) if end_in_air else (t10 >= arm) & (t10 < disarm)
     landed = (t10 < takeoff) if end_in_air else (t10 < takeoff) | (t10 >= land)
+    if opts["never_armed"]:
+        armed = np.zeros_like(armed)
+        landed = np.ones_like(landed)
     nav_state = np.where(t10 >= mission, NAV_AUTO_MISSION, NAV_POSCTL).astype(np.uint8)
+    if opts["mode_flicker"]:
+        nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
     n10 = len(t10)
 
@@ -222,7 +233,9 @@ def quad_hover_log(
             eph=0.8 + np.abs(rng.normal(0.0, 0.05, len(t5))), time_utc_usec=utc_us),
         ("input_rc", 0): _topic(
             t10, rc_lost=zeros(n10, np.int8), rc_failsafe=zeros(n10, np.int8)),
-        ("failsafe_flags", 0): _topic(t10, manual_control_signal_lost=zeros(n10, np.int8)),
+        ("failsafe_flags", 0): _topic(
+            t10, manual_control_signal_lost=zeros(n10, np.int8),
+            attitude_invalid=zeros(n10, np.int8)),
     }
 
     params = {

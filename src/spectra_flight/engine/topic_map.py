@@ -53,6 +53,7 @@ def _build() -> dict[str, list[str]]:
     table["status.vehicle_type"] = ["vehicle_status.vehicle_type"]
     table["status.is_vtol"] = ["vehicle_status.is_vtol"]
     table["status.failsafe"] = ["vehicle_status.failsafe"]
+    table["status.attitude_failure"] = ["failsafe_flags.attitude_invalid"]
     table["land.landed"] = ["vehicle_land_detected.landed"]
 
     for i in range(3):
