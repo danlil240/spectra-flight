@@ -1,0 +1,186 @@
+"""The results file: the contract between the engine and every front end."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from spectra_flight.engine.signals import Signal
+
+SCHEMA_VERSION = 1
+LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
+JOBS = ("summary", "tuning", "crash", "commands", "drag")
+
+
+@dataclass
+class Finding:
+    id: str  # stable, unique within a file, e.g. "tuning.rate.roll.tracking"
+    job: str  # one of JOBS
+    level: str  # one of LEVELS
+    title: str
+    detail: str = ""  # one plain sentence reading the measurement
+    value: float | None = None
+    unit: str = ""
+    limit: float | None = None
+    limit_kind: str | None = None  # "max" | "min" | None
+    window: tuple[float, float] | None = None
+    signals: list[str] = field(default_factory=list)  # signal references
+    plot: str | None = None  # id of a PlotSpec
+
+
+@dataclass
+class PlotPanel:
+    ylabel: str
+    signals: list[str]  # signal references
+    labels: list[str] = field(default_factory=list)  # same length as signals, or empty
+
+
+@dataclass
+class PlotSpec:
+    id: str
+    job: str
+    title: str
+    panels: list[PlotPanel]  # stacked, sharing the time axis
+    window: tuple[float, float] | None = None
+
+
+@dataclass
+class Segment:
+    kind: str  # "armed" | "in_air" | "mode" | "abnormal_end"
+    name: str  # mode name for kind "mode", else same as kind
+    t0: float
+    t1: float
+
+
+@dataclass
+class Results:
+    log: dict  # {"path", "duration_s", "start_time_utc"}
+    vehicle: dict  # VehicleInfo as a dict
+    segments: list[Segment]
+    findings: list[Finding]
+    plots: list[PlotSpec]
+    measures: dict[str, float]  # the measure catalogue values
+    summary: dict[str, dict]  # key -> {"label","value","unit"}; value is number or string
+    not_applicable: list[dict]  # {"analyzer","reason"}
+    events: list[dict] = field(default_factory=list)  # {"t","kind","text"} for the timeline
+    derived_file: str | None = None  # file name beside the JSON
+    schema_version: int = SCHEMA_VERSION
+    engine_version: str = ""
+
+    def worst_level(self) -> str:
+        """The most severe finding level, "pass" when there are no findings."""
+        present = {f.level for f in self.findings}
+        for level in LEVELS:
+            if level in present:
+                return level
+        return "pass"
+
+
+def _clean(obj: Any) -> Any:
+    """Make a structure JSON-safe: NaN and infinity become None, tuples become lists."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        return _clean(float(obj))
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _clean(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_clean(v) for v in obj]
+    return obj
+
+
+def _derived_path(json_path: Path) -> Path:
+    return json_path.with_name(json_path.stem + ".derived.npz")
+
+
+def write_results(
+    results: Results, json_path: str | Path, derived: dict[str, Signal] | None = None
+) -> None:
+    """Write the results JSON and, when derived signals are given, the .derived.npz beside it."""
+    json_path = Path(json_path)
+    if derived:
+        npz_path = _derived_path(json_path)
+        arrays: dict[str, np.ndarray] = {}
+        units: dict[str, str] = {}
+        for name, sig in derived.items():
+            arrays[f"{name}/t"] = np.asarray(sig.t)
+            arrays[f"{name}/y"] = np.asarray(sig.y)
+            units[name] = sig.unit
+        arrays["__units__"] = np.array([json.dumps(units)])
+        np.savez_compressed(npz_path, **arrays)
+        results.derived_file = npz_path.name
+    data = _clean(asdict(results))
+    json_path.write_text(
+        json.dumps(data, indent=2, allow_nan=False, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+
+def _window(value: Any) -> tuple[float, float] | None:
+    return None if value is None else (value[0], value[1])
+
+
+def _check(kind: str, value: str, allowed: tuple[str, ...], where: str) -> None:
+    if value not in allowed:
+        raise ValueError(f"invalid {kind} {value!r} in {where}; expected one of {allowed}")
+
+
+def read_results(json_path: str | Path) -> Results:
+    """Read a results file. Raises ValueError for a newer schema or invalid job/level values."""
+    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    version = data.get("schema_version", 1)
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"results file has schema version {version}, newer than the supported "
+            f"version {SCHEMA_VERSION}; update spectra-flight"
+        )
+    findings = []
+    for f in data["findings"]:
+        _check("level", f["level"], LEVELS, f"finding {f['id']!r}")
+        _check("job", f["job"], JOBS, f"finding {f['id']!r}")
+        findings.append(Finding(**{**f, "window": _window(f.get("window"))}))
+    plots = []
+    for p in data["plots"]:
+        _check("job", p["job"], JOBS, f"plot {p['id']!r}")
+        plots.append(
+            PlotSpec(
+                **{
+                    **p,
+                    "panels": [PlotPanel(**panel) for panel in p["panels"]],
+                    "window": _window(p.get("window")),
+                }
+            )
+        )
+    return Results(
+        **{
+            **data,
+            "segments": [Segment(**s) for s in data["segments"]],
+            "findings": findings,
+            "plots": plots,
+        }
+    )
+
+
+def read_derived(json_path: str | Path) -> dict[str, Signal]:
+    """Derived signals keyed by their "derived:<name>" reference; {} when there is none."""
+    json_path = Path(json_path)
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    file_name = data.get("derived_file")
+    if not file_name:
+        return {}
+    npz_path = json_path.with_name(file_name)
+    if not npz_path.exists():
+        return {}
+    out: dict[str, Signal] = {}
+    with np.load(npz_path, allow_pickle=False) as npz:
+        units = json.loads(str(npz["__units__"][0]))
+        for name, unit in units.items():
+            ref = f"derived:{name}"
+            out[ref] = Signal(ref, npz[f"{name}/t"], npz[f"{name}/y"], unit)
+    return out
