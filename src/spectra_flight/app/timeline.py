@@ -61,7 +61,9 @@ def mode_color(name: str) -> QColor:
 
 def _kind_text(event: dict) -> str:
     level = event.get("level")
-    return f"{event['kind']} ({level})" if level else str(event["kind"])
+    text = f"{event['kind']} ({level})" if level else str(event["kind"])
+    count = event.get("count")
+    return f"{text} x{count}" if count else text  # a collapsed run of one message
 
 
 class EventsModel(QAbstractTableModel):
@@ -216,6 +218,9 @@ class TimelineStrip(QWidget):
             if e["kind"] == "message":
                 key = "severe" if e.get("level") in _SEVERE_LEVELS else "warning"
                 groups[key].append(QLine(x, y, x, y + h))
+                if e.get("t_last") is not None:  # a collapsed run: a thin span to its last one
+                    x_last = round(self.time_to_x(float(e["t_last"])))
+                    groups[key].append(QLine(x, y + h - 1, x_last, y + h - 1))
             elif e["kind"] == "mode":
                 groups["mode"].append(QLine(x, y + h // 2, x, y + h))
             else:

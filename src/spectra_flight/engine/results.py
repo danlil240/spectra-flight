@@ -59,6 +59,20 @@ class Segment:
 
 @dataclass
 class Results:
+    """The contents of a results file (JSON; see write_results).
+
+    `log` holds `path`, `duration_s` and `start_time_utc`.
+
+    `events` are the timeline entries, each a dict with the keys `t` (seconds from log start),
+    `kind` ("event" | "mode" | "message") and `text`. A message event also has `level`. A run
+    of the same message (same text and level, occurrences less than 60 s apart) is collapsed
+    into one event at the first occurrence that also carries `count` (int, at least 2) and
+    `t_last` (float, time of the last occurrence); a single message has neither key. These
+    two keys are optional additions, so SCHEMA_VERSION stays 1.
+
+    NaN and infinity are written as null, so any float field can read back as None.
+    """
+
     log: dict  # {"path", "duration_s", "start_time_utc"}
     vehicle: dict  # VehicleInfo as a dict
     segments: list[Segment]
@@ -67,7 +81,7 @@ class Results:
     measures: dict[str, float]  # the measure catalogue values
     summary: dict[str, dict]  # key -> {"label","value","unit"}; value is number or string
     not_applicable: list[dict]  # {"analyzer","reason"}
-    events: list[dict] = field(default_factory=list)  # {"t","kind","text"} for the timeline
+    events: list[dict] = field(default_factory=list)  # timeline entries, see the class docstring
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""

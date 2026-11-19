@@ -121,6 +121,22 @@ def test_messages_show_their_level_in_the_kind_column(timeline, results):
     assert timeline.model.index(len(events) - 1, 1).data() == "message (error)"
 
 
+def test_a_collapsed_message_shows_its_count_and_draws_a_span(timeline, results):
+    run = {"t": 20.0, "kind": "message", "text": "NTRIP: timeout", "level": "warning",
+           "count": 184, "t_last": 80.0}
+    plain = {"t": 90.0, "kind": "message", "text": "once", "level": "warning"}
+    timeline.set_results(replace(results, events=[run, plain]))
+    assert timeline.model.index(0, 1).data() == "message (warning) x184"
+    assert timeline.model.index(1, 1).data() == "message (warning)"
+    strip = timeline.strip
+    image = strip.grab().toImage()
+    y = 48 + 18 - 1  # bottom row of the tick band
+    middle = image.pixelColor(round(strip.time_to_x(50.0)), y)
+    outside = image.pixelColor(round(strip.time_to_x(100.0)), y)
+    assert middle.red() > 200 and middle.blue() < 80  # the warning colour along the span
+    assert outside.blue() > 200  # plain background beyond the last occurrence
+
+
 def test_two_thousand_events_paint_quickly_and_fill_the_table(timeline, results):
     events = [
         {

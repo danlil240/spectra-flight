@@ -55,7 +55,12 @@ def full_results() -> Results:
         measures={"rate.roll.tracking_error_rms": 0.12},
         summary={"duration": {"label": "Duration", "value": 12.5, "unit": "s"}},
         not_applicable=[{"analyzer": "drag", "reason": "no airspeed"}],
-        events=[{"t": 1.0, "kind": "arm", "text": "Armed"}],
+        events=[
+            {"t": 1.0, "kind": "event", "text": "Armed"},
+            {"t": 3.0, "kind": "message", "text": "NTRIP: timeout", "level": "warning",
+             "count": 4, "t_last": 9.5},
+            {"t": 4.0, "kind": "message", "text": "Kill switch", "level": "error"},
+        ],
         derived_file="x.results.derived.npz",
         engine_version="0.1.0",
     )

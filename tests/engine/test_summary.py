@@ -181,6 +181,42 @@ def test_messages_of_level_warning_or_worse_are_events():
     ]
 
 
+def _messages(*items):
+    log = quad_hover_log()
+    log = dataclasses.replace(log, messages=[LogMessage(t, lv, text) for t, lv, text in items])
+    return [e for e in _analyze(log).events if e["kind"] == "message"]
+
+
+def test_a_run_of_the_same_message_is_one_event_with_count_and_last_time():
+    events = _messages(*[(20.0 + 5 * i, "warning", "NTRIP: timeout") for i in range(5)])
+    assert events == [{
+        "t": 20.0, "kind": "message", "text": "NTRIP: timeout", "level": "warning",
+        "count": 5, "t_last": 40.0,
+    }]
+
+
+def test_a_gap_of_a_minute_starts_a_new_run():
+    gap = summary.MESSAGE_MERGE_GAP_S
+    events = _messages(
+        (10.0, "warning", "a"), (20.0, "warning", "a"),
+        (20.0 + gap, "warning", "a"),  # exactly the gap: not merged
+        (30.0 + gap, "warning", "a"),
+    )
+    assert [(e["t"], e["count"], e["t_last"]) for e in events] == [
+        (10.0, 2, 20.0), (20.0 + gap, 2, 30.0 + gap)]
+
+
+def test_different_level_or_text_does_not_merge_and_singles_carry_no_count():
+    events = _messages(
+        (10.0, "warning", "a"), (11.0, "error", "a"), (12.0, "warning", "b"),
+        (13.0, "warning", "a"),  # other messages in between do not break a run
+    )
+    by = {(e["text"], e["level"]): e for e in events}
+    assert by[("a", "warning")]["count"] == 2 and by[("a", "warning")]["t_last"] == 13.0
+    for key in (("a", "error"), ("b", "warning")):
+        assert "count" not in by[key] and "t_last" not in by[key]
+
+
 def test_failsafe_rising_while_armed_is_an_event():
     log = quad_hover_log()
     t = log.topics[("vehicle_status", 0)]["timestamp"]

@@ -587,11 +587,35 @@ def _events(ctx: AnalysisContext) -> list[dict]:
             event(failsafe.t[i], "event", "Failsafe activated")
             for i in rising if _labels(failsafe.t[i:i + 1], armed)[0] >= 0
         )
-    out.extend(
-        event(m.t, "message", m.text, level=m.level)
-        for m in ctx.log.messages if m.level in _BAD_MESSAGE_LEVELS
-    )
+    out.extend(_message_events(ctx))
     return sorted(out, key=lambda e: e["t"])
+
+
+def _message_events(ctx: AnalysisContext) -> list[dict]:
+    """Warning-or-worse log messages as events; runs of the same message become one event.
+
+    A run is consecutive occurrences of one (text, level) pair less than MESSAGE_MERGE_GAP_S
+    apart (other messages in between do not break it). The event sits at the first occurrence
+    and a run of two or more carries `count` and `t_last`; a single message carries neither.
+    """
+    runs: list[dict] = []
+    open_run: dict[tuple[str, str], dict] = {}
+    for m in sorted(ctx.log.messages, key=lambda m: m.t):
+        if m.level not in _BAD_MESSAGE_LEVELS:
+            continue
+        run = open_run.get((m.text, m.level))
+        if run is not None and m.t - run["t_last"] < MESSAGE_MERGE_GAP_S:
+            run["count"] += 1
+            run["t_last"] = float(m.t)
+        else:
+            run = {"t": float(m.t), "kind": "message", "text": m.text, "level": m.level,
+                   "count": 1, "t_last": float(m.t)}
+            open_run[(m.text, m.level)] = run
+            runs.append(run)
+    for run in runs:
+        if run["count"] == 1:
+            del run["count"], run["t_last"]
+    return runs
 
 
 # --- the analyzer ----------------------------------------------------------------------------
