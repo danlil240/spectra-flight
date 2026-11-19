@@ -1,0 +1,101 @@
+"""How an analyzer plugs in: its context, its output, and the runner that isolates failures."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+
+from ..results import Finding, PlotSpec
+from ..segments import FlightSegments
+from ..signals import FlightLog, Signal
+from ..vehicle import VehicleInfo
+
+
+@dataclass
+class AnalysisContext:
+    log: FlightLog
+    vehicle: VehicleInfo
+    segments: FlightSegments
+
+
+@dataclass
+class AnalyzerOutput:
+    findings: list[Finding] = field(default_factory=list)
+    plots: list[PlotSpec] = field(default_factory=list)
+    measures: dict[str, float] = field(default_factory=dict)
+    summary: dict[str, dict] = field(default_factory=dict)
+    events: list[dict] = field(default_factory=list)
+    derived: dict[str, Signal] = field(default_factory=dict)  # key is the name after "derived:"
+
+
+class NotApplicable(Exception):
+    """Raised by an analyzer that cannot run on this log; the message is the reason."""
+
+
+@dataclass(frozen=True)
+class Analyzer:
+    name: str
+    job: str
+    vehicle_classes: tuple[str, ...]  # ("*",) for all
+    canonicals: tuple[str, ...]  # canonical signals it may read (drives filtered loading)
+    run: Callable[[AnalysisContext], AnalyzerOutput]
+
+
+def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
+    """Add `part` to `into`; a repeated finding id, plot id or measure name raises ValueError."""
+    known_findings = {f.id for f in into.findings}
+    known_plots = {p.id for p in into.plots}
+    for finding in part.findings:
+        if finding.id in known_findings:
+            raise ValueError(f"duplicate finding id {finding.id!r}")
+        known_findings.add(finding.id)
+    for plot in part.plots:
+        if plot.id in known_plots:
+            raise ValueError(f"duplicate plot id {plot.id!r}")
+        known_plots.add(plot.id)
+    for name in part.measures:
+        if name in into.measures:
+            raise ValueError(f"duplicate measure {name!r}")
+    into.findings.extend(part.findings)
+    into.plots.extend(part.plots)
+    into.measures.update(part.measures)
+    into.summary.update(part.summary)
+    into.events.extend(part.events)
+    into.derived.update(part.derived)
+
+
+def run_analyzers(
+    ctx: AnalysisContext, analyzers: Sequence[Analyzer]
+) -> tuple[AnalyzerOutput, list[dict]]:
+    """Run every analyzer that applies to the vehicle class and merge what they produce.
+
+    Returns the merged output and the not-applicable list ({"analyzer", "reason"}). An analyzer
+    that raises anything but NotApplicable becomes one warning finding, so it never costs the
+    other analyzers' results.
+    """
+    merged = AnalyzerOutput()
+    not_applicable: list[dict] = []
+    vehicle_class = ctx.vehicle.vehicle_class
+    for analyzer in analyzers:
+        if "*" not in analyzer.vehicle_classes and vehicle_class not in analyzer.vehicle_classes:
+            not_applicable.append({
+                "analyzer": analyzer.name,
+                "reason": f"does not apply to a {vehicle_class} vehicle "
+                f"(applies to: {', '.join(analyzer.vehicle_classes)})",
+            })
+            continue
+        try:
+            part = analyzer.run(ctx)
+        except NotApplicable as exc:
+            not_applicable.append({"analyzer": analyzer.name, "reason": str(exc)})
+            continue
+        except Exception as exc:  # one broken analyzer must not cost the rest
+            part = AnalyzerOutput(findings=[Finding(
+                id=f"engine.{analyzer.name}.error",
+                job=analyzer.job,
+                level="warning",
+                title=f"Analyzer {analyzer.name} failed",
+                detail=f"{type(exc).__name__}: {exc}",
+            )])
+        _merge(merged, part)
+    return merged, not_applicable

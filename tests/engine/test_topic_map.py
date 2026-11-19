@@ -9,6 +9,7 @@ from spectra_flight.engine.topic_map import (
     NAV_STATES,
     get,
     resolve,
+    resolve_all,
     topics_for,
 )
 from tests.synth import quad_hover_log
@@ -123,3 +124,18 @@ def test_nav_states():
     assert NAV_STATES[17] == "AUTO_TAKEOFF"
     assert NAV_STATES[18] == "AUTO_LAND"
     assert 99 not in NAV_STATES
+
+
+def test_resolve_all_lists_every_instance_and_skips_all_nan(log):
+    assert resolve_all(log, "imu.accel_vibration_metric") == [
+        "vehicle_imu_status.accel_vibration_metric"
+    ]
+    base = log.topics[("vehicle_imu_status", 0)]
+    nan = {**base, "accel_vibration_metric": np.full_like(base["accel_vibration_metric"], np.nan)}
+    many = dataclasses.replace(log, topics={
+        **log.topics, ("vehicle_imu_status", 1): dict(base), ("vehicle_imu_status", 2): nan,
+    })
+    assert resolve_all(many, "imu.accel_vibration_metric") == [
+        "vehicle_imu_status.accel_vibration_metric", "vehicle_imu_status#1.accel_vibration_metric",
+    ]
+    assert resolve_all(dataclasses.replace(log, topics={}), "imu.accel_vibration_metric") == []

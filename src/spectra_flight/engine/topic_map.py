@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+import numpy as np
+
 from .signals import FlightLog, Signal, parse_ref
 
 AXES = ("roll", "pitch", "yaw")
@@ -74,6 +76,13 @@ def _build() -> dict[str, list[str]]:
         "failsafe_flags.manual_control_signal_lost",
     ]
 
+    # Ground station / data link lost. 1.16 logs it in vehicle_status, older ones as data_link_lost.
+    table["link.gcs_lost"] = [
+        "vehicle_status.gcs_connection_lost",
+        "vehicle_status.data_link_lost",
+        "failsafe_flags.gcs_connection_lost",
+    ]
+
     # Estimator reset counters: they step by one every time the estimator resets that state.
     for name in ("xy", "z", "vxy", "vz", "heading"):
         table[f"estimator.{name}_reset_counter"] = [f"vehicle_local_position.{name}_reset_counter"]
@@ -133,6 +142,29 @@ def get(log: FlightLog, canonical: str) -> Signal | None:
     """The canonical signal as a Signal named by the reference that was found, or None."""
     ref = resolve(log, canonical)
     return None if ref is None else log.signal(ref)
+
+
+def _instance_ref(topic: str, multi_id: int, field_name: str) -> str:
+    return f"{topic}#{multi_id}.{field_name}" if multi_id else f"{topic}.{field_name}"
+
+
+def resolve_all(log: FlightLog, canonical: str) -> list[str]:
+    """References of every instance of the first candidate the log holds, instance order.
+
+    For topics logged once per sensor (vehicle_imu_status, battery_status). Instances whose field
+    is all-NaN are left out. Empty when no candidate is present.
+    """
+    for candidate in CANONICAL[canonical]:
+        _, topic, _, field_name = parse_ref(candidate)
+        refs = [
+            _instance_ref(topic, multi_id, field_name)
+            for name, multi_id in sorted(log.topics)
+            if name == topic and _present(log, _instance_ref(name, multi_id, field_name))
+            and np.isfinite(log.topics[(name, multi_id)][field_name].astype(np.float64)).any()
+        ]
+        if refs:
+            return refs
+    return []
 
 
 def topics_for(canonicals: Iterable[str]) -> set[str]:

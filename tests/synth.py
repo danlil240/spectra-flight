@@ -39,6 +39,7 @@ DEFAULTS: dict[str, float | int | bool] = {
     "never_armed": False,  # True: the vehicle never arms or flies; the log is a bench recording
     "failure_roll_s": 0.0,  # > 0: failure detector roll bit raised from this time (s) on
     "mode_flicker": False,  # True: one 0.1 s nav_state blip (AUTO_LOITER) at 30 s
+    "accel_clip_s": 0.0,  # > 0: IMU 0 accel_clipping[0] counter steps from 0 to 7 at this time (s)
 }
 
 _HOVER_THROTTLE = 0.5
@@ -184,6 +185,8 @@ def quad_hover_log(
         nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
     n10 = len(t10)
+    clip_s = float(opts["accel_clip_s"])
+    clip_counter = np.where((clip_s > 0) & (t10 >= clip_s), 7, 0).astype(np.uint32)
     failure_detector = np.where(
         (float(opts["failure_roll_s"]) > 0) & (t10 >= float(opts["failure_roll_s"])), 1, 0
     ).astype(np.uint16)  # FAILURE_ROLL = 1
@@ -223,12 +226,14 @@ def quad_hover_log(
             t10, nav_state=nav_state, arming_state=arming_state,
             vehicle_type=np.full(n10, int(opts["vehicle_type"]), np.uint8),
             is_vtol=np.full(n10, int(bool(opts["is_vtol"])), np.int8),
-            failsafe=zeros(n10, np.int8), failure_detector_status=failure_detector,
+            failsafe=zeros(n10, np.int8), gcs_connection_lost=zeros(n10, np.int8),
+            failure_detector_status=failure_detector,
             system_type=np.full(n10, 2, np.uint8)),
         ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
         ("vehicle_imu_status", 0): _topic(
             t10,
-            **{f"accel_clipping[{i}]": zeros(n10, np.uint32) for i in range(3)},
+            **{f"accel_clipping[{i}]": clip_counter if i == 0 else zeros(n10, np.uint32)
+               for i in range(3)},
             accel_vibration_metric=0.2 + np.abs(rng.normal(0.0, 0.02, n10)),
             gyro_vibration_metric=0.01 + np.abs(rng.normal(0.0, 0.002, n10)),
             delta_angle_coning_metric=np.abs(rng.normal(0.0, 1e-4, n10))),
