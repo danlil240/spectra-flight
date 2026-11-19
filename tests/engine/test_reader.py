@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from spectra_flight.engine import reader
 from spectra_flight.engine.reader import ensure_topics, load_ulog
 from spectra_flight.engine.signals import FlightLog, LogMessage
 from spectra_flight.engine.topic_map import CANONICAL, resolve, topics_for
@@ -114,6 +115,24 @@ def test_filtered_load_matches_full_load(quad_log_path):
     assert filtered.messages == full.messages
     assert filtered.start_time_utc == full.start_time_utc
     assert filtered.duration_s == pytest.approx(full.duration_s, abs=1.0)
+
+
+def test_logged_factory_is_none_when_pyulog_has_no_such_class():
+    assert reader._logged_factory(object) is None
+    assert reader._logged_factory() is not None  # the installed pyulog has it
+
+
+@pytest.mark.reallog
+def test_without_the_pyulog_hook_the_log_loads_and_lists_the_topics_that_carry_data(
+    quad_log_path, monkeypatch
+):
+    monkeypatch.setattr(reader, "_logged_factory", lambda owner=None: None)
+    names = ["vehicle_rates_setpoint", "vehicle_imu_status"]
+    log = load_ulog(quad_log_path, names)  # used to raise AttributeError: every log failed
+    assert set(log.topics) >= {("vehicle_rates_setpoint", 0), ("vehicle_imu_status", 0)}
+    assert log.logged_topics == sorted(log.topics)
+    assert log.duration_s == pytest.approx(QUAD_DURATION_S, abs=1.0)
+    assert len(log.messages) > 0 and log.params
 
 
 @pytest.mark.reallog

@@ -23,26 +23,32 @@ _INTERNAL_TOPICS = ("vehicle_status", "vehicle_gps_position", "sensor_gps")
 _GPS_TOPICS = ("vehicle_gps_position", "sensor_gps")
 
 
+def _logged_factory(owner: type = ULog):
+    """pyulog's private subscription-message class, or None when this pyulog does not have it."""
+    return getattr(owner, "_MessageAddLogged", None)
+
+
 class _RecordingULog(ULog):
     """ULog that remembers every (topic, instance) the log subscribes to.
 
     pyulog drops filtered-out subscriptions without keeping their names, so a filtered load
     could not otherwise report which topics the file holds. Hooking the subscription message
-    gets the full list in the same single pass, at no extra cost. If a pyulog version stops
-    calling the hook, `subscribed` stays empty and the reader falls back to the topics that
-    carry data.
+    gets the full list in the same single pass, at no extra cost. If a pyulog version has no such
+    hook, or stops calling it, `subscribed` stays empty and the reader falls back to the topics
+    that carry data (after a filtered load that is only the requested topics).
     """
 
     def __init__(self, source, names: list[str] | None):
         self.subscribed: set[tuple[str, int]] = set()
-        factory = ULog._MessageAddLogged
+        factory = _logged_factory()
+        if factory is not None:
 
-        def record(data, header, message_formats):  # noqa: ANN001
-            message = factory(data, header, message_formats)
-            self.subscribed.add((message.message_name, message.multi_id))
-            return message
+            def record(data, header, message_formats):  # noqa: ANN001
+                message = factory(data, header, message_formats)
+                self.subscribed.add((message.message_name, message.multi_id))
+                return message
 
-        self._MessageAddLogged = record
+            self._MessageAddLogged = record
         super().__init__(source, names)
 
 
