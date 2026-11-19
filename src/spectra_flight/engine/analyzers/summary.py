@@ -154,29 +154,91 @@ def _distance_m(speed: Signal | None, air: list[_Span]) -> float | None:
 def _drawn(sig: Signal | None, air: list[_Span], scale: float) -> float | None:
     """Sum over the in-air spans of the change in `sig` times `scale`, never negative per span.
 
-    Per span, so a pack swap between flights (the counter restarting) costs nothing.
+    Per span, so a pack swap between flights (the counter restarting) costs nothing. Each span
+    is clamped to the signal's own sample span: a log that ends in the air has no battery sample
+    at the end of the last span. None when no span could be evaluated (never 0 for "unknown").
     """
-    if sig is None:
+    if sig is None or len(sig.t) == 0:
         return None
-    total = 0.0
+    first, last = float(sig.t[0]), float(sig.t[-1])
+    total, evaluated = 0.0, False
     for t0, t1 in air:
-        start, end = sig.at(np.array([t0, t1]))
+        c0, c1 = min(max(t0, first), last), min(max(t1, first), last)
+        if c1 <= c0:
+            continue  # the span lies outside the signal
+        start, end = sig.at(np.array([c0, c1]))
         if math.isfinite(start) and math.isfinite(end) and min(start, end) >= 0:
             total += max(0.0, float(end - start) * scale)
-    return total
+            evaluated = True
+    return total if evaluated else None
 
 
-def _min_voltage(ctx: AnalysisContext) -> tuple[float, float, str] | None:
-    """(volts, time, signal) of the lowest battery reading in the whole log."""
-    sig = _sig(ctx, "battery.voltage")
-    if sig is None:
+@dataclass
+class _Pack:
+    """One battery_status instance that carries data."""
+
+    instance: int
+    voltage: Signal
+    charge: Signal | None  # discharged_mah
+    remaining: Signal | None
+
+
+def _packs(ctx: AnalysisContext) -> list[_Pack]:
+    """The battery instances in the log, in instance order.
+
+    Instances with no finite data are left out by resolve_all; so are instances whose voltage
+    never exceeds BATTERY_MIN_VALID_V (no battery connected). The real logs (a quad with one
+    pack, an octo with four) report connected = 1 throughout, so the voltage is the test.
+    """
+    log = ctx.log
+
+    def by_instance(canonical: str) -> dict[int, Signal]:
+        return {parse_ref(r)[2]: log.signal(r) for r in topic_map.resolve_all(log, canonical)}
+
+    charge, remaining = by_instance("battery.discharged_mah"), by_instance("battery.remaining")
+    packs = []
+    for instance, voltage in by_instance("battery.voltage").items():
+        y = voltage.y.astype(np.float64)
+        if (np.isfinite(y) & (y > BATTERY_MIN_VALID_V)).any():
+            packs.append(_Pack(instance, voltage, charge.get(instance), remaining.get(instance)))
+    return packs
+
+
+@dataclass
+class _Lowest:
+    volts: float
+    t: float
+    ref: str
+    instance: int
+    n_packs: int
+    under_load: bool  # taken over the in-air spans (else the whole log)
+
+    @property
+    def label(self) -> str:
+        suffix = " under load" if self.under_load else ""
+        return f"Minimum battery voltage{suffix}"
+
+
+def _min_voltage(ctx: AnalysisContext, air: list[_Span]) -> _Lowest | None:
+    """The lowest battery reading over every pack: in the air, or over the whole log if never."""
+    packs = _packs(ctx)
+    if not packs:
         return None
-    y = sig.y.astype(np.float64)
-    valid = np.isfinite(y) & (y > BATTERY_MIN_VALID_V)
-    if not valid.any():
+    best: tuple[float, float, _Pack] | None = None
+    for pack in packs:
+        y = pack.voltage.y.astype(np.float64)
+        valid = np.isfinite(y) & (y > BATTERY_MIN_VALID_V)
+        if air:
+            valid &= _labels(pack.voltage.t, air) >= 0
+        if not valid.any():
+            continue
+        i = np.flatnonzero(valid)[np.argmin(y[valid])]
+        if best is None or y[i] < best[0]:
+            best = (float(y[i]), float(pack.voltage.t[i]), pack)
+    if best is None:
         return None
-    i = np.flatnonzero(valid)[np.argmin(y[valid])]
-    return float(y[i]), float(sig.t[i]), sig.name
+    volts, t, pack = best
+    return _Lowest(volts, t, pack.voltage.name, pack.instance, len(packs), bool(air))
 
 
 def _summary_entries(
@@ -217,16 +279,20 @@ def _summary_entries(
     if altitude is not None:
         derived["altitude_above_takeoff"] = altitude
 
-    mah = _drawn(_sig(ctx, "battery.discharged_mah"), air, 1.0)
-    pct = _drawn(_sig(ctx, "battery.remaining"), air, -100.0)  # remaining is a 0..1 fraction
-    if mah is not None:
-        entries["battery_used_mah"] = _entry("Battery used", mah, "mAh")
-    if pct is not None:
-        entries["battery_used_pct"] = _entry("Battery used", pct, "%")
-    low = _min_voltage(ctx)
+    packs = _packs(ctx)
+    used = [_drawn(p.charge, air, 1.0) for p in packs]
+    used = [v for v in used if v is not None]
+    if used:  # the packs are drawn on together: the vehicle's charge is the sum over them
+        entries["battery_used_mah"] = _entry("Battery used (charge)", sum(used), "mAh")
+    # remaining is a 0..1 fraction; the percentage is that of the pack that fell furthest
+    fell = [_drawn(p.remaining, air, -100.0) for p in packs]
+    fell = [v for v in fell if v is not None]
+    if fell:
+        entries["battery_used_pct"] = _entry("Battery used (capacity)", max(fell), "%")
+    low = _min_voltage(ctx, air)
     if low is not None:
-        entries["battery_min_v"] = _entry("Minimum battery voltage under load", low[0], "V")
-        measures["summary.battery_min_v"] = low[0]
+        entries["battery_min_v"] = _entry(low.label, low.volts, "V")
+        measures["summary.battery_min_v"] = low.volts
     return entries, measures, derived
 
 
@@ -405,19 +471,20 @@ def _dropouts(ctx: AnalysisContext, air: list[_Span]) -> _Check:
 
 
 def _battery_low(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
-    low = _min_voltage(ctx)
+    low = _min_voltage(ctx, air)
     if low is None:
         return None
-    value, t, ref = low
-    window = _around(ctx, t)
+    window = _around(ctx, low.t)
     fid = "summary.battery_min_voltage"
+    pack = f" (battery instance {low.instance} of {low.n_packs})" if low.n_packs > 1 else ""
+    where = "in flight" if low.under_load else "in the log"
     return _Check(
         [Finding(
-            fid, "summary", "info", "Minimum battery voltage",
-            f"The battery sagged to {value:.2f} V at {t:.1f} s.",
-            value, "V", None, None, window, [ref], f"{fid}.plot",
+            fid, "summary", "info", low.label,
+            f"The battery sagged to {low.volts:.2f} V{pack} at {low.t:.1f} s, the lowest {where}.",
+            low.volts, "V", None, None, window, [low.ref], f"{fid}.plot",
         )],
-        [_plot(fid, "Battery voltage", "Voltage [V]", [ref], window)],
+        [_plot(fid, "Battery voltage", "Voltage [V]", [low.ref], window)],
     )
 
 

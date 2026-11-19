@@ -43,6 +43,7 @@ DEFAULTS: dict[str, float | int | bool] = {
     "rate_osc_amp": 1.0,  # rad/s, amplitude of that oscillation
     "flat_setpoint": False,  # True: the rate setpoints stay at zero (no excitation)
     "accel_clip_s": 0.0,  # > 0: IMU 0 accel_clipping[0] counter steps from 0 to 7 at this time (s)
+    "battery_packs": 1,  # battery_status instances; pack k: 0.4 V lower, 20 % more charge per k
 }
 
 _HOVER_THROTTLE = 0.5
@@ -229,9 +230,13 @@ def quad_hover_log(
             xy_reset_counter=zeros(n_pos, np.uint8), z_reset_counter=zeros(n_pos, np.uint8),
             vxy_reset_counter=zeros(n_pos, np.uint8), vz_reset_counter=zeros(n_pos, np.uint8),
             heading_reset_counter=zeros(n_pos, np.uint8)),
-        ("battery_status", 0): _topic(
-            t10, voltage_v=voltage, current_a=current, discharged_mah=discharged_mah,
-            remaining=np.clip(1.0 - discharged_mah / capacity_mah, 0.0, 1.0)),
+        **{
+            ("battery_status", k): _topic(
+                t10, voltage_v=voltage - 0.4 * k, current_a=current,
+                discharged_mah=discharged_mah * (1.0 + 0.2 * k),
+                remaining=np.clip(1.0 - discharged_mah * (1.0 + 0.2 * k) / capacity_mah, 0.0, 1.0))
+            for k in range(int(opts["battery_packs"]))
+        },
         ("vehicle_status", 0): _topic(
             t10, nav_state=nav_state, arming_state=arming_state,
             vehicle_type=np.full(n10, int(opts["vehicle_type"]), np.uint8),

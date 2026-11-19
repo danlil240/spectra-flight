@@ -40,6 +40,22 @@ def _finding(out, fid):
     return next(f for f in out.findings if f.id == fid)
 
 
+def _battery(log, k=0):
+    return log.topics[("battery_status", k)]
+
+
+def _in_air_minimum_voltage(log, k=0):
+    bat = _battery(log, k)
+    t = bat["timestamp"]
+    return float(bat["voltage_v"][(t >= EVENTS["takeoff"]) & (t <= EVENTS["land"])].min())
+
+
+def _drawn_between(log, field, k, t0, t1):
+    bat = _battery(log, k)
+    return float(np.interp(t1, bat["timestamp"], bat[field]) - np.interp(
+        t0, bat["timestamp"], bat[field]))
+
+
 @pytest.fixture(scope="module")
 def synth_out():
     return _analyze(quad_hover_log())
@@ -49,8 +65,11 @@ def synth_out():
 def test_flight_time_and_minimum_voltage(synth_out):
     assert synth_out.summary["flight_time"]["value"] == pytest.approx(102.0, abs=0.2)
     assert synth_out.measures["summary.flight_time_s"] == pytest.approx(102.0, abs=0.2)
-    assert synth_out.summary["battery_min_v"]["value"] == pytest.approx(14.9, abs=0.05)
-    assert synth_out.measures["summary.battery_min_v"] == pytest.approx(14.9, abs=0.05)
+    low = _in_air_minimum_voltage(quad_hover_log())
+    assert synth_out.summary["battery_min_v"]["value"] == pytest.approx(low, abs=1e-9)
+    assert synth_out.measures["summary.battery_min_v"] == pytest.approx(low, abs=1e-9)
+    assert synth_out.summary["battery_min_v"]["label"] == "Minimum battery voltage under load"
+    assert low > 14.95  # the generator's overall minimum is after landing
 
 
 def test_distance_speed_and_altitude_match_the_trajectory(synth_out):
@@ -278,9 +297,11 @@ def test_rc_and_data_link_loss_in_the_air():
 def test_minimum_voltage_finding_window_surrounds_the_minimum():
     finding = _finding(_analyze(quad_hover_log()), "summary.battery_min_voltage")
     assert finding.level == "info"
-    assert finding.value == pytest.approx(14.9, abs=0.05)
-    assert finding.window[0] < 119.0 <= finding.window[1] <= 120.0
+    assert finding.title == "Minimum battery voltage under load"
+    assert finding.value == pytest.approx(_in_air_minimum_voltage(quad_hover_log()), abs=1e-9)
+    assert finding.window[0] < EVENTS["land"] - 4.0 and finding.window[1] <= EVENTS["land"] + 5.0
     assert finding.signals == ["battery_status.voltage_v"]
+    assert "battery instance" not in finding.detail
 
 
 def test_changed_parameters_only_when_defaults_are_present():
@@ -305,6 +326,75 @@ def test_abnormal_end_is_an_info_finding_with_its_window():
     assert finding.window == (segments.abnormal_end.t0, segments.abnormal_end.t1)
     assert finding.plot == "summary.overview"
     assert "summary.abnormal_end" not in {f.id for f in _analyze(quad_hover_log()).findings}
+
+
+# --- battery -----------------------------------------------------------------------------------
+def test_battery_rows_have_distinct_labels(synth_out):
+    assert synth_out.summary["battery_used_mah"]["label"] == "Battery used (charge)"
+    assert synth_out.summary["battery_used_pct"]["label"] == "Battery used (capacity)"
+
+
+def test_battery_used_matches_the_generator(synth_out):
+    log = quad_hover_log()
+    mah = _drawn_between(log, "discharged_mah", 0, EVENTS["takeoff"], EVENTS["land"])
+    assert synth_out.summary["battery_used_mah"]["value"] == pytest.approx(mah, rel=1e-6)
+
+
+def test_battery_used_is_not_zero_when_the_log_ends_in_the_air():
+    log = quad_hover_log(end_in_air=True)
+    out = _analyze(log)
+    mah = _drawn_between(log, "discharged_mah", 0, EVENTS["takeoff"], 119.9)
+    assert out.summary["battery_used_mah"]["value"] == pytest.approx(mah, rel=1e-3)
+    assert out.summary["battery_used_mah"]["value"] > 100
+    assert out.summary["battery_used_pct"]["value"] > 1
+    assert out.summary["battery_min_v"]["label"] == "Minimum battery voltage under load"
+
+
+def test_two_packs_sum_the_charge_and_report_the_worst_pack():
+    log = quad_hover_log(battery_packs=2)
+    assert {k for k in log.topics if k[0] == "battery_status"} == {
+        ("battery_status", 0), ("battery_status", 1)}
+    out = _analyze(log)
+    t0, t1 = EVENTS["takeoff"], EVENTS["land"]
+    mah = [_drawn_between(log, "discharged_mah", k, t0, t1) for k in (0, 1)]
+    assert out.summary["battery_used_mah"]["value"] == pytest.approx(sum(mah), rel=1e-6)
+    pct = [-100.0 * _drawn_between(log, "remaining", k, t0, t1) for k in (0, 1)]
+    assert pct[1] > pct[0]
+    assert out.summary["battery_used_pct"]["value"] == pytest.approx(pct[1], rel=1e-6)
+    assert out.summary["battery_min_v"]["value"] == pytest.approx(
+        _in_air_minimum_voltage(log, 1), abs=1e-9)
+    finding = _finding(out, "summary.battery_min_voltage")
+    assert finding.signals == ["battery_status#1.voltage_v"]
+    assert "battery instance 1 of 2" in finding.detail
+
+
+def test_a_pack_that_reports_no_battery_is_ignored():
+    log = quad_hover_log(battery_packs=2)
+    second = dict(_battery(log, 1))
+    second["voltage_v"] = np.zeros_like(second["voltage_v"])
+    out = _analyze(dataclasses.replace(
+        log, topics={**log.topics, ("battery_status", 1): second}))
+    single = _analyze(quad_hover_log())
+    assert out.summary["battery_used_mah"]["value"] == pytest.approx(
+        single.summary["battery_used_mah"]["value"])
+    assert out.summary["battery_min_v"]["value"] == single.summary["battery_min_v"]["value"]
+    assert "battery instance" not in _finding(out, "summary.battery_min_voltage").detail
+
+
+def test_battery_used_is_not_available_when_no_sample_overlaps_the_flight():
+    log = quad_hover_log()
+    bat = _battery(log)
+    early = bat["timestamp"] < 6.0  # the battery log stops before takeoff
+    out = _analyze(_edit(log, "battery_status", **{k: v[early] for k, v in bat.items()}))
+    assert "battery_used_mah" not in out.summary
+    assert "battery_used_pct" not in out.summary
+
+
+def test_minimum_voltage_without_flight_is_over_the_whole_log_and_not_under_load():
+    log = quad_hover_log(never_armed=True)
+    entry = _analyze(log).summary["battery_min_v"]
+    assert entry["label"] == "Minimum battery voltage"
+    assert entry["value"] == pytest.approx(float(_battery(log)["voltage_v"].min()))
 
 
 # --- missing data and special logs -------------------------------------------------------------
@@ -385,6 +475,10 @@ OCTO_EXPECTED = {
     "summary.vibration_max_m_s2": 34.05, "summary.accel_clip_count": 0.0,
     "summary.dropout_total_s": 0.0,
 }
+# Four battery instances, each about 10.7 Ah used: the vehicle drew the sum. The percentage is
+# that of the worst pack.
+OCTO_USED_MAH = 43092
+OCTO_USED_PCT = 31.0
 
 
 @pytest.mark.reallog
@@ -413,8 +507,8 @@ def test_octo_log_summary_covers_both_flights(octo_log_path):
     out = _real(octo_log_path)
     for name, expected in OCTO_EXPECTED.items():
         assert out.measures[name] == pytest.approx(expected, rel=0.02, abs=1e-6), name
-    assert out.summary["battery_used_mah"]["value"] == pytest.approx(10675, rel=0.02)
-    assert out.summary["battery_used_pct"]["value"] == pytest.approx(30.0, rel=0.02)
+    assert out.summary["battery_used_mah"]["value"] == pytest.approx(OCTO_USED_MAH, rel=0.02)
+    assert out.summary["battery_used_pct"]["value"] == pytest.approx(OCTO_USED_PCT, rel=0.02)
     levels = {f.id: f.level for f in out.findings}
     assert levels["summary.vibration"] == "warning"
     assert levels["summary.gps.eph"] == "pass"
