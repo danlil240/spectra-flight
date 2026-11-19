@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
         self._open_generation = 0
         self._plot_request = 0
         self._busy_count = 0
+        self._closed = False
 
         self.findings_panel = FindingsPanel()
         self.plot_view = PlotView(self.resolve_signal)
@@ -106,7 +107,8 @@ class MainWindow(QMainWindow):
 
         view_menu = self.menuBar().addMenu("&View")
         self.whole_flight_action = QAction("&Whole flight", self)
-        self.whole_flight_action.setShortcut(QKeySequence(Qt.Key.Key_Home))
+        # Ctrl+Home, not plain Home: Home must keep moving to the first row in the findings tree.
+        self.whole_flight_action.setShortcut(QKeySequence("Ctrl+Home"))
         self.whole_flight_action.triggered.connect(self.plot_view.fit_all)
         view_menu.addAction(self.whole_flight_action)
 
@@ -189,6 +191,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{len(results.findings)} findings")
         self._show_message("Select a finding to see its plots.")
         self.results_loaded.emit(results)
+        first = self.findings_panel.first_needing_attention()
+        if first is not None:
+            self.findings_panel.select_finding(first.id)
 
     def _reset_views(self) -> None:
         self._plot_request += 1
@@ -258,9 +263,9 @@ class MainWindow(QMainWindow):
                 callback()
 
         def failed(text: str) -> None:
-            self.statusBar().showMessage(f"Could not load signals: {text}")
             if log is self.log:
                 callback()  # the plot then shows "signal not in this log" for what is missing
+            self.statusBar().showMessage(f"Could not load signals: {text}")
 
         self._busy(+1)
         self.statusBar().showMessage("Loading signals...")
@@ -284,15 +289,19 @@ class MainWindow(QMainWindow):
 
     def _finish_task(self, tag: int) -> tuple[Callable, Callable]:
         _task, on_done, on_failed, on_finish = self._tasks.pop(tag)
-        if on_finish is not None:
+        if on_finish is not None and not self._closed:
             on_finish()
         return on_done, on_failed
 
     def _on_task_done(self, tag: int, result: object) -> None:
-        self._finish_task(tag)[0](result)
+        handlers = self._finish_task(tag)
+        if not self._closed:
+            handlers[0](result)
 
     def _on_task_failed(self, tag: int, text: str) -> None:
-        self._finish_task(tag)[1](text)
+        handlers = self._finish_task(tag)
+        if not self._closed:
+            handlers[1](text)
 
     def _busy(self, delta: int) -> None:
         self._busy_count += delta
@@ -360,6 +369,10 @@ class MainWindow(QMainWindow):
             self.open_log(path)
 
     def closeEvent(self, event) -> None:  # noqa: ANN001, N802
+        self._closed = True  # results of tasks still running are ignored from now on
         self._open_generation += 1
         self._stop_worker()
+        if self._busy_count > 0:
+            QApplication.restoreOverrideCursor()
+            self._busy_count = 0
         super().closeEvent(event)

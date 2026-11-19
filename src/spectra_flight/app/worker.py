@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +17,7 @@ from PySide6.QtCore import (
     QRunnable,
     QStandardPaths,
     QThreadPool,
+    QTimer,
 )
 from PySide6.QtCore import Signal as QtSignal
 
@@ -22,6 +25,16 @@ from spectra_flight import __version__
 from spectra_flight.engine.results import SCHEMA_VERSION
 
 _CRASHED = "the analysis process ended abnormally"
+_dying: set[QProcess] = set()  # killed processes, kept alive until they have ended
+_active_tasks: set[BackgroundTask] = set()  # running tasks, kept alive independent of any window
+
+Command = Callable[[Path, Path], tuple[str, list[str]]]
+
+
+def cli_command(log_path: Path, out_dir: Path) -> tuple[str, list[str]]:
+    """The real analysis command: the spectra-flight CLI in this interpreter."""
+    args = ["-m", "spectra_flight.cli", "analyze", str(log_path)]
+    return sys.executable, [*args, "--out", str(out_dir), "--progress-json"]
 
 
 def default_cache_root() -> Path:
@@ -64,8 +77,17 @@ class AnalysisWorker(QObject):
     finished = QtSignal(object)
     failed = QtSignal(str)
 
-    def __init__(self, cache_root: Path | None = None, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        cache_root: Path | None = None,
+        parent: QObject | None = None,
+        command: Command | None = None,
+    ) -> None:
+        """`command(log, out_dir)` gives (program, arguments); default runs the real CLI."""
         super().__init__(parent)
+        self._command = command or cli_command
+        self._directory: Path | None = None
+        self._tmp: Path | None = None
         self._cache_root = Path(cache_root) if cache_root is not None else default_cache_root()
         self._process: QProcess | None = None
         self._out = b""
@@ -89,6 +111,10 @@ class AnalysisWorker(QObject):
             self._settled = True
             self.finished.emit(cached)
             return
+        self._directory = directory
+        self._tmp = directory.with_name(directory.name + ".tmp")
+        shutil.rmtree(self._tmp, ignore_errors=True)  # a killed earlier run may have left it
+        self._tmp.mkdir(parents=True)
         process = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")  # one encoding for the error text we decode
@@ -98,29 +124,38 @@ class AnalysisWorker(QObject):
         process.finished.connect(self._on_process_finished)
         process.errorOccurred.connect(self._on_error)
         self._process = process
-        process.start(
-            sys.executable,
-            [
-                "-m",
-                "spectra_flight.cli",
-                "analyze",
-                str(log_path),
-                "--out",
-                str(directory),
-                "--progress-json",
-            ],
-        )
+        program, args = self._command(log_path, self._tmp)
+        process.start(program, args)
 
     def cancel(self) -> None:
-        """Stop the analysis; no signal follows."""
+        """Stop the analysis without waiting; no signal follows."""
         self._settled = True
         process, self._process = self._process, None
         if process is not None:
-            process.blockSignals(True)
-            if process.state() != QProcess.ProcessState.NotRunning:
+            for signal in (
+                process.readyReadStandardOutput,
+                process.readyReadStandardError,
+                process.finished,
+                process.errorOccurred,
+            ):
+                signal.disconnect()
+            if process.state() == QProcess.ProcessState.NotRunning:
+                process.deleteLater()
+            else:
+                process.setParent(None)  # outlives this worker until it is really gone
+                _dying.add(process)
+
+                def reap(*_args, p=process) -> None:
+                    _dying.discard(p)
+                    p.deleteLater()
+
+                process.finished.connect(reap)
                 process.kill()
-                process.waitForFinished(2000)
-            process.deleteLater()
+        self._discard_tmp()
+
+    def _discard_tmp(self) -> None:
+        if self._tmp is not None:
+            shutil.rmtree(self._tmp, ignore_errors=True)
 
     def is_running(self) -> bool:
         return self._process is not None and not self._settled
@@ -139,16 +174,18 @@ class AnalysisWorker(QObject):
         self._err += bytes(self._process.readAllStandardError().data())
 
     def _handle_line(self, line: bytes) -> None:
+        """One stdout line; anything that is not a well-formed message is ignored."""
         try:
             message = json.loads(line.decode("utf-8", errors="replace"))
-        except ValueError:
+            if not isinstance(message, dict):
+                return
+            if "done" in message:
+                self._done_path = Path(message["done"])
+            elif "stage" in message and not self._settled:
+                fraction = float(message.get("fraction", 0.0))
+                self.progress.emit(str(message["stage"]), fraction)
+        except (ValueError, TypeError, OSError):
             return
-        if not isinstance(message, dict):
-            return
-        if "done" in message:
-            self._done_path = Path(message["done"])
-        elif "stage" in message and not self._settled:
-            self.progress.emit(str(message["stage"]), float(message.get("fraction", 0.0)))
 
     def _on_process_finished(self, code: int, status: QProcess.ExitStatus) -> None:
         if self._settled:
@@ -161,10 +198,27 @@ class AnalysisWorker(QObject):
         if status != QProcess.ExitStatus.NormalExit:
             self._fail(f"{_CRASHED}\n{stderr}".strip())
         elif code in (0, 1) and self._done_path is not None:
-            self._settled = True
-            self.finished.emit(self._done_path)
+            self._publish()
         else:
             self._fail(f"{stderr or 'the analysis process reported no result'}\n(exit code {code})")
+
+    def _publish(self) -> None:
+        """Move the finished run into its cache folder and report the results file."""
+        done = self._done_path
+        assert done is not None and self._tmp is not None and self._directory is not None
+        try:
+            if done.parent == self._tmp:  # the CLI wrote into our temporary folder
+                shutil.rmtree(self._directory, ignore_errors=True)
+                os.replace(self._tmp, self._directory)
+                done = self._directory / done.name
+        except OSError as exc:
+            self._fail(f"could not store the results: {exc}")
+            return
+        if not done.is_file():
+            self._fail(f"the analysis reported a results file that does not exist: {done}")
+            return
+        self._settled = True
+        self.finished.emit(done)
 
     def _on_error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart and not self._settled:
@@ -172,12 +226,21 @@ class AnalysisWorker(QObject):
 
     def _fail(self, text: str) -> None:
         self._settled = True
+        self._discard_tmp()
         self.failed.emit(text)
 
 
 class _TaskSignals(QObject):
     done = QtSignal(object, object)  # tag, result
     failed = QtSignal(object, str)  # tag, error text
+
+    def __init__(self, owner: BackgroundTask) -> None:
+        super().__init__()
+        self._owner = owner
+
+    def release(self, *_args) -> None:
+        """Runs on the GUI thread once the result was delivered: let go of the task."""
+        QTimer.singleShot(0, lambda: _active_tasks.discard(self._owner))
 
 
 class BackgroundTask(QRunnable):
@@ -192,7 +255,7 @@ class BackgroundTask(QRunnable):
         self.setAutoDelete(False)
         self._fn = fn
         self._tag = tag
-        self.signals = _TaskSignals()
+        self.signals = _TaskSignals(self)
 
     def run(self) -> None:
         try:
@@ -203,4 +266,7 @@ class BackgroundTask(QRunnable):
             self.signals.done.emit(self._tag, result)
 
     def start(self) -> None:
+        _active_tasks.add(self)  # the pool thread must never run a freed wrapper
+        self.signals.done.connect(self.signals.release)
+        self.signals.failed.connect(self.signals.release)
         QThreadPool.globalInstance().start(self)

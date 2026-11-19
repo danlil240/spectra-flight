@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl
+from PySide6.QtCore import QMimeData, QPointF, Qt, QThreadPool, QUrl
 from PySide6.QtGui import QDropEvent
 from PySide6.QtWidgets import QApplication
 
 from spectra_flight.app import main_window as main_window_module
+from spectra_flight.app import worker as worker_module
 from spectra_flight.app.main_window import MainWindow
 from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.results import write_results
@@ -26,14 +28,24 @@ def log():
 
 
 @pytest.fixture
-def results_file(tmp_path, log):
-    results, derived = analyze_log(log)
-    for f in results.findings:  # the synthetic flight has no failure; make one for ordering
-        if f.id == ROLL:
-            f.level = "fail"
-    path = tmp_path / "quad.results.json"
-    write_results(results, path, derived)
-    return path
+def make_results_file(tmp_path, log):
+    """Results of the synthetic flight with chosen levels: {"all": level} or {id: level}."""
+
+    def make(levels: dict[str, str], name: str = "quad") -> Path:
+        results, derived = analyze_log(log)
+        for f in results.findings:
+            f.level = levels.get(f.id, levels.get("all", f.level))
+        path = tmp_path / f"{name}.results.json"
+        write_results(results, path, derived)
+        return path
+
+    return make
+
+
+@pytest.fixture
+def results_file(make_results_file):
+    # the synthetic flight has no failure; make one (the first in display order after load)
+    return make_results_file({ROLL: "fail"})
 
 
 @pytest.fixture
@@ -52,13 +64,13 @@ def test_load_results_shows_findings_and_emits(window, qtbot, results_file, log)
     assert window.findings_panel.select_finding(ROLL)  # the finding is in the tree
 
 
-def test_selecting_the_failing_finding_shows_its_plot_at_its_window(
+def test_loading_selects_the_first_failure_and_shows_its_plot_at_its_window(
     window, qtbot, results_file, log
 ):
-    window.load_results(results_file, log)
-    finding = next(f for f in window.results.findings if f.id == ROLL)
     with qtbot.waitSignal(window.plot_shown, timeout=10000) as blocker:
-        window.findings_panel.select_finding(ROLL)
+        window.load_results(results_file, log)
+    finding = next(f for f in window.results.findings if f.id == ROLL)
+    assert window.findings_panel.tree.currentIndex().siblingAtColumn(0).data() == finding.title
     spec = blocker.args[0]
     assert spec.id == "tuning.rate.roll"
     t0, t1 = finding.window
@@ -68,6 +80,41 @@ def test_selecting_the_failing_finding_shows_its_plot_at_its_window(
     assert view_t1 == pytest.approx(t1 + pad)
     assert len(window.plot_view._panels) == len(spec.panels) == 2
     assert window._center.currentWidget() is window.plot_view
+
+
+def test_a_failure_in_a_later_job_beats_a_warning_in_an_earlier_one(
+    window, qtbot, make_results_file, log
+):
+    path = make_results_file({"summary.battery_min_voltage": "warning", PITCH: "fail"})
+    with qtbot.waitSignal(window.plot_shown, timeout=10000) as blocker:
+        window.load_results(path, log)
+    assert blocker.args[0].id == "tuning.rate.pitch"
+
+
+def test_loading_selects_the_first_warning_when_there_is_no_failure(
+    window, qtbot, make_results_file, log
+):
+    path = make_results_file(
+        {"all": "pass", "summary.rc_loss": "warning", "summary.gps.eph": "warning"}
+    )
+    with qtbot.waitSignal(window.plot_shown, timeout=10000) as blocker:
+        window.load_results(path, log)
+    first = blocker.args[0]
+    assert first.id in ("summary.rc_loss.plot", "summary.gps.eph.plot")
+    ids = [f.id for f in window.results.findings if f.level == "warning"]
+    assert first.id == f"{ids[0]}.plot"  # the first one in display order
+
+
+def test_nothing_is_selected_when_nothing_needs_attention(window, qtbot, make_results_file, log):
+    path = make_results_file({"all": "info"})
+    shown = []
+    window.plot_shown.connect(shown.append)
+    window.load_results(path, log)
+    qtbot.wait(200)
+    assert shown == []
+    assert not window.findings_panel.tree.currentIndex().isValid()
+    assert window._center.currentWidget() is window._message
+    assert window._message.text() == "Select a finding to see its plots."
 
 
 def test_derived_signals_resolve_from_the_derived_file(window, results_file, log):
@@ -83,7 +130,8 @@ def test_derived_signals_resolve_from_the_derived_file(window, results_file, log
 
 
 def test_finding_without_a_plot_shows_its_signals_in_one_panel(window, qtbot, results_file, log):
-    window.load_results(results_file, log)
+    with qtbot.waitSignal(window.plot_shown, timeout=10000):
+        window.load_results(results_file, log)
     bare = replace(
         next(f for f in window.results.findings if f.id == ROLL),
         id="x",
@@ -99,18 +147,19 @@ def test_finding_without_a_plot_shows_its_signals_in_one_panel(window, qtbot, re
     assert len(window.plot_view._panels) == 1
 
 
-def test_finding_without_plot_or_signals_leaves_the_plot_alone(window, results_file, log):
-    window.load_results(results_file, log)
+def test_finding_without_plot_or_signals_leaves_the_plot_alone(window, qtbot, results_file, log):
+    with qtbot.waitSignal(window.plot_shown, timeout=10000):
+        window.load_results(results_file, log)
+    before = list(window.plot_view._panels)
     bare = replace(next(f for f in window.results.findings if f.id == ROLL), plot=None, signals=[])
     window.show_finding(bare)
-    assert window.plot_view._panels == []
+    assert window.plot_view._panels == before
     assert "no plot" in window.statusBar().currentMessage()
 
 
 def test_whole_flight_action_fits_everything(window, qtbot, results_file, log):
-    window.load_results(results_file, log)
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
-        window.findings_panel.select_finding(ROLL)
+        window.load_results(results_file, log)
     window.whole_flight_action.trigger()
     t0, t1 = window.plot_view.time_range()
     assert t0 == pytest.approx(0.0, abs=1.0)
@@ -135,10 +184,8 @@ def test_topics_load_off_the_gui_thread_and_merge_on_it(
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
     monkeypatch.setattr(main_window_module, "ensure_topics", fake_ensure)
-    window.load_results(results_file, lazy)
-    assert (needed, 0) not in lazy.topics
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
-        window.findings_panel.select_finding(ROLL)
+        window.load_results(results_file, lazy)  # selects the failing finding, loads its topic
     assert seen["thread"] is not threading.main_thread()
     assert seen["topics"] == {needed}
     assert (needed, 0) in lazy.topics
@@ -160,9 +207,9 @@ def test_a_failed_topic_load_still_draws_with_notices(
         raise ValueError("disk gone")
 
     monkeypatch.setattr(main_window_module, "ensure_topics", broken)
-    window.load_results(results_file, lazy)
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
-        window.findings_panel.select_finding(ROLL)
+        window.load_results(results_file, lazy)
+    qtbot.waitUntil(lambda: "disk gone" in window.statusBar().currentMessage(), timeout=5000)
     assert QApplication.overrideCursor() is None
     first = window.plot_view._panels[0]
     assert first.axes is None  # a notice stands where the missing signal would be plotted
@@ -183,10 +230,9 @@ def test_a_newer_selection_wins_over_a_slow_load(window, qtbot, results_file, lo
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
     monkeypatch.setattr(main_window_module, "ensure_topics", slow)
-    window.load_results(results_file, lazy)
     shown = []
     window.plot_shown.connect(shown.append)
-    window.findings_panel.select_finding(ROLL)  # waits on the gate
+    window.load_results(results_file, lazy)  # auto-selects ROLL, which waits on the gate
     window.findings_panel.select_finding("summary.battery_min_voltage")  # needs no load
     qtbot.waitUntil(lambda: len(shown) == 1, timeout=10000)
     gate.set()
@@ -197,13 +243,15 @@ def test_a_newer_selection_wins_over_a_slow_load(window, qtbot, results_file, lo
 def test_failed_analysis_shows_the_error_and_stays_usable(
     window, qtbot, tmp_path, results_file, log
 ):
-    window.load_results(results_file, log)
+    with qtbot.waitSignal(window.plot_shown, timeout=10000):
+        window.load_results(results_file, log)
     window.open_log(tmp_path / "missing.ulg")
     qtbot.waitUntil(lambda: "could not be analysed" in window._message.text(), timeout=30000)
     assert "missing.ulg" in window._message.text()
     assert window._center.currentWidget() is window._message
     assert window.results is None
-    window.load_results(results_file, log)  # still works afterwards
+    with qtbot.waitSignal(window.plot_shown, timeout=10000):
+        window.load_results(results_file, log)  # still works afterwards
     assert window.results is not None
 
 
@@ -262,6 +310,79 @@ def test_drop_of_a_ulg_opens_it(window, tmp_path, monkeypatch):
     assert len(opened) == 1
 
 
-def test_menu_has_open_with_ctrl_o_and_whole_flight_with_home(window):
+def test_menu_shortcuts_leave_plain_home_to_the_tree(window):
     assert window.open_action.shortcut().toString() == "Ctrl+O"
-    assert window.whole_flight_action.shortcut().toString() == "Home"
+    assert window.whole_flight_action.shortcut().toString() == "Ctrl+Home"
+
+
+def make_cached_ulg(tmp_path, results_file, name):
+    from spectra_flight.app.worker import cache_dir_for
+
+    ulg = tmp_path / f"{name}.ulg"
+    ulg.write_bytes(name.encode())
+    directory = cache_dir_for(ulg, tmp_path / "cache")
+    directory.mkdir(parents=True)
+    for source in results_file.parent.glob(f"{name}.*"):  # the JSON and its derived file
+        (directory / source.name).write_bytes(source.read_bytes())
+    return ulg
+
+
+def test_opening_twice_shows_only_the_second_log(
+    window, qtbot, tmp_path, make_results_file, log, monkeypatch
+):
+    first_file = make_results_file({ROLL: "fail"}, name="first")
+    second_file = make_results_file({PITCH: "fail"}, name="second")
+    one = make_cached_ulg(tmp_path, first_file, "first")
+    two = make_cached_ulg(tmp_path, second_file, "second")
+    log_one, log_two = replace(log), replace(log)
+    gate = threading.Event()
+
+    def slow_load(path, topics=None):
+        if Path(path).stem == "first":
+            gate.wait(10)
+            return log_one
+        return log_two
+
+    monkeypatch.setattr(main_window_module, "load_ulog", slow_load)
+    loaded = []
+    window.results_loaded.connect(loaded.append)
+    window.open_log(one)  # its log load is stuck on the gate
+    window.open_log(two)
+    qtbot.waitUntil(lambda: len(loaded) == 1, timeout=10000)
+    gate.set()  # the first log arrives late
+    qtbot.wait(500)
+    assert len(loaded) == 1
+    assert window.log is log_two
+    assert any(f.id == PITCH and f.level == "fail" for f in window.results.findings)
+    assert window.windowTitle().startswith("second.ulg")
+
+
+def test_closing_while_a_task_runs_is_safe(window, qtbot, results_file, log, monkeypatch):
+    needed = "vehicle_angular_velocity"
+    lazy = replace(
+        log,
+        topics={k: v for k, v in log.topics.items() if k[0] != needed},
+        logged_topics=sorted(set(log.logged_topics) | {(needed, 0)}),
+    )
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def slow(scratch, topics):
+        entered.set()
+        gate.wait(10)
+        scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
+
+    monkeypatch.setattr(main_window_module, "ensure_topics", slow)
+    shown = []
+    window.plot_shown.connect(shown.append)
+    window.load_results(results_file, lazy)  # starts the slow load; busy cursor is set
+    qtbot.waitUntil(entered.is_set, timeout=10000)
+    assert QApplication.overrideCursor() is not None
+    window.close()
+    assert QApplication.overrideCursor() is None  # restored at close
+    gate.set()
+    QThreadPool.globalInstance().waitForDone(10000)
+    qtbot.wait(300)  # let the queued result arrive
+    assert shown == []  # late result ignored
+    assert QApplication.overrideCursor() is None
+    qtbot.waitUntil(lambda: not worker_module._active_tasks, timeout=3000)  # task released

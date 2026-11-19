@@ -6,7 +6,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-from PySide6.QtCore import QCoreApplication
+from PySide6.QtCore import QCoreApplication, QThreadPool
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from spectra_flight.app.spectra_loader import SpectraNotFound, load_spectra
@@ -34,7 +34,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     window.show()
     if options.log:
         window.open_log(options.log)
-    return app.exec()
+    code = app.exec()
+    QThreadPool.globalInstance().waitForDone(5000)  # no pool thread may outlive the window
+    return code
 
 
 if __name__ == "__main__":

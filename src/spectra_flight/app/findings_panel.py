@@ -103,6 +103,21 @@ class FindingsPanel(QWidget):
         for column in range(len(COLUMNS)):
             self.tree.resizeColumnToContents(column)
 
+    def first_needing_attention(self) -> Finding | None:
+        """First failure in display order, else the first warning; None when there is neither."""
+        ordered = [
+            self._model.index(r, 0, group).data(Qt.ItemDataRole.UserRole)
+            for g in range(self._model.rowCount())
+            for group in [self._model.index(g, 0)]
+            for r in range(self._model.rowCount(group))
+        ]
+        findings = [f for f in ordered if isinstance(f, Finding)]
+        for level in ("fail", "warning"):
+            for f in findings:
+                if f.level == level:
+                    return f
+        return None
+
     def clear(self) -> None:
         self._model.removeRows(0, self._model.rowCount())
         self._items.clear()

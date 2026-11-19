@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 
 import pytest
 
@@ -23,6 +25,116 @@ def collect(w: AnalysisWorker):
     return events
 
 
+# A fake analysis command: argv = [script, LOG, OUT]; the body runs with `out`, `emit`, `write`.
+_PRELUDE = f"""
+import json, sys, time, pathlib
+out = pathlib.Path(sys.argv[2])
+def emit(o):
+    print(json.dumps(o) if not isinstance(o, str) else o, flush=True)
+def write(name="a.results.json"):
+    p = out / name
+    meta = {{"schema_version": {SCHEMA_VERSION}, "engine_version": "{__version__}"}}
+    p.write_text(json.dumps(meta))
+    return p
+"""
+
+
+def fake(body: str):
+    def command(log, out):
+        return sys.executable, ["-c", _PRELUDE + body, str(log), str(out)]
+
+    return command
+
+
+@pytest.fixture
+def log(tmp_path):
+    path = tmp_path / "a.ulg"
+    path.write_bytes(b"1234")
+    return path
+
+
+def run(qtbot, w, log, signal):
+    with qtbot.waitSignal(signal, timeout=30000):
+        w.start(log)
+
+
+def test_exit_3_emits_failed_with_stderr(qtbot, tmp_path, log):
+    body = "sys.stderr.write('boom happened')\nsys.exit(3)"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    run(qtbot, w, log, w.failed)
+    assert events["finished"] == []
+    assert "boom happened" in events["failed"][0] and "exit code 3" in events["failed"][0]
+    assert not list((tmp_path / "c" / "results").glob("*"))  # no half-written cache left
+
+
+def test_exit_1_with_done_line_is_a_finished_analysis(qtbot, tmp_path, log):
+    body = "emit({'stage': 'x', 'fraction': 0.5})\np = write()\nemit({'done': str(p)})\nsys.exit(1)"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    run(qtbot, w, log, w.finished)
+    assert events["failed"] == []
+    assert events["progress"] == [("x", 0.5)]
+    (path,) = events["finished"]
+    assert path == cache_dir_for(log, tmp_path / "c") / "a.results.json" and path.is_file()
+    assert not path.parent.with_name(path.parent.name + ".tmp").exists()
+    assert cached_results(path.parent, "a") == path  # a later open reuses it
+
+
+def test_malformed_lines_are_ignored_and_the_run_completes(qtbot, tmp_path, log):
+    body = "\n".join(
+        [
+            "emit('not json at all')",
+            "emit('[1, 2]')",
+            "emit({'stage': 's', 'fraction': 'abc'})",
+            "emit({'stage': 's', 'fraction': None})",
+            "emit({'stage': 'ok', 'fraction': 0.25})",
+            "p = write()",
+            "emit({'done': str(p)})",
+        ]
+    )
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    run(qtbot, w, log, w.finished)
+    assert events["progress"] == [("ok", 0.25)]
+    assert events["failed"] == []
+
+
+@pytest.mark.parametrize("done", ["str(out / 'missing.json')", "5", "['x']"])
+def test_a_bad_done_path_emits_failed(qtbot, tmp_path, log, done):
+    w = AnalysisWorker(tmp_path / "c", command=fake(f"emit({{'done': {done}}})"))
+    events = collect(w)
+    run(qtbot, w, log, w.failed)
+    assert events["finished"] == []
+    assert events["failed"]
+
+
+def test_cancel_kills_a_long_running_process_and_emits_nothing(qtbot, tmp_path, log):
+    marker = tmp_path / "survived"
+    body = "\n".join(
+        [
+            "emit({'stage': 'x', 'fraction': 0.1})",
+            "time.sleep(2)",
+            f"open({str(marker)!r}, 'w').close()",
+            "p = write()",
+            "emit({'done': str(p)})",
+        ]
+    )
+    w = AnalysisWorker(tmp_path / "c", command=fake(body))
+    events = collect(w)
+    w.start(log)
+    qtbot.waitUntil(lambda: bool(events["progress"]), timeout=30000)  # it is really running
+    started = time.monotonic()
+    w.cancel()
+    assert time.monotonic() - started < 1.0  # does not wait for the process
+    assert not w.is_running()
+    qtbot.wait(3500)  # longer than the process would have needed to finish
+    assert not marker.exists(), "the process was not killed"
+    assert events["finished"] == [] and events["failed"] == []
+    assert list((tmp_path / "c" / "results").glob("*")) == []  # no cache, no temp folder
+    assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is None
+
+
 def test_missing_file_emits_failed(qtbot, tmp_path):
     w = AnalysisWorker(tmp_path / "cache")
     events = collect(w)
@@ -43,18 +155,6 @@ def test_unparsable_file_emits_failed_with_stderr_and_code(qtbot, tmp_path):
     text = events["failed"][0]
     assert "bad.ulg" in text
     assert "exit code 2" in text
-
-
-def test_cancel_emits_nothing(qtbot, tmp_path):
-    bad = tmp_path / "bad.ulg"
-    bad.write_bytes(b"this is not a ulog")
-    w = AnalysisWorker(tmp_path / "cache")
-    events = collect(w)
-    w.start(bad)
-    w.cancel()
-    qtbot.wait(300)
-    assert events == {"progress": [], "finished": [], "failed": []}
-    assert not w.is_running()
 
 
 def test_cache_dir_changes_with_the_file(tmp_path):
