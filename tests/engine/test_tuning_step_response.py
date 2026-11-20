@@ -371,10 +371,21 @@ def _inputs(log):
     return sp, meas, stick, median_rate(meas.t), segment_flight(log).modes
 
 
+def _air(log):
+    return [(s.t0, s.t1) for s in segment_flight(log).in_air]
+
+
 @functools.cache
 def _estimate(**overrides):
-    sp, meas, stick, fs, modes = _inputs(_log(**overrides))
-    return estimate(sp, meas, stick, IN_AIR, RATE, fs, modes), fs
+    log = _log(**overrides)
+    sp, meas, stick, fs, modes = _inputs(log)
+    return estimate(sp, meas, stick, _air(log), RATE, fs, modes), fs
+
+
+# The closed-loop known answers fly 300 s, still in the air at the end: about 2.7 times the
+# doublets of the 120 s flight, whose roll alone moved in about ten (Ruling I).
+LONG_CLOSED_LOOP = {"closed_loop": True, "rate_disturbance": 0.3, "duration_s": 300.0,
+                    "end_in_air": True}
 
 
 def _truth(zeta, delay):
@@ -404,8 +415,9 @@ def _assert_known_answer(fit, zeta=0.6, delay=0.020):
 
 
 def test_todays_estimate_is_biased_in_closed_loop():
-    sp, meas, _, fs, _ = _inputs(_log(closed_loop=True, rate_disturbance=0.3))
-    curve = deconvolve(sp, meas, IN_AIR, RATE, fs)
+    log = _log(**LONG_CLOSED_LOOP)
+    sp, meas, _, fs, _ = _inputs(log)
+    curve = deconvolve(sp, meas, _air(log), RATE, fs)
     assert isinstance(curve, StepCurve), curve
     fit = fit_step(curve, fs, "rate", "ALTCTL")
     if isinstance(fit, str):
@@ -415,13 +427,13 @@ def test_todays_estimate_is_biased_in_closed_loop():
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    "Task 4 escalation, awaiting a ruling: on seed 1 the delay is 24.35 ms against 20 +- 2 "
-    "(bootstrap std 2.02 ms) and the rise 42.6 ms against 46.35 (std 1.41). Seeds 1-6 give "
-    "delay errors +4.4, -3.4, +1.3, +5.0, +2.3, +0.1 ms: variance beyond the 2 ms tolerance "
-    "plus a +0.8 ms 2SLS bias seen without a disturbance (task-4-report.md)"
+    "spread calibration is Task 6's: on seed 1 (300 s, instrumental-variable stage two) delay "
+    "20.36 ms, rise 47.13 ms and overshoot 7.43 % are all within the tolerances, but the "
+    "overshoot is 2.05 points from 9.48 % against two spreads of 1.99 (std 0.99); seeds 2-6 "
+    "pass every check (task-4-report.md, fix report)"
 ))
 def test_the_stick_separates_the_closed_loop():
-    curve, fs = _estimate(closed_loop=True, rate_disturbance=0.3)
+    curve, fs = _estimate(**LONG_CLOSED_LOOP)
     assert isinstance(curve, StepCurve), curve
     assert curve.path == "stick"
     assert curve.mode == "ALTCTL"

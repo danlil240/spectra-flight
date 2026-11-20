@@ -20,9 +20,14 @@ unless the curve first moves the wrong way (MAX_INVERSE): closed-loop data, whic
 model separates.
 
 Outside Acro the rate setpoint is the attitude controller's reaction to the measured attitude,
-so least squares on it is biased. `estimate` separates it through the pilot's stick (two-stage
-least squares, the stick as the instrument): stage one predicts the setpoint from the stick,
-and stage two is the deconvolution above with that prediction as the input (see estimate).
+so least squares on it is biased. `estimate` separates it through the pilot's stick: stage one
+predicts the setpoint from the stick (x-hat), and stage two is the deconvolution above solved
+as an instrumental-variable regression, (X-hat^T X) h = X-hat^T y: x-hat's lags instrument the
+actual setpoint's lags. Regressing on x-hat's lags instead (plain two-stage least squares) is
+consistent only if stage one's residual is orthogonal to every lag of x-hat, which a stage one
+of finite horizon does not give: on the synthetic closed loop without a disturbance it put the
+delay at 20.81 +- 0.26 ms against a true 20, where the instrumental-variable solve gives 19.74.
+That solve needs only x-hat to be exogenous, which it is, being a function of the stick alone.
 """
 
 from __future__ import annotations
@@ -218,16 +223,30 @@ def _normal_equations(x: np.ndarray, y: np.ndarray, n: int) -> tuple[np.ndarray,
     return rows.T @ rows, rows.T @ y[n - 1:]
 
 
-def _impulse(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Impulse response from pooled normal equations, ridge-regularised."""
+def _iv_equations(
+    z: np.ndarray, x: np.ndarray, y: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """(Z^T X, Z^T y): the instrumental-variable normal equations of y[k] on x[k] .. x[k-n+1]
+    with z[k] .. z[k-n+1] as the instruments, on the covariance method's rows. Not symmetric;
+    with z = x they are _normal_equations'."""
+    zr = sliding_window_view(z, n)[:, ::-1]
+    xr = sliding_window_view(x, n)[:, ::-1]
+    return zr.T @ xr, zr.T @ y[n - 1:]
+
+
+def _impulse(a: np.ndarray, b: np.ndarray, iv: bool = False) -> np.ndarray:
+    """Impulse response from pooled normal equations, ridge-regularised. The ridge scales with
+    the mean diagonal; `iv` (non-symmetric instrumental-variable equations) takes its
+    magnitude, which can be negative there."""
     n = len(b)
-    ridge = REGULARISATION * float(np.trace(a)) / n
+    diagonal = float(np.abs(np.diagonal(a)).sum()) if iv else float(np.trace(a))
+    ridge = REGULARISATION * diagonal / n
     return np.linalg.solve(a + ridge * np.eye(n), b)
 
 
-def _step(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _step(a: np.ndarray, b: np.ndarray, iv: bool = False) -> np.ndarray:
     """Step response from pooled normal equations: the running sum of the impulse response."""
-    return np.cumsum(_impulse(a, b))
+    return np.cumsum(_impulse(a, b, iv))
 
 
 def _detrended_sse(r: np.ndarray) -> float:
@@ -279,8 +298,10 @@ class _Pool:
     `setpoint_yty`. When the regressor is the setpoint (the very same array, as deconvolve and
     the Acro windows pass it), those are the window's regressor equations, added a second time
     at no extra cost. A window whose regressor is another array (the stick's part of the
-    setpoint) makes the pool `split`, and the residual then uses those totals. A pool with no
-    split window computes it from the pooled blocks, exactly as it always was."""
+    setpoint) makes the pool `split`: its blocks then hold the instrumental-variable equations
+    (that array's lags as instruments, the setpoint's as regressors; _iv_equations), and the
+    residual uses the setpoint totals. A pool with no split window computes it from the pooled
+    blocks, exactly as it always was."""
 
     def __init__(self, n_resp: int, n_candidates: int):
         self.n_resp = n_resp
@@ -314,7 +335,10 @@ class _Pool:
         n = self.n_resp
         split = regressor is not setpoint
         j = len(self.windows) // self.block
-        a, b = _normal_equations(regressor, target, n)
+        if split:  # the regressor instruments the setpoint
+            a, b = _iv_equations(regressor, setpoint, target, n)
+        else:
+            a, b = _normal_equations(regressor, target, n)
         self.a_blocks[j] += a
         self.b_blocks[j] += b
         y_rows = target[n - 1:]
@@ -361,7 +385,7 @@ class _Pool:
             )
         a_blocks, b_blocks = self.a_blocks[:used], self.b_blocks[:used]
         a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
-        h = _impulse(a_all, b_all)
+        h = _impulse(a_all, b_all, self.split)
         if loop.differenced:
             vaf = math.nan
             skill = _level_skill(h, windows, sp_clean, meas_clean, fs, loop.hold_setpoint)
@@ -393,7 +417,8 @@ class _Pool:
         for i in range(BOOTSTRAP):
             counts = np.bincount(rng.integers(0, used, used), minlength=used).astype(np.float64)
             curves[i] = _step(
-                np.tensordot(counts, a_blocks, axes=1), np.tensordot(counts, b_blocks, axes=1)
+                np.tensordot(counts, a_blocks, axes=1), np.tensordot(counts, b_blocks, axes=1),
+                self.split,
             )
         return StepCurve(
             np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows,
@@ -596,8 +621,8 @@ def estimate(
     Outside Acro the rate setpoint is the attitude controller's reaction to the measured
     attitude, so a disturbance on the rate reaches it and least squares on it is biased. The
     windows in OPEN_LOOP_MODES are regressed on their setpoint (today's estimate: there the
-    setpoint is the pilot's command), those in STICK_MODES on the stick's part of the setpoint
-    (_stage_one): two-stage least squares, the stick as the instrument. When those windows reach
+    setpoint is the pilot's command), those in STICK_MODES on their setpoint with the stick's
+    part of it (_stage_one) as the instrument (_iv_equations). When those windows reach
     MIN_WINDOWS they alone give the curve (path "stick" or "acro"). Otherwise today's deconvolve
     runs on the time in the other modes only (path "setpoint"); a window that spans a mode
     change belongs to no class. When neither gives a curve, the reasons of the stick path lead
@@ -647,8 +672,9 @@ def estimate(
                 x, y, spread = got
                 pool.add(x, y, x, w, spread)
             continue
-        # Judged on the excitation the stick put in, not on the raw setpoint; the gates judge
-        # the setpoint itself (_Pool), both demeaned as stage one's target is.
+        # Judged on the excitation the stick put in, not on the raw setpoint. x-hat instruments
+        # the setpoint, which the gates judge too (_Pool); both demeaned as stage one's
+        # target is.
         spread = float(np.std(sw.xhat))
         if spread < loop.min_input or len(sw.xhat) <= n_resp:
             continue
