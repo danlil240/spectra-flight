@@ -18,28 +18,38 @@ measurement (PX4's yaw while the pilot yaws) is the case. A second-order system 
 delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to the curve,
 unless the curve first moves the wrong way (MAX_INVERSE): closed-loop data, which no loop
 model separates.
+
+Outside Acro the rate setpoint is the attitude controller's reaction to the measured attitude,
+so least squares on it is biased. `estimate` separates it through the pilot's stick (two-stage
+least squares, the stick as the instrument): stage one predicts the setpoint from the stick,
+and stage two is the deconvolution above with that prediction as the input (see estimate).
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from scipy.optimize import least_squares
 
+from ...results import Segment
 from ...signals import Signal
 from .._common import Span
 from .loops import (
+    OPEN_LOOP_MODES,
     RATE_HINT,
+    STICK_MODES,
     Loop,
     clean,
+    mode_spans,
     no_room,
     pair_on_grid,
     percent,
     setpoint_silences,
     split_spans,
+    stick_gaps,
 )
 
 HOP_FRACTION = 0.25  # window hop as a fraction of the window length
@@ -113,7 +123,7 @@ class StepCurve:
     mean: np.ndarray  # step response from all kept windows pooled
     std: np.ndarray  # spread of the bootstrap step responses at each t
     windows: list[Span]  # one per kept window
-    inputs: np.ndarray  # setpoint standard deviation in each kept window
+    inputs: np.ndarray  # regressor standard deviation in each kept window (stick path: x-hat's)
     curves: np.ndarray  # the step response of each bootstrap resample, one row per resample
     vaf: float  # fraction of the measurement's variance the model explains; NaN if differenced
     skill: float  # 1 - the model's squared error over that of a model with no response
@@ -265,11 +275,12 @@ class _Pool:
     and their inputs. `curve` runs the checks and the bootstrap on them.
 
     The gates judge the structural model y ~ setpoint * h, so their residual needs the
-    setpoint's own normal equations. When the regressor is the setpoint (the very same array,
-    as deconvolve passes it), those are the pooled ones and the residual is computed from them
-    exactly as it always was. When a window's regressor is another array (a projection of the
-    setpoint), `setpoint_a`, `setpoint_b` and `setpoint_yty` are accumulated separately and the
-    residual uses those. A pool is one or the other (`split`), fixed by its first add."""
+    setpoint's own normal equations, which every window adds to `setpoint_a`, `setpoint_b` and
+    `setpoint_yty`. When the regressor is the setpoint (the very same array, as deconvolve and
+    the Acro windows pass it), those are the window's regressor equations, added a second time
+    at no extra cost. A window whose regressor is another array (the stick's part of the
+    setpoint) makes the pool `split`, and the residual then uses those totals. A pool with no
+    split window computes it from the pooled blocks, exactly as it always was."""
 
     def __init__(self, n_resp: int, n_candidates: int):
         self.n_resp = n_resp
@@ -284,7 +295,7 @@ class _Pool:
         # and the squared error of a model with no response (y = setpoint). Scalars, so they
         # are kept as totals; the model's residual follows from A and b (see curve).
         self.yty, self.y_sum, self.rows, self.identity_sse = 0.0, 0.0, 0, 0.0
-        self.split: bool | None = None  # regressor is not the setpoint; None before an add
+        self.split = False  # some window's regressor is not its setpoint
         self.setpoint_a = np.zeros((n_resp, n_resp))
         self.setpoint_b = np.zeros(n_resp)
         self.setpoint_yty = 0.0
@@ -299,28 +310,26 @@ class _Pool:
         spread: float,
     ) -> None:
         """One kept window; `regressor` is `setpoint` itself on the setpoint's own path, and
-        `spread` is the setpoint's standard deviation in the window."""
+        `spread` is the regressor's standard deviation in the window."""
         n = self.n_resp
         split = regressor is not setpoint
-        if self.split is None:
-            self.split = split
-        elif self.split != split:
-            raise ValueError("a pool takes the setpoint or another regressor, not both")
         j = len(self.windows) // self.block
         a, b = _normal_equations(regressor, target, n)
         self.a_blocks[j] += a
         self.b_blocks[j] += b
         y_rows = target[n - 1:]
-        self.yty += float(y_rows @ y_rows)
+        yy = float(y_rows @ y_rows)
+        self.yty += yy
         self.y_sum += float(y_rows.sum())
         self.rows += len(y_rows)
         d = y_rows - setpoint[n - 1:]
         self.identity_sse += float(d @ d)
         if split:
-            sa, sb = _normal_equations(setpoint, target, n)
-            self.setpoint_a += sa
-            self.setpoint_b += sb
-            self.setpoint_yty += float(y_rows @ y_rows)
+            self.split = True
+            a, b = _normal_equations(setpoint, target, n)
+        self.setpoint_a += a
+        self.setpoint_b += b
+        self.setpoint_yty += yy
         self.windows.append(window)
         self.inputs.append(spread)
 
@@ -392,6 +401,20 @@ class _Pool:
         )
 
 
+def _unusable(sp: Signal, meas: Signal, loop: Loop, fs: float) -> str | None:
+    """Why the signals cannot give a step response whatever the windows; None when they can."""
+    if len(sp.t) == 0 or len(meas.t) == 0:
+        return f"the log has no {loop.name} setpoint or measurement samples"
+    if not math.isfinite(fs) or fs <= 0:
+        return f"the {loop.name} measurement has too few samples to tell its sample rate"
+    if int(round(loop.response_s * fs)) < 2:
+        return (
+            f"the {loop.name} loop is logged too slowly ({fs:.0f} Hz) to follow a response; "
+            + RATE_HINT
+        )
+    return None
+
+
 def deconvolve(
     sp: Signal,
     meas: Signal,
@@ -406,16 +429,10 @@ def deconvolve(
     does not control), so windows are laid on the time it exists. `in_air`, the spans before
     logging dropouts cut them, lets the reason blame the dropouts only when they are why no
     window fits."""
-    if len(sp.t) == 0 or len(meas.t) == 0:
-        return f"the log has no {loop.name} setpoint or measurement samples"
-    if not math.isfinite(fs) or fs <= 0:
-        return f"the {loop.name} measurement has too few samples to tell its sample rate"
+    unusable = _unusable(sp, meas, loop, fs)
+    if unusable is not None:
+        return unusable
     n_resp = int(round(loop.response_s * fs))
-    if n_resp < 2:
-        return (
-            f"the {loop.name} loop is logged too slowly ({fs:.0f} Hz) to follow a response; "
-            + RATE_HINT
-        )
     sp_clean, meas_clean = clean(sp), clean(meas)
     # Windows are laid on the time the setpoint exists, so a finite run is never lost to the
     # hop grid; the in-air time without one is counted for the reason.
@@ -429,19 +446,255 @@ def deconvolve(
         return no_room(f"one {loop.window_s:g} s window", loop.window_s, spans, in_air, covered)
     pool = _Pool(n_resp, len(candidates))
     pool.missing = missing
-    for w0, w1 in candidates:
-        x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs, loop.hold_setpoint)[1:]
-        if not (np.isfinite(x).all() and np.isfinite(y).all()):
-            continue
-        spread = float(np.std(x))
-        if spread < loop.min_input:
-            continue
-        if loop.differenced:  # same impulse response, no offset, input spectrum flattened
-            x, y = np.diff(x), np.diff(y)
-        if len(x) <= n_resp:
-            continue
-        pool.add(x, y, x, (w0, w1), spread)
+    for w in candidates:
+        got = _setpoint_window(sp_clean, meas_clean, w, loop, fs, n_resp)
+        if got is not None:
+            x, y, spread = got
+            pool.add(x, y, x, w, spread)
     return pool.curve(loop, sp_clean, meas_clean, fs)
+
+
+def _setpoint_window(
+    sp_clean, meas_clean, window: Span, loop: Loop, fs: float, n_resp: int
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """One window regressed on its setpoint (today's path, and Acro's): setpoint, measurement
+    and the setpoint's standard deviation; None when a sample is missing, the setpoint moves
+    less than loop.min_input, or the window is too short for the response."""
+    w0, w1 = window
+    x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs, loop.hold_setpoint)[1:]
+    if not (np.isfinite(x).all() and np.isfinite(y).all()):
+        return None
+    spread = float(np.std(x))
+    if spread < loop.min_input:
+        return None
+    if loop.differenced:  # same impulse response, no offset, input spectrum flattened
+        x, y = np.diff(x), np.diff(y)
+    if len(x) <= n_resp:
+        return None
+    return x, y, spread
+
+
+# --- the stick-separated path ------------------------------------------------------------------
+
+# Stage one must explain at least this fraction of the rate setpoint (1 - SSE / sum of squares,
+# over the windows where the stick moves); below it the stick's part of the setpoint is too
+# small a share to separate the response from the attitude controller's reaction.
+MIN_INSTRUMENT = 0.2
+STICK_MIN_INPUT = 0.02  # a window's stick moves when its standard deviation (full stick 1) is this
+STAGE1_S = 0.5  # s of stick history stage one regresses the setpoint on
+STAGE1_RIDGE = 1e-6  # stage one's ridge, as a fraction of the mean diagonal of its equations
+
+
+def _held(sig: tuple[np.ndarray, np.ndarray], grid: np.ndarray, fs: float) -> np.ndarray:
+    """A clean signal held (zero order) onto `grid`, by pair_on_grid's hold rule."""
+    st, sy = sig
+    idx = np.searchsorted(st, grid + 1e-6 / fs, side="right") - 1
+    return sy[np.clip(idx, 0, len(st) - 1)]
+
+
+def _stage1_rows(s: np.ndarray, m: int) -> np.ndarray:
+    """Stage one's regressors on a window's rows, from the stick `s` held on the grid that
+    starts m + 1 samples before the window: row k holds the changes s[k] - s[k-1] ..
+    s[k-m+1] - s[k-m], then the level s[k-m] minus its mean over the rows. The changes span a
+    filter on the stick without the near-collinear columns of its levels; the one level term
+    carries a stick held longer than the horizon (a yaw-rate command)."""
+    n = len(s) - m - 1
+    rows = np.empty((n, m + 1))
+    rows[:, :m] = sliding_window_view(np.diff(s)[1:], m)[:, ::-1]
+    level = s[1:n + 1]
+    rows[:, m] = level - level.mean()
+    return rows
+
+
+@dataclass
+class _StickWindow:
+    window: Span
+    stick: np.ndarray  # held on the grid from m + 1 samples before the window to its end
+    setpoint: np.ndarray  # on the window's rows
+    measured: np.ndarray  # on the window's rows
+    moving: bool  # the stick's standard deviation on the rows is at least STICK_MIN_INPUT
+    xhat: np.ndarray | None = None  # stage one's prediction of the setpoint on the rows
+
+
+@dataclass
+class _StageOne:
+    windows: list[_StickWindow]  # every stick window with all its samples, each with x-hat
+    moving: int  # how many of them have a moving stick
+    strength: float  # 1 - SSE / sum of squares over the moving windows; NaN without one
+
+
+def _stage_one(
+    stick_clean, sp_clean, meas_clean, candidates: list[Span], loop: Loop, fs: float
+) -> _StageOne:
+    """The stick's part of the rate setpoint in each window: the setpoint, demeaned per window,
+    regressed on the stick's recent changes and level (_stage1_rows), with one coefficient
+    vector from the normal equations pooled over every window, whether or not its stick
+    moves (a still stick adds nothing). Solved once: the bootstrap resamples stage two only."""
+    m = int(round(STAGE1_S * fs))
+    a, b = np.zeros((m + 1, m + 1)), np.zeros(m + 1)
+    windows: list[_StickWindow] = []
+    for w0, w1 in candidates:
+        grid, x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs, loop.hold_setpoint)
+        s = _held(stick_clean, w0 + np.arange(-(m + 1), len(grid)) / fs, fs)
+        if not (np.isfinite(x).all() and np.isfinite(y).all() and np.isfinite(s).all()):
+            continue
+        rows = _stage1_rows(s, m)
+        a += rows.T @ rows
+        b += rows.T @ (x - x.mean())
+        moving = float(np.std(s[m + 1:])) >= STICK_MIN_INPUT
+        windows.append(_StickWindow((w0, w1), s, x, y, moving))
+    moving = sum(w.moving for w in windows)
+    if moving == 0:
+        return _StageOne(windows, 0, math.nan)
+    ridge = STAGE1_RIDGE * float(np.trace(a)) / (m + 1)
+    theta = np.linalg.solve(a + ridge * np.eye(m + 1), b)
+    sse, total = 0.0, 0.0
+    for w in windows:
+        w.xhat = _stage1_rows(w.stick, m) @ theta
+        if w.moving:
+            target = w.setpoint - w.setpoint.mean()
+            r = target - w.xhat
+            sse += float(r @ r)
+            total += float(target @ target)
+    return _StageOne(windows, moving, 1.0 - sse / total if total > 0 else 0.0)
+
+
+def _mode(windows: list[Span], modes: list[Segment]) -> str | None:
+    """The flight mode the windows spend the most time in; None without mode segments."""
+    time: dict[str, float] = {}
+    for w0, w1 in windows:
+        for m in modes:
+            overlap = min(w1, m.t1) - max(w0, m.t0)
+            if m.kind == "mode" and overlap > 0:
+                time[m.name] = time.get(m.name, 0.0) + overlap
+    return max(time, key=lambda name: time[name]) if time else None
+
+
+def _mode_names(spans: list[Span], modes: list[Segment], names: frozenset[str]) -> str:
+    """The modes of `names` flown in `spans`, in time order, joined by " and "."""
+    out: list[str] = []
+    for m in sorted(modes, key=lambda m: m.t0):
+        if m.name in names and m.name not in out and mode_spans(spans, [m], names):
+            out.append(m.name)
+    return " and ".join(out)
+
+
+def estimate(
+    sp: Signal,
+    meas: Signal,
+    stick: Signal | None,
+    spans: list[Span],
+    loop: Loop,
+    fs: float,
+    modes: list[Segment],
+    in_air: list[Span] | None = None,
+) -> StepCurve | str:
+    """The loop's step response, with the windows chosen by the flight mode they lie in; a str
+    says why there is none. `stick` is the loop axis's instrument (Loop.instrument; None when
+    the log lacks it) and `modes` the flight's mode segments.
+
+    Outside Acro the rate setpoint is the attitude controller's reaction to the measured
+    attitude, so a disturbance on the rate reaches it and least squares on it is biased. The
+    windows in OPEN_LOOP_MODES are regressed on their setpoint (today's estimate: there the
+    setpoint is the pilot's command), those in STICK_MODES on the stick's part of the setpoint
+    (_stage_one): two-stage least squares, the stick as the instrument. When those windows reach
+    MIN_WINDOWS they alone give the curve (path "stick" or "acro"). Otherwise today's deconvolve
+    runs on the time in the other modes only (path "setpoint"); a window that spans a mode
+    change belongs to no class. When neither gives a curve, the reasons of the stick path lead
+    on a flight with Stabilized or Altitude time, after the dropouts and the missing setpoint.
+    A loop with no instrument, and a flight with no Acro, Stabilized or Altitude time, get
+    deconvolve on `spans` unchanged."""
+    stick_time = mode_spans(spans, modes, STICK_MODES)
+    if loop.instrument is None or not (stick_time or mode_spans(spans, modes, OPEN_LOOP_MODES)):
+        return deconvolve(sp, meas, spans, loop, fs, in_air)
+    unusable = _unusable(sp, meas, loop, fs)
+    if unusable is not None:
+        return unusable
+    if stick is not None and len(stick.t) == 0:
+        stick = None
+    n_resp = int(round(loop.response_s * fs))
+    sp_clean, meas_clean = clean(sp), clean(meas)
+    covered = split_spans(spans, _setpoint_gaps(sp_clean, loop.hold_setpoint, 1.0 / fs, spans),
+                          min_s=0.0)
+    missing = _length(spans) - _length(covered)
+    t_meas = meas_clean[0]
+    acro = _windows(mode_spans(covered, modes, OPEN_LOOP_MODES), loop.window_s, t_meas)
+
+    stage: _StageOne | None = None
+    if stick is not None:
+        stick_clean = clean(stick)
+        held = mode_spans(covered, modes, STICK_MODES)
+        held = split_spans(held, stick_gaps(stick_clean[0], held), min_s=0.0)
+        # Stage one looks STAGE1_S back from each window's first row, plus the one sample its
+        # first change needs, so a window starts that much into its span.
+        lead = STAGE1_S + 1.0 / fs
+        held = [(t0 + lead, t1) for t0, t1 in held if t1 > t0 + lead]
+        candidates = _windows(held, loop.window_s, t_meas)
+        stage = _stage_one(stick_clean, sp_clean, meas_clean, candidates, loop, fs)
+    separated = stage is not None and stage.moving > 0 and stage.strength >= MIN_INSTRUMENT
+
+    entries: list[tuple[Span, _StickWindow | None]] = [(w, None) for w in acro]
+    if separated:
+        entries += [(w.window, w) for w in stage.windows]
+    entries.sort(key=lambda e: e[0][0])  # blocks of consecutive windows for the bootstrap
+    pool = _Pool(n_resp, len(entries))
+    pool.missing = missing
+    kept_stick = 0
+    for w, sw in entries:
+        if sw is None:
+            got = _setpoint_window(sp_clean, meas_clean, w, loop, fs, n_resp)
+            if got is not None:
+                x, y, spread = got
+                pool.add(x, y, x, w, spread)
+            continue
+        # Judged on the excitation the stick put in, not on the raw setpoint; the gates judge
+        # the setpoint itself (_Pool), both demeaned as stage one's target is.
+        spread = float(np.std(sw.xhat))
+        if spread < loop.min_input or len(sw.xhat) <= n_resp:
+            continue
+        pool.add(sw.xhat, sw.measured - sw.measured.mean(), sw.setpoint - sw.setpoint.mean(),
+                 w, spread)
+        kept_stick += 1
+    if len(pool.windows) >= MIN_WINDOWS:
+        curve = pool.curve(loop, sp_clean, meas_clean, fs)
+        if isinstance(curve, str):
+            return curve
+        return replace(
+            curve, path="stick" if kept_stick else "acro", mode=_mode(curve.windows, modes),
+            instrument=stage.strength if kept_stick and stage is not None else math.nan,
+        )
+
+    other = mode_spans(spans, modes, None)
+    if other:
+        today = deconvolve(sp, meas, other, loop, fs, in_air)
+        if isinstance(today, StepCurve) or not stick_time:
+            return today
+    if not _windows(covered, loop.window_s, t_meas) and missing < loop.window_s:
+        return no_room(f"one {loop.window_s:g} s window", loop.window_s, spans, in_air, covered)
+    if missing >= loop.window_s or not stick_time:
+        return pool.curve(loop, sp_clean, meas_clean, fs)  # today's setpoint reasons
+    flown = _mode_names(spans, modes, STICK_MODES)
+    if stage is None:
+        return (
+            "the log has no stick input (manual_control_setpoint) to separate the rate "
+            f"response from the attitude controller's reaction in {flown}"
+        )
+    if stage.windows and stage.moving == 0:
+        return (
+            f"the stick does not move in {flown}, so the rate response cannot be separated "
+            "from the attitude controller's reaction; fly with stick inputs"
+        )
+    if stage.moving and stage.strength < MIN_INSTRUMENT:
+        return (
+            f"the stick explains {percent(max(stage.strength, 0.0))} of the {loop.name} "
+            f"setpoint, under {percent(MIN_INSTRUMENT)}: the response cannot be separated "
+            "from the attitude controller's reaction; fly with sharper stick inputs"
+        )
+    return (
+        f"only {kept_stick} windows of {loop.window_s:g} s in {flown} have enough stick input "
+        f"(the stick's part of the setpoint moving at least {loop.min_input:g} {loop.unit}); "
+        f"{MIN_WINDOWS} are needed"
+    )
 
 
 def _unit_step(t: np.ndarray, wn: float, zeta: float) -> np.ndarray:
