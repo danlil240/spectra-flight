@@ -45,6 +45,10 @@ DEFAULTS: dict[str, float | int | bool] = {
     "accel_clip_s": 0.0,  # > 0: IMU 0 accel_clipping[0] counter steps from 0 to 7 at this time (s)
     "battery_packs": 1,  # battery_status instances; pack k: 0.4 V lower, 20 % more charge per k
     "dropout_s": 0.0,  # > 0: a 1 s logging dropout at this time (s) in FlightLog.dropouts
+    "motor_saturation_s": 0.0,  # > 0: motor 0 pinned at 1.0 for this many seconds from 30 s
+    # True: a 50 Hz rate_ctrl_status whose roll integrator sits at 0.95 * MC_RR_INT_LIM from
+    # 30 to 40 s and is 0 otherwise (pitch and yaw stay 0)
+    "integrator_windup": False,
 }
 
 _HOVER_THROTTLE = 0.5
@@ -56,6 +60,7 @@ _ROTOR_KM = [0.05, 0.05, -0.05, -0.05]
 _DOUBLET_AXIS_AMPLITUDE = (0.9, 0.9, 0.5)  # rad/s, roll pitch yaw
 _DOUBLET_LENGTH_S = 0.5
 _DOUBLET_SPACING_S = 3.0
+_INT_LIM = 0.3  # MC_{RR,PR,YR}_INT_LIM, the rate integrator limits
 
 
 def _grid(duration_s: float, rate_hz: float) -> np.ndarray:
@@ -177,6 +182,9 @@ def quad_hover_log(
     for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
         mix = 0.12 * (-sy * rate_error[0] + sx * rate_error[1]) + 0.3 * km * rate_error[2]
         controls[i] = np.where(armed_fast, np.clip(profile + mix, 0.0, 1.0), 0.0)
+    if float(opts["motor_saturation_s"]) > 0:
+        pinned = (t >= 30.0) & (t < 30.0 + float(opts["motor_saturation_s"])) & armed_fast
+        controls[0][pinned] = 1.0
     mean_throttle = np.nanmean(controls[:4], axis=0)
 
     # --- local position (50 Hz) ----------------------------------------------------------
@@ -263,6 +271,15 @@ def quad_hover_log(
             t10, manual_control_signal_lost=zeros(n10, np.int8)),
     }
 
+    # Hovering well inside the motors' range, the allocator delivers all the torque asked for.
+    topics[("control_allocator_status", 0)] = _topic(
+        t_pos, **{f"unallocated_torque[{i}]": zeros(n_pos, np.float32) for i in range(3)})
+    if opts["integrator_windup"]:
+        roll_integ = np.where((t_pos >= 30.0) & (t_pos < 40.0), 0.95 * _INT_LIM, 0.0)
+        topics[("rate_ctrl_status", 0)] = _topic(
+            t_pos, rollspeed_integ=roll_integ, pitchspeed_integ=zeros(n_pos, np.float64),
+            yawspeed_integ=zeros(n_pos, np.float64))
+
     params = {
         "SYS_AUTOSTART": 4001.0,
         "MAV_TYPE": 2.0,
@@ -270,6 +287,7 @@ def quad_hover_log(
         "MC_ROLLRATE_P": 0.15, "MC_ROLLRATE_I": 0.2, "MC_ROLLRATE_D": 0.003,
         "MC_PITCHRATE_P": 0.15, "MC_PITCHRATE_I": 0.2, "MC_PITCHRATE_D": 0.003,
         "MC_YAWRATE_P": 0.2, "MC_YAWRATE_I": 0.1, "MC_YAWRATE_D": 0.0,
+        "MC_RR_INT_LIM": _INT_LIM, "MC_PR_INT_LIM": _INT_LIM, "MC_YR_INT_LIM": _INT_LIM,
     }
     for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
         params[f"CA_ROTOR{i}_PX"] = sx * _ARM_LENGTH

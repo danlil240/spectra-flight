@@ -50,6 +50,14 @@ def _build() -> dict[str, list[str]]:
             f"actuator_outputs.output[{i}]",
         ]
 
+    # Rate controller integrators (unitless, limited by MC_{RR,PR,YR}_INT_LIM) and the torque
+    # the control allocator could not deliver (normalised, -1..1).
+    for i, axis in enumerate(AXES):
+        table[f"rate_ctrl.{axis}_integ"] = [f"rate_ctrl_status.{axis}speed_integ"]
+        table[f"allocator.unallocated_torque{i}"] = [
+            f"control_allocator_status.unallocated_torque[{i}]"
+        ]
+
     table["status.nav_state"] = ["vehicle_status.nav_state"]
     table["status.arming_state"] = ["vehicle_status.arming_state"]
     table["status.vehicle_type"] = ["vehicle_status.vehicle_type"]

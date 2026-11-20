@@ -195,7 +195,9 @@ def test_step_plot_has_a_lag_panel_and_a_time_panel():
 
 
 def test_flat_setpoint_gives_no_delay_number():
-    out = _analyze(quad_hover_log(flat_setpoint=True), analyzer_list=tuning.ANALYZERS)
+    # the whole tuning job; the synthetic flight logs no rate_ctrl_status (limits' integrators)
+    out, na = _run(quad_hover_log(flat_setpoint=True), analyzer_list=tuning.ANALYZERS)
+    assert all(r["analyzer"] == "limits" and "integ" in r["reason"] for r in na)
     for axis in AXES:
         assert f"rate.{axis}.delay_s" not in out.measures
         f = _finding(out, axis)

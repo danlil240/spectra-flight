@@ -40,7 +40,8 @@ def test_minimum_canonical_set_is_declared():
     assert not missing
 
 
-def test_every_canonical_name_resolves_on_the_synthetic_log(log):
+def test_every_canonical_name_resolves_on_the_synthetic_log():
+    log = quad_hover_log(integrator_windup=True)  # rate_ctrl_status only with this knob
     unresolved = [name for name in CANONICAL if resolve(log, name) is None]
     assert unresolved == []
 
