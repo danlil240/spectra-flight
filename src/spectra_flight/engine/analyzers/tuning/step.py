@@ -47,12 +47,15 @@ def _pm(value: float, spread: float, unit: str) -> str:
     return f"{value:.1f} ± {pm} {unit}"
 
 
-def _reading(title: str, fit: StepFit, n_windows: int) -> str:
+def _reading(title: str, fit: StepFit, n_windows: int, vaf: float) -> str:
+    """The fit read out; the share of the measurement the model explains is rounded down, so
+    it never claims 100 %."""
     std = fit.std
     text = (
         f"{title}: rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}, "
         f"overshoot {_pm(fit.overshoot * 100, std['overshoot'] * 100, '%')}, "
-        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({n_windows} windows)"
+        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({n_windows} windows, "
+        f"model explains {math.floor(vaf * 100):.0f} %)"
     )
     return text + (f"; {fit.note}." if fit.note else ".")
 
@@ -86,9 +89,10 @@ def _axis(
 
     curve = deconvolve(sp, meas, spans, loop, fs)
     if isinstance(curve, str):
+        hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
         finding = Finding(
             fid, "tuning", "info", title, f"{title} not measured: {curve}.", None, "%", limit,
-            limit_kind, None, [sp_ref, meas_ref],
+            limit_kind, hull, [sp_ref, meas_ref],
         )
         return finding, None, {}, {}
 
@@ -118,9 +122,10 @@ def _axis(
 
     overshoot_pct = float(fitted.overshoot * 100.0)
     level = "warning" if limit is not None and overshoot_pct > limit else "info"
+    detail = _reading(title, fitted, len(curve.windows), curve.vaf)
     finding = Finding(
-        fid, "tuning", level, title, _reading(title, fitted, len(curve.windows)), overshoot_pct,
-        "%", limit, limit_kind, window, signals, fid,
+        fid, "tuning", level, title, detail, overshoot_pct, "%", limit, limit_kind, window,
+        signals, fid,
     )
     base = f"{loop.name}.{axis}"
     measures = {
@@ -129,6 +134,7 @@ def _axis(
         f"{base}.delay_s": float(fitted.delay_s),
         f"{base}.damping": float(fitted.zeta),
         f"{base}.natural_freq_rad_s": float(fitted.wn),
+        f"{base}.step_vaf": float(curve.vaf),  # fraction
     }
     for key, spread in fitted.std.items():
         if math.isfinite(spread):  # unknown spreads are explained in the detail, not stored

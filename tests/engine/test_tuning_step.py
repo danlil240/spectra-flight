@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import json
 import math
+import re
 
 import numpy as np
 import pytest
@@ -23,7 +24,7 @@ from tests.synth import quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
 RATE = LOOPS["rate"]
-FITTED = ("rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s")
+FITTED = ("rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s", "step_vaf")
 SPREAD = ("rise_time_s_std", "overshoot_std", "delay_s_std")
 
 
@@ -69,7 +70,7 @@ def test_rate_step_findings_on_the_synthetic_flight():
         assert f.plot == f"tuning.rate.{axis}.step"
         assert f.detail.startswith(f"{axis.capitalize()} rate step response: rise ")
         assert "overshoot" in f.detail and "delay" in f.detail
-        assert f.detail.endswith(" windows).")
+        assert re.search(r"\(\d+ windows, model explains \d+ %\)\.$", f.detail)
         for name in FITTED + SPREAD:
             assert f"rate.{axis}.{name}" in out.measures
         assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(0.020, abs=0.003)
@@ -85,8 +86,11 @@ def test_the_detail_reads_the_fit_with_its_spread():
         f"rise {step._pm(m['rise_time_s'] * 1000, m['rise_time_s_std'] * 1000, 'ms')}, "
         f"overshoot {step._pm(m['overshoot'] * 100, m['overshoot_std'] * 100, '%')}, "
         f"delay {step._pm(m['delay_s'] * 1000, m['delay_s_std'] * 1000, 'ms')} "
-        f"({len(_roll_curve().windows)} windows)."
+        f"({len(_roll_curve().windows)} windows, "
+        f"model explains {math.floor(m['step_vaf'] * 100)} %)."
     )
+    assert m["step_vaf"] == pytest.approx(_roll_curve().vaf)
+    assert m["step_vaf"] > 0.95
     assert _finding(out, "roll").detail == expected
 
 
@@ -106,8 +110,9 @@ def test_an_unknown_spread_is_explained_in_the_detail():
         {"delay_s": math.nan, "rise_time_s": math.nan, "overshoot": math.nan},
         "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain",
     )
-    assert step._reading("Roll rate step response", fit, 41) == (
-        "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms (41 windows); "
+    assert step._reading("Roll rate step response", fit, 41, 0.9996) == (
+        "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms "
+        "(41 windows, model explains 99 %); "
         "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
     )
 
@@ -136,13 +141,22 @@ def _roll_curve(**overrides):
     return curve
 
 
+def _window_count(finding):
+    return int(re.search(r"\((\d+) windows", finding.detail).group(1))
+
+
 def test_a_dropout_is_not_crossed():
     log = quad_hover_log(dropout_s=40.0)
     assert log.dropouts == [(40.0, 1.0)]
     curve = _roll_curve(dropout_s=40.0)
     for w0, w1 in curve.windows:
         assert w1 <= 40.0 or w0 >= 41.0
-    window = _finding(_synth(dropout_s=40.0), "roll").window
+    # Through the analyzer: the windows around the dropout are dropped, so it counts fewer
+    # windows than on the same flight without one (this fails if the dropouts were ignored).
+    with_dropout = _finding(_synth(dropout_s=40.0), "roll")
+    assert _window_count(with_dropout) == len(curve.windows)
+    assert _window_count(with_dropout) < _window_count(_finding(_synth(), "roll"))
+    window = with_dropout.window
     assert window[1] <= 40.0 or window[0] >= 41.0
 
 
@@ -190,6 +204,7 @@ def test_flat_setpoint_gives_no_delay_number():
         assert "input" in f.detail
         assert f.detail.startswith(f"{axis.capitalize()} rate step response not measured: ")
         assert f.plot is None  # no curve, nothing to plot
+        assert f.window == (8.0, 110.0)  # the in-air hull
         assert f"rate.{axis}.tracking_error_rms" in out.measures
 
 
@@ -209,6 +224,16 @@ def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
         assert f"rate.{axis}.step_fit" not in out.derived
 
 
+def test_a_response_that_is_mostly_unrelated_noise_gives_no_numbers():
+    out = _synth(rate_noise=1.0)  # noise std 1 rad/s over doublets of ~0.7
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f"rate.{axis}.delay_s" not in out.measures
+        assert f.value is None and f.level == "info"
+        assert "explains" in f.detail
+        assert "logged too slowly" not in f.detail
+
+
 def test_a_delay_beyond_the_response_window_gives_no_numbers():
     out = _synth(rate_delay_s=0.4)  # the response starts after 0.4 of its 0.5 s
     f = _finding(out, "roll")
@@ -226,6 +251,14 @@ def test_two_flights_are_not_analysed_across_the_gap():
     )
     out = _analyze(log, two)
     assert out.measures["rate.roll.delay_s"] == pytest.approx(0.020, abs=0.003)
+    sp = log.signal("vehicle_rates_setpoint.roll")
+    meas = log.signal("vehicle_angular_velocity.xyz[0]")
+    apart = deconvolve(sp, meas, [(8.0, 50.0), (70.0, 110.0)], RATE, median_rate(meas.t))
+    assert isinstance(apart, StepCurve), apart
+    # every window the analyzer used lies inside one flight: as many as deconvolving the two
+    # spans apart gives, fewer than one span over the gap would
+    assert _window_count(_finding(out, "roll")) == len(apart.windows)
+    assert len(apart.windows) < _window_count(_finding(_synth(), "roll"))
     window = _finding(out, "roll").window
     assert window[1] <= 50.0 or window[0] >= 70.0
 
@@ -302,18 +335,19 @@ def _check_real(out, expected):
     json.dumps([dataclasses.asdict(f) for f in out.findings])
 
 
-# Values measured when the analyzer was written (task 6 report). The octo logs rates at 286 Hz:
-# roll and pitch fit, yaw does not (residual 15 %). The quad logs them at 48 Hz: its roll rises
-# in under five samples, so it gives the slow-logging reason; pitch and yaw rise slowly enough
-# to fit, with wide spreads.
+# Values measured when the analyzer was written (task 6 report, fix round 1). The octo logs
+# rates at 286 Hz: roll and pitch fit (the model explains 73 % and 66 % of the measurement), yaw
+# explains 98 % but does not fit a second-order loop (residual 15 %). The quad logs them at
+# 48 Hz: roll and pitch follow their setpoints too loosely (40 % and 32 % explained, under the
+# 50 % gate); yaw (76 %) fits with wide spreads.
 OCTO_EXPECTED = {
     "roll": (0.1175, 0.0, 0.0564, "info"),
     "pitch": (0.1006, 0.444, 0.0907, "warning"),
     "yaw": "does not fit a second-order loop",
 }
 QUAD_EXPECTED = {
-    "roll": "SDLOG_PROFILE",
-    "pitch": (0.297, 0.0, 0.0632, "info"),
+    "roll": "the model explains 40%",
+    "pitch": "the model explains 32%",
     "yaw": (0.194, 0.0, 0.0521, "info"),
 }
 

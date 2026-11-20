@@ -82,6 +82,18 @@ def test_curve_spread_shrinks_with_more_windows(default_curve):
     assert np.mean(default_curve.std) < np.mean(short.std)
 
 
+def test_clean_data_is_mostly_explained_by_the_model(default_curve):
+    assert default_curve.vaf > 0.95
+
+
+def test_a_response_unrelated_to_the_setpoint_gives_the_vaf_reason():
+    sp, meas, fs = _roll(rate_noise=1.0)  # noise std 1 rad/s over doublets of ~0.7
+    out = deconvolve(sp, meas, IN_AIR, RATE, fs)
+    assert isinstance(out, str)
+    assert "the measured rate follows its setpoint too loosely" in out
+    assert "explains" in out
+
+
 def test_windows_start_on_measurement_samples(default_curve):
     _, meas, _ = _roll()
     for w0, _w1 in default_curve.windows:
@@ -141,14 +153,14 @@ def test_too_few_bootstrap_blocks_give_a_reason():
 
 def test_empty_curve_gives_a_reason():
     empty = np.array([])
-    curve = StepCurve(empty, empty, empty, [], empty, np.empty((0, 0)))
+    curve = StepCurve(empty, empty, empty, [], empty, np.empty((0, 0)), math.nan)
     assert isinstance(fit_step(curve, 250.0), str)
 
 
 def test_failed_bootstrap_refits_make_the_spread_unknown(default_curve):
     c = default_curve
     rows = np.vstack([np.zeros((20, len(c.t))), np.tile(c.mean, (10, 1))])
-    curve = StepCurve(c.t, c.mean, c.std, c.windows, c.inputs, rows)
+    curve = StepCurve(c.t, c.mean, c.std, c.windows, c.inputs, rows, c.vaf)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fit = fit_step(curve, 250.0)

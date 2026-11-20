@@ -3,8 +3,9 @@
 The impulse response is found by least-squares (Wiener-Hopf) deconvolution in the time domain
 over windows with stick input: every window whose setpoint moves enough contributes its normal
 equations, the pooled equations are solved with a little ridge regularisation, and the running
-sum of the impulse response is the step response. A second-order system with a pure delay,
-gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to it.
+sum of the impulse response is the step response. When that model explains under MIN_VAF of
+the measurement's variance in the kept windows, there is no curve. A second-order system with a
+pure delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to it.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ from .loops import Loop, clean, pair_on_grid
 HOP_FRACTION = 0.25  # window hop as a fraction of the window length
 REGULARISATION = 1e-3  # ridge, as a fraction of the mean diagonal of the normal equations
 MIN_WINDOWS = 5  # fewer windows with enough input give no curve
+# The impulse-response model must explain at least this fraction of the measurement's variance
+# over the kept windows (variance accounted for); below it the response is mostly not the
+# setpoint's doing and a fitted curve would look precise and not be.
+MIN_VAF = 0.5
 MAX_NRMSE = 0.1  # fit residual RMS over the curve's range above which the fit is refused
 MIN_RISE_SAMPLES = 5  # a rise shorter than this many samples is not resolved by the log
 BOOTSTRAP = 30  # resamples of the kept windows for the spread of the curve and the fit
@@ -45,6 +50,7 @@ class StepCurve:
     windows: list[Span]  # one per kept window
     inputs: np.ndarray  # setpoint standard deviation in each kept window
     curves: np.ndarray  # the step response of each bootstrap resample, one row per resample
+    vaf: float  # fraction of the measurement's variance in the kept windows the model explains
 
 
 @dataclass
@@ -90,11 +96,16 @@ def _normal_equations(x: np.ndarray, y: np.ndarray, n: int) -> tuple[np.ndarray,
     return rows.T @ rows, rows.T @ y[n - 1:]
 
 
-def _step(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Step response from pooled normal equations, ridge-regularised."""
+def _impulse(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Impulse response from pooled normal equations, ridge-regularised."""
     n = len(b)
     ridge = REGULARISATION * float(np.trace(a)) / n
-    return np.cumsum(np.linalg.solve(a + ridge * np.eye(n), b))
+    return np.linalg.solve(a + ridge * np.eye(n), b)
+
+
+def _step(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Step response from pooled normal equations: the running sum of the impulse response."""
+    return np.cumsum(_impulse(a, b))
 
 
 def deconvolve(
@@ -122,6 +133,9 @@ def deconvolve(
     b_blocks = np.zeros((n_blocks, n_resp))
     windows: list[Span] = []
     inputs: list[float] = []
+    # For the variance accounted for: sum of y^2, sum of y and the number of regression rows.
+    # Scalars, so they are kept as totals; the residual follows from A and b (see below).
+    yty, y_sum, rows = 0.0, 0.0, 0
     for w0, w1 in candidates:
         x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs)[1:]
         if len(x) <= n_resp or not (np.isfinite(x).all() and np.isfinite(y).all()):
@@ -133,6 +147,10 @@ def deconvolve(
         a, b = _normal_equations(x, y, n_resp)
         a_blocks[j] += a
         b_blocks[j] += b
+        y_rows = y[n_resp - 1:]
+        yty += float(y_rows @ y_rows)
+        y_sum += float(y_rows.sum())
+        rows += len(y_rows)
         windows.append((w0, w1))
         inputs.append(spread)
     if len(windows) < MIN_WINDOWS:
@@ -148,7 +166,18 @@ def deconvolve(
             f"{block}; the spread of the step response needs at least two"
         )
     a_blocks, b_blocks = a_blocks[:used], b_blocks[:used]
-    mean = _step(a_blocks.sum(axis=0), b_blocks.sum(axis=0))
+    a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
+    h = _impulse(a_all, b_all)
+    # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
+    residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
+    total = yty - y_sum * y_sum / rows
+    vaf = 1.0 - residual / total if total > 0 else 0.0
+    if not vaf >= MIN_VAF:
+        return (
+            f"the measured {loop.name} follows its setpoint too loosely to estimate a step "
+            f"response: the model explains {max(vaf, 0.0):.0%} of it, under {MIN_VAF:.0%}"
+        )
+    mean = np.cumsum(h)
     rng = np.random.default_rng(_SEED)
     curves = np.empty((BOOTSTRAP, n_resp))
     for i in range(BOOTSTRAP):
@@ -158,7 +187,7 @@ def deconvolve(
         )
     return StepCurve(
         np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows, np.array(inputs),
-        curves,
+        curves, float(vaf),
     )
 
 
@@ -240,6 +269,15 @@ def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
         for d0 in (0.0, 0.05 * hi[3], 0.3 * hi[3])
     ]
     p = _fit(mean, t, starts, lo, hi)
+    # The fit is judged first: a rise time read off a model that does not fit is no evidence
+    # of slow logging.
+    span = float(np.ptp(mean))
+    nrmse = float(np.sqrt(np.mean((_model(p, t) - mean) ** 2)) / span) if span > 0 else math.inf
+    if not nrmse <= MAX_NRMSE:
+        return (
+            f"the step response does not fit a second-order loop (residual {nrmse:.0%} of its "
+            f"range, over the {MAX_NRMSE:.0%} limit)"
+        )
     rise, overshoot = _measures(p, t_end, fs)
     if rise < MIN_RISE_SAMPLES / fs:
         return (
@@ -248,13 +286,6 @@ def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
         )
     if not math.isfinite(rise):
         return f"the step response does not reach 90 % of its gain within {len(t) / fs:g} s"
-    span = float(np.ptp(mean))
-    nrmse = float(np.sqrt(np.mean((_model(p, t) - mean) ** 2)) / span) if span > 0 else math.inf
-    if not nrmse <= MAX_NRMSE:
-        return (
-            f"the step response does not fit a second-order loop (residual {nrmse:.0%} of its "
-            f"range, over the {MAX_NRMSE:.0%} limit)"
-        )
 
     samples = np.array([
         (float(pb[3]), *_measures(pb, t_end, fs))
