@@ -61,6 +61,41 @@ def _on_grid(
     return float(ts[0]), np.interp(ts[0] + np.arange(n) / fs, ts, ys)
 
 
+MAX_STEP_PERIODS = 1.5  # a step longer than this many median sample periods is a hole
+
+
+def unbroken_runs(sig: Signal, spans: list[Span]) -> tuple[list[Span], float]:
+    """The spans cut wherever the signal steps more than MAX_STEP_PERIODS of its median sample
+    period, as (first, last) sample time of each unbroken run, and the share of the samples
+    expected in the spans at the median rate that are missing (0 when none is).
+
+    For a signal with holes that are not in log.dropouts, such as a gyro FIFO whose logger
+    skipped messages: spectra on the runs never interpolate across a hole."""
+    t, _ = _finite(sig)
+    fs = sample_rate(t)
+    if not math.isfinite(fs):
+        return [], 1.0
+    limit = MAX_STEP_PERIODS / fs
+    runs: list[Span] = []
+    have = 0
+    expected = 0.0
+    for t0, t1 in spans:
+        i0 = int(np.searchsorted(t, t0, side="left"))
+        i1 = int(np.searchsorted(t, t1, side="right"))
+        ts = t[i0:i1]
+        have += len(ts)
+        expected += (t1 - t0) * fs
+        if len(ts) < 2:
+            continue
+        breaks = np.nonzero(np.diff(ts) > limit)[0]
+        starts = np.concatenate([[0], breaks + 1])
+        ends = np.concatenate([breaks, [len(ts) - 1]])
+        runs.extend((float(ts[a]), float(ts[b])) for a, b in zip(starts, ends, strict=True)
+                    if b > a)
+    missing = max(0.0, 1.0 - have / expected) if expected > 0 else 0.0
+    return runs, missing
+
+
 def welch_in_air(sig: Signal, spans: list[Span]) -> tuple[np.ndarray, np.ndarray] | None:
     """Frequency (Hz) and one-sided PSD (unit²/Hz), Welch with Hann segments of about
     SEGMENT_S, averaged over the spans weighted by their length. None when no span holds

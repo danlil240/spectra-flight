@@ -7,6 +7,7 @@ from spectra_flight.engine.analyzers.tuning import spectrum
 from spectra_flight.engine.analyzers.tuning.spectrum import (
     find_peaks_db,
     strongest_window,
+    unbroken_runs,
     welch_in_air,
 )
 from spectra_flight.engine.signals import Signal
@@ -137,3 +138,41 @@ def test_strongest_window_stays_inside_one_span():
 def test_a_span_shorter_than_the_window_is_taken_whole():
     _, y = _sine(14.0, 0.5, seconds=20.0)
     assert strongest_window(_signal(y), [(2.0, 5.0)], (12.0, 16.0)) == (2.0, 5.0)
+
+
+# --- unbroken runs ---------------------------------------------------------------------------
+def test_unbroken_runs_cut_at_holes_longer_than_one_and_a_half_periods():
+    t = np.arange(1000) / 1000.0
+    keep = np.ones(1000, bool)
+    keep[300:302] = False  # a 3 ms step: a hole
+    keep[600] = False  # a 2 ms step: a hole (more than 1.5 periods)
+    runs, missing = unbroken_runs(_signal(np.zeros(1000), t=t[keep]), [(0.0, 0.999)])
+    assert runs == [(0.0, 0.299), (0.302, 0.599), (0.601, 0.999)]
+    assert missing == pytest.approx(3 / 1000, abs=1.5e-3)
+
+
+def test_unbroken_runs_keep_jitter_and_stay_inside_the_spans():
+    rng = np.random.default_rng(0)
+    t = np.arange(2000) / 1000.0 + rng.uniform(-2e-4, 2e-4, 2000)  # +-0.2 period jitter
+    t.sort()
+    runs, missing = unbroken_runs(_signal(np.zeros(2000), t=t), [(0.1, 0.5), (1.0, 1.9)])
+    assert len(runs) == 2
+    assert runs[0][0] >= 0.1 and runs[0][1] <= 0.5
+    assert runs[1][0] >= 1.0 and runs[1][1] <= 1.9
+    assert missing < 0.01
+
+
+def test_a_spectrum_on_unbroken_runs_does_not_see_the_holes():
+    fs = 2000.0
+    t, y = _sine(120.0, 1.0, seconds=30.0, fs=fs)
+    rng = np.random.default_rng(1)
+    holes = (t < 15.0) & (rng.random(len(t)) < 0.5)  # first half: half the samples lost
+    sig = _signal(y[~holes], fs=fs, t=t[~holes])
+    runs, missing = unbroken_runs(sig, [(0.0, 30.0)])
+    assert missing == pytest.approx(0.25, abs=0.02)
+    f, psd = welch_in_air(sig, runs)
+    f_ref, psd_ref = welch_in_air(_signal(y[t >= 15.0], fs=fs, t=t[t >= 15.0]), [(15.0, 30.0)])
+    above = f >= 20.0
+    rms = math.sqrt(psd[above].sum() * (f[1] - f[0]))
+    rms_ref = math.sqrt(psd_ref[above].sum() * (f_ref[1] - f_ref[0]))
+    assert rms == pytest.approx(rms_ref, rel=0.05)

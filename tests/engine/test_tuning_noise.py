@@ -131,6 +131,87 @@ def test_the_noise_plot_is_one_frequency_panel_in_db():
         assert out.derived[f"noise.{axis}.filtered_psd"].t[-1] == pytest.approx(125.0, abs=1.0)
 
 
+def test_the_detail_names_where_the_raw_spectrum_is_highest_and_each_peak_share():
+    detail = _finding(_synth(), "roll").detail
+    assert re.search(r"highest at 1[12]\d Hz", detail)
+    # the line holds nearly all the raw power above 20 Hz
+    share = re.search(r"1[12]\d Hz \([\d.]+ rad/s RMS, (\d+) % of the raw noise power\)", detail)
+    assert share and 80 <= int(share.group(1)) <= 100
+
+
+def test_raw_rms_over_the_common_band_leaves_out_what_the_filtered_rate_cannot_show():
+    base = _synth()
+    log = quad_hover_log(gyro_fifo=True)
+    out, na = _run(_with(log, _extra_line_on_board_x(log, hz=300.0, amp=0.1)))
+    assert na == []
+    # 300 Hz is above the 250 Hz filtered rate's 125 Hz Nyquist: in the full band only
+    assert out.measures["noise.roll.raw_rms"] > 1.5 * base.measures["noise.roll.raw_rms"]
+    assert out.measures["noise.roll.raw_rms_common"] == pytest.approx(
+        base.measures["noise.roll.raw_rms_common"], rel=0.05)
+    assert base.measures["noise.roll.raw_rms_common"] <= base.measures["noise.roll.raw_rms"]
+    detail = _finding(out, "roll").detail
+    assert "up to 125 Hz" in detail and "up to 1000 Hz" in detail
+    assert _finding(out, "roll").value == out.measures["noise.roll.raw_rms"]
+
+
+def test_a_missing_board_rotation_is_assumed_none_and_said_so():
+    log = quad_hover_log(gyro_fifo=True)
+    params = {k: v for k, v in log.params.items() if k != "SENS_BOARD_ROT"}
+    out, na = _run(dataclasses.replace(log, params=params))
+    assert na == []
+    assert "SENS_BOARD_ROT not in the log" in _finding(out, "roll").detail
+    assert "SENS_BOARD_ROT not in the log" not in _finding(_synth(), "roll").detail
+
+
+# --- holes in the FIFO ---------------------------------------------------------------------
+def _drop_messages(log, keep):
+    """The log with only the FIFO messages where keep(timestamp_sample) is True."""
+    fifo = log.topics[("sensor_gyro_fifo", 0)]
+    mask = keep(fifo["timestamp_sample"])
+    return _with(log, {("sensor_gyro_fifo", 0): {k: v[mask] for k, v in fifo.items()}})
+
+
+def test_fifo_holes_are_not_interpolated_the_unbroken_runs_give_the_spectrum():
+    rng = np.random.default_rng(3)
+    log = quad_hover_log(gyro_fifo=True)
+    n = len(log.topics[("sensor_gyro_fifo", 0)]["timestamp_sample"])
+    random_keep = rng.random(n) < 0.4
+
+    def keep(ts):
+        # 8..60 s: 60 % of the messages lost at random (as on the octo logs); 60..110 s: one
+        # message lost every 3 s, leaving unbroken runs of about 3 s
+        holes = (ts >= 8.0) & (ts < 60.0) & ~random_keep
+        every_3_s = (ts >= 60.0) & (np.abs(np.mod(ts, 3.0) - 1.5) < 0.0015)
+        return ~holes & ~every_3_s
+
+    out, na = _run(_drop_messages(log, keep))
+    assert na == []
+    full = _synth()
+    for axis in AXES:
+        # Tolerance 10 %: the runs cover 60..110 s instead of 8..110 s of the same flight.
+        for name in ("raw_rms", "raw_rms_common", "filtered_rms"):
+            key = f"noise.{axis}.{name}"
+            assert out.measures[key] == pytest.approx(full.measures[key], rel=0.10), key
+        assert out.measures[f"noise.{axis}.peak_hz"] == pytest.approx(120.0, abs=2.0)
+
+
+def test_a_fifo_with_holes_everywhere_gives_value_none_naming_the_coverage():
+    rng = np.random.default_rng(4)
+    log = quad_hover_log(gyro_fifo=True)
+    n = len(log.topics[("sensor_gyro_fifo", 0)]["timestamp_sample"])
+    random_keep = rng.random(n) < 0.4
+    out, na = _run(_drop_messages(log, lambda ts: random_keep))
+    assert na == []
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.value is None and f.level == "info"
+        assert f.window == pytest.approx(HULL, abs=0.2)
+        m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
+        assert m and 55 <= int(m.group(1)) <= 65
+        assert "unbroken" in f.detail
+    assert out.plots == []
+
+
 # --- frames and sources --------------------------------------------------------------------
 def _extra_line_on_board_x(log, hz=300.0, amp=0.05):
     """The log's FIFO with a line at `hz` added to the board x axis only."""
@@ -252,7 +333,11 @@ def test_clean_quad_fifo_gives_noise_on_every_axis(fifo_clean_path):
         assert "IMU_GYRO_CUTOFF 20 Hz" in f.detail
     # the motor-noise hump around 180 Hz on roll: too wide for a narrow peak, still named
     roll = _finding(out, "roll").detail
-    assert re.search(r"no narrow raw peak .* highest at 1[5-9]\d Hz", roll)
+    assert re.search(r"highest at 1[5-9]\d Hz; no narrow raw peak", roll)
+    # the motor hump lies below the 334 Hz Nyquist of the filtered rate: in the common band
+    rc = out.measures["noise.roll.raw_rms_common"]
+    assert 0.8 * out.measures["noise.roll.raw_rms"] < rc <= out.measures["noise.roll.raw_rms"]
+    assert "not continuous" not in roll
 
 
 @pytest.mark.reallog
@@ -260,4 +345,8 @@ def test_octo_fifo_with_large_dropouts_completes(fifo_octo_path):
     out, na = _real(fifo_octo_path)
     assert na == []
     assert {f.id for f in out.findings} == {f"tuning.noise.{axis}" for axis in AXES}
-    assert all(f.level == "info" and f.window is not None for f in out.findings)
+    for f in out.findings:
+        assert f.level == "info" and f.window is not None and f.value is None
+        # about 44 % of the 8.4 kHz samples are not logged, outside the logging dropouts
+        m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
+        assert m and 35 <= int(m.group(1)) <= 55
