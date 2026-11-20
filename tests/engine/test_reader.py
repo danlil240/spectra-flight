@@ -88,15 +88,20 @@ def test_octo_log_loads_filtered(octo_log_path):
 
 
 @pytest.mark.reallog
-def test_every_minimum_canonical_name_resolves_on_a_public_log(quad_log, octo_log_path):
+def test_every_minimum_canonical_name_resolves_on_a_public_log(
+    quad_log, octo_log_path, fifo_clean_path
+):
     octo = load_ulog(octo_log_path, topics_for(CANONICAL))
-    neither = [
+    # The raw gyro FIFO is only logged with SDLOG_PROFILE bit 8, which these two lack.
+    fifo = load_ulog(fifo_clean_path, ["sensor_gyro_fifo"])
+    none = [
         name for name in CANONICAL
-        if resolve(quad_log, name) is None and resolve(octo, name) is None
+        if all(resolve(log, name) is None for log in (quad_log, octo, fifo))
     ]
-    assert neither == []
+    assert none == []
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
-    assert all(resolve(quad_log, name) is not None for name in CANONICAL)
+    fifo_only = {"gyro_fifo.dt"}
+    assert all(resolve(quad_log, name) is not None for name in set(CANONICAL) - fifo_only)
 
 
 @pytest.mark.reallog

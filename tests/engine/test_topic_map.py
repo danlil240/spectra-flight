@@ -42,8 +42,8 @@ def test_minimum_canonical_set_is_declared():
 
 
 def test_every_canonical_name_resolves_on_the_synthetic_log():
-    # rate_ctrl_status and vehicle_local_position_setpoint only with these knobs
-    log = quad_hover_log(integrator_windup=True, velocity_loop=True)
+    # rate_ctrl_status, vehicle_local_position_setpoint and the raw gyro only with these knobs
+    log = quad_hover_log(integrator_windup=True, velocity_loop=True, gyro_fifo=True)
     unresolved = [name for name in CANONICAL if resolve(log, name) is None]
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"

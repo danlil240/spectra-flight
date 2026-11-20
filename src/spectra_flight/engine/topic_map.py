@@ -77,6 +77,13 @@ def _build() -> dict[str, list[str]]:
     table["imu.gyro_vibration_metric"] = ["vehicle_imu_status.gyro_vibration_metric"]
     table["imu.delta_angle_coning_metric"] = ["vehicle_imu_status.delta_angle_coning_metric"]
 
+    # Raw gyro for the noise analyzer, board frame. sensor_gyro_fifo is read whole by
+    # engine/fifo.py (32-sample batches); this name only makes a filtered load include the
+    # topic. sensor_gyro (rad/s) stands in for it when logged near its native rate.
+    table["gyro_fifo.dt"] = ["sensor_gyro_fifo.dt"]
+    for axis in "xyz":
+        table[f"gyro.{axis}"] = [f"sensor_gyro.{axis}"]
+
     table["gps.fix_type"] = ["vehicle_gps_position.fix_type", "sensor_gps.fix_type"]
     table["gps.satellites"] = ["vehicle_gps_position.satellites_used", "sensor_gps.satellites_used"]
     table["gps.eph"] = ["vehicle_gps_position.eph", "sensor_gps.eph"]

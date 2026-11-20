@@ -387,3 +387,28 @@ def test_add_signal_creates_a_time_panel_when_only_lag_panels_exist(lag_view):
     assert [p.x for p in view._specs] == ["lag", "time"]
     assert view._panels[1].x == "time"
     assert view._full[1] > 100.0
+
+
+def _frequency_only_spec() -> PlotSpec:
+    return PlotSpec(
+        "noise", "tuning", "Roll gyro noise",
+        [PlotPanel("dB", ["derived:step", "derived:step"], ["raw", "filtered"], x="frequency")],
+        window=(30.0, 40.0),
+    )
+
+
+def test_a_frequency_only_plot_leaves_the_timeline_alone(lag_view):
+    view = lag_view
+    view.show_plot(three_panel_spec())
+    view.set_time_range(10.0, 20.0)
+    emitted = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    view.show_plot(_frequency_only_spec())
+    render(view)
+    assert emitted == []
+    assert view.time_range() == (10.0, 20.0)
+    view.fit_all()
+    render(view)
+    assert emitted == []
+    assert view.time_range() == (10.0, 20.0)
+    assert view._panels[0].view == pytest.approx((0.0, 0.5), abs=1e-4)

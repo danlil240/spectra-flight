@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from ..base import Analyzer
-from . import limits, oscillation, step, tracking
+from . import limits, noise, oscillation, step, tracking
 
 ANALYZERS: list[Analyzer] = [
-    tracking.ANALYZER, step.ANALYZER, oscillation.ANALYZER, limits.ANALYZER,
+    tracking.ANALYZER, step.ANALYZER, oscillation.ANALYZER, limits.ANALYZER, noise.ANALYZER,
 ]

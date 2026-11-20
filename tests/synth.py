@@ -55,6 +55,13 @@ DEFAULTS: dict[str, float | int | bool] = {
     # through a second-order response (VELOCITY_WN, VELOCITY_ZETA) delayed by VELOCITY_DELAY_S;
     # positions, measured and setpoint, are the integrals of the velocities
     "velocity_loop": False,
+    # True: a 2 kHz sensor_gyro_fifo, 4 samples per message with the last message of each
+    # second (every 500th) holding 2, junk past `samples`, no gap between messages, counts =
+    # (measured rate + a GYRO_LINE_AMP sine at GYRO_LINE_HZ) / GYRO_FIFO_SCALE, board frame =
+    # body frame; a 1 Hz sensor_gyro, as on the public logs; params IMU_GYRO_CUTOFF 30,
+    # IMU_DGYRO_CUTOFF 20, SENS_BOARD_ROT 0.
+    # vehicle_angular_velocity is unchanged.
+    "gyro_fifo": False,
 }
 
 VELOCITY_WN = 4.0  # rad/s
@@ -62,6 +69,12 @@ VELOCITY_ZETA = 0.7
 VELOCITY_DELAY_S = 0.2
 _VELOCITY_STEP = 2.0  # m/s
 _VELOCITY_STEP_S = 8.0
+
+GYRO_FIFO_HZ = 2000.0
+GYRO_FIFO_SCALE = 0.00106526  # rad/s per count, as on the public quad logs
+GYRO_LINE_HZ = 120.0
+GYRO_LINE_AMP = 0.05  # rad/s
+_FIFO_JUNK = 32767  # in the slots past `samples`
 
 
 _NO_LOCAL_SETPOINT = re.compile(
@@ -71,8 +84,13 @@ _NO_LOCAL_SETPOINT = re.compile(
 
 def other_reasons(not_applicable: list[dict]) -> list[dict]:
     """The not-applicable entries other than the velocity and position loops' missing
-    setpoint, which the synthetic log holds only with velocity_loop=True."""
-    return [r for r in not_applicable if not _NO_LOCAL_SETPOINT.fullmatch(r["reason"])]
+    setpoint, which the synthetic log holds only with velocity_loop=True, and the noise
+    analyzer's missing raw gyro, which it holds only with gyro_fifo=True."""
+    return [
+        r for r in not_applicable
+        if not _NO_LOCAL_SETPOINT.fullmatch(r["reason"])
+        and not (r["analyzer"] == "noise" and r["reason"].startswith("no raw gyro"))
+    ]
 
 _HOVER_THROTTLE = 0.5
 _IDLE_THROTTLE = 0.1
@@ -169,6 +187,47 @@ def _velocity_loop(
         t10, x=position_sp[0], y=position_sp[1], z=position_sp[2], vx=sp[0], vy=sp[1], vz=sp[2]
     )
     return tuple(measured), topic
+
+
+def _gyro_fifo(
+    duration_s: float, t: np.ndarray, measured: np.ndarray
+) -> dict[tuple[str, int], dict[str, np.ndarray]]:
+    """The sensor_gyro_fifo and 1 Hz sensor_gyro topics of the gyro_fifo knob.
+
+    The samples tile time at 1 / GYRO_FIFO_HZ with no gap: messages of 4, each 500th of 2 (the
+    last message of each second), timestamp_sample the time of a message's last sample.
+    """
+    t_raw = _grid(duration_s, GYRO_FIFO_HZ)
+    rate = np.stack([np.interp(t_raw, t, m) for m in measured])
+    rate = rate + GYRO_LINE_AMP * np.sin(2 * np.pi * GYRO_LINE_HZ * t_raw)
+    counts = np.round(rate / GYRO_FIFO_SCALE).astype(np.int16)
+    per_second = [4] * 499 + [2]
+    samples = np.resize(per_second, len(t_raw) // 2)
+    ends = np.cumsum(samples)
+    samples, ends = samples[ends <= len(t_raw)], ends[ends <= len(t_raw)]
+    starts = ends - samples
+    m = len(samples)
+    k = np.arange(32)
+    valid = k[None, :] < samples[:, None]
+    index = np.minimum(starts[:, None] + k[None, :], len(t_raw) - 1)
+    fifo: dict[str, np.ndarray] = {
+        "timestamp": t_raw[ends - 1] + 50e-6,
+        "timestamp_sample": t_raw[ends - 1],
+        "device_id": np.full(m, 2490402, np.uint32),
+        "dt": np.full(m, 1e6 / GYRO_FIFO_HZ, np.float32),
+        "scale": np.full(m, GYRO_FIFO_SCALE, np.float32),
+        "samples": samples.astype(np.uint8),
+    }
+    for axis, c in zip("xyz", counts, strict=True):
+        slots = np.where(valid, c[index], _FIFO_JUNK).astype(np.int16)
+        for i in range(32):
+            fifo[f"{axis}[{i}]"] = slots[:, i]
+    t1 = _grid(duration_s, 1.0)
+    slow = {axis: np.interp(t1, t_raw, r) for axis, r in zip("xyz", rate, strict=True)}
+    return {
+        ("sensor_gyro_fifo", 0): fifo,
+        ("sensor_gyro", 0): _topic(t1 + 1e-4, timestamp_sample=t1, **slow),
+    }
 
 
 def quad_hover_log(
@@ -341,6 +400,8 @@ def quad_hover_log(
         t_pos, **{f"unallocated_torque[{i}]": zeros(n_pos, np.float32) for i in range(3)})
     if position_setpoint is not None:
         topics[("vehicle_local_position_setpoint", 0)] = position_setpoint
+    if opts["gyro_fifo"]:
+        topics.update(_gyro_fifo(duration_s, t, measured))
     if opts["integrator_windup"]:
         roll_integ = np.where((t_pos >= 30.0) & (t_pos < 40.0), 0.95 * _INT_LIM, 0.0)
         topics[("rate_ctrl_status", 0)] = _topic(
@@ -356,6 +417,8 @@ def quad_hover_log(
         "MC_YAWRATE_P": 0.2, "MC_YAWRATE_I": 0.1, "MC_YAWRATE_D": 0.0,
         "MC_RR_INT_LIM": _INT_LIM, "MC_PR_INT_LIM": _INT_LIM, "MC_YR_INT_LIM": _INT_LIM,
     }
+    if opts["gyro_fifo"]:
+        params.update({"IMU_GYRO_CUTOFF": 30.0, "IMU_DGYRO_CUTOFF": 20.0, "SENS_BOARD_ROT": 0.0})
     for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
         params[f"CA_ROTOR{i}_PX"] = sx * _ARM_LENGTH
         params[f"CA_ROTOR{i}_PY"] = sy * _ARM_LENGTH

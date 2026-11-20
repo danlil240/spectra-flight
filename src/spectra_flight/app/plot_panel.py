@@ -110,7 +110,11 @@ class PlotView(QWidget):
     # ── Public API ───────────────────────────────────────────────────────
 
     def show_plot(self, spec: PlotSpec, highlight: tuple[float, float] | None = None) -> None:
-        """Replace the contents with the panels of `spec`, zoomed to its window."""
+        """Replace the contents with the panels of `spec`, zoomed to its window.
+
+        A plot with no time panel (only lag or frequency panels) leaves the time range as it
+        is and emits nothing: it has no time axis to zoom.
+        """
         self._clear_panels()
         self._specs = [
             PlotPanel(p.ylabel, list(p.signals), list(p.labels), p.x) for p in spec.panels
@@ -119,6 +123,9 @@ class PlotView(QWidget):
         for i in range(len(self._specs)):
             self._panels.append(self._build_panel(i))
         self._full = self._time_span()
+        if not self._has_time_panel():
+            self._label_time_axis()
+            return
         window = spec.window
         if window is not None and window[1] > window[0]:
             pad = _WINDOW_PAD * (window[1] - window[0])
@@ -171,8 +178,10 @@ class PlotView(QWidget):
         return self._range
 
     def fit_all(self) -> None:
-        """Zoom the time panels to the whole span of their signals."""
-        self.set_time_range(*self._full)
+        """Zoom the time panels to the whole span of their signals; nothing (and no
+        time_range_changed) when there is no time panel."""
+        if self._has_time_panel():
+            self.set_time_range(*self._full)
 
     def clear(self) -> None:
         self._clear_panels()
@@ -224,6 +233,9 @@ class PlotView(QWidget):
         label = QLabel(text)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         return _Panel(label)
+
+    def _has_time_panel(self) -> bool:
+        return any(spec.x == "time" for spec in self._specs)
 
     def _time_span(self) -> tuple[float, float]:
         return _span_of([s for p in self._panels if p.x == "time" for s in p.spans])
