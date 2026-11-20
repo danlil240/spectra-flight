@@ -1,31 +1,33 @@
 import dataclasses
 import json
+import math
 
 import numpy as np
 import pytest
 
 from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
-from spectra_flight.engine.analyzers.tuning import tracking
+from spectra_flight.engine.analyzers.tuning import step, tracking
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import EVENTS, quad_hover_log
+from tests.synth import EVENTS, other_reasons, quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
+NED_AXES = ("north", "east", "down")
 
 
-def _run(log, segments=None):
+def _run(log, segments=None, analyzer_list=(tracking.ANALYZER,)):
     ctx = AnalysisContext(log, detect_vehicle(log), segments or segment_flight(log))
-    return run_analyzers(ctx, [tracking.ANALYZER])
+    return run_analyzers(ctx, list(analyzer_list))
 
 
 def _analyze(log, segments=None):
     out, not_applicable = _run(log, segments)
-    assert not_applicable == []
+    assert other_reasons(not_applicable) == []
     return out
 
 
@@ -144,6 +146,7 @@ def test_missing_setpoint_topic_is_not_applicable():
         log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"}
     )
     out, na = _run(log)
+    na = other_reasons(na)
     assert {f.id for f in out.findings} == {f"tuning.attitude.{a}.tracking" for a in AXES}
     assert len(na) == 3 and all(r["analyzer"] == "loop_tracking" for r in na)
     assert "rate.roll.setpoint" in na[0]["reason"]
@@ -158,6 +161,7 @@ def _without_field(log, topic, field_name):
 def test_a_missing_axis_costs_only_that_axis():
     log = _without_field(quad_hover_log(), "vehicle_rates_setpoint", "yaw")
     out, na = _run(log)
+    na = other_reasons(na)
     assert _rate_ids(out.findings) == {
         "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
     }
@@ -176,7 +180,7 @@ def test_an_axis_without_overlap_in_flight_gives_a_finding_without_a_number():
     rates["xyz[2]"] = np.full_like(rates["xyz[2]"], np.nan)
     topics[("vehicle_angular_velocity", 0)] = rates
     out, na = _run(dataclasses.replace(log, topics=topics))
-    assert na == []  # the data is there, it is just unusable (Ruling 3)
+    assert other_reasons(na) == []  # the data is there, it is just unusable (Ruling 3)
     yaw = _finding(out, "yaw")
     assert yaw.value is None and yaw.level == "info"
     assert yaw.detail == (
@@ -187,6 +191,89 @@ def test_an_axis_without_overlap_in_flight_gives_a_finding_without_a_number():
     assert yaw.plot is None
     assert "rate.yaw.tracking_error_rms" not in out.measures
     assert _finding(out, "roll").value is not None
+
+
+# --- velocity and position loops ---------------------------------------------------------------
+def _with_nan_setpoint(log, fields, t0=-math.inf, t1=math.inf):
+    """The log with the local position setpoint's `fields` NaN from t0 to t1."""
+    topics = dict(log.topics)
+    data = dict(topics[("vehicle_local_position_setpoint", 0)])
+    t = data["timestamp"]
+    gone = (t >= t0) & (t < t1)
+    for name in fields:
+        data[name] = np.where(gone, np.nan, data[name])
+    topics[("vehicle_local_position_setpoint", 0)] = data
+    return dataclasses.replace(log, topics=topics)
+
+
+def _tracking(out, loop, axis):
+    return next(f for f in out.findings if f.id == f"tuning.{loop}.{axis}.tracking")
+
+
+def test_position_tracking_findings_exist():
+    log = quad_hover_log(velocity_loop=True)
+    out = _analyze(log)
+    meas = log.topics[("vehicle_local_position", 0)]
+    sps = log.topics[("vehicle_local_position_setpoint", 0)]
+    t = meas["timestamp"]
+    in_air = (t >= EVENTS["takeoff"]) & (t <= EVENTS["land"])
+    for loop, unit, prefix in (("position", "m", ""), ("velocity", "m/s", "v")):
+        for axis, c in zip(NED_AXES, "xyz", strict=True):
+            f = _tracking(out, loop, axis)
+            assert f.title == f"{axis.capitalize()} {loop} tracking"
+            assert f.unit == unit and f.level == "info"
+            assert f.limit is None and f.limit_kind is None
+            assert f.signals == [
+                f"vehicle_local_position_setpoint.{prefix}{c}",
+                f"vehicle_local_position.{prefix}{c}", f"derived:{loop}.{axis}.error",
+            ]
+            assert f.plot == f"tuning.{loop}.{axis}"
+            sp_at = np.interp(t, sps["timestamp"], sps[f"{prefix}{c}"])
+            expected = float(np.sqrt(np.mean((sp_at - meas[f"{prefix}{c}"])[in_air] ** 2)))
+            assert f.value == pytest.approx(expected, rel=0.05)
+            assert out.measures[f"{loop}.{axis}.tracking_error_rms"] == f.value
+            assert out.derived[f"{loop}.{axis}.error"].unit == unit
+
+
+NO_SETPOINT = "no velocity setpoint in flight (not controlled in the modes flown)"
+
+
+def test_nan_setpoint_axis_is_not_applicable():
+    # "Not applicable" in the brief's words; by Ruling 3 the data is there (the field is
+    # logged, NaN), so the axis gets findings without a number, not a not-applicable entry.
+    log = _with_nan_setpoint(quad_hover_log(velocity_loop=True), ["vz"])
+    out, na = _run(log, analyzer_list=(tracking.ANALYZER, step.ANALYZER))
+    assert na == []
+    for fid, title in (
+        ("tuning.velocity.down.tracking", "Down velocity tracking"),
+        ("tuning.velocity.down.step", "Down velocity step response"),
+    ):
+        f = next(f for f in out.findings if f.id == fid)
+        assert f.value is None and f.level == "info"
+        assert f.detail == f"{title} not measured: {NO_SETPOINT}."
+        assert f.window == (8.0, 110.0)  # the in-air hull
+    assert not any(k.startswith("velocity.down.") for k in out.measures)
+    assert _tracking(out, "velocity", "north").value is not None
+    assert _tracking(out, "position", "down").value is not None
+
+
+def test_partial_nan_setpoint_is_excluded():
+    fields = ["vx", "vy", "vz", "x", "y", "z"]
+    log = _with_nan_setpoint(quad_hover_log(velocity_loop=True), fields, 40.0, 60.0)
+    out, na = _run(log, analyzer_list=(tracking.ANALYZER, step.ANALYZER))
+    assert na == []
+    for loop in ("velocity", "position"):
+        for axis in NED_AXES:
+            assert _tracking(out, loop, axis).value is not None
+            assert math.isfinite(out.measures[f"{loop}.{axis}.tracking_error_rms"])
+    for axis in NED_AXES:
+        f = next(f for f in out.findings if f.id == f"tuning.velocity.{axis}.step")
+        assert f.value is not None, f.detail
+        assert f.window[1] <= 40.0 or f.window[0] >= 60.0
+    for key, value in out.measures.items():
+        assert math.isfinite(value), key
+    for f in out.findings:
+        assert f.value is None or math.isfinite(f.value), f.id
 
 
 def test_no_flight_is_not_applicable():

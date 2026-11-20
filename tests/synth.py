@@ -49,7 +49,24 @@ DEFAULTS: dict[str, float | int | bool] = {
     # True: a 50 Hz rate_ctrl_status whose roll integrator sits at 0.95 * MC_RR_INT_LIM from
     # 30 to 40 s and is 0 otherwise (pitch and yaw stay 0)
     "integrator_windup": False,
+    # True: a 10 Hz vehicle_local_position_setpoint whose velocity is the flight's profile plus
+    # +-2 m/s steps every 8 s on one axis at a time; the measured velocity is that setpoint
+    # through a second-order response (VELOCITY_WN, VELOCITY_ZETA) delayed by VELOCITY_DELAY_S;
+    # positions, measured and setpoint, are the integrals of the velocities
+    "velocity_loop": False,
 }
+
+VELOCITY_WN = 4.0  # rad/s
+VELOCITY_ZETA = 0.7
+VELOCITY_DELAY_S = 0.2
+_VELOCITY_STEP = 2.0  # m/s
+_VELOCITY_STEP_S = 8.0
+
+
+def other_reasons(not_applicable: list[dict]) -> list[dict]:
+    """The not-applicable entries other than the velocity and position loops', whose setpoint
+    the synthetic log holds only with velocity_loop=True."""
+    return [r for r in not_applicable if not r["reason"].startswith(("velocity ", "position "))]
 
 _HOVER_THROTTLE = 0.5
 _IDLE_THROTTLE = 0.1
@@ -108,6 +125,44 @@ def _velocity_profile(t: np.ndarray, end_in_air: bool) -> tuple[np.ndarray, np.n
     vx = 3.0 * np.sin(2 * np.pi * (t - 16.0) / 40.0) * envelope
     vy = 2.0 * np.sin(2 * np.pi * (t - 16.0) / 25.0) * envelope
     return vx, vy, vz
+
+
+def _velocity_loop(
+    duration_s: float, last_step_s: float, end_in_air: bool
+) -> tuple[tuple[np.ndarray, ...], dict[str, np.ndarray]]:
+    """The measured NED velocity at 50 Hz and the 10 Hz vehicle_local_position_setpoint topic.
+
+    The velocity setpoint is the flight's profile plus a +-_VELOCITY_STEP step held for
+    _VELOCITY_STEP_S on one axis at a time (north, east, down in turn, from 12 s; the sign
+    alternates each round, down first going up). The measured velocity is that setpoint, held
+    between its samples, through VELOCITY_WN and VELOCITY_ZETA, delayed by exactly
+    VELOCITY_DELAY_S. The position setpoint integrates the held setpoint as the measured
+    position integrates the measured velocity, so the position loop has the same response.
+    """
+    t10 = _grid(duration_s, 10.0)
+    sp = np.stack(_velocity_profile(t10, end_in_air))
+    n_steps = int((last_step_s - 12.0) // _VELOCITY_STEP_S)
+    for k in range(n_steps):
+        axis = k % 3
+        sign = (-1) ** (k // 3) * (-1 if axis == 2 else 1)  # down: up first, so z returns
+        i0 = int(round((12.0 + _VELOCITY_STEP_S * k) * 10.0))
+        sp[axis, i0:i0 + int(round(_VELOCITY_STEP_S * 10.0))] += sign * _VELOCITY_STEP
+    per = 5  # 50 Hz samples per 10 Hz setpoint sample
+    n_pos = len(_grid(duration_s, 50.0))
+    held = sp[:, np.minimum(np.arange(n_pos) // per, len(t10) - 1)]
+    dt = 1.0 / 50.0
+    num, den, _ = cont2discrete(
+        ([VELOCITY_WN**2], [1.0, 2 * VELOCITY_ZETA * VELOCITY_WN, VELOCITY_WN**2]), dt,
+        method="zoh",
+    )
+    lag = int(round(VELOCITY_DELAY_S * 50.0))
+    delayed = np.concatenate([np.zeros((3, lag)), held[:, :-lag]], axis=1)
+    measured = lfilter(num.ravel(), den, delayed, axis=1)
+    position_sp = (np.cumsum(held, axis=1) / 50.0)[:, ::per]
+    topic = _topic(
+        t10, x=position_sp[0], y=position_sp[1], z=position_sp[2], vx=sp[0], vy=sp[1], vz=sp[2]
+    )
+    return tuple(measured), topic
 
 
 def quad_hover_log(
@@ -190,6 +245,10 @@ def quad_hover_log(
     # --- local position (50 Hz) ----------------------------------------------------------
     t_pos = _grid(duration_s, 50.0)
     vx, vy, vz = _velocity_profile(t_pos, end_in_air)
+    position_setpoint = None
+    if opts["velocity_loop"]:
+        last_step_s = duration_s - 3.0 if end_in_air else land - 2.0
+        (vx, vy, vz), position_setpoint = _velocity_loop(duration_s, last_step_s, end_in_air)
     x, y, z = (np.cumsum(v) / 50.0 for v in (vx, vy, vz))
     n_pos = len(t_pos)
 
@@ -274,6 +333,8 @@ def quad_hover_log(
     # Hovering well inside the motors' range, the allocator delivers all the torque asked for.
     topics[("control_allocator_status", 0)] = _topic(
         t_pos, **{f"unallocated_torque[{i}]": zeros(n_pos, np.float32) for i in range(3)})
+    if position_setpoint is not None:
+        topics[("vehicle_local_position_setpoint", 0)] = position_setpoint
     if opts["integrator_windup"]:
         roll_integ = np.where((t_pos >= 30.0) & (t_pos < 40.0), 0.95 * _INT_LIM, 0.0)
         topics[("rate_ctrl_status", 0)] = _topic(

@@ -19,7 +19,7 @@ from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import EVENTS, _euler_to_quaternion, quad_hover_log
+from tests.synth import EVENTS, _euler_to_quaternion, other_reasons, quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
 ZETA = 0.6
@@ -175,7 +175,7 @@ def _synth(yaw0=0.0):
     if yaw0:
         log = _yawed(log, yaw0)
     out, na = _run(log, [tracking.ANALYZER, step.ANALYZER])
-    assert na == []
+    assert other_reasons(na) == []
     return out
 
 
@@ -250,6 +250,7 @@ def test_missing_attitude_setpoint_costs_only_the_attitude_loop():
     out, na = _run(log, [tracking.ANALYZER, step.ANALYZER])
     assert not any(f.id.startswith("tuning.attitude.") for f in out.findings)
     assert {f.id for f in out.findings} >= {f"tuning.rate.{a}.tracking" for a in AXES}
+    na = other_reasons(na)
     assert len(na) == 6
     assert {r["analyzer"] for r in na} == {"loop_tracking", "step_response"}
     for r in na:
@@ -276,7 +277,7 @@ def _jittered(log, std, seed=5):
 def test_attitude_jitter_does_not_refuse_the_curve():
     # 0.0015 rad: the changes would be 33 % explained (refused), the angles 99.97 %
     out, na = _run(_jittered(quad_hover_log(), 0.0015), [step.ANALYZER])
-    assert na == []
+    assert other_reasons(na) == []
     f = next(f for f in out.findings if f.id == "tuning.attitude.roll.step")
     assert f.value is not None, f.detail
     assert out.measures["attitude.roll.step_skill"] > 0.9  # judged on the angles
@@ -327,7 +328,7 @@ def test_a_setpoint_made_from_the_attitude_is_refused():
     rng = np.random.default_rng(11)
     noise = _euler_to_quaternion(*(rng.normal(0.0, 0.001, n) for _ in range(3)))
     out, na = _run(_with_setpoint(log, _quat_mul(q, noise)), [tracking.ANALYZER, step.ANALYZER])
-    assert na == []
+    assert other_reasons(na) == []
     for axis in AXES:
         f = next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.step")
         assert f.value is None and f.level == "info"
@@ -343,11 +344,13 @@ def test_a_setpoint_stale_throughout_the_flight_gives_findings_without_numbers()
     on_ground = sp["timestamp"] < 5.0  # Acro from takeoff on: no setpoint in flight
     topics[("vehicle_attitude_setpoint", 0)] = {k: v[on_ground] for k, v in sp.items()}
     out, na = _run(dataclasses.replace(log, topics=topics), [tracking.ANALYZER, step.ANALYZER])
-    assert na == []
+    assert other_reasons(na) == []
     for axis in AXES:
         f = next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.tracking")
         assert f.value is None and f.level == "info" and f.unit == "rad"
-        assert "never overlap in flight" in f.detail
+        assert f.detail.endswith(
+            "not measured: no attitude setpoint in flight (not controlled in the modes flown)."
+        )
         assert f.window == (8.0, 110.0)
         assert f.signals == [
             f"derived:attitude.{axis}.setpoint", f"derived:attitude.{axis}.measured",

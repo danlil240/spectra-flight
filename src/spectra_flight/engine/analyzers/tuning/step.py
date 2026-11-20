@@ -16,7 +16,7 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import LOOPS, Loop, loop_pair, median_rate, split_spans
+from .loops import LOOPS, Loop, loop_pair, median_rate, no_setpoint_in_flight, split_spans
 from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
 
 # Overshoot (%) above which a loop's step response is a warning. Loops not listed have no
@@ -79,7 +79,7 @@ def _axis(
     limit = OVERSHOOT_LIMIT_PCT.get(loop.name)
     limit_kind = "max" if limit is not None else None
 
-    curve = deconvolve(sp, meas, spans, loop, fs)
+    curve = no_setpoint_in_flight(loop, sp, spans) or deconvolve(sp, meas, spans, loop, fs)
     if isinstance(curve, str):
         hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
         finding = Finding(

@@ -30,6 +30,7 @@ def test_minimum_canonical_set_is_declared():
         required += [f"rate.{axis}.measured", f"rate.{axis}.setpoint"]
     for axis in "xyz":
         required += [f"position.{axis}", f"velocity.{axis}"]
+        required += [f"position_setpoint.{axis}", f"velocity_setpoint.{axis}"]
     for i in range(4):
         required += [f"attitude.q{i}", f"attitude_setpoint.q{i}"]
     for i in range(3):
@@ -41,9 +42,12 @@ def test_minimum_canonical_set_is_declared():
 
 
 def test_every_canonical_name_resolves_on_the_synthetic_log():
-    log = quad_hover_log(integrator_windup=True)  # rate_ctrl_status only with this knob
+    # rate_ctrl_status and vehicle_local_position_setpoint only with these knobs
+    log = quad_hover_log(integrator_windup=True, velocity_loop=True)
     unresolved = [name for name in CANONICAL if resolve(log, name) is None]
     assert unresolved == []
+    assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"
+    assert resolve(log, "position_setpoint.x") == "vehicle_local_position_setpoint.x"
 
 
 def test_resolve_returns_first_present_candidate(log):

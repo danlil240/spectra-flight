@@ -34,6 +34,10 @@ def _build() -> dict[str, list[str]]:
     for axis in "xyz":
         table[f"position.{axis}"] = [f"vehicle_local_position.{axis}"]
         table[f"velocity.{axis}"] = [f"vehicle_local_position.v{axis}"]
+    # The position controller's setpoints, NED; NaN on an axis it does not control.
+    for axis in "xyz":
+        table[f"position_setpoint.{axis}"] = [f"vehicle_local_position_setpoint.{axis}"]
+        table[f"velocity_setpoint.{axis}"] = [f"vehicle_local_position_setpoint.v{axis}"]
     table["position.xy_valid"] = ["vehicle_local_position.xy_valid"]
     table["position.z_valid"] = ["vehicle_local_position.z_valid"]
     table["position.dist_bottom"] = ["vehicle_local_position.dist_bottom"]

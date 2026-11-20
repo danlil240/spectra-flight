@@ -13,7 +13,7 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import LOOPS, Loop, loop_signals, split_spans
+from .loops import LOOPS, Loop, loop_signals, no_setpoint_in_flight, split_spans
 
 # Loops whose tracking can warn: the RMS error above max(absolute, relative * setpoint RMS)
 # (task brief: 0.15 rad/s and 25 % for the rate loop). Loops not listed are info, no limit.
@@ -80,9 +80,11 @@ def _axis(
     fid = f"tuning.{loop.name}.{axis}"
     if not valid.any():
         hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
+        why = no_setpoint_in_flight(loop, sp, spans) or (
+            "the setpoint and the measurement never overlap in flight"
+        )
         finding = Finding(
-            f"{fid}.tracking", "tuning", "info", title,
-            f"{title} not measured: the setpoint and the measurement never overlap in flight.",
+            f"{fid}.tracking", "tuning", "info", title, f"{title} not measured: {why}.",
             None, unit, limit, limit_kind, hull, [sp.name, meas.name],
         )
         return finding, None, {}, None

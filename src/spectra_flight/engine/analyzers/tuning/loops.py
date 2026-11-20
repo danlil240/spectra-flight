@@ -9,7 +9,7 @@ import numpy as np
 
 from ... import topic_map
 from ...signals import Signal
-from .._common import Span
+from .._common import Span, labels
 from ..base import AnalysisContext
 from .attitude import attitude_signals
 
@@ -34,6 +34,7 @@ class Loop:
 
 
 _RATE_AXES = ("roll", "pitch", "yaw")
+_NED_AXES = ("north", "east", "down")  # local position x, y, z
 
 LOOPS: dict[str, Loop] = {
     "rate": Loop(
@@ -56,6 +57,28 @@ LOOPS: dict[str, Loop] = {
         1.0,
         0.02,
         "attitude",
+        differenced=True,
+    ),
+    "velocity": Loop(
+        "velocity",
+        _NED_AXES,
+        tuple(f"velocity_setpoint.{c}" for c in "xyz"),
+        tuple(f"velocity.{c}" for c in "xyz"),
+        "m/s",
+        10.0,
+        3.0,
+        0.2,
+    ),
+    # Positions are integrals with an arbitrary origin, like attitude angles: differenced.
+    "position": Loop(
+        "position",
+        _NED_AXES,
+        tuple(f"position_setpoint.{c}" for c in "xyz"),
+        tuple(f"position.{c}" for c in "xyz"),
+        "m",
+        20.0,
+        5.0,
+        0.3,
         differenced=True,
     ),
 }
@@ -98,6 +121,17 @@ def loop_pair(ctx: AnalysisContext, loop: Loop, axis: str) -> tuple[Signal, Sign
     a str says what the log lacks."""
     got = loop_signals(ctx, loop, axis)
     return got if isinstance(got, str) else (got[0], got[1])
+
+
+def no_setpoint_in_flight(loop: Loop, sp: Signal, spans: list[Span]) -> str | None:
+    """Why the loop axis cannot be measured when its setpoint has no finite sample in flight
+    (PX4 logs NaN on axes the flight mode does not control, and the attitude setpoint is not
+    held in Acro); None when it has one."""
+    t = np.asarray(sp.t, dtype=np.float64)
+    y = np.asarray(sp.y, dtype=np.float64)
+    if np.isfinite(y[labels(t, spans) >= 0]).any():
+        return None
+    return f"no {loop.name} setpoint in flight (not controlled in the modes flown)"
 
 
 def split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[Span]:

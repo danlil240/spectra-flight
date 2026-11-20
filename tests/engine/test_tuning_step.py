@@ -20,9 +20,10 @@ from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import quad_hover_log
+from tests.synth import VELOCITY_DELAY_S, VELOCITY_ZETA, other_reasons, quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
+NED_AXES = ("north", "east", "down")
 RATE = LOOPS["rate"]
 FITTED = (
     "rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s", "step_vaf",
@@ -41,7 +42,7 @@ def _run(log, segments=None, analyzer_list=None):
 
 def _analyze(log, segments=None, analyzer_list=None):
     out, not_applicable = _run(log, segments, analyzer_list)
-    assert not_applicable == []
+    assert other_reasons(not_applicable) == []
     return out
 
 
@@ -207,7 +208,7 @@ def test_step_plot_has_a_lag_panel_and_a_time_panel():
 def test_flat_setpoint_gives_no_delay_number():
     # the whole tuning job; the synthetic flight logs no rate_ctrl_status (limits' integrators)
     out, na = _run(quad_hover_log(flat_setpoint=True), analyzer_list=tuning.ANALYZERS)
-    assert all(r["analyzer"] == "limits" and "integ" in r["reason"] for r in na)
+    assert all(r["analyzer"] == "limits" and "integ" in r["reason"] for r in other_reasons(na))
     for axis in AXES:
         assert f"rate.{axis}.delay_s" not in out.measures
         f = _finding(out, axis)
@@ -218,6 +219,28 @@ def test_flat_setpoint_gives_no_delay_number():
         assert f.plot is None  # no curve, nothing to plot
         assert f.window == (8.0, 110.0)  # the in-air hull
         assert f"rate.{axis}.tracking_error_rms" in out.measures
+
+
+def test_velocity_step_matches_the_generator():
+    out = _synth(velocity_loop=True)
+    overshoot = math.exp(-VELOCITY_ZETA * math.pi / math.sqrt(1 - VELOCITY_ZETA**2))  # 4.6 %
+    for axis in NED_AXES:
+        f = _finding(out, axis, "velocity")
+        assert f.value is not None, f.detail
+        assert f.title == f"{axis.capitalize()} velocity step response"
+        assert f.level == "info"  # velocity overshoot has no limit
+        assert f.limit is None and f.limit_kind is None
+        assert f.plot == f"tuning.velocity.{axis}.step"
+        assert _plot(out, axis, "velocity").panels[1].signals == [
+            f"vehicle_local_position_setpoint.v{'xyz'[NED_AXES.index(axis)]}",
+            f"vehicle_local_position.v{'xyz'[NED_AXES.index(axis)]}",
+        ]
+        assert out.measures[f"velocity.{axis}.delay_s"] == pytest.approx(
+            VELOCITY_DELAY_S, abs=0.05
+        )
+        assert out.measures[f"velocity.{axis}.overshoot"] == pytest.approx(overshoot, abs=0.03)
+        assert out.measures[f"velocity.{axis}.step_skill"] > 0.9
+        assert f"velocity.{axis}.step_vaf" in out.measures  # not differenced
 
 
 def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
@@ -294,6 +317,7 @@ def test_missing_setpoint_topic_is_not_applicable():
         log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"}
     )
     out, na = _run(log)
+    na = other_reasons(na)
     assert {f.id for f in out.findings} == {f"tuning.attitude.{a}.step" for a in AXES}
     assert len(na) == 3 and all(r["analyzer"] == "step_response" for r in na)
     assert "rate.roll.setpoint" in na[0]["reason"]
@@ -306,6 +330,7 @@ def test_a_missing_axis_costs_only_that_axis():
         k: v for k, v in topics[("vehicle_rates_setpoint", 0)].items() if k != "yaw"
     }
     out, na = _run(dataclasses.replace(log, topics=topics))
+    na = other_reasons(na)
     rate_ids = {f.id for f in out.findings if f.id.startswith("tuning.rate.")}
     assert rate_ids == {"tuning.rate.roll.step", "tuning.rate.pitch.step"}
     assert len(na) == 1 and na[0]["analyzer"] == "step_response"
