@@ -364,7 +364,6 @@ def test_unstable_quad_raw_noise_is_its_oscillation(fifo_unstable_path):
     assert 40 <= int(m.group(1)) <= 44 and int(m.group(2)) >= 70
 
 
-
 @pytest.mark.reallog
 def test_vibrating_quad_noise_names_its_37_hz_pitch_line(fifo_vibrating_path):
     out, na = _real(fifo_vibrating_path)

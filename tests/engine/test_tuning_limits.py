@@ -251,7 +251,6 @@ def test_clean_quad_stays_inside_its_limits(fifo_clean_path):
         assert f.level == "info" and f.value < 5.0, f.detail
 
 
-
 @pytest.mark.reallog
 def test_vibrating_quad_winds_up_its_roll_integrator(fifo_vibrating_path):
     out = _real(fifo_vibrating_path)

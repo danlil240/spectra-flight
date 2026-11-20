@@ -454,15 +454,16 @@ def _check_real(out, expected):
 
 
 # Values measured when the analyzer was written (task 6 report, fix round 1). The octo logs
-# rates at 286 Hz: roll fits (the model explains 73 % of the measurement); pitch (66 %) fitted
-# with 44 % overshoot until the inverse-response gate (task 12): its curve sits near -0.2 of
-# its final value for 100 ms before rising, so it is refused; yaw explains 98 % but does not
-# fit a second-order loop (residual 15 %). The quad logs them at 48 Hz: roll and pitch follow
+# rates at 286 Hz: roll (the model explains 73 % of the measurement) and pitch (66 %) fitted
+# until the inverse-response gate (task 12): their curves sit at -0.05 to -0.3 of their final
+# values for about 80 and 140 ms before rising (roll's first sample, +0.12, is a one-sample
+# crossing), so both are refused; yaw explains 98 % but does not fit a second-order loop
+# (residual 15 %). The quad logs them at 48 Hz: roll and pitch follow
 # their setpoints too loosely (40 % and 32 % explained, under the 50 % gate); yaw (76 %) fits
 # with wide spreads.
 OCTO_EXPECTED = {
-    "roll": (0.1175, 0.0, 0.0564, "info"),
-    "pitch": "the step response first moves the wrong way (to -0.26 of its final value)",
+    "roll": "the step response first moves the wrong way (to -0.25 of its final value)",
+    "pitch": "the step response first moves the wrong way (to -0.31 of its final value)",
     "yaw": "does not fit a second-order loop",
 }
 QUAD_EXPECTED = {
@@ -518,8 +519,11 @@ def _inverse(f):
 @pytest.mark.reallog
 def test_fifo_clean_log_rate_steps_move_the_wrong_way_first(fifo_clean_path):
     out = _real(fifo_clean_path)
+    for axis in ("roll", "pitch"):
+        assert -2.5 < _inverse(_finding(out, axis)) < -0.5  # -1.09, -1.82
+    # yaw ends near 0 (final value 3 % of its range): not judged by its wrong-way move
+    assert "does not fit a second-order loop" in _finding(out, "yaw").detail
     for axis in AXES:
-        assert _inverse(_finding(out, axis)) < -0.5  # -1.09, -1.82, -29 (yaw ends near 0)
         assert f"rate.{axis}.delay_s" not in out.measures
         assert _plot(out, axis) is not None  # the curve is still shown
 
@@ -530,15 +534,16 @@ def test_vibrating_and_unstable_quad_rate_steps_are_refused(
 ):
     # Vibrating: roll fitted (overshoot 16 +- 19 %) before the inverse-response gate, from a
     # curve that dips to -0.9 of its final value; pitch dips too; yaw is refused by the VAF gate
-    # at the 50 % line. Unstable: roll and pitch dip, yaw is VAF-refused (33 %).
+    # at the 50 % line. Unstable: pitch dips (-2.89); roll ends near 0 (4 % of its range) and
+    # does not fit; yaw is VAF-refused (33 %).
     out = _real(fifo_vibrating_path)
     assert -1.2 < _inverse(_finding(out, "roll")) < -0.6
-    assert _inverse(_finding(out, "pitch")) < -0.5
+    assert -10.0 <= _inverse(_finding(out, "pitch")) < -0.5
     assert "follows its setpoint too loosely" in _finding(out, "yaw").detail
     assert not any(k.startswith("rate.") and k.endswith("delay_s") for k in out.measures)
     out = _real(fifo_unstable_path)
-    for axis in ("roll", "pitch"):
-        assert _inverse(_finding(out, axis)) < -0.5
+    assert -10.0 <= _inverse(_finding(out, "pitch")) < -0.5
+    assert "does not fit a second-order loop" in _finding(out, "roll").detail
     assert "the model explains 33%" in _finding(out, "yaw").detail
 
 

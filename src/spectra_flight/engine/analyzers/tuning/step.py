@@ -12,7 +12,7 @@ import math
 
 import numpy as np
 
-from ...results import Finding, PlotPanel, PlotSpec
+from ...results import Finding, PlotPanel, PlotSpec, Segment
 from ...signals import Signal
 from .._common import Span, air
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
@@ -68,9 +68,20 @@ def _derived(
     return {name: Signal(f"derived:{name}", curve.t, y, "") for name, y in out.items()}
 
 
+def _mode(windows: list[Span], modes: list[Segment]) -> str | None:
+    """The flight mode the kept windows spend the most time in; None without mode segments."""
+    time: dict[str, float] = {}
+    for w0, w1 in windows:
+        for m in modes:
+            overlap = min(w1, m.t1) - max(w0, m.t0)
+            if overlap > 0:
+                time[m.name] = time.get(m.name, 0.0) + overlap
+    return max(time, key=lambda name: time[name]) if time else None
+
+
 def _axis(
     loop: Loop, axis: str, sp: Signal, meas: Signal, spans: list[Span],
-    in_air: list[Span] | None = None,
+    in_air: list[Span] | None = None, modes: list[Segment] | None = None,
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], dict[str, Signal]]:
     sp_ref, meas_ref = sp.name, meas.name
     fs = median_rate(meas.t)
@@ -91,7 +102,7 @@ def _axis(
         )
         return finding, None, {}, {}
 
-    fit = fit_step(curve, fs, loop.name)
+    fit = fit_step(curve, fs, loop.name, _mode(curve.windows, modes or []))
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
     i = int(np.argmax(curve.inputs))  # the window with the most stick input
@@ -159,7 +170,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
     for loop, axis, sp, meas in pairs:
-        finding, plot, measures, derived = _axis(loop, axis, sp, meas, spans, in_air)
+        finding, plot, measures, derived = _axis(
+            loop, axis, sp, meas, spans, in_air, ctx.segments.modes
+        )
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)

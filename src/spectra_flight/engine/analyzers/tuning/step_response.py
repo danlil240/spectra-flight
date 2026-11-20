@@ -51,17 +51,42 @@ MIN_RISE_SAMPLES = 5  # a rise shorter than this many samples is not resolved by
 # that reacts to the measured motion (the attitude loop's rate setpoint while it holds the
 # attitude) makes the regression read the reverse path, which no loop model separates.
 MAX_INVERSE = 0.2
-# What drives each loop's setpoint from the measurement, and the flying that avoids it.
-_CLOSED_LOOP = {
-    "rate": ("the rate setpoint follows the measured attitude in this mode",
-             "fly in Acro or with sharp stick inputs"),
-    "attitude": ("the attitude setpoint follows the measured velocity or position in this mode",
-                 "fly in Stabilized or with sharp stick inputs"),
-    "velocity": ("the velocity setpoint follows the measured position in this mode",
-                 "fly with sharp stick inputs"),
-    "position": ("the position setpoint is regenerated from the measured position",
-                 "fly with sharp stick inputs or steps in a mission"),
-}
+# The gate judges only a curve whose final value is at least this fraction of its range: a
+# curve that ends near zero has no steady response to measure a wrong-way move against. At
+# 0.1 the reported fraction is at most 10 in size.
+MIN_FINAL_OF_RANGE = 0.1
+# The curve has reached 10 % of its final value once it stays there this many samples, so a
+# one-sample noise crossing does not end the search early.
+REACHED_SAMPLES = 3
+# Flight modes (topic_map.NAV_STATES names) that hold position: the attitude and velocity
+# setpoints come from the position controller. Every AUTO_ mode counts too.
+POSITION_MODES = frozenset({"POSCTL", "POSITION_SLOW", "OFFBOARD", "ORBIT"})
+# Modes that also run the outer loop of velocity and position on the vertical axis.
+_ALTITUDE_MODES = POSITION_MODES | {"ALTCTL"}
+_NEUTRAL = (
+    "the setpoint reacts to the measured motion, or an oscillation masks the response "
+    "(closed loop)",
+    "fly with sharp stick inputs",
+)
+
+
+def _closed_loop(loop: str, mode: str | None) -> tuple[str, str]:
+    """(why, what to fly) for a curve that moves the wrong way first, from the loop and the
+    flight mode over its kept windows; a cause is named only when the mode implies it."""
+    in_position = mode is not None and (mode in POSITION_MODES or mode.startswith("AUTO_"))
+    if loop == "rate" and mode is not None and mode != "ACRO":
+        return ("the rate setpoint follows the measured attitude in this mode (closed loop)",
+                "fly in Acro or with sharp stick inputs")
+    if loop == "attitude" and in_position:
+        return ("the attitude setpoint follows the measured velocity or position in this mode "
+                "(closed loop)", "fly in Stabilized or with sharp stick inputs")
+    if loop == "velocity" and (in_position or mode in _ALTITUDE_MODES):
+        return ("the velocity setpoint follows the measured position in this mode "
+                "(closed loop)", "fly with sharp stick inputs")
+    if loop == "position" and (in_position or mode in _ALTITUDE_MODES):
+        return ("the position setpoint is regenerated from the measured position "
+                "(closed loop)", "fly with sharp stick inputs or steps in a mission")
+    return _NEUTRAL
 BOOTSTRAP = 30  # resamples of the kept windows for the spread of the curve and the fit
 _SEED = 0  # the bootstrap's, so results are reproducible
 _FINE = 10  # rise time and overshoot are read off the model on a grid this much finer
@@ -418,21 +443,28 @@ def _measures(p: np.ndarray, t_end: float, fs: float) -> tuple[float, float]:
 
 
 def _inverse(mean: np.ndarray, final: float) -> float | None:
-    """How far the curve moves the wrong way before it first reaches 10 % of `final`, as a
-    fraction of `final` (negative), when that is beyond MAX_INVERSE; else None."""
-    if not final > 0:
+    """How far the curve moves the wrong way before it first reaches 10 % of `final` (and
+    stays there REACHED_SAMPLES samples), as a fraction of `final` (negative), when that is
+    beyond MAX_INVERSE; else None. A final value under MIN_FINAL_OF_RANGE of the curve's range
+    is not judged."""
+    if not final > 0 or final < MIN_FINAL_OF_RANGE * float(np.ptp(mean)):
         return None
-    reached = np.flatnonzero(mean >= 0.1 * final)
-    before = mean[: reached[0]] if len(reached) else mean
+    above = mean >= 0.1 * final
+    k = REACHED_SAMPLES
+    held = np.flatnonzero(sliding_window_view(above, k).all(axis=1)) if len(above) >= k else []
+    before = mean[: held[0]] if len(held) else mean
     if len(before) == 0:
         return None
     low = float(before.min()) / final
     return low if low < -MAX_INVERSE else None
 
 
-def fit_step(curve: StepCurve, fs: float, loop: str = "") -> StepFit | str:
+def fit_step(
+    curve: StepCurve, fs: float, loop: str = "", mode: str | None = None
+) -> StepFit | str:
     """A second-order-plus-delay fit to curve.mean; a str says why it cannot be trusted.
-    `loop` (the loop's name) words the reason when the curve moves the wrong way first."""
+    `loop` (the loop's name) and `mode` (the flight mode over the kept windows, a
+    topic_map.NAV_STATES name) word the reason when the curve moves the wrong way first."""
     t, mean = curve.t, curve.mean
     if len(t) < 4 or len(mean) != len(t):
         return "the step response is too short to fit"
@@ -443,12 +475,10 @@ def fit_step(curve: StepCurve, fs: float, loop: str = "") -> StepFit | str:
     gain0 = float(np.median(tail)) if len(tail) else 1.0
     inverse = _inverse(mean, gain0)
     if inverse is not None:
-        why, fix = _CLOSED_LOOP.get(
-            loop, ("the setpoint follows the measurement", "fly with sharp stick inputs")
-        )
+        why, fix = _closed_loop(loop, mode)
         return (
             f"the step response first moves the wrong way (to {inverse:.2f} of its final "
-            f"value): {why} (closed loop), so the step cannot be separated; {fix}"
+            f"value): {why}, so the step cannot be separated; {fix}"
         )
     starts = [
         np.array([gain0, wn0, zeta0, d0])

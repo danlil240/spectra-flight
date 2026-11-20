@@ -427,9 +427,10 @@ def test_vibrating_and_unstable_quad_attitude_steps(fifo_vibrating_path, fifo_un
         assert yaw.value is None and yaw.level == "info"
     # The unstable quad's roll fitted (68 % overshoot, 112 ms delay) until the inverse-response
     # gate: its 42 Hz oscillation keeps the curve near -0.3 for 100 ms, -0.71 at its lowest.
+    # It flies ALTCTL, where the sticks drive the attitude setpoint: no mode cause is named.
     roll = _att_step(_real_step(fifo_unstable_path), "roll")
     assert roll.value is None
     assert (
-        "first moves the wrong way (to -0.71 of its final value): the attitude setpoint "
-        "follows the measured velocity or position in this mode"
+        "first moves the wrong way (to -0.71 of its final value): the setpoint reacts to the "
+        "measured motion, or an oscillation masks the response (closed loop)"
     ) in roll.detail

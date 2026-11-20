@@ -188,14 +188,44 @@ def test_a_curve_that_moves_the_wrong_way_first_is_refused():
     t = np.arange(125) / fs
     mean = 1.0 - np.exp(-np.maximum(t - 0.04, 0.0) / 0.02) - 0.43 * np.exp(-(t / 0.015) ** 2)
     mean[t >= 0.04] = 1.0 - np.exp(-(t[t >= 0.04] - 0.04) / 0.02)
-    out = fit_step(_curve(mean, fs), fs, "rate")
+    out = fit_step(_curve(mean, fs), fs, "rate", "ALTCTL")
     assert isinstance(out, str)
     assert out == (
         "the step response first moves the wrong way (to -0.43 of its final value): the rate "
         "setpoint follows the measured attitude in this mode (closed loop), so the step "
         "cannot be separated; fly in Acro or with sharp stick inputs"
     )
-    assert "measured velocity or position" in fit_step(_curve(mean, fs), fs, "attitude")
+
+
+NEUTRAL = (
+    "the setpoint reacts to the measured motion, or an oscillation masks the response "
+    "(closed loop), so the step cannot be separated; fly with sharp stick inputs"
+)
+
+
+@pytest.mark.parametrize(("loop", "mode", "cause"), [
+    ("rate", "ALTCTL", "the rate setpoint follows the measured attitude"),
+    ("rate", "POSCTL", "the rate setpoint follows the measured attitude"),
+    ("rate", "ACRO", None),  # Acro: the stick drives the rate setpoint directly
+    ("rate", None, None),  # mode unknown
+    ("attitude", "POSCTL", "the attitude setpoint follows the measured velocity or position"),
+    ("attitude", "AUTO_MISSION", "the attitude setpoint follows the measured velocity"),
+    ("attitude", "ALTCTL", None),  # the sticks drive roll and pitch attitude directly
+    ("attitude", "MANUAL", None),
+    ("velocity", "ALTCTL", "the velocity setpoint follows the measured position"),
+    ("velocity", "MANUAL", None),
+    ("position", "AUTO_LOITER", "the position setpoint is regenerated"),
+])
+def test_the_closed_loop_cause_is_named_only_when_the_mode_implies_it(loop, mode, cause):
+    fs = 250.0
+    t = np.arange(125) / fs
+    mean = np.where(t < 0.04, -0.5 * np.sin(np.pi * t / 0.04), 1.0 - np.exp(-(t - 0.04) / 0.02))
+    out = fit_step(_curve(mean, fs), fs, loop, mode)
+    assert isinstance(out, str) and "first moves the wrong way (to -0.50" in out
+    if cause is None:
+        assert out.endswith(NEUTRAL), out
+    else:
+        assert cause in out and "(closed loop)" in out and NEUTRAL not in out
 
 
 def test_a_small_dip_before_the_rise_is_not_refused(default_curve):
@@ -203,6 +233,26 @@ def test_a_small_dip_before_the_rise_is_not_refused(default_curve):
     t = np.arange(125) / 250.0
     mean = np.where(t < 0.04, -0.15 * np.sin(np.pi * t / 0.04), 1.0 - np.exp(-(t - 0.04) / 0.02))
     assert isinstance(fit_step(_curve(mean), 250.0, "rate"), StepFit)
+
+
+def test_a_curve_ending_near_zero_is_not_judged_by_its_wrong_way_move():
+    # final value 0.05 of a range of 1.3: the ratio would read -6, a curve with no steady
+    # response to compare with; the fit gate refuses it instead
+    t = np.arange(125) / 250.0
+    mean = -0.3 * np.sin(np.pi * np.minimum(t / 0.1, 1.0)) + np.exp(-((t - 0.25) / 0.05) ** 2)
+    mean += 0.05 * (t > 0.4)
+    out = fit_step(_curve(mean), 250.0, "rate", "ALTCTL")
+    assert isinstance(out, str)
+    assert "wrong way" not in out and "does not fit a second-order loop" in out
+
+
+def test_a_one_sample_crossing_does_not_end_the_search():
+    # a noise sample above 10 % at 8 ms, then the curve dips to -0.3 before it rises
+    t = np.arange(125) / 250.0
+    mean = np.where(t < 0.08, -0.3 * np.sin(np.pi * t / 0.08), 1.0 - np.exp(-(t - 0.08) / 0.02))
+    mean[2] = 0.2
+    out = fit_step(_curve(mean), 250.0, "rate", "ALTCTL")
+    assert isinstance(out, str) and "first moves the wrong way (to -0.30" in out
 
 
 def test_empty_signals_and_unknown_rate_give_reasons():
@@ -260,7 +310,7 @@ def test_clean_quad_roll_curve_dips_before_it_rises(fifo_clean_path):
     assert isinstance(curve, StepCurve), curve
     assert curve.vaf >= 0.5 and curve.skill >= MIN_SKILL
     assert curve.mean[: int(0.025 * fs)].min() < -0.5
-    fit = fit_step(curve, fs, "rate")
+    fit = fit_step(curve, fs, "rate", "ALTCTL")  # the mode flown throughout
     assert isinstance(fit, str), fit
     assert "first moves the wrong way (to -1.09 of its final value)" in fit
     assert "fly in Acro or with sharp stick inputs" in fit

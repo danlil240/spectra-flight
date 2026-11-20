@@ -367,7 +367,6 @@ def test_octo_log_rate_tracking(octo_log_path):
     _check_real(_real(octo_log_path), OCTO_EXPECTED)
 
 
-
 def _tracking(out, loop, axis):
     return next(f for f in out.findings if f.id == f"tuning.{loop}.{axis}.tracking")
 

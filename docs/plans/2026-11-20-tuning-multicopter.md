@@ -623,9 +623,24 @@ These supersede the task text above where they differ.
   value (the median of its last fifth) is below -`MAX_INVERSE` (0.2) of that final value, the
   curve is refused with "the step response first moves the wrong way (to -0.43 of its final
   value): the rate setpoint follows the measured attitude in this mode (closed loop), so the
-  step cannot be separated; fly in Acro or with sharp stick inputs", worded per loop. The curve
-  is still plotted. It runs before the fit: a closed-loop curve is not evidence of a loop shape
-  either way. The synthetic tests are unaffected.
+  step cannot be separated; fly in Acro or with sharp stick inputs". The curve is still
+  plotted. It runs before the fit: a closed-loop curve is not evidence of a loop shape either
+  way. The synthetic tests are unaffected.
+- Task 12, review fix round 2: the cause is named from the flight mode the kept windows
+  spend most time in (`ctx.segments.modes`, from `status.nav_state`), and only when the mode
+  implies it: rate in any mode but Acro; attitude in position-holding modes (POSCTL,
+  POSITION_SLOW, OFFBOARD, ORBIT, AUTO_*); velocity and position in those and ALTCTL.
+  Otherwise, and when the mode is unknown, the reason is neutral: "the setpoint reacts to the
+  measured motion, or an oscillation masks the response (closed loop), so the step cannot be
+  separated; fly with sharp stick inputs". (Round 1 told the unstable quad, flown in ALTCTL
+  where the sticks drive the attitude setpoint, that its attitude setpoint followed the
+  measured velocity or position.) The curve counts as having reached 10 % only once it stays
+  there `REACHED_SAMPLES` (3) samples, so a one-sample noise crossing does not end the search;
+  and a curve whose final value is under `MIN_FINAL_OF_RANGE` (0.1) of its range is not judged
+  by this gate (no steady response to compare with; the printed fraction is then at most 10 in
+  size) and falls through to the fit. The controller suggested 0.25 as an example; at 0.25 the
+  unstable quad's attitude roll (final value 0.24 of its range) would fall through and publish
+  68 % overshoot and a 112 ms delay again, so 0.1, the "near zero" the minor was about.
 - Task 6: the overshoot measure (`<loop>.<axis>.overshoot`) is a fraction of the gain; the
   finding value is in %. Only the rate loop has an overshoot level (30 %).
 
@@ -677,24 +692,29 @@ Rows that differ from Step 1, and what the tests assert instead:
 
 - `fifo_clean_path`, "rate step fitted on roll and pitch": **refused** on every axis. The
   deconvolved roll and pitch curves pass the VAF and skill gates but swing to about -0.7 in
-  their first 25 ms before rising (-1.09 and -1.82 of their final values; yaw, whose curve
-  ends near 0, -29). Shifting the setpoint by -30 to +15 ms does not remove the dip, so it is
+  their first 25 ms before rising (-1.09 and -1.82 of their final values; yaw ends near 0, 3 %
+  of its range, and is refused by the fit residual, 33 %). Shifting the setpoint by -30 to +15 ms does not remove the dip, so it is
   not a time-stamp offset: in ALTCTL with little stick the rate setpoint is mostly the
   attitude controller's reaction to the measured motion, and the regression picks up that
   reverse path (closed-loop bias). First refused by the fit gate (residual 10 %, 12 %, 33 %);
-  `MAX_NRMSE` stays 0.1. Since fix round 1 the inverse-response gate refuses them with the
-  reason that names the cause. The attitude steps on this log fit on roll and pitch.
-- Axes changed by the inverse-response gate on the public logs (fitted before, refused now):
-  vibrating quad rate roll (curve to -0.90 of its final value; it had published overshoot
-  16 +- 19 %, delay 23 +- 16 ms); unstable quad attitude roll (-0.71: its 42 Hz oscillation
-  keeps the curve near -0.3 for 100 ms; it had published 68 % overshoot, 112 ms delay); 286 Hz
-  octo rate pitch (-0.26: the curve sits between -0.05 and -0.25 for about 100 ms before
-  rising; it had published rise 101 ms, overshoot 44 %, delay 91 ms, a warning, the only
-  overshoot warning on the public logs). Threshold not loosened. Refused before and now
-  refused for this reason instead of the fit residual: clean quad rate roll, pitch, yaw;
-  vibrating quad rate pitch (-2.49); unstable quad rate roll (-18) and pitch (-2.89). Nothing
-  else changes: every other fitted attitude axis, the octo's rate roll and the 48 Hz quad's
-  rate yaw still fit, and no velocity or position step fitted before.
+  `MAX_NRMSE` stays 0.1. Since fix round 1 the inverse-response gate refuses roll and pitch
+  with the reason that names the cause. The attitude steps on this log fit on roll and pitch.
+- Axes changed by the inverse-response gate on the public logs, after fix round 2 (fitted
+  before, refused now): vibrating quad rate roll (curve to -0.90 of its final value; it had
+  published overshoot 16 +- 19 %, delay 23 +- 16 ms); unstable quad attitude roll (-0.71: its
+  42 Hz oscillation keeps the curve near -0.3 for 100 ms; it had published 68 % overshoot,
+  112 ms delay; neutral wording, ALTCTL); 286 Hz octo rate pitch (-0.31: the curve sits between
+  -0.05 and -0.3 for about 140 ms before rising; it had published rise 101 ms, overshoot 44 %,
+  delay 91 ms, a warning, the only overshoot warning on the public logs); 286 Hz octo rate
+  roll (-0.25, since round 2: its first sample, +0.12, was a one-sample crossing of 10 % that
+  ended the search in round 1; the curve then sits near -0.1 to -0.25 for about 80 ms before
+  rising; it had published rise 117 ms, overshoot 0, delay 56 ms). Threshold not loosened.
+  Refused before and now refused for this reason instead of the fit residual: clean quad rate
+  roll and pitch; vibrating quad rate pitch (-2.49); unstable quad rate pitch (-2.89). Clean
+  quad rate yaw and unstable quad rate roll end near 0 (3 % and 4 % of their ranges) and stay
+  refused by the fit residual. Nothing else changes: every other fitted attitude axis and the
+  48 Hz quad's rate yaw still fit, and no velocity or position step fitted before. The only
+  rate step with numbers on the public logs is now the 48 Hz quad's yaw.
 - `fifo_octo_path`, "no kept step window overlaps a dropout": the log drops data 809 times
   (511 of them over 0 ms), and no in-air span between dropouts is longer than 0.15 s, so no
   window is kept on any loop, and no 1 s spectrum segment exists for oscillation or noise. The
@@ -708,8 +728,8 @@ Rows that differ from Step 1, and what the tests assert instead:
   (40 % and 32 %); yaw fits with rise 194 ms, 9 samples at 48 Hz. The test asserts each axis is
   either refused with a reason or rises over at least five samples.
 - `octo_log_path`: completes; the regression values are those recorded in Tasks 6 and 8,
-  except rate pitch (above). Rate (in the tests with 10 % / 3 points / 3 ms): roll rise
-  117 ms, overshoot 0, delay 56 ms; pitch first moves the wrong way (-0.26); yaw does not fit.
+  except rate roll and pitch (above). Rate: roll and pitch first move the wrong way (-0.25,
+  -0.31); yaw does not fit.
   Attitude (the tests assert a fit with skill at least 0.5 on roll and pitch, yaw refused by
   skill): roll 285 ms, 3.6 %, 53 ms; pitch 262 ms, 20 %, 56 ms. No oscillation peak, no
   limit reached, noise not applicable (no raw gyro).
