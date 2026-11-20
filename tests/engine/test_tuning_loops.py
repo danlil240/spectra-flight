@@ -8,19 +8,26 @@ from spectra_flight.engine.analyzers._common import air
 from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.tuning.loops import (
     LOOPS,
+    OPEN_LOOP_MODES,
     STALE_PERIODS,
+    STICK_MODES,
+    loop_instrument,
     median_rate,
+    mode_spans,
     percent,
     setpoint_silences,
     split_spans,
+    stick_gaps,
     uniform_pair,
 )
 from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.signals import Signal
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
+from tests.synth import quad_hover_log
 
 
 def test_split_spans_cuts_at_dropouts():
@@ -115,3 +122,47 @@ def test_dense_dropouts_leave_only_short_spans(fifo_clean_path, fifo_octo_path):
         longest[name] = max(t1 - t0 for t0, t1 in spans)
     assert longest["octo"] < 0.2
     assert longest["clean"] > 3.0
+
+
+def _modes(*runs):
+    return [Segment("mode", name, t0, t1) for name, t0, t1 in runs]
+
+
+def test_mode_spans_split_the_air_time_by_class():
+    modes = _modes(
+        ("ALTCTL", 0, 10), ("POSCTL", 10, 20), ("ACRO", 20, 30), ("MANUAL", 30, 35),
+        ("ALTCTL", 35, 40),
+    )
+    spans = [(2.0, 38.0)]
+    assert mode_spans(spans, modes, STICK_MODES) == [(2.0, 10.0), (30.0, 38.0)]
+    assert mode_spans(spans, modes, OPEN_LOOP_MODES) == [(20.0, 30.0)]
+    assert mode_spans(spans, modes, None) == [(10.0, 20.0)]
+
+
+def test_mode_spans_without_segments_are_all_other():
+    assert mode_spans([(1.0, 5.0)], [], None) == [(1.0, 5.0)]
+    assert mode_spans([(1.0, 5.0)], [], STICK_MODES) == []
+
+
+def test_a_held_stick_is_not_a_gap():
+    spans = [(0.0, 10.0)]
+    t = np.arange(1.0, 9.0, 0.2)
+    t_step = np.concatenate([t[:20], t[20:] + 0.24])  # one 0.44 s step
+    got = stick_gaps(t_step, spans)
+    assert len(got) == 2
+    assert got[0] == pytest.approx((-1.0, t_step[0] + 1.0))
+    assert got[1][0] == pytest.approx(t_step[-1] + 0.5)
+    t_long = np.concatenate([t[:20], t[20:] + 0.8])  # one 1.0 s step
+    got = stick_gaps(t_long, spans)
+    assert len(got) == 3
+    assert got[1] == pytest.approx((t_long[19] + 0.5, t_long[20] - t_long[19] - 0.5))
+
+
+def test_the_rate_loop_reads_the_stick():
+    def ctx_of(log):
+        return AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+
+    got = loop_instrument(ctx_of(quad_hover_log(closed_loop=True)), LOOPS["rate"], "roll")
+    assert got is not None and got.name == "manual_control_setpoint.roll"
+    assert loop_instrument(ctx_of(quad_hover_log()), LOOPS["rate"], "roll") is None
+    assert loop_instrument(ctx_of(quad_hover_log()), LOOPS["attitude"], "roll") is None

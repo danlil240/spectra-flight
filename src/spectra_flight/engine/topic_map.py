@@ -38,6 +38,9 @@ def _build() -> dict[str, list[str]]:
     for axis in "xyz":
         table[f"position_setpoint.{axis}"] = [f"vehicle_local_position_setpoint.{axis}"]
         table[f"velocity_setpoint.{axis}"] = [f"vehicle_local_position_setpoint.v{axis}"]
+    # The pilot's sticks, -1..1, in the modes that read them (the rate loop's instrument).
+    for axis in AXES:
+        table[f"stick.{axis}"] = [f"manual_control_setpoint.{axis}"]
     table["position.xy_valid"] = ["vehicle_local_position.xy_valid"]
     table["position.z_valid"] = ["vehicle_local_position.z_valid"]
     table["position.dist_bottom"] = ["vehicle_local_position.dist_bottom"]

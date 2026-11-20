@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ... import topic_map
+from ...results import Segment
 from ...signals import Signal
 from .._common import Span, labels
 from ..base import AnalysisContext
@@ -36,6 +37,9 @@ class Loop:
     # samples a smooth trajectory (the 10 Hz position setpoint), which held would lag by half
     # a sample period and bias the delay by as much.
     hold_setpoint: bool = True
+    # One canonical per axis, in the order of `axes`: a signal that drives the setpoint from
+    # outside the loop (the pilot's stick for the rate loop), used as an instrument.
+    instrument: tuple[str, ...] | None = None
 
 
 AXES = topic_map.AXES  # body axes: roll, pitch, yaw
@@ -53,6 +57,7 @@ LOOPS: dict[str, Loop] = {
         1.5,
         0.5,
         0.05,
+        instrument=tuple(f"stick.{a}" for a in AXES),
     ),
     "attitude": Loop(
         "attitude",
@@ -311,3 +316,88 @@ def median_rate(t: np.ndarray) -> float:
     dt = np.diff(np.asarray(t, dtype=np.float64))
     dt = dt[dt > 0]
     return float(1.0 / np.median(dt)) if len(dt) else math.nan
+
+
+# Flight modes by how the pilot's stick reaches the rate loop. In Acro the stick is the rate
+# setpoint itself (open loop through the attitude controller); in these it commands an angle or
+# a climb rate, so the attitude loop sits between the stick and the rate setpoint.
+OPEN_LOOP_MODES = frozenset({"ACRO"})
+STICK_MODES = frozenset({"MANUAL", "STAB", "ALTCTL"})
+
+# A stick topic is logged on change or at a low rate: a held stick is not a gap. A silence is
+# any stretch longer than this after a sample.
+STICK_HOLD_S = 0.5
+
+
+def _merged(parts: list[Span]) -> list[Span]:
+    out: list[Span] = []
+    for a, b in sorted(parts):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _clip(spans: list[Span], keep: list[Span]) -> list[Span]:
+    """The parts of `spans` inside the sorted, disjoint `keep` spans."""
+    out: list[Span] = []
+    for s0, s1 in spans:
+        for k0, k1 in keep:
+            a, b = max(s0, k0), min(s1, k1)
+            if b > a:
+                out.append((a, b))
+    return _merged(out)
+
+
+def mode_spans(
+    spans: list[Span], modes: list[Segment], names: frozenset[str] | None
+) -> list[Span]:
+    """The parts of `spans` inside mode segments named in `names`. With names=None, the parts
+    outside every OPEN_LOOP_MODES | STICK_MODES segment ("other"), time with no segment
+    included. Sorted and disjoint; adjacent segments of the class merge."""
+    wanted = names if names is not None else OPEN_LOOP_MODES | STICK_MODES
+    inside = _merged([(m.t0, m.t1) for m in modes if m.kind == "mode" and m.name in wanted])
+    if names is not None:
+        return _clip(spans, inside)
+    if not spans:
+        return []
+    lo, hi = min(t0 for t0, _ in spans), max(t1 for _, t1 in spans)
+    outside: list[Span] = []
+    edge = lo
+    for a, b in inside:
+        if a > edge:
+            outside.append((edge, min(a, hi)))
+        edge = max(edge, b)
+    if edge < hi:
+        outside.append((edge, hi))
+    return _clip(spans, outside)
+
+
+def stick_gaps(t: np.ndarray, spans: list[Span]) -> list[tuple[float, float]]:
+    """(start, duration), for split_spans, of the time the stick topic `t` says nothing about:
+    before its first sample, after its last plus STICK_HOLD_S, and from every sample plus
+    STICK_HOLD_S to the next one when that is later. Unbounded ends are clipped just outside
+    the spans (as in step_response._setpoint_gaps)."""
+    if not spans:
+        return []
+    t = np.sort(np.asarray(t, dtype=np.float64))
+    lo = min(t0 for t0, _ in spans) - 1.0
+    hi = max(t1 for _, t1 in spans) + 1.0
+    if len(t) == 0:
+        return [(lo, hi - lo)]
+    gaps = [(lo, float(t[0]) - lo)]
+    for i in np.flatnonzero(np.diff(t) > STICK_HOLD_S):
+        gaps.append((float(t[i]) + STICK_HOLD_S, float(t[i + 1] - t[i]) - STICK_HOLD_S))
+    end = float(t[-1]) + STICK_HOLD_S
+    gaps.append((end, hi - end))
+    return [(a, d) for a, d in gaps if d > 0]
+
+
+def loop_instrument(ctx: AnalysisContext, loop: Loop, axis: str) -> Signal | None:
+    """The stick signal of one loop axis, None when the loop has no instrument or the log
+    lacks it."""
+    if loop.instrument is None:
+        return None
+    ref = topic_map.resolve(ctx.log, loop.instrument[loop.axes.index(axis)])
+    return ctx.log.signal(ref) if ref else None
