@@ -15,7 +15,9 @@ mostly not the setpoint's doing. Skill (every loop): when the model's squared er
 under 1 - MIN_SKILL of that of a model with no response (measured = setpoint), the measurement
 follows its setpoint without dynamics the log can show; a setpoint regenerated from the
 measurement (PX4's yaw while the pilot yaws) is the case. A second-order system with a pure
-delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to the curve.
+delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to the curve,
+unless the curve first moves the wrong way (MAX_INVERSE): closed-loop data, which no loop
+model separates.
 """
 
 from __future__ import annotations
@@ -44,6 +46,22 @@ MIN_VAF = 0.5
 MIN_SKILL = 0.5
 MAX_NRMSE = 0.1  # fit residual RMS over the curve's range above which the fit is refused
 MIN_RISE_SAMPLES = 5  # a rise shorter than this many samples is not resolved by the log
+# A curve whose minimum before it first reaches 10 % of its final value lies below this
+# fraction of that final value moves the wrong way first. Closed-loop data do that: a setpoint
+# that reacts to the measured motion (the attitude loop's rate setpoint while it holds the
+# attitude) makes the regression read the reverse path, which no loop model separates.
+MAX_INVERSE = 0.2
+# What drives each loop's setpoint from the measurement, and the flying that avoids it.
+_CLOSED_LOOP = {
+    "rate": ("the rate setpoint follows the measured attitude in this mode",
+             "fly in Acro or with sharp stick inputs"),
+    "attitude": ("the attitude setpoint follows the measured velocity or position in this mode",
+                 "fly in Stabilized or with sharp stick inputs"),
+    "velocity": ("the velocity setpoint follows the measured position in this mode",
+                 "fly with sharp stick inputs"),
+    "position": ("the position setpoint is regenerated from the measured position",
+                 "fly with sharp stick inputs or steps in a mission"),
+}
 BOOTSTRAP = 30  # resamples of the kept windows for the spread of the curve and the fit
 _SEED = 0  # the bootstrap's, so results are reproducible
 _FINE = 10  # rise time and overshoot are read off the model on a grid this much finer
@@ -196,13 +214,24 @@ def _level_skill(
     return _skill(model, baseline)
 
 
+def _longest(spans: list[Span]) -> float:
+    return max((t1 - t0 for t0, t1 in spans), default=0.0)
+
+
 def deconvolve(
-    sp: Signal, meas: Signal, spans: list[Span], loop: Loop, fs: float
+    sp: Signal,
+    meas: Signal,
+    spans: list[Span],
+    loop: Loop,
+    fs: float,
+    in_air: list[Span] | None = None,
 ) -> StepCurve | str:
     """The loop's step response from the windows of `spans` whose setpoint moves at least
     loop.min_input (standard deviation), with its bootstrap spread; a str says why there is
     none. The spans are first cut where the setpoint is missing (NaN: an axis the flight mode
-    does not control), so windows are laid on the time it exists."""
+    does not control), so windows are laid on the time it exists. `in_air`, the spans before
+    logging dropouts cut them, lets the reason blame the dropouts only when they are why no
+    window fits."""
     if len(sp.t) == 0 or len(meas.t) == 0:
         return f"the log has no {loop.name} setpoint or measurement samples"
     if not math.isfinite(fs) or fs <= 0:
@@ -221,11 +250,17 @@ def deconvolve(
     missing = _length(spans) - _length(covered)
     candidates = _windows(covered, loop.window_s, meas_clean[0])
     if not candidates and missing < loop.window_s:
-        # Dense logging dropouts, not a quiet stick: no window was there to look at.
-        longest = max((t1 - t0 for t0, t1 in covered), default=0.0)
+        # No window was there to look at: the stick is not the cause. The dropouts are, when
+        # the air time before they cut it held a window and after it holds none.
+        cut = (
+            in_air is not None
+            and _longest(in_air) >= loop.window_s
+            and _longest(spans) < loop.window_s
+        )
+        where = "in-air span between logging dropouts" if cut else "unbroken in-air span"
         return (
-            f"no in-air span between logging dropouts holds one {loop.window_s:g} s window "
-            f"(the longest is {longest:.2g} s)"
+            f"no {where} holds one {loop.window_s:g} s window "
+            f"(the longest is {_longest(covered):.2g} s)"
         )
     block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
     n_blocks = math.ceil(len(candidates) / block)
@@ -382,8 +417,22 @@ def _measures(p: np.ndarray, t_end: float, fs: float) -> tuple[float, float]:
     return rise, max(0.0, float(y.max()) - 1.0)  # unit model: the gain cancels
 
 
-def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
-    """A second-order-plus-delay fit to curve.mean; a str says why it cannot be trusted."""
+def _inverse(mean: np.ndarray, final: float) -> float | None:
+    """How far the curve moves the wrong way before it first reaches 10 % of `final`, as a
+    fraction of `final` (negative), when that is beyond MAX_INVERSE; else None."""
+    if not final > 0:
+        return None
+    reached = np.flatnonzero(mean >= 0.1 * final)
+    before = mean[: reached[0]] if len(reached) else mean
+    if len(before) == 0:
+        return None
+    low = float(before.min()) / final
+    return low if low < -MAX_INVERSE else None
+
+
+def fit_step(curve: StepCurve, fs: float, loop: str = "") -> StepFit | str:
+    """A second-order-plus-delay fit to curve.mean; a str says why it cannot be trusted.
+    `loop` (the loop's name) words the reason when the curve moves the wrong way first."""
     t, mean = curve.t, curve.mean
     if len(t) < 4 or len(mean) != len(t):
         return "the step response is too short to fit"
@@ -392,6 +441,15 @@ def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
     hi = np.array([2.0, math.pi * fs, 3.0, len(t) / fs / 2.0])  # delay up to response_s / 2
     tail = mean[int(0.8 * len(mean)):]
     gain0 = float(np.median(tail)) if len(tail) else 1.0
+    inverse = _inverse(mean, gain0)
+    if inverse is not None:
+        why, fix = _CLOSED_LOOP.get(
+            loop, ("the setpoint follows the measurement", "fly with sharp stick inputs")
+        )
+        return (
+            f"the step response first moves the wrong way (to {inverse:.2f} of its final "
+            f"value): {why} (closed loop), so the step cannot be separated; {fix}"
+        )
     starts = [
         np.array([gain0, wn0, zeta0, d0])
         for wn0 in (10.0, 50.0, 200.0)

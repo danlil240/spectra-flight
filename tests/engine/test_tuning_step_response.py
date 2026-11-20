@@ -159,11 +159,50 @@ def test_spans_shorter_than_a_window_blame_the_dropouts_not_the_input():
     # the stick input is never looked at, so it must not be named as the cause
     spans = [(t, t + 0.15) for t in np.arange(8.0, 110.0, 0.2)]
     sp, meas, fs = _roll()
-    out = deconvolve(sp, meas, spans, RATE, fs)
+    out = deconvolve(sp, meas, spans, RATE, fs, in_air=IN_AIR)
     assert isinstance(out, str)
     assert "input" not in out
     assert "no in-air span between logging dropouts holds one 1.5 s window" in out
     assert "the longest is 0.15 s" in out
+
+
+def test_a_short_flight_without_dropouts_does_not_blame_them():
+    # one 1.2 s hop in the air: nothing was cut, the flight is simply shorter than a window
+    sp, meas, fs = _roll()
+    spans = [(20.0, 21.2)]
+    for in_air in (spans, None):
+        out = deconvolve(sp, meas, spans, RATE, fs, in_air=in_air)
+        assert isinstance(out, str)
+        assert out == "no unbroken in-air span holds one 1.5 s window (the longest is 1.2 s)"
+
+
+def _curve(mean, fs=250.0):
+    t = np.arange(len(mean)) / fs
+    return StepCurve(t, mean, np.zeros(len(t)), [], np.array([]), np.array([mean, mean]),
+                     0.9, 0.9)
+
+
+def test_a_curve_that_moves_the_wrong_way_first_is_refused():
+    # the clean public quad's rate curve: down to -0.43 of its final value, then up to 1
+    fs = 250.0
+    t = np.arange(125) / fs
+    mean = 1.0 - np.exp(-np.maximum(t - 0.04, 0.0) / 0.02) - 0.43 * np.exp(-(t / 0.015) ** 2)
+    mean[t >= 0.04] = 1.0 - np.exp(-(t[t >= 0.04] - 0.04) / 0.02)
+    out = fit_step(_curve(mean, fs), fs, "rate")
+    assert isinstance(out, str)
+    assert out == (
+        "the step response first moves the wrong way (to -0.43 of its final value): the rate "
+        "setpoint follows the measured attitude in this mode (closed loop), so the step "
+        "cannot be separated; fly in Acro or with sharp stick inputs"
+    )
+    assert "measured velocity or position" in fit_step(_curve(mean, fs), fs, "attitude")
+
+
+def test_a_small_dip_before_the_rise_is_not_refused(default_curve):
+    assert default_curve.mean[:5].min() > -0.2  # the synthetic loop has no inverse response
+    t = np.arange(125) / 250.0
+    mean = np.where(t < 0.04, -0.15 * np.sin(np.pi * t / 0.04), 1.0 - np.exp(-(t - 0.04) / 0.02))
+    assert isinstance(fit_step(_curve(mean), 250.0, "rate"), StepFit)
 
 
 def test_empty_signals_and_unknown_rate_give_reasons():
@@ -211,7 +250,7 @@ def test_failed_bootstrap_refits_make_the_spread_unknown(default_curve):
 def test_clean_quad_roll_curve_dips_before_it_rises(fifo_clean_path):
     # Why the clean quad's rate steps are refused (plan Amendments): the curve passes both
     # gates, but its first 25 ms swing to about -0.7 (the rate setpoint reacts to the measured
-    # motion through the attitude loop), which no second-order loop does.
+    # motion through the attitude loop), below -0.2 of its final value before it rises.
     names = [*RATE.setpoint, *RATE.measured]
     log = load_ulog(fifo_clean_path, topics_for(names) | SEGMENT_TOPICS | VEHICLE_TOPICS)
     ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
@@ -221,5 +260,7 @@ def test_clean_quad_roll_curve_dips_before_it_rises(fifo_clean_path):
     assert isinstance(curve, StepCurve), curve
     assert curve.vaf >= 0.5 and curve.skill >= MIN_SKILL
     assert curve.mean[: int(0.025 * fs)].min() < -0.5
-    fit = fit_step(curve, fs)
-    assert isinstance(fit, str) and "does not fit a second-order loop" in fit
+    fit = fit_step(curve, fs, "rate")
+    assert isinstance(fit, str), fit
+    assert "first moves the wrong way (to -1.09 of its final value)" in fit
+    assert "fly in Acro or with sharp stick inputs" in fit

@@ -454,13 +454,15 @@ def _check_real(out, expected):
 
 
 # Values measured when the analyzer was written (task 6 report, fix round 1). The octo logs
-# rates at 286 Hz: roll and pitch fit (the model explains 73 % and 66 % of the measurement), yaw
-# explains 98 % but does not fit a second-order loop (residual 15 %). The quad logs them at
-# 48 Hz: roll and pitch follow their setpoints too loosely (40 % and 32 % explained, under the
-# 50 % gate); yaw (76 %) fits with wide spreads.
+# rates at 286 Hz: roll fits (the model explains 73 % of the measurement); pitch (66 %) fitted
+# with 44 % overshoot until the inverse-response gate (task 12): its curve sits near -0.2 of
+# its final value for 100 ms before rising, so it is refused; yaw explains 98 % but does not
+# fit a second-order loop (residual 15 %). The quad logs them at 48 Hz: roll and pitch follow
+# their setpoints too loosely (40 % and 32 % explained, under the 50 % gate); yaw (76 %) fits
+# with wide spreads.
 OCTO_EXPECTED = {
     "roll": (0.1175, 0.0, 0.0564, "info"),
-    "pitch": (0.1006, 0.444, 0.0907, "warning"),
+    "pitch": "the step response first moves the wrong way (to -0.26 of its final value)",
     "yaw": "does not fit a second-order loop",
 }
 QUAD_EXPECTED = {
@@ -486,9 +488,12 @@ def test_quad_log_at_48_hz_never_reads_a_rise_it_cannot_resolve(quad_log_path):
     # rise is under MIN_RISE_SAMPLES samples (Task 6 ruling). Each axis is either refused with a
     # reason or rises over at least 5 samples: roll and pitch are refused by the VAF gate, yaw
     # rises in about 194 ms, 9 samples at 48 Hz.
-    out = _real(quad_log_path)
-    fs = 48.0
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    log = load_ulog(quad_log_path, topics)
+    out = _analyze(log)
     for axis in AXES:
+        fs = median_rate(loop_pair(_ctx(log), RATE, axis)[1].t)
+        assert 45.0 < fs < 52.0
         f = _finding(out, axis)
         if f.value is None:
             assert "not measured: " in f.detail and f.level == "info"
@@ -496,35 +501,45 @@ def test_quad_log_at_48_hz_never_reads_a_rise_it_cannot_resolve(quad_log_path):
         assert out.measures[f"rate.{axis}.rise_time_s"] >= MIN_RISE_SAMPLES / fs
 
 
-# Rate steps on the clean 668 Hz quad (ALTCTL, little stick): the rate setpoint is mostly the
-# attitude loop's reaction to the measured motion, so the deconvolved curve dips to about -0.7
-# in its first 25 ms (no time shift of the setpoint removes it) and no second-order model fits
-# it. The plan expected roll and pitch fitted; the refusal stands (see the plan's Amendments).
-FIFO_CLEAN_RESIDUAL = {"roll": 10, "pitch": 12, "yaw": 33}
+# Rate steps on the 668 Hz quad (ALTCTL, little stick): the rate setpoint is mostly the
+# attitude loop's reaction to the measured motion, so the deconvolved curve first swings the
+# wrong way (no time shift of the setpoint removes it). The plan expected roll and pitch fitted
+# on the clean log; the inverse-response gate refuses them (see the plan's Amendments).
+_INVERSE = re.compile(r"first moves the wrong way \(to (-?[\d.]+) of its final value\): the "
+                      r"rate setpoint follows the measured attitude in this mode \(closed loop\)")
+
+
+def _inverse(f):
+    m = _INVERSE.search(f.detail)
+    assert m and f.value is None and f.level == "info", f.detail
+    return float(m.group(1))
 
 
 @pytest.mark.reallog
-def test_fifo_clean_log_rate_steps_are_refused_by_the_fit(fifo_clean_path):
+def test_fifo_clean_log_rate_steps_move_the_wrong_way_first(fifo_clean_path):
     out = _real(fifo_clean_path)
-    for axis, pct in FIFO_CLEAN_RESIDUAL.items():
-        f = _finding(out, axis)
-        assert f.value is None and f.level == "info"
-        assert f"does not fit a second-order loop (residual {pct}% of its range" in f.detail
+    for axis in AXES:
+        assert _inverse(_finding(out, axis)) < -0.5  # -1.09, -1.82, -29 (yaw ends near 0)
         assert f"rate.{axis}.delay_s" not in out.measures
         assert _plot(out, axis) is not None  # the curve is still shown
 
 
 @pytest.mark.reallog
-def test_vibrating_quad_roll_rate_step(fifo_vibrating_path):
-    # roll fits, with a wide overshoot spread; pitch carries the 18 Hz oscillation and does not
-    # fit; yaw is refused by the VAF gate at the 50 % line
+def test_vibrating_and_unstable_quad_rate_steps_are_refused(
+    fifo_vibrating_path, fifo_unstable_path
+):
+    # Vibrating: roll fitted (overshoot 16 +- 19 %) before the inverse-response gate, from a
+    # curve that dips to -0.9 of its final value; pitch dips too; yaw is refused by the VAF gate
+    # at the 50 % line. Unstable: roll and pitch dip, yaw is VAF-refused (33 %).
     out = _real(fifo_vibrating_path)
-    assert out.measures["rate.roll.overshoot"] == pytest.approx(0.16, abs=0.05)
-    assert out.measures["rate.roll.overshoot_std"] > 0.1
-    assert out.measures["rate.roll.delay_s"] == pytest.approx(0.023, abs=0.005)
-    assert _finding(out, "roll").level == "info"
-    assert "does not fit a second-order loop" in _finding(out, "pitch").detail
+    assert -1.2 < _inverse(_finding(out, "roll")) < -0.6
+    assert _inverse(_finding(out, "pitch")) < -0.5
     assert "follows its setpoint too loosely" in _finding(out, "yaw").detail
+    assert not any(k.startswith("rate.") and k.endswith("delay_s") for k in out.measures)
+    out = _real(fifo_unstable_path)
+    for axis in ("roll", "pitch"):
+        assert _inverse(_finding(out, axis)) < -0.5
+    assert "the model explains 33%" in _finding(out, "yaw").detail
 
 
 @pytest.mark.reallog

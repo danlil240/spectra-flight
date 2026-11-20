@@ -404,3 +404,32 @@ def test_quad_log_roll_attitude_is_gated_by_stick_input(quad_log_path):
     roll = _att_step(_real_step(quad_log_path), "roll")
     assert roll.value is None and roll.level == "info"
     assert "only 0 windows of 3 s have enough setpoint input" in roll.detail
+
+
+@pytest.mark.reallog
+def test_vibrating_and_unstable_quad_attitude_steps(fifo_vibrating_path, fifo_unstable_path):
+    # (rise s, overshoot fraction, delay s); 10 % / 3 points / 5 ms
+    expected = {
+        fifo_vibrating_path: {"roll": (0.184, 0.060, 0.003), "pitch": (0.193, 0.143, 0.013)},
+        fifo_unstable_path: {"pitch": (0.164, 0.300, 0.022)},
+    }
+    for path, axes in expected.items():
+        out = _real_step(path)
+        for axis, (rise, overshoot, delay) in axes.items():
+            f = _att_step(out, axis)
+            assert f.value is not None and f.level == "info", f.detail  # attitude has no level
+            m = out.measures
+            assert m[f"attitude.{axis}.rise_time_s"] == pytest.approx(rise, rel=0.10)
+            assert m[f"attitude.{axis}.overshoot"] == pytest.approx(overshoot, abs=0.03)
+            assert m[f"attitude.{axis}.delay_s"] == pytest.approx(delay, abs=0.005)
+            assert m[f"attitude.{axis}.step_skill"] >= 0.85
+        yaw = _att_step(out, "yaw")
+        assert yaw.value is None and yaw.level == "info"
+    # The unstable quad's roll fitted (68 % overshoot, 112 ms delay) until the inverse-response
+    # gate: its 42 Hz oscillation keeps the curve near -0.3 for 100 ms, -0.71 at its lowest.
+    roll = _att_step(_real_step(fifo_unstable_path), "roll")
+    assert roll.value is None
+    assert (
+        "first moves the wrong way (to -0.71 of its final value): the attitude setpoint "
+        "follows the measured velocity or position in this mode"
+    ) in roll.detail

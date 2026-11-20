@@ -69,7 +69,8 @@ def _derived(
 
 
 def _axis(
-    loop: Loop, axis: str, sp: Signal, meas: Signal, spans: list[Span]
+    loop: Loop, axis: str, sp: Signal, meas: Signal, spans: list[Span],
+    in_air: list[Span] | None = None,
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], dict[str, Signal]]:
     sp_ref, meas_ref = sp.name, meas.name
     fs = median_rate(meas.t)
@@ -79,7 +80,9 @@ def _axis(
     limit = OVERSHOOT_LIMIT_PCT.get(loop.name)
     limit_kind = "max" if limit is not None else None
 
-    curve = no_setpoint_in_flight(loop, sp, spans) or deconvolve(sp, meas, spans, loop, fs)
+    curve = no_setpoint_in_flight(loop, sp, spans) or deconvolve(
+        sp, meas, spans, loop, fs, in_air
+    )
     if isinstance(curve, str):
         hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
         finding = Finding(
@@ -88,7 +91,7 @@ def _axis(
         )
         return finding, None, {}, {}
 
-    fit = fit_step(curve, fs)
+    fit = fit_step(curve, fs, loop.name)
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
     i = int(np.argmax(curve.inputs))  # the window with the most stick input
@@ -150,12 +153,13 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
                 pairs.append((loop, axis, *got))
     if not pairs:
         raise NotApplicable("; ".join(reasons))
-    spans = split_spans(air(ctx), ctx.log.dropouts)
+    in_air = air(ctx)
+    spans = split_spans(in_air, ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
     for loop, axis, sp, meas in pairs:
-        finding, plot, measures, derived = _axis(loop, axis, sp, meas, spans)
+        finding, plot, measures, derived = _axis(loop, axis, sp, meas, spans, in_air)
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)
