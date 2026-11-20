@@ -117,6 +117,9 @@ class StepCurve:
     curves: np.ndarray  # the step response of each bootstrap resample, one row per resample
     vaf: float  # fraction of the measurement's variance the model explains; NaN if differenced
     skill: float  # 1 - the model's squared error over that of a model with no response
+    path: str = "setpoint"  # what was regressed on: "setpoint" (today's), "stick" or "acro"
+    mode: str | None = None  # the flight mode the kept windows spend most time in (new paths)
+    instrument: float = math.nan  # strength of the stage-one fit of a projected regressor
 
 
 @dataclass
@@ -256,6 +259,139 @@ def _level_skill(
     return _skill(model, baseline)
 
 
+class _Pool:
+    """What deconvolve sums over its kept windows: the regressor's normal equations in blocks of
+    consecutive windows (the bootstrap resamples the blocks), the gate totals, and the windows
+    and their inputs. `curve` runs the checks and the bootstrap on them.
+
+    The gates judge the structural model y ~ setpoint * h, so their residual needs the
+    setpoint's own normal equations. When the regressor is the setpoint (the very same array,
+    as deconvolve passes it), those are the pooled ones and the residual is computed from them
+    exactly as it always was. When a window's regressor is another array (a projection of the
+    setpoint), `setpoint_a`, `setpoint_b` and `setpoint_yty` are accumulated separately and the
+    residual uses those. A pool is one or the other (`split`), fixed by its first add."""
+
+    def __init__(self, n_resp: int, n_candidates: int):
+        self.n_resp = n_resp
+        self.block = max(_MIN_BLOCK, math.ceil(n_candidates / _MAX_BLOCKS))
+        n_blocks = math.ceil(n_candidates / self.block)
+        # Zeros are allocated lazily, so unused blocks cost nothing.
+        self.a_blocks = np.zeros((n_blocks, n_resp, n_resp))
+        self.b_blocks = np.zeros((n_blocks, n_resp))
+        self.windows: list[Span] = []
+        self.inputs: list[float] = []
+        # Not differenced, for the gates: sum of y^2, sum of y, the number of regression rows
+        # and the squared error of a model with no response (y = setpoint). Scalars, so they
+        # are kept as totals; the model's residual follows from A and b (see curve).
+        self.yty, self.y_sum, self.rows, self.identity_sse = 0.0, 0.0, 0, 0.0
+        self.split: bool | None = None  # regressor is not the setpoint; None before an add
+        self.setpoint_a = np.zeros((n_resp, n_resp))
+        self.setpoint_b = np.zeros(n_resp)
+        self.setpoint_yty = 0.0
+        self.missing = 0.0  # s of air time without a setpoint, for the "too few windows" reason
+
+    def add(
+        self,
+        regressor: np.ndarray,
+        target: np.ndarray,
+        setpoint: np.ndarray,
+        window: Span,
+        spread: float,
+    ) -> None:
+        """One kept window; `regressor` is `setpoint` itself on the setpoint's own path, and
+        `spread` is the setpoint's standard deviation in the window."""
+        n = self.n_resp
+        split = regressor is not setpoint
+        if self.split is None:
+            self.split = split
+        elif self.split != split:
+            raise ValueError("a pool takes the setpoint or another regressor, not both")
+        j = len(self.windows) // self.block
+        a, b = _normal_equations(regressor, target, n)
+        self.a_blocks[j] += a
+        self.b_blocks[j] += b
+        y_rows = target[n - 1:]
+        self.yty += float(y_rows @ y_rows)
+        self.y_sum += float(y_rows.sum())
+        self.rows += len(y_rows)
+        d = y_rows - setpoint[n - 1:]
+        self.identity_sse += float(d @ d)
+        if split:
+            sa, sb = _normal_equations(setpoint, target, n)
+            self.setpoint_a += sa
+            self.setpoint_b += sb
+            self.setpoint_yty += float(y_rows @ y_rows)
+        self.windows.append(window)
+        self.inputs.append(spread)
+
+    def curve(self, loop: Loop, sp_clean, meas_clean, fs: float) -> StepCurve | str:
+        """The checks (windows, blocks, VAF, skill) and the bootstrap; a str says why none."""
+        windows, block, n_resp = self.windows, self.block, self.n_resp
+        if len(windows) < MIN_WINDOWS:
+            need = (
+                f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
+                f"{MIN_WINDOWS} are needed"
+            )
+            # Named as a cause only when it could have cost a window: a few seconds missing
+            # beside a quiet setpoint is not why there are no windows.
+            if self.missing >= loop.window_s:
+                return (
+                    f"the {loop.name} setpoint is missing for {self.missing:.0f} s of the air "
+                    f"time, leaving only {len(windows)} windows of {loop.window_s:g} s with "
+                    f"enough setpoint input {need}"
+                )
+            return (
+                f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint "
+                f"input " + need
+            )
+        used = math.ceil(len(windows) / block)
+        if used < 2:
+            return (
+                f"the {len(windows)} windows with enough setpoint input fill one block of "
+                f"{block}; the spread of the step response needs at least two"
+            )
+        a_blocks, b_blocks = self.a_blocks[:used], self.b_blocks[:used]
+        a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
+        h = _impulse(a_all, b_all)
+        if loop.differenced:
+            vaf = math.nan
+            skill = _level_skill(h, windows, sp_clean, meas_clean, fs, loop.hold_setpoint)
+        else:
+            # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept
+            # windows, X the setpoint's: the pooled equations when they are the regressor's too
+            if self.split:
+                yty, b_sp, a_sp = self.setpoint_yty, self.setpoint_b, self.setpoint_a
+            else:
+                yty, b_sp, a_sp = self.yty, b_all, a_all
+            residual = yty - 2.0 * float(h @ b_sp) + float(h @ a_sp @ h)
+            total = self.yty - self.y_sum * self.y_sum / self.rows
+            vaf = 1.0 - residual / total if total > 0 else 0.0
+            if not vaf >= MIN_VAF:
+                return (
+                    f"the measured {loop.name} follows its setpoint too loosely to estimate a "
+                    f"step response: the model explains {percent(max(vaf, 0.0))} of it, under "
+                    f"{percent(MIN_VAF)}"
+                )
+            skill = _skill(residual, self.identity_sse)
+        if not skill >= MIN_SKILL:
+            return (
+                f"the measured {loop.name} follows its setpoint without measurable dynamics: a "
+                f"model with no response explains it as well (skill {percent(skill)})"
+            )
+        mean = np.cumsum(h)
+        rng = np.random.default_rng(_SEED)
+        curves = np.empty((BOOTSTRAP, n_resp))
+        for i in range(BOOTSTRAP):
+            counts = np.bincount(rng.integers(0, used, used), minlength=used).astype(np.float64)
+            curves[i] = _step(
+                np.tensordot(counts, a_blocks, axes=1), np.tensordot(counts, b_blocks, axes=1)
+            )
+        return StepCurve(
+            np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows,
+            np.array(self.inputs), curves, float(vaf), float(skill),
+        )
+
+
 def deconvolve(
     sp: Signal,
     meas: Signal,
@@ -291,17 +427,8 @@ def deconvolve(
         # No window was there to look at: the stick is not the cause. The dropouts are, when
         # the air time before they cut it held a window and after it holds none.
         return no_room(f"one {loop.window_s:g} s window", loop.window_s, spans, in_air, covered)
-    block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
-    n_blocks = math.ceil(len(candidates) / block)
-    # Zeros are allocated lazily, so unused blocks cost nothing.
-    a_blocks = np.zeros((n_blocks, n_resp, n_resp))
-    b_blocks = np.zeros((n_blocks, n_resp))
-    windows: list[Span] = []
-    inputs: list[float] = []
-    # Not differenced, for the gates: sum of y^2, sum of y, the number of regression rows and
-    # the squared error of a model with no response (y = x). Scalars, so they are kept as
-    # totals; the model's residual follows from A and b (see below).
-    yty, y_sum, rows, identity_sse = 0.0, 0.0, 0, 0.0
+    pool = _Pool(n_resp, len(candidates))
+    pool.missing = missing
     for w0, w1 in candidates:
         x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs, loop.hold_setpoint)[1:]
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
@@ -313,77 +440,8 @@ def deconvolve(
             x, y = np.diff(x), np.diff(y)
         if len(x) <= n_resp:
             continue
-        j = len(windows) // block
-        a, b = _normal_equations(x, y, n_resp)
-        a_blocks[j] += a
-        b_blocks[j] += b
-        if not loop.differenced:
-            y_rows = y[n_resp - 1:]
-            yty += float(y_rows @ y_rows)
-            y_sum += float(y_rows.sum())
-            rows += len(y_rows)
-            d = y_rows - x[n_resp - 1:]
-            identity_sse += float(d @ d)
-        windows.append((w0, w1))
-        inputs.append(spread)
-    if len(windows) < MIN_WINDOWS:
-        need = (
-            f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
-            f"{MIN_WINDOWS} are needed"
-        )
-        # Named as a cause only when it could have cost a window: a few seconds missing beside
-        # a quiet setpoint is not why there are no windows.
-        if missing >= loop.window_s:
-            return (
-                f"the {loop.name} setpoint is missing for {missing:.0f} s of the air time, "
-                f"leaving only {len(windows)} windows of {loop.window_s:g} s with enough "
-                f"setpoint input {need}"
-            )
-        return (
-            f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint input "
-            + need
-        )
-    used = math.ceil(len(windows) / block)
-    if used < 2:
-        return (
-            f"the {len(windows)} windows with enough setpoint input fill one block of "
-            f"{block}; the spread of the step response needs at least two"
-        )
-    a_blocks, b_blocks = a_blocks[:used], b_blocks[:used]
-    a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
-    h = _impulse(a_all, b_all)
-    if loop.differenced:
-        vaf = math.nan
-        skill = _level_skill(h, windows, sp_clean, meas_clean, fs, loop.hold_setpoint)
-    else:
-        # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
-        residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
-        total = yty - y_sum * y_sum / rows
-        vaf = 1.0 - residual / total if total > 0 else 0.0
-        if not vaf >= MIN_VAF:
-            return (
-                f"the measured {loop.name} follows its setpoint too loosely to estimate a step "
-                f"response: the model explains {percent(max(vaf, 0.0))} of it, under "
-                f"{percent(MIN_VAF)}"
-            )
-        skill = _skill(residual, identity_sse)
-    if not skill >= MIN_SKILL:
-        return (
-            f"the measured {loop.name} follows its setpoint without measurable dynamics: a "
-            f"model with no response explains it as well (skill {percent(skill)})"
-        )
-    mean = np.cumsum(h)
-    rng = np.random.default_rng(_SEED)
-    curves = np.empty((BOOTSTRAP, n_resp))
-    for i in range(BOOTSTRAP):
-        counts = np.bincount(rng.integers(0, used, used), minlength=used).astype(np.float64)
-        curves[i] = _step(
-            np.tensordot(counts, a_blocks, axes=1), np.tensordot(counts, b_blocks, axes=1)
-        )
-    return StepCurve(
-        np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows, np.array(inputs),
-        curves, float(vaf), float(skill),
-    )
+        pool.add(x, y, x, (w0, w1), spread)
+    return pool.curve(loop, sp_clean, meas_clean, fs)
 
 
 def _unit_step(t: np.ndarray, wn: float, zeta: float) -> np.ndarray:

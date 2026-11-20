@@ -1,4 +1,5 @@
 import functools
+import hashlib
 import math
 import re
 import warnings
@@ -85,6 +86,16 @@ def test_curve_spread_is_reported(default_curve):
     assert len(c.windows) == len(c.inputs) >= MIN_WINDOWS
     assert c.curves.shape == (BOOTSTRAP, len(c.t))  # one bootstrap resample per row
     assert (c.inputs >= RATE.min_input).all()
+
+
+def test_deconvolve_is_unchanged_by_the_shared_pooling(default_curve):
+    """Pins the roll curve of the synthetic hover bit for bit, taken before the pooling was
+    factored out of deconvolve."""
+    c = default_curve
+    digest = hashlib.sha1(
+        np.concatenate([c.mean, c.std, c.curves.ravel(), [c.vaf, c.skill]]).tobytes()
+    ).hexdigest()
+    assert digest == "fb56f1db3de4663ce18f9fdb5066e49dae21b6ac"
 
 
 def test_curve_spread_shrinks_with_more_windows(default_curve):
