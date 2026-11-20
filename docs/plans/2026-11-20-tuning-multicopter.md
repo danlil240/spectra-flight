@@ -835,10 +835,13 @@ Step 4: `graphify update .` is skipped (Ruling 4: the project has no `graphify-o
 
 Found in review or on the real logs and left for later, roughly by value:
 
-- Closed-loop identification: the inverse-response gate refuses closed-loop curves (fix
-  round 1), so ordinary stabilised flight gives no rate step numbers on the public quad logs.
-  A closed-loop estimator (instrumental variables, or the attitude setpoint as the input to the
-  inner loops) would give numbers instead of a refusal.
+- Closed-loop identification: done for the rate loop in Stabilized and Altitude by the
+  closed-loop rate plan ([design](../design/2026-11-20-tuning-closed-loop-rate.md),
+  [plan and Amendments](2026-11-20-tuning-closed-loop-rate.md)): the response is separated
+  through the stick as an instrumental variable, and `bf15f2d3` roll and pitch now give
+  numbers. What remains: the rate loop in Position mode (POSCTL), missions (AUTO) and
+  offboard flight, which still run the setpoint least squares, biased there; and the attitude
+  loop in POSCTL, whose setpoint the velocity controller computes. See that plan's Deferred.
 - Oscillation at the low-frequency edge: the median floor sags at bins 1 and 2 (up to 7 dB on a
   monotone spectrum); the vibrating log's roll stands 9.8 dB above the floor at 2 Hz, 0.2 dB
   under a false warning. Short bursts are diluted by the air-time-averaged PSD, and air time of

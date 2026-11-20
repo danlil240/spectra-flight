@@ -20,16 +20,21 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 - Step responses (rise time, overshoot and delay, each with its spread, and the curve against
   the fitted model), estimated from the flight's own stick input. What to expect:
   - Attitude: works from ordinary stabilised flight with some stick input.
-  - Rate: needs sharp stick inputs. In attitude-stabilised modes the rate setpoint mostly
-    comes from the attitude loop reacting to the measured motion, the curve first moves the
-    wrong way, and it is refused. Acro gives the rate loop a direct setpoint.
+  - Rate: in Stabilized and Altitude the rate setpoint mostly comes from the attitude loop
+    reacting to the measured motion, so the response is separated through the pilot's stick
+    (the part of the setpoint the stick explains, `rate.<axis>.step_instrument`). It needs
+    stick inputs on that axis. Acro gives the rate loop a direct setpoint. In Position mode and
+    missions the setpoint is still used directly, which is biased there, and the curve is
+    usually refused (it first moves the wrong way).
   - Velocity and position: rarely measurable from ordinary flight; none of the public test
     logs gives one.
-  - A refused measure gives no number and says why (too little input, logged too slowly,
-    closed loop, poor fit, dropouts, windows that disagree); the curve is still shown when
-    there is one.
-- The step-response measure `<loop>.<axis>.overshoot` is a fraction of the gain; the
-  finding's value is the same overshoot in %.
+  - A refused measure gives no number and says why (too little input, a stick that explains
+    too little of the setpoint, logged too slowly, closed loop, poor fit, a rate response that
+    does not settle at its setpoint, dropouts, windows that disagree); the curve is still shown
+    when there is one.
+- The step-response measure `<loop>.<axis>.overshoot` is a fraction of the gain
+  (`<loop>.<axis>.step_gain`, the level the response settles at); the finding's value is the
+  same overshoot in %.
 - The app: open a log, see the summary and the findings grouped by job, click a finding to
   get its plots at the right time window, a timeline of modes, flights and messages, and a
   signal browser for adding any logged signal to the plot.

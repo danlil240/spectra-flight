@@ -481,8 +481,235 @@ Stage one (per axis, over the stick windows; this is the algorithm the signature
 
 ## Amendments made during execution
 
-(none yet)
+These supersede the task text above where they differ.
+
+### Stage two
+
+- Ruling H (Task 4): stage two is solved as **instrumental variables**, not as plain two-stage
+  least squares. The stick windows add (X̂ᵀX, X̂ᵀy) to the bootstrap blocks: x-hat's lags are
+  the instruments, the actual setpoint's lags the regressors (`_iv_equations`), and the solve is
+  (X̂ᵀX) h = X̂ᵀy with a ridge of `REGULARISATION` times the mean |diagonal| (the matrix is not
+  symmetric). The bootstrap resamples blocks of X̂ᵀX and X̂ᵀy. Plain 2SLS with x-hat's lags as
+  the regressors is consistent only if stage one's residual is orthogonal to every lag of x-hat,
+  which a stage one of finite horizon does not give: on the synthetic closed loop with no
+  disturbance it put the delay at 20.81 ± 0.26 ms against a true 20 ms (3 spreads off), and a
+  longer horizon made it worse (21.94 ms at `STAGE1_S` 1.5 s). The IV solve gave 19.74 ms and
+  cut the delay's seed-to-seed sd from 3.1 to 2.4 ms at 100 s. It needs only x-hat to be
+  exogenous, which it is, being a function of the stick alone. Still approach A; the anti-goal
+  outranked the design's "the regressor rows hold x-hat" detail, as the Wiener to time-domain
+  amendment of the multicopter plan did. Acro windows still add XᵀX and Xᵀy (the degenerate case).
+- Task 6: **an intercept per window** in the IV equations. `_iv_equations` demeans the
+  setpoint's lag columns and the measured rate over the regression rows; `estimate`'s
+  whole-window demeaning is no longer relied on. Demeaned over the whole 1.5 s window, y and x
+  left a constant per window in the structural error (y lags x, so y's window mean is not the
+  gain times x's), and x-hat's lags correlate with it. A held yaw-rate stick makes it large: yaw,
+  ζ 0.8, delay 32 ms, no disturbance, gave gain 1.117, delay −9.37 ms (sd 0.06 ms) and rise
+  +17.2 %; with the intercept, gain 1.000, delay −0.07 ms, rise +0.1 %. Roll at no disturbance
+  moved from −0.55 ms (about 10 spreads) to −0.05 ms. Cost: two column means per window.
+  Unchanged: today's path and Acro windows (the sha1 pin passes), the gates' setpoint totals,
+  stage one, the bootstrap and every constant.
+  `test_a_pool_mixing_setpoint_and_split_windows_judges_the_setpoint` was rewritten: its 1e-12
+  equality with `deconvolve` no longer holds by construction (the curves differ by at most
+  2.3e-4); it now checks the curve within 1e-3, and VAF and skill against an independent
+  recomputation from the pool's own impulse response.
+- Task 6, **yaw and the level term**: the level term is needed for instrument strength, not
+  against bias. Yaw's strength on the synthetic closed loop is 0.67 even with no disturbance
+  (roll and pitch about 0.93), and 0.29 with the level column zeroed, close to the 0.2 gate.
+  The limit is the 0.5 s stage-one horizon against the yaw attitude loop's time constant
+  (P 2.8 × 0.4 = 1.12, about 0.9 s); `STAGE1_S` 1.5 s did not raise it (0.64). The IV solve does
+  not need stage one to be complete, and yaw recovers the truth at no disturbance.
+- Ruling G (Task 4): one `_Pool` takes both Acro windows (regressor is the setpoint) and stick
+  windows. Every window adds to the setpoint totals (`setpoint_a`, `setpoint_b`,
+  `setpoint_yty`); a non-split window adds its own A and b again, so nothing is recomputed. The
+  pool becomes `split` on the first stick window, and only then the VAF and skill residual uses
+  the totals. A pool with no split window computes the residual from the block sums exactly as
+  before (Ruling B), so today's path is bit-identical. Windows enter in time order, so bootstrap
+  blocks hold consecutive windows.
+
+### Windows and the path selector
+
+- Ruling E (Task 4): each stick-mode span loses `STAGE1_S` + 1/fs from its start (the history
+  stage one needs plus the sample its first change needs), so stage one's history never crosses
+  a span edge. Cost: one sample per span. Pinned in Task 6
+  (`test_stage_one_history_never_crosses_a_span_edge`).
+- Ruling L (Task 5): a window may span a switch between two stick-separated modes (STAB to
+  ALTCTL, say). Task 2's `mode_spans` merges adjacent segments of the same class, and the rate
+  setpoint law is the same in every stick mode, so the design's "a window that spans a mode
+  change" means a change of class.
+- Ruling C (Task 4): step 3 passes `mode_spans` of the uncut spans to `deconvolve`, so a flight
+  with no Acro, Stabilized or Altitude time calls it with exactly today's spans (bit-identical,
+  the missing-setpoint wording kept). `estimate` short-circuits to `deconvolve` on the spans for
+  such a flight and for a loop with no instrument.
+- Ruling D (Task 4): "other holds windows" means `deconvolve` on `other` returned a curve. When it
+  returns a reason and the flight has stick-mode time, step 4's order applies; with no
+  stick-mode time its reason is returned unchanged.
+- Ruling J (Task 4): an empty `other` falls to step 4's order (no "the longest is 0 s" reason
+  from `deconvolve` on nothing); with stick-mode time but no stick candidate window at all (every
+  one cut by stick gaps or too short) the reason is "only 0 windows ...", since "the stick does
+  not move" would be untrue; the strength percent is clamped at 0, as the VAF reason is; the
+  mode-flicker test writes its segments by hand, because `segment_flight` merges the 0.1 s
+  AUTO_LOITER blip (`MIN_SEGMENT_S` 0.2 s) and through the analyzer it never reaches `estimate`.
+- Ruling M (Task 5): the stick path's two setpoint-worded refusals ("fill one block" and the
+  missing-setpoint branch, plus the "only N windows" one inside the pool) say "stick input" and
+  "(the stick's part of the setpoint moving at least 0.05 rad/s)" when a stick window was kept
+  (`_Pool.stick`). Today's wording is byte-identical. The module docstring no longer holds
+  measured numbers; they are here (Ruling H).
+- Ruling F (Task 2): `test_topic_map`'s "every canonical resolves" test runs on
+  `quad_hover_log(closed_loop=True, ...)`, since the stick canonicals exist only on a log with a
+  stick topic. That test no longer covers the default log's resolution.
+
+### Known answers and the spread
+
+- Ruling I (Task 4): the closed-loop known-answer tests fly **300 s** with `end_in_air`
+  (about 2.7 times the doublets of the 120 s flight); the tolerances are the spec's. At 100 s
+  the IV delay's sd across seeds was 2.4 ms, so seeds missed the 2 ms tolerance on variance
+  alone: the flight has about 10 roll doublets in 100 s against a 0.3 rad/s, 1 Hz disturbance.
+- Ruling K (Task 4), **a departure from the design's test wording**: each known-answer case
+  asserts the absolute tolerances only (delay 2 ms, rise 10 %, overshoot 5 points). The spec's
+  "each also within two spreads" is asserted statistically by the seed sweep: the truth within
+  two spreads in at least 7 of 8 seeds per quantity. A deterministic per-seed two-spread check on
+  three quantities fails about 14 % of cases by construction even with a calibrated spread,
+  which would push toward inflating spreads or picking seeds. Cost: one seed's 2 to 3 sigma miss
+  goes unflagged; a systematic miscalibration is still caught.
+- Task 6, **known answers** (seed 1, 300 s, disturbance 0.3 rad/s): all 12 cases, (ζ, delay)
+  in (0.6, 20 ms), (0.4, 20 ms), (0.6, 12 ms), (0.8, 32 ms) on roll, pitch and yaw, are within
+  the tolerances. Delay errors +0.03 to +0.89 ms (spread 0.73 to 1.56 ms), rise −4.5 to +4.8 %,
+  overshoot −1.91 to +0.94 points, gain 0.980 to 1.030, instrument 0.93 (roll, pitch) and 0.66
+  (yaw), 224 windows (roll, pitch) and 374 to 382 (yaw). Within two spreads: 34 of 36 checks
+  (the misses are pitch rise at ζ 0.4 and 0.6/12 ms; pitch is 8/8 on rise in the sweep). Pilot
+  feedback 1.0 on roll: delay 20.99 ± 0.55 ms (+0.99), rise 46.16 ± 0.64 ms (−0.4 %), overshoot
+  8.39 ± 0.83 % (−1.09 points), gain 1.011, 774 windows. Quiet hover: 120 s and 300 s with
+  `stick_end_s` 117 both give instrument 0.936 from 84 windows. The tests also require the
+  fitted gain within 0.1 of 1 (the generator's gain, not a gate).
+- Task 6, **the seed sweep** (spec, "The spread"), seeds 1 to 8, roll, 300 s: the truth is within
+  two spreads in 8/8 seeds on delay, rise and overshoot. RMS of error over spread: delay 0.67,
+  rise 0.95, overshoot 1.12 (calibrated is about 1). A probe on the other axes: pitch 7/8/8
+  (RMS z 1.17 / 0.72 / 0.87), yaw 7/8/7 (1.12 / 0.81 / 1.17). Holding stage one fixed in the
+  bootstrap does not make the spread too small, so the refit per resample at a decimated grid
+  was not needed and not added. Roll's rise is long on 7 of 8 seeds (mean +0.72 ms, +1.6 %),
+  well inside its spread.
+- Ruling O (Task 6): the delay error's sd across seeds is 0.78 ms on roll, 1.34 ms on pitch and
+  1.89 ms on yaw at 300 s, so some seeds exceed the 2 ms tolerance on pitch (+2.04, +2.26 ms)
+  and yaw (+2.16, +2.67, +2.03, −2.75 ms; yaw seed 3 also misses overshoot by 5.05 points). This
+  is accepted: the sweep shows the spread is calibrated, so a published delay carries an honest
+  ±. The 2 ms is the synthetic test's tolerance on seed 1, not a promise per flight. The per-case
+  pitch and yaw tests can turn red on a change of the generator's random stream without any
+  estimator change.
+
+### Constants
+
+- None moved. `MIN_INSTRUMENT` 0.2, `STICK_MIN_INPUT` 0.02, `MAX_GAIN_ERROR` 0.25,
+  `STICK_HOLD_S` 0.5 s, `STAGE1_S` 0.5 s and `STAGE1_RIDGE` 1e-6 stay at their starting points.
+  The strengths on the public logs' axes with enough windows are 0.61 to 0.90; synthetic gains
+  are 0.98 to 1.05, real ones 0.83 and 1.21 (below). On the clean quad, `STAGE1_S` 0.25 s and
+  1.0 s give roll rise 90 and 95 ms, delay 12.1 and 11.8 ms, gain 1.22 and 1.29; pitch rise
+  116 and 92 ms, delay 18.8 and 20.6 ms, gain 0.89 and 0.75, all within their spreads of the
+  0.5 s values.
+
+### Real logs (Task 7)
+
+Per rate axis, from `estimate` and `fit_step` on the analyzer's spans. "Stage one" is the
+stick windows seen by stage one and how many of them have a moving stick (std at least 0.02 of
+full stick); "kept" are the windows whose x-hat moves at least 0.05 rad/s. Inverse is the
+curve's lowest value before it reaches 10 % of its final value, over that final value (gate
+−0.2).
+
+| Log, axis | Stage one (moving) | Strength | Kept | VAF | Skill | Inverse | Gain | Outcome |
+|---|---|---|---|---|---|---|---|---|
+| `bf15f2d3` roll | 101 (35) | 0.81 | 39 | 0.83 | 0.72 | +0.03 | 1.21 ± 0.12 | rise 85 ± 11 ms, overshoot 1 ± 3 %, delay 12 ± 4 ms |
+| `bf15f2d3` pitch | 101 (67) | 0.70 | 83 | 0.66 | 0.71 | −0.13 | 0.83 ± 0.13 | rise 121 ± 19 ms, overshoot 0 ± 1 %, delay 17 ± 12 ms |
+| `bf15f2d3` yaw | 101 (4) | 0.38 | 0 | | | | | "only 0 windows of 1.5 s in ALTCTL have enough stick input" |
+| `fe53b4ce` roll | 40 (10) | 0.87 | 11 | 0.81 | 0.79 | +0.08 | | "does not fit a second-order loop (residual 11 % ...)" |
+| `fe53b4ce` pitch | 40 (32) | 0.86 | 33 | 0.75 | 0.75 | −0.63 | | "first moves the wrong way (to −0.63 ...): even separated through the stick ..." |
+| `fe53b4ce` yaw | 40 (2) | 0.55 | 2 | | | | | "only 2 windows ... have enough stick input" |
+| `0e913883` roll | 37 (11) | 0.61 | 18 | 0.00 | | | | "the model explains 0 %, under 50 %" |
+| `0e913883` pitch | 37 (14) | 0.90 | 15 | 0.18 | | | | "the model explains 18 %, under 50 %" |
+| `0e913883` yaw | 37 (6) | 0.31 | 2 | | | | | "only 2 windows ... have enough stick input" |
+
+- The new path gives the first rate step numbers from Altitude flight on the public logs:
+  `bf15f2d3` roll and pitch. Before this plan both were refused as moving the wrong way first
+  (−1.09 and −1.82). The tests `test_fifo_clean_log_rate_steps_through_the_stick`,
+  `test_fifo_vibrating_log_rate_steps_through_the_stick` and
+  `test_fifo_unstable_log_rate_steps_through_the_stick` replace
+  `test_fifo_clean_log_rate_steps_move_the_wrong_way_first` and
+  `test_vibrating_and_unstable_quad_rate_steps_are_refused`. They pin rise (10 %), overshoot
+  (3 points), delay (3 ms), gain (0.05) and strength (0.05) on the published axes, and the
+  reason and its number on the refused ones.
+- `bf15f2d3` yaw is refused, as the design expects, but **not** with "the stick does not move
+  in ALTCTL" (brief, Step 3): the yaw stick moves (std 0.008 over the flight) at least 0.02 in 4
+  of the 101 windows, so the reason is the window count: x-hat never reaches 0.05 rad/s.
+- `fe53b4ce` roll is not published, as the design expected: its separated curve has no wrong-way
+  move and settles at 1.09, but a second-order loop fits it only to 11 % of its range, over the
+  10 % limit, from 11 windows. Pitch (the 18 Hz vibration) still dips first, and yaw has 2
+  windows, as expected.
+- `0e913883` (the unstable quad, oscillating near 40 Hz) is refused on every axis: roll and pitch
+  by the VAF gate, yaw by the window count. Before, roll did not fit, pitch moved the wrong way
+  (−2.89) and yaw was VAF-refused at 33 %.
+- Every other public-log pin is unchanged: the 286 Hz octo and the 48 Hz quad stay on today's
+  path with today's reasons (the 48 Hz quad's yaw is still withheld by the spread rule, so the
+  steady-gain gate, which runs first, passes it), and both octo FIFO logs keep their dropout
+  reason. The steady-gain gate moved no pin.
+- Judgement of `bf15f2d3`'s numbers (P 0.15, D 0.003, `IMU_GYRO_CUTOFF` 20 Hz,
+  `IMU_DGYRO_CUTOFF` 15 Hz). Roll's 12 ± 4 ms delay is consistent with the group delay of
+  PX4's second-order 20 Hz gyro low-pass on the measured rate (about 11 ms), plus a sample;
+  it holds at 11.8 to 12.1 ms over stage-one horizons of 0.25 to 1.0 s. A rise of 85 ms (ζ
+  0.82, ωn 30 rad/s) is plausible for default-sized gains behind 20 and 15 Hz filters. Pitch's
+  121 ± 19 ms and 17 ± 12 ms come from a noisier curve (spread 0.05 to 0.18 per lag sample) with
+  a plateau near 0.1 between 30 and 50 ms; the wide delay spread says so honestly. The concern
+  is the **steady gain**: a rate loop settles at its setpoint, and the curves settle at 1.21
+  (roll) and 0.83 (pitch), against 0.98 to 1.05 on every synthetic case. Both pass the gate
+  (0.25 plus the spread), and a gain-1 model does not fit roll (residual 13 %), so the fitted
+  shape is self-consistent. The offset holds over stage-one horizons of 0.25 to 1.0 s and does
+  not shrink when only the windows with the most stick input are kept (roll 1.26 and 1.34 at
+  x-hat thresholds 0.1 and 0.15 rad/s), so it is not variance and not a weak instrument. The
+  likely cause is a path from the stick to the rate outside the rate setpoint, or a pilot whose
+  small corrections (stick std 0.05 roll, 0.085 pitch of full stick) follow the disturbance;
+  the synthetic flight has neither. A pure scale error leaves rise, overshoot and delay
+  unchanged; a slow component would not, so these two readings may carry a bias their spreads
+  do not show (Deferred).
+- Runtime on `bf15f2d3` (668 Hz, 59 s in the air, 101 stick candidate windows): `estimate` takes
+  0.96 s on roll and 1.04 s on pitch, of which stage one is 0.21 s; `fit_step` 0.1 s. Today's
+  `deconvolve` on the same spans takes 0.76 to 0.80 s. Stage one is about a quarter of stage
+  two, not three times it as estimated in Task 4's review; the multicopter plan's high-rate
+  scaling item (the n_resp² bootstrap blocks) is still the cost that grows.
 
 ## Deferred
 
-(none yet)
+Found in review or on the real logs and left for later, roughly by value:
+
+- The steady gain off 1 on `bf15f2d3` (roll 1.21 ± 0.12, pitch 0.83 ± 0.13, above). Find the
+  path the instrument does not exclude (pilot corrections, the tilt to velocity to rotor-drag
+  moment path, roll-pitch coupling), and decide whether `MAX_GAIN_ERROR` 0.25 is the right
+  gate or whether the gain should be shown in the reading. A flight with deliberate sharp
+  doublets on these vehicles would tell the pilot-correction case apart.
+- An overdamped fit reads its overshoot spread from a quantity clipped at 0: `bf15f2d3` pitch
+  reads "overshoot 0 ± 1 %" with ζ 0.89 ± 0.30, from a curve that swings by up to 0.25 after
+  its rise. The ± looks tighter than the curve.
+- Position mode and missions (POSCTL, AUTO) still run today's least squares on the setpoint,
+  which is biased there; the attitude loop in POSCTL has the same problem (its setpoint comes
+  from the velocity controller). The design keeps the instrument a property of the loop, so
+  these can follow. The 286 Hz octo's spike curves through the stick in POSCTL were implausible
+  (gains 1.3 to 1.5), so the stick alone is not the instrument there.
+- The gates judge the structural model without the per-window intercept that the IV solve
+  uses: conservative (the residual can only be larger), but undocumented in `_Pool`'s
+  docstring. The pool-mixing test's 1e-3 curve check cannot see the intercept, and no unit test
+  pins it.
+- Acro windows and today's path keep the per-window constant in the structural error that the
+  intercept removed from the stick path (no mean removal at all on those rows). Its size on a
+  held Acro rate command is not measured.
+- Untested branches: stick-mode names other than ALTCTL in `{modes}` ("STAB and ALTCTL"); the
+  stick path's "fill one block" and missing-setpoint wording; that the gain gate skips non-rate
+  loops through `_axis` and runs before `_too_spread`; Acro and stick windows in one flight
+  through `estimate` (the VAF denominator then mixes demeaned and undemeaned rows); `stick_gaps`
+  edge cases. A NaN gain would print "settles at nan".
+- Synthetic generator: the `pilot_feedback` path has no rate = G(rate setpoint) consistency test
+  (checked by hand in review: residual std 0.19 to 0.20 with d = 0.2); `pilot_feedback` 1.0 is
+  marginally stable (0.26 rad phase margin); the pilot lag rounds to 62 samples (0.248 s); the
+  stick is not clipped under pilot feedback.
+- Yaw's instrument strength is capped near 0.67 by the 0.5 s stage-one horizon against the yaw
+  attitude loop's 0.9 s time constant; on the public logs yaw has too few stick windows anyway.
+- `_Pool.missing` is a mutable attribute set from outside; split detection relies on the
+  identity of the regressor array; the sha1 pin of Task 3 may differ across platforms;
+  `mode_spans` fuses touching input spans (harmless, `split_spans` never yields them); the
+  seed-1 roll fit is computed twice in the tests; the quiet-hover test uses `MIN_INSTRUMENT`
+  rather than a literal 0.2.

@@ -707,49 +707,79 @@ def test_quad_log_at_48_hz_never_reads_a_rise_it_cannot_resolve(quad_log_path):
         assert out.measures[f"rate.{axis}.rise_time_s"] >= MIN_RISE_SAMPLES / fs
 
 
-# Rate steps on the 668 Hz quad (ALTCTL, little stick): the rate setpoint is mostly the
-# attitude loop's reaction to the measured motion, so the deconvolved curve first swings the
-# wrong way (no time shift of the setpoint removes it). The plan expected roll and pitch fitted
-# on the clean log; the inverse-response gate refuses them (see the plan's Amendments).
-_INVERSE = re.compile(r"first moves the wrong way \(to (-?[\d.]+) of its final value\): the "
-                      r"rate setpoint follows the measured attitude in this mode \(closed loop\)")
+# Rate steps on the 668 Hz quads, flown in ALTCTL: the rate setpoint is mostly the attitude
+# loop's reaction to the measured motion, so each axis takes the stick-separated path (the
+# closed-loop rate plan, Task 7). Values measured when that path was written; the plan's
+# Amendments hold the per-axis table (instrument strength, windows, VAF, skill, gain).
+_THROUGH_THE_STICK = re.compile(r"\(\d+ windows, separated through the stick in ALTCTL, model "
+                                r"explains \d+ % of what the setpoint alone does not\)\.$")
+_WRONG_WAY = re.compile(r"first moves the wrong way \(to (-?[\d.]+) of its final value\): even "
+                        r"separated through the stick")
 
 
-def _inverse(f):
-    m = _INVERSE.search(f.detail)
-    assert m and f.value is None and f.level == "info", f.detail
-    return float(m.group(1))
+def _check_stick(out, expected):
+    """expected: axis -> refusal text (as _check_real), or (rise s, overshoot fraction, delay s,
+    gain, instrument strength): published through the stick, within _check_real's tolerances,
+    the gain within 0.05 and the strength within 0.05."""
+    _check_real(out, {
+        axis: want if isinstance(want, str) else (*want[:3], "info")
+        for axis, want in expected.items()
+    })
+    for axis, want in expected.items():
+        if isinstance(want, str):
+            assert f"rate.{axis}.step_gain" not in out.measures
+            continue
+        gain, instrument = want[3:]
+        assert _THROUGH_THE_STICK.search(_finding(out, axis).detail), _finding(out, axis).detail
+        assert out.measures[f"rate.{axis}.step_gain"] == pytest.approx(gain, abs=0.05)
+        assert out.measures[f"rate.{axis}.step_instrument"] == pytest.approx(instrument, abs=0.05)
+        assert _plot(out, axis) is not None
 
 
 @pytest.mark.reallog
-def test_fifo_clean_log_rate_steps_move_the_wrong_way_first(fifo_clean_path):
-    out = _real(fifo_clean_path)
-    for axis in ("roll", "pitch"):
-        assert -2.5 < _inverse(_finding(out, axis)) < -0.5  # -1.09, -1.82
-    # yaw ends near 0 (final value 3 % of its range): not judged by its wrong-way move
-    assert "does not fit a second-order loop" in _finding(out, "yaw").detail
-    for axis in AXES:
-        assert f"rate.{axis}.delay_s" not in out.measures
-        assert _plot(out, axis) is not None  # the curve is still shown
+def test_fifo_clean_log_rate_steps_through_the_stick(fifo_clean_path):
+    # Roll 39 windows, strength 0.81, VAF 0.83, rise 85 +- 11 ms, overshoot 1 +- 3 %, delay
+    # 12 +- 4 ms, gain 1.21 +- 0.12. Pitch 83 windows, strength 0.70, VAF 0.66, rise 121 +- 19
+    # ms, overshoot 0 +- 1 %, delay 17 +- 12 ms, gain 0.83 +- 0.13. Today's estimator read both
+    # as moving the wrong way first (-1.09, -1.82). Yaw: the stick moves in 4 of 101 windows
+    # (std at least 0.02), but its part of the yaw-rate setpoint never reaches 0.05 rad/s, so
+    # the reason is the window count, not "the stick does not move" (plan Amendments).
+    _check_stick(_real(fifo_clean_path), {
+        "roll": (0.085, 0.01, 0.012, 1.21, 0.81),
+        "pitch": (0.121, 0.0, 0.017, 0.83, 0.70),
+        "yaw": "not measured: only 0 windows of 1.5 s in ALTCTL have enough stick input",
+    })
 
 
 @pytest.mark.reallog
-def test_vibrating_and_unstable_quad_rate_steps_are_refused(
-    fifo_vibrating_path, fifo_unstable_path
-):
-    # Vibrating: roll fitted (overshoot 16 +- 19 %) before the inverse-response gate, from a
-    # curve that dips to -0.9 of its final value; pitch dips too; yaw is refused by the VAF gate
-    # at the 50 % line. Unstable: pitch dips (-2.89); roll ends near 0 (4 % of its range) and
-    # does not fit; yaw is VAF-refused (33 %).
+def test_fifo_vibrating_log_rate_steps_through_the_stick(fifo_vibrating_path):
+    # Roll: 11 windows through the stick (strength 0.87, VAF 0.81), a curve that settles at 1.09
+    # without a wrong-way move, but that a second-order loop fits only to 11 % of its range.
+    # Pitch (the 18 Hz vibration): 33 windows (strength 0.86, VAF 0.75), and the separated curve
+    # still dips first. Yaw: the stick moves in 2 of 40 windows.
     out = _real(fifo_vibrating_path)
-    assert -1.2 < _inverse(_finding(out, "roll")) < -0.6
-    assert -10.0 <= _inverse(_finding(out, "pitch")) < -0.5
-    assert "follows its setpoint too loosely" in _finding(out, "yaw").detail
-    assert not any(k.startswith("rate.") and k.endswith("delay_s") for k in out.measures)
-    out = _real(fifo_unstable_path)
-    assert -10.0 <= _inverse(_finding(out, "pitch")) < -0.5
-    assert "does not fit a second-order loop" in _finding(out, "roll").detail
-    assert "the model explains 33 %" in _finding(out, "yaw").detail
+    _check_stick(out, {
+        "roll": "not measured: the step response does not fit a second-order loop (residual 11 %",
+        "pitch": "not measured: the step response first moves the wrong way",
+        "yaw": "not measured: only 2 windows of 1.5 s in ALTCTL have enough stick input",
+    })
+    m = _WRONG_WAY.search(_finding(out, "pitch").detail)
+    assert m, _finding(out, "pitch").detail
+    assert float(m.group(1)) == pytest.approx(-0.63, abs=0.1)
+    assert _plot(out, "roll") is not None and _plot(out, "pitch") is not None  # still shown
+
+
+@pytest.mark.reallog
+def test_fifo_unstable_log_rate_steps_through_the_stick(fifo_unstable_path):
+    # Roll (37 windows in stage one, strength 0.61) and pitch (strength 0.90): the separated
+    # model explains 0 % and 18 % of the measured rate, under the 50 % gate. Yaw: 2 windows.
+    _check_stick(_real(fifo_unstable_path), {
+        "roll": "not measured: the measured rate follows its setpoint too loosely to estimate a "
+                "step response: the model explains 0 %",
+        "pitch": "not measured: the measured rate follows its setpoint too loosely to estimate a "
+                 "step response: the model explains 18 %",
+        "yaw": "not measured: only 2 windows of 1.5 s in ALTCTL have enough stick input",
+    })
 
 
 @pytest.mark.reallog
