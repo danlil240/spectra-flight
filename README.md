@@ -13,8 +13,15 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   vibration, accelerometer clipping, estimator resets, GPS quality, RC and data-link loss,
   logging dropouts and parameters changed from default. Repeated log messages are collapsed
   into one timeline event with a count.
-- Rate-loop tracking for multicopters: how closely each axis follows its rate setpoint, and
-  the delay between them.
+- Tuning for multicopters, for the rate, attitude, velocity and position loops: tracking
+  error, and the step response estimated from ordinary flight (rise time, overshoot and delay,
+  each with its spread, and the curve against the fitted model). Also oscillation peaks in
+  the body rates and motor commands, time at motor, torque and integrator limits, and gyro
+  noise before and after filtering. A measure that the log cannot support gives no number and
+  says why. Findings are grouped by loop under Tuning; step responses and spectra are plotted
+  over lag and frequency.
+- The step-response measure `<loop>.<axis>.overshoot` is a fraction of the gain; the
+  finding's value is the same overshoot in %.
 - The app: open a log, see the summary and the findings grouped by job, click a finding to
   get its plots at the right time window, a timeline of modes, flights and messages, and a
   signal browser for adding any logged signal to the plot.
@@ -23,7 +30,17 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 
 Checks as files (YAML), drag analysis, the identified vehicle model, crash investigation,
 fixed-wing and VTOL analyzers, and the HTML report. Logs from fixed-wing and VTOL vehicles
-get the flight summary only; the rate-tracking analyzer reports itself as not applicable.
+get the flight summary only; the tuning analyzers report themselves as not applicable.
+
+## Logging for tuning
+
+The default logging profile records the loops at about 50 Hz, too slowly for oscillations or
+a step response. Set `SDLOG_PROFILE` to 273 (default, bit 4 high rate, and bit 8 raw gyro
+FIFO) before the flight; bit 4 alone (value 17 with the default) gives everything except the
+noise analysis, which needs the raw gyro. Fly with some stick input on each axis: windows
+without it are not used for the step response. The raw gyro FIFO is heavy: with an 8 kHz IMU
+the logger can drop data hundreds of times a flight, and the analyses need unbroken stretches
+(1.5 s for a rate step, 1 s for a spectrum), so check the logging-dropouts finding.
 
 ## Command line
 

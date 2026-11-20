@@ -350,3 +350,15 @@ def test_octo_fifo_with_large_dropouts_completes(fifo_octo_path):
         # about 44 % of the 8.4 kHz samples are not logged, outside the logging dropouts
         m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
         assert m and 35 <= int(m.group(1)) <= 55
+
+
+@pytest.mark.reallog
+def test_unstable_quad_raw_noise_is_its_oscillation(fifo_unstable_path):
+    out, na = _real(fifo_unstable_path)
+    assert na == []
+    roll = _finding(out, "roll")
+    m = re.search(
+        r"dominant raw peaks at (\d+) Hz \([\d.]+ rad/s RMS, (\d+) % of the raw", roll.detail
+    )
+    assert m, roll.detail
+    assert 40 <= int(m.group(1)) <= 44 and int(m.group(2)) >= 70

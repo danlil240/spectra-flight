@@ -395,3 +395,12 @@ def test_fifo_clean_log_attitude_step(fifo_clean_path):
         f = _att_step(out, axis)
         assert f.value is not None, f.detail
         assert out.measures[f"attitude.{axis}.step_skill"] >= 0.5
+
+
+@pytest.mark.reallog
+def test_quad_log_roll_attitude_is_gated_by_stick_input(quad_log_path):
+    # 21 min of gentle flight with one logging dropout: the roll setpoint never moves 0.02 rad
+    # (standard deviation) over a 3 s window, so the input gate, not the log, refuses it
+    roll = _att_step(_real_step(quad_log_path), "roll")
+    assert roll.value is None and roll.level == "info"
+    assert "only 0 windows of 3 s have enough setpoint input" in roll.detail

@@ -10,7 +10,10 @@ from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers import tuning
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
 from spectra_flight.engine.analyzers.tuning import limits
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import EVENTS, quad_hover_log
 
@@ -219,3 +222,30 @@ def test_registered_for_multicopters_only():
     assert limits.ANALYZER.name == "limits"
     assert limits.ANALYZER.job == "tuning"
     assert limits.ANALYZER.vehicle_classes == ("multicopter",)
+
+
+# --- public logs -------------------------------------------------------------------------------
+def _real(path):
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    out, na = _run(load_ulog(path, topics))
+    assert na == []
+    return out
+
+
+@pytest.mark.reallog
+def test_unstable_quad_runs_its_motors_into_their_limits(fifo_unstable_path):
+    out = _real(fifo_unstable_path)
+    motors = _finding(out, "motors")
+    assert motors.level == "warning"
+    assert motors.value == pytest.approx(43.8, abs=3.0)
+    assert "Motor 4" in motors.detail
+    torque = _finding(out, "torque")
+    assert torque.level == "warning" and torque.value == pytest.approx(62.5, abs=5.0)
+
+
+@pytest.mark.reallog
+def test_clean_quad_stays_inside_its_limits(fifo_clean_path):
+    out = _real(fifo_clean_path)
+    for name in ("motors", "torque", *(f"integrator.{a}" for a in AXES)):
+        f = _finding(out, name)
+        assert f.level == "info" and f.value < 5.0, f.detail

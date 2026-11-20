@@ -19,7 +19,11 @@ from spectra_flight.engine.analyzers.tuning.loops import (
     median_rate,
     split_spans,
 )
-from spectra_flight.engine.analyzers.tuning.step_response import StepCurve, deconvolve
+from spectra_flight.engine.analyzers.tuning.step_response import (
+    MIN_RISE_SAMPLES,
+    StepCurve,
+    deconvolve,
+)
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
@@ -474,6 +478,81 @@ def test_octo_log_rate_step_response(octo_log_path):
 @pytest.mark.reallog
 def test_quad_log_rate_step_response(quad_log_path):
     _check_real(_real(quad_log_path), QUAD_EXPECTED)
+
+
+@pytest.mark.reallog
+def test_quad_log_at_48_hz_never_reads_a_rise_it_cannot_resolve(quad_log_path):
+    # The plan expected "logged too slowly" on every axis; the gate fires only when the fitted
+    # rise is under MIN_RISE_SAMPLES samples (Task 6 ruling). Each axis is either refused with a
+    # reason or rises over at least 5 samples: roll and pitch are refused by the VAF gate, yaw
+    # rises in about 194 ms, 9 samples at 48 Hz.
+    out = _real(quad_log_path)
+    fs = 48.0
+    for axis in AXES:
+        f = _finding(out, axis)
+        if f.value is None:
+            assert "not measured: " in f.detail and f.level == "info"
+            continue
+        assert out.measures[f"rate.{axis}.rise_time_s"] >= MIN_RISE_SAMPLES / fs
+
+
+# Rate steps on the clean 668 Hz quad (ALTCTL, little stick): the rate setpoint is mostly the
+# attitude loop's reaction to the measured motion, so the deconvolved curve dips to about -0.7
+# in its first 25 ms (no time shift of the setpoint removes it) and no second-order model fits
+# it. The plan expected roll and pitch fitted; the refusal stands (see the plan's Amendments).
+FIFO_CLEAN_RESIDUAL = {"roll": 10, "pitch": 12, "yaw": 33}
+
+
+@pytest.mark.reallog
+def test_fifo_clean_log_rate_steps_are_refused_by_the_fit(fifo_clean_path):
+    out = _real(fifo_clean_path)
+    for axis, pct in FIFO_CLEAN_RESIDUAL.items():
+        f = _finding(out, axis)
+        assert f.value is None and f.level == "info"
+        assert f"does not fit a second-order loop (residual {pct}% of its range" in f.detail
+        assert f"rate.{axis}.delay_s" not in out.measures
+        assert _plot(out, axis) is not None  # the curve is still shown
+
+
+@pytest.mark.reallog
+def test_vibrating_quad_roll_rate_step(fifo_vibrating_path):
+    # roll fits, with a wide overshoot spread; pitch carries the 18 Hz oscillation and does not
+    # fit; yaw is refused by the VAF gate at the 50 % line
+    out = _real(fifo_vibrating_path)
+    assert out.measures["rate.roll.overshoot"] == pytest.approx(0.16, abs=0.05)
+    assert out.measures["rate.roll.overshoot_std"] > 0.1
+    assert out.measures["rate.roll.delay_s"] == pytest.approx(0.023, abs=0.005)
+    assert _finding(out, "roll").level == "info"
+    assert "does not fit a second-order loop" in _finding(out, "pitch").detail
+    assert "follows its setpoint too loosely" in _finding(out, "yaw").detail
+
+
+@pytest.mark.reallog
+def test_octo_fifo_logs_have_no_step_window_between_dropouts(
+    fifo_octo_path, fifo_octo_quiet_path
+):
+    # The plan expected kept windows clear of the 12.5 s of dropouts on the first and an input
+    # gate on the quiet one; both logs drop data hundreds of times, never more than 0.15 s
+    # apart, so no window fits between dropouts and the reason says so, not the stick.
+    for path in (fifo_octo_path, fifo_octo_quiet_path):
+        out = _real(path)
+        assert out.plots == []
+        for f in out.findings:
+            assert f.value is None and f.level == "info"
+            if f.id.startswith(("tuning.rate.", "tuning.attitude.")):
+                assert "no in-air span between logging dropouts holds one" in f.detail, f.detail
+                assert "input" not in f.detail
+
+
+@pytest.mark.reallog
+def test_octo_fifo_log_whole_tuning_job_completes(fifo_octo_path):
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    out, na = _run(load_ulog(fifo_octo_path, topics), analyzer_list=tuning.ANALYZERS)
+    assert na == []
+    assert not [f for f in out.findings if f.id.startswith("engine.")]  # nothing raised
+    jobs = {f.id.split(".")[1] for f in out.findings}
+    assert jobs == {"rate", "attitude", "velocity", "position", "oscillation", "limits", "noise"}
+    json.dumps([dataclasses.asdict(f) for f in out.findings])
 
 
 def _local_findings(path):

@@ -2,14 +2,22 @@ import math
 import warnings
 
 import numpy as np
+import pytest
 
+from spectra_flight.engine.analyzers._common import air
+from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.tuning.loops import (
     LOOPS,
     median_rate,
     split_spans,
     uniform_pair,
 )
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
+from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.signals import Signal
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
+from spectra_flight.engine.vehicle import detect_vehicle
 
 
 def test_split_spans_cuts_at_dropouts():
@@ -47,3 +55,17 @@ def test_median_rate_without_two_distinct_times_is_nan():
         warnings.simplefilter("error")
         assert math.isnan(median_rate(np.array([1.0, 1.0])))
         assert math.isnan(median_rate(np.array([])))
+
+
+@pytest.mark.reallog
+def test_dense_dropouts_leave_only_short_spans(fifo_clean_path, fifo_octo_path):
+    # The coax octo drops data about 800 times in 36 s in the air: no span between dropouts
+    # reaches 0.2 s. The clean quad's 62 short dropouts leave spans of several seconds.
+    longest = {}
+    for name, path in (("clean", fifo_clean_path), ("octo", fifo_octo_path)):
+        log = load_ulog(path, SEGMENT_TOPICS | VEHICLE_TOPICS)
+        ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+        spans = split_spans(air(ctx), log.dropouts)
+        longest[name] = max(t1 - t0 for t0, t1 in spans)
+    assert longest["octo"] < 0.2
+    assert longest["clean"] > 3.0

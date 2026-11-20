@@ -3,14 +3,23 @@ import math
 import numpy as np
 import pytest
 
+from spectra_flight.engine.analyzers._common import air
+from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.tuning import spectrum
+from spectra_flight.engine.analyzers.tuning.loops import split_spans
 from spectra_flight.engine.analyzers.tuning.spectrum import (
     find_peaks_db,
     strongest_window,
     unbroken_runs,
     welch_in_air,
 )
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
+from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.signals import Signal
+from spectra_flight.engine.topic_map import topics_for
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
+from spectra_flight.engine.vehicle import detect_vehicle
 
 FS = 250.0
 
@@ -176,3 +185,22 @@ def test_a_spectrum_on_unbroken_runs_does_not_see_the_holes():
     rms = math.sqrt(psd[above].sum() * (f[1] - f[0]))
     rms_ref = math.sqrt(psd_ref[above].sum() * (f_ref[1] - f_ref[0]))
     assert rms == pytest.approx(rms_ref, rel=0.05)
+
+
+def _in_air_roll_spectrum(path):
+    log = load_ulog(path, topics_for(["rate.roll.measured"]) | SEGMENT_TOPICS | VEHICLE_TOPICS)
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    sig = log.signal("vehicle_angular_velocity.xyz[0]")
+    f, psd = welch_in_air(sig, split_spans(air(ctx), log.dropouts))
+    return f, psd, spectrum.sample_rate(sig.t) / 2.0
+
+
+@pytest.mark.reallog
+def test_peaks_on_the_unstable_and_the_clean_quad(fifo_unstable_path, fifo_clean_path):
+    # Unstable: the 42 Hz roll oscillation stands about 21 dB above its floor. Clean: no local
+    # maximum reaches 10 dB (the highest, 44 Hz, stands about 8.7 dB above).
+    f, psd, nyquist = _in_air_roll_spectrum(fifo_unstable_path)
+    peaks = find_peaks_db(f, psd, nyquist)
+    assert peaks and peaks[0][0] == pytest.approx(42.0, abs=1.5)
+    f, psd, nyquist = _in_air_roll_spectrum(fifo_clean_path)
+    assert find_peaks_db(f, psd, nyquist) == []

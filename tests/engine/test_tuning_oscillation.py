@@ -10,7 +10,10 @@ from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers import tuning
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
 from spectra_flight.engine.analyzers.tuning import oscillation
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import quad_hover_log
 
@@ -192,3 +195,57 @@ def test_registered_for_multicopters_only():
     assert oscillation.ANALYZER.name == "oscillation"
     assert oscillation.ANALYZER.job == "tuning"
     assert oscillation.ANALYZER.vehicle_classes == ("multicopter",)
+
+
+# --- public logs -------------------------------------------------------------------------------
+def _real(path):
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    return _analyze(load_ulog(path, topics))
+
+
+@pytest.mark.reallog
+def test_clean_quad_has_no_oscillation(fifo_clean_path):
+    out = _real(fifo_clean_path)
+    for name in (*AXES, "motors"):
+        f = _finding(out, name)
+        assert f.level == "info" and f.value == 0.0, f.detail
+        assert "no oscillation peak between 2 and 267 Hz" in f.detail
+
+
+@pytest.mark.reallog
+def test_vibrating_quad_oscillates_in_pitch(fifo_vibrating_path):
+    out = _real(fifo_vibrating_path)
+    pitch = _finding(out, "pitch")
+    assert pitch.level == "warning"
+    assert out.measures["oscillation.pitch.peak_hz"] == pytest.approx(18.0, abs=1.5)
+    assert pitch.value == pytest.approx(0.289, rel=0.15)
+    assert _finding(out, "motors").level == "warning"
+
+
+@pytest.mark.reallog
+def test_unstable_quad_oscillates_on_every_axis(fifo_unstable_path):
+    out = _real(fifo_unstable_path)
+    for name, hz in (("roll", 42.0), ("pitch", 40.0), ("yaw", 42.0), ("motors", 42.0)):
+        assert _finding(out, name).level == "warning", name
+        assert out.measures[f"oscillation.{name}.peak_hz"] == pytest.approx(hz, abs=1.5), name
+    assert _finding(out, "roll").value == pytest.approx(1.40, rel=0.15)
+
+
+@pytest.mark.reallog
+def test_octo_fifo_logs_have_no_span_for_a_spectrum(fifo_octo_path, fifo_octo_quiet_path):
+    # hundreds of logging dropouts leave no in-air span longer than 0.15 s
+    for path in (fifo_octo_path, fifo_octo_quiet_path):
+        out = _real(path)
+        for name in (*AXES, "motors"):
+            f = _finding(out, name)
+            assert f.value is None and f.level == "info"
+            assert "no in-air span is long enough for a 1 s spectrum segment" in f.detail
+
+
+@pytest.mark.reallog
+def test_quad_log_at_48_hz_is_too_slow_for_oscillations(quad_log_path):
+    out = _real(quad_log_path)
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.value is None and f.level == "info"
+        assert "logged too slowly (48 Hz)" in f.detail and "SDLOG_PROFILE" in f.detail

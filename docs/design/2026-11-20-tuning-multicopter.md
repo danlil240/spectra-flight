@@ -94,6 +94,15 @@ first cut (a deferred item: the correlation lag includes the response's own phas
 the fit is poor, the numbers are withheld and only the curve is shown. C was dropped for lack
 of data on normal flights.
 
+**Note, 2026-11-20 (during execution):** the estimator became time-domain regularised
+least-squares deconvolution over the same windows, not Wiener deconvolution in the frequency
+domain. On 1.5 s windows the frequency-domain method's taper and window edges biased the
+synthetic answers (delay 8 to 38 ms early, overshoot 12 to 22 points high); the time-domain
+method regresses each sample only on input history inside its window and recovers them
+within a fraction of a millisecond and a point. The output and the fit are as above. Numbers
+therefore differ from Flight Review's by design. See the plan's Amendments
+(`docs/plans/2026-11-20-tuning-multicopter.md`), which also add the VAF and skill gates.
+
 ## The design
 
 ### Plots that are not over time
