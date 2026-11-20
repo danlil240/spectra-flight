@@ -13,13 +13,20 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   vibration, accelerometer clipping, estimator resets, GPS quality, RC and data-link loss,
   logging dropouts and parameters changed from default. Repeated log messages are collapsed
   into one timeline event with a count.
-- Tuning for multicopters, for the rate, attitude, velocity and position loops: tracking
-  error, and the step response estimated from ordinary flight (rise time, overshoot and delay,
-  each with its spread, and the curve against the fitted model). Also oscillation peaks in
-  the body rates and motor commands, time at motor, torque and integrator limits, and gyro
-  noise before and after filtering. A measure that the log cannot support gives no number and
-  says why. Findings are grouped by loop under Tuning; step responses and spectra are plotted
-  over lag and frequency.
+- Tuning for multicopters: tracking error for the rate, attitude, velocity and position
+  loops; oscillation peaks in the body rates and motor commands; time at motor, torque and
+  integrator limits; gyro noise before and after filtering. Findings are grouped by loop under
+  Tuning; step responses and spectra are plotted over lag and frequency.
+- Step responses (rise time, overshoot and delay, each with its spread, and the curve against
+  the fitted model), estimated from the flight's own stick input. What to expect:
+  - Attitude: works from ordinary stabilised flight with some stick input.
+  - Rate: needs sharp stick inputs. In attitude-stabilised modes the rate setpoint mostly
+    comes from the attitude loop reacting to the measured motion, the curve first moves the
+    wrong way, and it is refused. Acro gives the rate loop a direct setpoint.
+  - Velocity and position: rarely measurable from ordinary flight; none of the public test
+    logs gives one.
+  - A refused measure gives no number and says why (too little input, logged too slowly,
+    closed loop, poor fit, dropouts); the curve is still shown when there is one.
 - The step-response measure `<loop>.<axis>.overshoot` is a fraction of the gain; the
   finding's value is the same overshoot in %.
 - The app: open a log, see the summary and the findings grouped by job, click a finding to
@@ -37,8 +44,9 @@ get the flight summary only; the tuning analyzers report themselves as not appli
 The default logging profile records the loops at about 50 Hz, too slowly for oscillations or
 a step response. Set `SDLOG_PROFILE` to 273 (default, bit 4 high rate, and bit 8 raw gyro
 FIFO) before the flight; bit 4 alone (value 17 with the default) gives everything except the
-noise analysis, which needs the raw gyro. Fly with some stick input on each axis: windows
-without it are not used for the step response. The raw gyro FIFO is heavy: with an 8 kHz IMU
+noise analysis, which needs the raw gyro. Fly with some stick input on each axis (windows
+without it are not used for the step response), and with sharp inputs or in Acro for the
+rate step. The raw gyro FIFO is heavy: with an 8 kHz IMU
 the logger can drop data hundreds of times a flight, and the analyses need unbroken stretches
 (1.5 s for a rate step, 1 s for a spectrum), so check the logging-dropouts finding.
 

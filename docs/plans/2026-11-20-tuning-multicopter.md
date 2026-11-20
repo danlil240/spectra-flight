@@ -534,7 +534,7 @@ The fitted delay replaces the cross-correlation delay, which is deleted from `tr
   `tests/engine/test_tuning_*.py` (one `reallog` test each), `README.md` (what works today,
   the logging profile to use), `docs/plans/2026-11-20-tuning-multicopter.md` (amendments)
 
-- [ ] **Step 1: Regression tests (`reallog`):**
+- [x] **Step 1: Regression tests (`reallog`):**
   - `fifo_clean_path`: rate step fitted on roll and pitch; no oscillation warning on any axis;
     noise findings on all three axes.
   - `fifo_vibrating_path` and `fifo_unstable_path`: an oscillation warning on roll or pitch.
@@ -544,13 +544,13 @@ The fitted delay replaces the cross-correlation delay, which is deleted from `tr
   - `fifo_octo_quiet_path`: rate step gated by input on at least one axis.
   - `quad_log_path` (50 Hz): rate step gives "logged too slowly" on every axis.
   - `octo_log_path`: completes; values recorded as regression numbers with tolerances.
-- [ ] **Step 2:** Run them. Where a level starting point contradicts a row above (for
+- [x] **Step 2:** Run them. Where a level starting point contradicts a row above (for
   example the clean log warns), adjust the constant, record old and new value and the reason
   under Amendments in this plan; never adjust the test to fit.
-- [ ] **Step 3:** Open `bf15f2d3` and `fe53b4ce` on Flight Review and compare its rate step
+- [ ] **Step 3** (left for Daniel, see Amendments): Open `bf15f2d3` and `fe53b4ce` on Flight Review and compare its rate step
   response plots with the app's by eye; note differences under Amendments.
-- [ ] **Step 4:** Full suite and ruff; `graphify update .`.
-- [ ] **Step 5:** Commit the tests, conftest, README and plan: "Tuning: regression on the
+- [x] **Step 4:** Full suite and ruff; `graphify update .`.
+- [x] **Step 5:** Commit the tests, conftest, README and plan: "Tuning: regression on the
   public high-rate logs; record level changes".
 
 ## Amendments made during execution
@@ -610,17 +610,35 @@ These supersede the task text above where they differ.
 - Task 9: in-air spans are cut where the setpoint is NaN (an axis the flight mode does not
   control) **before** windows are laid, so a finite run is not lost to the hop grid. When at
   least one window length is missing the reason says the setpoint is missing for N s.
-- Task 12: when no window fits between logging dropouts at all (and the setpoint is not
-  missing for a window length), the reason is "no in-air span between logging dropouts holds
-  one 1.5 s window (the longest is 0.15 s)" instead of "only 0 windows have enough setpoint
-  input". Both octo FIFO logs showed the old text, which blamed a stick that was never looked
-  at.
+- Task 12: when no window fits in the air at all (and the setpoint is not missing for a
+  window length), the reason no longer says "only 0 windows have enough setpoint input", which
+  blamed a stick that was never looked at (both octo FIFO logs showed it). It says "no in-air
+  span between logging dropouts holds one 1.5 s window (the longest is 0.15 s)" when the
+  dropouts are why (the air time held a window before they cut it, and holds none after), and
+  "no unbroken in-air span holds one 20 s window (the longest is 12 s)" otherwise, a short
+  flight say (review fix round 1). `deconvolve` takes the in-air spans before the dropouts cut
+  them (`in_air`) to tell the two apart.
+- Task 12, review fix round 1 (controller ruling): an **inverse-response gate** in `fit_step`,
+  for every loop. When the mean step curve's minimum before it first reaches 10 % of its final
+  value (the median of its last fifth) is below -`MAX_INVERSE` (0.2) of that final value, the
+  curve is refused with "the step response first moves the wrong way (to -0.43 of its final
+  value): the rate setpoint follows the measured attitude in this mode (closed loop), so the
+  step cannot be separated; fly in Acro or with sharp stick inputs", worded per loop. The curve
+  is still plotted. It runs before the fit: a closed-loop curve is not evidence of a loop shape
+  either way. The synthetic tests are unaffected.
 - Task 6: the overshoot measure (`<loop>.<axis>.overshoot`) is a fraction of the gain; the
   finding value is in %. Only the rate loop has an overshoot level (30 %).
 
 ### Findings and plots
 
 - Ruling 1: Task 8 renamed the analyzer `rate_tracking` to `loop_tracking`.
+- Task 6 ruling: a step finding without a curve points at the in-air hull window, so every
+  finding has a window to click; a fitted or refused curve points at the window with the most
+  stick input.
+- Task 1 (accepted deviation): some summary helpers live in `flight.py`, not where the task
+  text put them, to avoid a circular import.
+- Task 2 (accepted deviation): `_on_analysed` moved to `TasksMixin`, so the tests' patch of
+  `load_ulog` reaches it.
 - Ruling 3: a missing data source (topic or parameter absent) is a not-applicable entry;
   data present but inadequate (too slow, too little input, poor fit, no setpoint in flight) is
   a finding with value None and the reason. So "position loop not applicable" on the octo FIFO
@@ -647,7 +665,8 @@ These supersede the task text above where they differ.
 ### Real logs (Task 12)
 
 Level constants: **none changed**. Every level row that the logs can test holds at the
-starting points, so no constant has evidence for a change. Margins, as dB above the 15-bin
+starting points, so no constant has evidence for a change. (The inverse-response gate of fix
+round 1 is a new gate, not a level.) Margins, as dB above the 15-bin
 median floor (gate `PEAK_PROMINENCE_DB` 10): clean quad, highest local maxima 8.7 (roll
 44 Hz), 7.4 (pitch 18 Hz), 4.9 (yaw 44 Hz); vibrating quad pitch 18 Hz at 30.2, roll 2 Hz at
 9.8 (the low-frequency edge, 0.2 dB under a false warning, see Deferred); unstable quad
@@ -656,14 +675,26 @@ quad 43.8 % against `LIMIT_PCT` 5, clean quad 1.2 %.
 
 Rows that differ from Step 1, and what the tests assert instead:
 
-- `fifo_clean_path`, "rate step fitted on roll and pitch": **refused** by the fit gate on
-  every axis (residual 10 %, 12 %, 33 % of the range). The deconvolved roll and pitch curves
-  pass the VAF and skill gates but swing to about -0.7 in their first 25 ms before rising.
-  Shifting the setpoint by -30 to +15 ms does not remove the dip, so it is not a time-stamp
-  offset: in ALTCTL with little stick the rate setpoint is mostly the attitude controller's
-  reaction to the measured motion, and the regression picks up that reverse path (closed-loop
-  bias). `MAX_NRMSE` stays 0.1: raising it would publish a fit of a curve no second-order loop
-  produces. The attitude steps on this log fit on roll and pitch (tested since Task 8).
+- `fifo_clean_path`, "rate step fitted on roll and pitch": **refused** on every axis. The
+  deconvolved roll and pitch curves pass the VAF and skill gates but swing to about -0.7 in
+  their first 25 ms before rising (-1.09 and -1.82 of their final values; yaw, whose curve
+  ends near 0, -29). Shifting the setpoint by -30 to +15 ms does not remove the dip, so it is
+  not a time-stamp offset: in ALTCTL with little stick the rate setpoint is mostly the
+  attitude controller's reaction to the measured motion, and the regression picks up that
+  reverse path (closed-loop bias). First refused by the fit gate (residual 10 %, 12 %, 33 %);
+  `MAX_NRMSE` stays 0.1. Since fix round 1 the inverse-response gate refuses them with the
+  reason that names the cause. The attitude steps on this log fit on roll and pitch.
+- Axes changed by the inverse-response gate on the public logs (fitted before, refused now):
+  vibrating quad rate roll (curve to -0.90 of its final value; it had published overshoot
+  16 +- 19 %, delay 23 +- 16 ms); unstable quad attitude roll (-0.71: its 42 Hz oscillation
+  keeps the curve near -0.3 for 100 ms; it had published 68 % overshoot, 112 ms delay); 286 Hz
+  octo rate pitch (-0.26: the curve sits between -0.05 and -0.25 for about 100 ms before
+  rising; it had published rise 101 ms, overshoot 44 %, delay 91 ms, a warning, the only
+  overshoot warning on the public logs). Threshold not loosened. Refused before and now
+  refused for this reason instead of the fit residual: clean quad rate roll, pitch, yaw;
+  vibrating quad rate pitch (-2.49); unstable quad rate roll (-18) and pitch (-2.89). Nothing
+  else changes: every other fitted attitude axis, the octo's rate roll and the 48 Hz quad's
+  rate yaw still fit, and no velocity or position step fitted before.
 - `fifo_octo_path`, "no kept step window overlaps a dropout": the log drops data 809 times
   (511 of them over 0 ms), and no in-air span between dropouts is longer than 0.15 s, so no
   window is kept on any loop, and no 1 s spectrum segment exists for oscillation or noise. The
@@ -676,11 +707,19 @@ Rows that differ from Step 1, and what the tests assert instead:
   only when the fitted rise is under five samples. Roll and pitch are refused by the VAF gate
   (40 % and 32 %); yaw fits with rise 194 ms, 9 samples at 48 Hz. The test asserts each axis is
   either refused with a reason or rises over at least five samples.
-- `octo_log_path`: completes; the regression values are those recorded in Tasks 6 and 8 and
-  unchanged since. Rate (in the tests with 10 % / 3 points / 3 ms): roll rise 117 ms,
-  overshoot 0, delay 56 ms; pitch 101 ms, 44 % (warning), 91 ms; yaw does not fit. Attitude
-  (the tests assert a fit with skill at least 0.5 on roll and pitch, yaw refused by skill):
-  roll 285 ms, 3.6 %, 53 ms; pitch 262 ms, 20 %, 56 ms.
+- `octo_log_path`: completes; the regression values are those recorded in Tasks 6 and 8,
+  except rate pitch (above). Rate (in the tests with 10 % / 3 points / 3 ms): roll rise
+  117 ms, overshoot 0, delay 56 ms; pitch first moves the wrong way (-0.26); yaw does not fit.
+  Attitude (the tests assert a fit with skill at least 0.5 on roll and pitch, yaw refused by
+  skill): roll 285 ms, 3.6 %, 53 ms; pitch 262 ms, 20 %, 56 ms. No oscillation peak, no
+  limit reached, noise not applicable (no raw gyro).
+- `fifo_octo_path` motors at a limit 17.6 % (warning, motor 5, almost all at zero): not an
+  in-flight limit. From 31 s motors 2 and 5 sit at zero through the descent and touchdown, and
+  the land detector reports ground contact only at 37.5 s, when the log ends, so those 6 s
+  count as air time (the land-detector item under Deferred). Pinned as is.
+- Every analyzer has a `reallog` test on each public log where it runs, with values and
+  tolerances: tracking on all seven, step on all seven, oscillation and limits on all seven,
+  noise on the five FIFO logs and the not-applicable reason on the two without FIFO.
 
 Step 3, the comparison with Flight Review, is **left for Daniel**: Flight Review draws its
 plots in the browser, out of reach of the agent that ran Task 12. Open
@@ -696,10 +735,10 @@ Step 4: `graphify update .` is skipped (Ruling 4: the project has no `graphify-o
 
 Found in review or on the real logs and left for later, roughly by value:
 
-- Closed-loop bias of the rate step on the 668 Hz quad logs: the curve dips to -0.4 to -0.7 in
-  the first 25 ms. The fit gate refuses the clean log, but the vibrating log's roll passes with
-  the dip (overshoot 16 +- 19 %, delay 23 +- 16 ms). A gate on an early excursion opposite to
-  the step, or a closed-loop estimator (instrumental variables), would settle it.
+- Closed-loop identification: the inverse-response gate refuses closed-loop curves (fix
+  round 1), so ordinary stabilised flight gives no rate step numbers on the public quad logs.
+  A closed-loop estimator (instrumental variables, or the attitude setpoint as the input to the
+  inner loops) would give numbers instead of a refusal.
 - Oscillation at the low-frequency edge: the median floor sags at bins 1 and 2 (up to 7 dB on a
   monotone spectrum); the vibrating log's roll stands 9.8 dB above the floor at 2 Hz, 0.2 dB
   under a false warning. Short bursts are diluted by the air-time-averaged PSD, and air time of
@@ -716,7 +755,8 @@ Found in review or on the real logs and left for later, roughly by value:
   `SENS_BOARD_*_OFF` trims are not applied; narrow lines between 800 Hz and Nyquist are
   counted but never named; the FIFO-hole test passes the old code's failure by only about 0.8
   points; the wording when the filtered spectrum is missing.
-- Limits: the land detector's lag counts spool-down as motors at zero; NaN torque samples count
+- Limits: the land detector's lag counts spool-down as motors at zero (the octo FIFO log's
+  17.6 % motor warning is 6 s of descent and touchdown before ground contact); NaN torque samples count
   as allocated; the slow-log detail should name the actual Nyquist; "strongest 5 s" when the
   span is shorter; `_hull`, motor numbering, `N_MOTORS`, `AXES` and motor-topic choice are
   repeated in `oscillation.py` and `limits.py`.
@@ -735,3 +775,8 @@ Found in review or on the real logs and left for later, roughly by value:
   tree has no tests for the loose path (ids under three parts), a failing group row, a click on
   a group row, or a later job's failure outranking a tuning warning.
 - Whitespace and blank-line nits from Tasks 1 and 2.
+
+Resolved or moot:
+
+- Task 8, "bf15 rate roll skill 0.561 near the gate": moot. That curve is refused upstream of
+  any fit by the inverse-response gate (-1.09), whatever its skill.

@@ -365,3 +365,53 @@ def test_quad_log_rate_tracking(quad_log_path):
 @pytest.mark.reallog
 def test_octo_log_rate_tracking(octo_log_path):
     _check_real(_real(octo_log_path), OCTO_EXPECTED)
+
+
+
+def _tracking(out, loop, axis):
+    return next(f for f in out.findings if f.id == f"tuning.{loop}.{axis}.tracking")
+
+
+# The five FIFO logs: (loop, axis) -> (RMS error, level), 5 %. Rate warns above 0.15 rad/s.
+FIFO_TRACKING = {
+    "clean": {
+        ("rate", "roll"): (0.1156, "info"), ("rate", "pitch"): (0.236, "warning"),
+        ("rate", "yaw"): (0.1691, "warning"), ("attitude", "roll"): (0.0171, "info"),
+        ("attitude", "pitch"): (0.0392, "info"), ("velocity", "down"): (0.2109, "info"),
+    },
+    "vibrating": {
+        ("rate", "roll"): (0.2862, "warning"), ("rate", "pitch"): (0.4785, "warning"),
+        ("rate", "yaw"): (0.2025, "warning"), ("attitude", "roll"): (0.0424, "info"),
+        ("attitude", "pitch"): (0.0613, "info"),
+    },
+    "unstable": {
+        ("rate", "roll"): (1.575, "warning"), ("rate", "pitch"): (0.2846, "warning"),
+        ("rate", "yaw"): (0.7369, "warning"), ("attitude", "roll"): (0.0332, "info"),
+    },
+    "octo": {
+        ("rate", "roll"): (0.385, "warning"), ("rate", "pitch"): (0.3269, "warning"),
+        ("rate", "yaw"): (0.1087, "info"), ("attitude", "roll"): (0.0227, "info"),
+    },
+    "octo_quiet": {
+        ("rate", "roll"): (0.2452, "warning"), ("rate", "pitch"): (0.2201, "warning"),
+        ("rate", "yaw"): (0.0869, "info"), ("attitude", "roll"): (0.0098, "info"),
+    },
+}
+
+
+@pytest.mark.reallog
+def test_fifo_logs_loop_tracking(
+    fifo_clean_path, fifo_vibrating_path, fifo_unstable_path, fifo_octo_path,
+    fifo_octo_quiet_path,
+):
+    paths = {
+        "clean": fifo_clean_path, "vibrating": fifo_vibrating_path,
+        "unstable": fifo_unstable_path, "octo": fifo_octo_path,
+        "octo_quiet": fifo_octo_quiet_path,
+    }
+    for name, expected in FIFO_TRACKING.items():
+        out = _real(paths[name])
+        for (loop, axis), (rms, level) in expected.items():
+            f = _tracking(out, loop, axis)
+            assert f.value == pytest.approx(rms, rel=0.05), (name, loop, axis)
+            assert f.level == level, (name, loop, axis)

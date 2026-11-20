@@ -249,3 +249,14 @@ def test_quad_log_at_48_hz_is_too_slow_for_oscillations(quad_log_path):
         f = _finding(out, axis)
         assert f.value is None and f.level == "info"
         assert "logged too slowly (48 Hz)" in f.detail and "SDLOG_PROFILE" in f.detail
+
+
+
+@pytest.mark.reallog
+def test_octo_log_has_no_oscillation(octo_log_path):
+    # 286 Hz octo: the highest local maxima stand about 7 to 8 dB above the floor at 44-45 Hz
+    out = _real(octo_log_path)
+    for name in (*AXES, "motors"):
+        f = _finding(out, name)
+        assert f.level == "info" and f.value == 0.0, f.detail
+        assert "no oscillation peak between 2 and 108 Hz (logged at 270 Hz)" in f.detail

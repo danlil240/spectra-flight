@@ -249,3 +249,59 @@ def test_clean_quad_stays_inside_its_limits(fifo_clean_path):
     for name in ("motors", "torque", *(f"integrator.{a}" for a in AXES)):
         f = _finding(out, name)
         assert f.level == "info" and f.value < 5.0, f.detail
+
+
+
+@pytest.mark.reallog
+def test_vibrating_quad_winds_up_its_roll_integrator(fifo_vibrating_path):
+    out = _real(fifo_vibrating_path)
+    roll = _finding(out, "integrator.roll")
+    assert roll.level == "warning" and roll.value == pytest.approx(12.7, abs=2.0)
+    assert "MC_RR_INT_LIM 0.30" in roll.detail
+    pitch = _finding(out, "integrator.pitch")
+    assert pitch.level == "info" and pitch.value == pytest.approx(2.8, abs=1.0)
+    assert _finding(out, "motors").level == "info"
+    assert _finding(out, "motors").value == pytest.approx(1.3, abs=0.5)
+    assert _finding(out, "torque").value == 0.0
+
+
+@pytest.mark.reallog
+def test_octo_fifo_motors_at_zero_through_the_landing(fifo_octo_path):
+    # Not an in-flight limit: from 31 s motors 2 and 5 sit at zero through the descent and
+    # touchdown, and the land detector reports ground contact only at 37.5 s, when the log
+    # ends. The in-air time includes those 6 s (the deferred land-detector item); pinned as is.
+    out = _real(fifo_octo_path)
+    motors = _finding(out, "motors")
+    assert motors.level == "warning"
+    assert motors.value == pytest.approx(17.6, abs=2.0)
+    assert motors.detail.startswith(
+        "Motor 5 is at a limit for 17.6 % of the air time (0.5 % at full, 17.1 % at zero)"
+    )
+    assert motors.window[0] >= 30.0
+    torque = _finding(out, "torque")
+    assert torque.level == "info" and torque.value == pytest.approx(1.8, abs=0.5)
+
+
+@pytest.mark.reallog
+def test_octo_fifo_quiet_and_octo_logs_stay_inside_their_limits(
+    fifo_octo_quiet_path, octo_log_path
+):
+    out = _real(fifo_octo_quiet_path)
+    assert _finding(out, "motors").level == "info"
+    assert _finding(out, "motors").value == pytest.approx(0.9, abs=0.5)
+    assert _finding(out, "torque").value == 0.0
+    out = _real(octo_log_path)
+    motors = _finding(out, "motors")
+    assert motors.value == 0.0 and "No motor reaches a limit" in motors.detail
+    assert "commands logged at 270 Hz" in motors.detail
+    for name in ("torque", *(f"integrator.{a}" for a in AXES)):
+        assert _finding(out, name).value == 0.0, name
+
+
+@pytest.mark.reallog
+def test_quad_log_motors_at_10_hz_are_counted_with_their_rate(quad_log_path):
+    out = _real(quad_log_path)
+    motors = _finding(out, "motors")
+    assert motors.level == "info" and motors.value == pytest.approx(0.16, abs=0.1)
+    assert "commands logged at 10 Hz" in motors.detail
+    assert _finding(out, "torque").value == 0.0

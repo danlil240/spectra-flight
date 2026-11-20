@@ -362,3 +362,39 @@ def test_unstable_quad_raw_noise_is_its_oscillation(fifo_unstable_path):
     )
     assert m, roll.detail
     assert 40 <= int(m.group(1)) <= 44 and int(m.group(2)) >= 70
+
+
+
+@pytest.mark.reallog
+def test_vibrating_quad_noise_names_its_37_hz_pitch_line(fifo_vibrating_path):
+    out, na = _real(fifo_vibrating_path)
+    assert na == []
+    expected = {"roll": 0.640, "pitch": 0.274, "yaw": 0.0713}  # raw rad/s RMS up to 1 kHz
+    for axis, value in expected.items():
+        f = _finding(out, axis)
+        assert f.level == "info" and f.value == pytest.approx(value, rel=0.10)
+        assert "IMU_GYRO_CUTOFF 25 Hz" in f.detail
+    assert re.search(r"dominant raw peaks at 3[6-8] Hz", _finding(out, "pitch").detail)
+    assert "no narrow raw peak" in _finding(out, "roll").detail
+
+
+@pytest.mark.reallog
+def test_octo_quiet_fifo_and_octo_log_give_no_noise(fifo_octo_quiet_path, octo_log_path):
+    out, na = _real(fifo_octo_quiet_path)
+    assert na == []
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.value is None and f.level == "info"
+        m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
+        assert m and 35 <= int(m.group(1)) <= 55
+    out, na = _real(octo_log_path)  # no FIFO, sensor_gyro at 1 Hz
+    assert out.findings == []
+    assert len(na) == 1 and "SDLOG_PROFILE bit 8" in na[0]["reason"]
+
+
+@pytest.mark.reallog
+def test_quad_log_without_raw_gyro_is_not_applicable(quad_log_path):
+    out, na = _real(quad_log_path)
+    assert out.findings == []
+    assert len(na) == 1 and "no raw gyro at a useful rate" in na[0]["reason"]
+    assert "SDLOG_PROFILE bit 8" in na[0]["reason"]
