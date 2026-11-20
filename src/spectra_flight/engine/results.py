@@ -15,6 +15,7 @@ from spectra_flight.engine.signals import Signal, parse_ref
 SCHEMA_VERSION = 1
 LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
 JOBS = ("summary", "tuning", "crash", "commands", "drag")
+PANEL_X = ("time", "lag", "frequency")  # what a panel's x axis is: log time, step lag, or Hz
 
 
 @dataclass
@@ -38,6 +39,7 @@ class PlotPanel:
     ylabel: str
     signals: list[str]  # signal references
     labels: list[str] = field(default_factory=list)  # same length as signals, or empty
+    x: str = "time"  # one of PANEL_X; "lag"/"frequency" panels do not follow the timeline
 
 
 @dataclass
@@ -173,6 +175,11 @@ def _build(cls: type, data: Any) -> Any:
     return cls(**{k: v for k, v in data.items() if k in known})
 
 
+def _build_panel(data: dict, plot_id: str) -> PlotPanel:
+    _check("panel x", data.get("x", "time"), PANEL_X, f"plot {plot_id!r}")
+    return _build(PlotPanel, data)
+
+
 def read_results(json_path: str | Path) -> Results:
     """Read a results file.
 
@@ -209,7 +216,7 @@ def _parse(data: dict) -> Results:
                 PlotSpec,
                 {
                     **p,
-                    "panels": [_build(PlotPanel, panel) for panel in p["panels"]],
+                    "panels": [_build_panel(panel, p["id"]) for panel in p["panels"]],
                     "window": _window(p.get("window")),
                 },
             )

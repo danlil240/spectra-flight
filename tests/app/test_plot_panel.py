@@ -278,3 +278,112 @@ def test_time_label_moves_to_the_last_real_canvas_when_the_last_panel_is_a_notic
             panel.axes = type("A", (), {"set_xlabel": lambda self, t: labels.append(t)})()
     view._label_time_axis()
     assert labels == ["time since log start (s)"]
+
+
+def _lag_spec(x="lag", window=(30.0, 40.0)) -> PlotSpec:
+    return PlotSpec(
+        "t", "tuning", "x",
+        [PlotPanel("rad/s", [MEAS]), PlotPanel("-", ["derived:step"], x=x)],
+        window=window,
+    )
+
+
+@pytest.fixture
+def lag_view(qtbot, log, spectra_backend):
+    lag = np.linspace(0.0, 0.5, 51)
+    step = Signal("derived:step", lag, 1.0 - np.exp(-lag * 20.0))
+
+    def resolve(ref):
+        return step if ref == "derived:step" else log.signal(ref)
+
+    v = PlotView(resolve)
+    qtbot.addWidget(v)
+    v.resize(900, 700)
+    v.show()
+    return v
+
+
+def test_lag_panel_is_not_linked_to_the_time_range(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec())
+    render(view)
+    emitted = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    view.set_time_range(10.0, 20.0)
+    render(view)
+    assert emitted == [(10.0, 20.0)]
+    assert view._panels[0].view == pytest.approx((10.0, 20.0), abs=1e-4)
+    assert view._panels[1].view == pytest.approx((0.0, 0.5), abs=1e-4)
+
+
+def test_zooming_a_lag_panel_emits_no_time_range(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec())
+    render(view)
+    emitted = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    before = view.time_range()
+    view._on_view(view._panels[1], 0.1, 0.3)
+    assert emitted == []
+    assert view.time_range() == before
+
+
+def test_each_panel_kind_gets_its_own_x_label(lag_view):
+    view = lag_view
+    spec = PlotSpec(
+        "t", "tuning", "x",
+        [
+            PlotPanel("rad/s", [MEAS]),
+            PlotPanel("rad/s", [MEAS]),
+            PlotPanel("-", ["derived:step"], x="lag"),
+            PlotPanel("-", ["derived:step"], x="frequency"),
+        ],
+    )
+    view.show_plot(spec)
+    labels = []
+    for panel in view._panels:
+        panel.axes = type("A", (), {"set_xlabel": lambda self, t: labels.append(t)})()
+    view._label_time_axis()
+    assert labels == ["", "time since log start (s)", "time after step (s)", "frequency (Hz)"]
+
+
+def test_highlight_shades_time_panels_only(lag_view, monkeypatch):
+    calls = []
+    monkeypatch.setattr(plot_panel, "_shade", lambda *a: calls.append(a))
+    lag_view.show_plot(_lag_spec(), highlight=(30.0, 40.0))
+    assert len(calls) == 1
+
+
+def test_show_plot_keeps_the_panel_x_and_the_window_ignores_lag_panels(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec(window=None))
+    assert [p.x for p in view._specs] == ["time", "lag"]
+    assert view._full[1] > 100.0  # the time span, not 0..0.5
+
+
+def test_fit_all_leaves_lag_panels_alone(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec())
+    render(view)
+    view.fit_all()
+    render(view)
+    assert view._panels[1].view == pytest.approx((0.0, 0.5), abs=1e-4)
+
+
+def test_add_signal_goes_to_a_time_panel(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec())
+    view.add_signal(SP)
+    assert [p.x for p in view._specs] == ["time", "lag"]
+    assert view._specs[0].signals == [MEAS, SP]
+    assert view._specs[1].signals == ["derived:step"]
+    assert len(view._panels) == 2
+
+
+def test_add_signal_creates_a_time_panel_when_only_lag_panels_exist(lag_view):
+    view = lag_view
+    view.show_plot(PlotSpec("t", "tuning", "x", [PlotPanel("-", ["derived:step"], x="lag")]))
+    view.add_signal(MEAS)
+    assert [p.x for p in view._specs] == ["lag", "time"]
+    assert view._panels[1].x == "time"
+    assert view._full[1] > 100.0

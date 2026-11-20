@@ -1,4 +1,8 @@
-"""PlotView: draws a PlotSpec as stacked Spectra canvases with a linked time axis."""
+"""PlotView: draws a PlotSpec as stacked Spectra canvases with a linked time axis.
+
+Panels over step lag or frequency are drawn on the same stack but are not linked to the time
+axis: they keep their own x range.
+"""
 
 from __future__ import annotations
 
@@ -17,7 +21,11 @@ from spectra_flight.engine.signals import Signal
 _Y_PAD = 0.05  # fraction of the data span added above and below
 _WINDOW_PAD = 0.25  # fraction of the highlight window added on each side when zooming to it
 _HIGHLIGHT_RGBA = (1.0, 0.6, 0.1, 0.25)
-_TIME_LABEL = "time since log start (s)"
+_X_LABELS = {
+    "time": "time since log start (s)",
+    "lag": "time after step (s)",
+    "frequency": "frequency (Hz)",
+}
 _CANVAS_SIZE = (900, 260)
 _SAME_RANGE_RTOL = 1e-5  # Spectra holds view limits as float32
 
@@ -31,6 +39,7 @@ class _Panel:
     ylim: tuple[float, float] | None = None
     view: tuple[float, float] | None = None  # last x range Spectra reported for this canvas
     spans: list[tuple[float, float]] = field(default_factory=list)  # (t_first, t_last) per series
+    x: str = "time"  # "time" panels share the timeline; the others keep their own x range
 
 
 def _shade(axes, t0: float, t1: float, y_lo: float, y_hi: float) -> None:
@@ -103,11 +112,13 @@ class PlotView(QWidget):
     def show_plot(self, spec: PlotSpec, highlight: tuple[float, float] | None = None) -> None:
         """Replace the contents with the panels of `spec`, zoomed to its window."""
         self._clear_panels()
-        self._specs = [PlotPanel(p.ylabel, list(p.signals), list(p.labels)) for p in spec.panels]
+        self._specs = [
+            PlotPanel(p.ylabel, list(p.signals), list(p.labels), p.x) for p in spec.panels
+        ]
         self._highlight = highlight
         for i in range(len(self._specs)):
             self._panels.append(self._build_panel(i))
-        self._full = _span_of([s for p in self._panels for s in p.spans])
+        self._full = self._time_span()
         window = spec.window
         if window is not None and window[1] > window[0]:
             pad = _WINDOW_PAD * (window[1] - window[0])
@@ -119,22 +130,25 @@ class PlotView(QWidget):
         self.time_range_changed.emit(*self._range)
 
     def add_signal(self, ref: str) -> None:
-        """Append a signal to the last panel (or start a panel when there is none)."""
-        was_empty = not self._specs
-        if self._specs:
-            last = self._specs[-1]
+        """Append a signal to the last time panel (or start one when there is none)."""
+        time_idx = [i for i, s in enumerate(self._specs) if s.x == "time"]
+        was_empty = not time_idx
+        if time_idx:
+            index = time_idx[-1]
+            last = self._specs[index]
             last.signals.append(ref)
             if last.labels:
                 last.labels.append(ref)
-            self._discard(self._panels.pop())
+            self._discard(self._panels.pop(index))
         else:
             try:
                 unit = self._resolve(ref).unit
             except KeyError:
                 unit = ""
             self._specs.append(PlotPanel(unit, [ref], []))
-        self._panels.append(self._build_panel(len(self._specs) - 1))
-        spans = [s for p in self._panels for s in p.spans]
+            index = len(self._specs) - 1
+        self._panels.insert(index, self._build_panel(index))
+        spans = [s for p in self._panels if p.x == "time" for s in p.spans]
         if spans:
             self._full = _span_of(spans)
         self._label_time_axis()
@@ -157,7 +171,7 @@ class PlotView(QWidget):
         return self._range
 
     def fit_all(self) -> None:
-        """Zoom to the whole span of the plotted signals."""
+        """Zoom the time panels to the whole span of their signals."""
         self.set_time_range(*self._full)
 
     def clear(self) -> None:
@@ -185,17 +199,17 @@ class PlotView(QWidget):
         axes.set_ylabel(spec.ylabel)
         axes.show_legend(len(signals) > 1)
         ylim = _y_limits(signals)
-        if self._highlight is not None and self._highlight[1] > self._highlight[0]:
+        if (
+            spec.x == "time"
+            and self._highlight is not None
+            and self._highlight[1] > self._highlight[0]
+        ):
             _shade(axes, self._highlight[0], self._highlight[1], *ylim)
         # Explicit y limits: with the shading bar on the axes Spectra's autoscale misbehaves.
         axes.set_ylim(*ylim)
-        axes.set_xlim(*self._range)
-        panel = _Panel(
-            canvas,
-            axes,
-            ylim,
-            spans=[(float(s.t[0]), float(s.t[-1])) for s in signals if len(s.t)],
-        )
+        spans = [(float(s.t[0]), float(s.t[-1])) for s in signals if len(s.t)]
+        axes.set_xlim(*(self._range if spec.x == "time" else _span_of(spans)))
+        panel = _Panel(canvas, axes, ylim, spans=spans, x=spec.x)
         canvas.surface.set_on_view_changed(
             lambda x0, x1, _y0, _y1, p=panel: self._on_view(p, x0, x1)
         )
@@ -211,11 +225,19 @@ class PlotView(QWidget):
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         return _Panel(label)
 
+    def _time_span(self) -> tuple[float, float]:
+        return _span_of([s for p in self._panels if p.x == "time" for s in p.spans])
+
     def _label_time_axis(self) -> None:
-        """The time label goes under the last canvas only (a notice panel has no axes)."""
+        """The time label goes under the last time canvas only; a lag or frequency canvas
+        always carries its own label (a notice panel has no axes)."""
         real = [p for p in self._panels if p.axes is not None]
+        time_panels = [p for p in real if p.x == "time"]
         for panel in real:
-            panel.axes.set_xlabel(_TIME_LABEL if panel is real[-1] else "")
+            if panel.x != "time":
+                panel.axes.set_xlabel(_X_LABELS[panel.x])
+            else:
+                panel.axes.set_xlabel(_X_LABELS["time"] if panel is time_panels[-1] else "")
 
     # ── Linking ──────────────────────────────────────────────────────────
 
@@ -224,7 +246,7 @@ class PlotView(QWidget):
         self._syncing = True
         try:
             for panel in self._panels:
-                if panel.axes is None or panel is source:
+                if panel.axes is None or panel is source or panel.x != "time":
                     continue
                 panel.axes.set_xlim(*self._range)
                 if reset_y and panel.ylim is not None:
@@ -236,7 +258,7 @@ class PlotView(QWidget):
     def _on_view(self, panel: _Panel, x0: float, x1: float) -> None:
         """Spectra reports a view change on one canvas (user zoom or pan, or our own set)."""
         panel.view = (x0, x1)
-        if self._syncing:
+        if panel.x != "time" or self._syncing:
             return
         if np.allclose(self._range, (x0, x1), rtol=_SAME_RANGE_RTOL, atol=0.0):
             return  # the echo of a range we already hold

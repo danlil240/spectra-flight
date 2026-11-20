@@ -219,3 +219,31 @@ def test_referenced_topics_are_the_log_topics_of_findings_and_plots():
     r = full_results()
     r.findings[1].signals = ["battery_status#1.voltage_v", "bad ref"]
     assert referenced_topics(r) == {"vehicle_angular_velocity", "a", "battery_status"}
+
+
+def test_panel_x_round_trips_and_defaults_to_time(tmp_path):
+    r = full_results()
+    r.plots[0].panels = [
+        PlotPanel("m", ["derived:step"], x="lag"),
+        PlotPanel("rad/s", ["a.x"]),
+    ]
+    p = tmp_path / "r.json"
+    write_results(r, p)
+    back = read_results(p)
+    assert [panel.x for panel in back.plots[0].panels] == ["lag", "time"]
+
+    def drop_x(d):
+        for plot in d["plots"]:
+            for panel in plot["panels"]:
+                panel.pop("x", None)
+
+    edit_json(p, drop_x)
+    assert {panel.x for plot in read_results(p).plots for panel in plot.panels} == {"time"}
+
+
+def test_invalid_panel_x_rejected(tmp_path):
+    p = tmp_path / "r.json"
+    write_results(full_results(), p)
+    edit_json(p, lambda d: d["plots"][0]["panels"][0].update(x="bogus"))
+    with pytest.raises(ValueError, match="bogus"):
+        read_results(p)
