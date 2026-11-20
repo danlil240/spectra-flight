@@ -229,16 +229,30 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
 
     # ── Showing a finding ────────────────────────────────────────────────
 
+    def _signals_unit(self, refs: list[str]) -> str:
+        """The unit every one of the signals carries, "" when they differ or one is unknown
+        (a log field has none; a topic not loaded yet cannot be asked)."""
+        units = set()
+        for ref in refs:
+            try:
+                units.add(self.resolve_signal(ref).unit)
+            except KeyError:
+                units.add("")
+        return units.pop() if len(units) == 1 else ""
+
     def spec_for(self, finding: Finding) -> PlotSpec | None:
-        """The finding's plot zoomed to its window, or its signals in one panel; None if neither."""
+        """The finding's plot zoomed to its window, or its signals in one panel; None if neither.
+        The one panel is labelled with the signals' own unit, not the finding's: a step
+        finding without a curve has the unit "%" over signals in rad/s, m/s or m."""
         assert self.results is not None
         spec = next((p for p in self.results.plots if p.id == finding.plot), None)
         if spec is None and finding.signals:
+            unit = self._signals_unit(finding.signals)
             spec = PlotSpec(
                 id=f"finding:{finding.id}",
                 job=finding.job,
                 title=finding.title,
-                panels=[PlotPanel(finding.unit, list(finding.signals))],
+                panels=[PlotPanel(f"[{unit}]" if unit else "", list(finding.signals))],
             )
         if spec is None:
             return None

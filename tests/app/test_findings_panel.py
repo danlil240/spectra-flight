@@ -236,6 +236,38 @@ def test_tuning_findings_are_grouped_by_loop(panel):
     assert [text(c) for c in children(panel, groups[1])] == ["osc"]
 
 
+def test_axes_keep_their_natural_order_within_a_group(panel):
+    # The engine sorts by id (alphabetical: pitch, roll, yaw); the tree reads roll, pitch, yaw
+    # and north, east, down, then anything else, failures still first.
+    ids = sorted([
+        "tuning.rate.yaw.tracking", "tuning.rate.pitch.tracking", "tuning.rate.roll.tracking",
+        "tuning.rate.pitch.step", "tuning.velocity.down.tracking", "tuning.velocity.east.tracking",
+        "tuning.velocity.north.tracking", "tuning.oscillation.motors", "tuning.oscillation.yaw",
+        "tuning.oscillation.roll", "tuning.limits.torque", "tuning.limits.integrator.yaw",
+        "tuning.limits.integrator.roll", "tuning.limits.motors",
+    ])
+    found = [finding(fid, "tuning", "info") for fid in ids]
+    found.append(finding("tuning.rate.yaw.step", "tuning", "warning"))
+    panel.set_results(make_results(found))
+    (tuning,) = top_rows(panel)
+    groups = {text(g): [text(c) for c in children(panel, g)] for g in children(panel, tuning)}
+    assert groups["Rate"] == [
+        "tuning.rate.yaw.step", "tuning.rate.roll.tracking", "tuning.rate.pitch.step",
+        "tuning.rate.pitch.tracking", "tuning.rate.yaw.tracking",
+    ]
+    assert groups["Velocity"] == [
+        "tuning.velocity.north.tracking", "tuning.velocity.east.tracking",
+        "tuning.velocity.down.tracking",
+    ]
+    assert groups["Oscillation"] == [
+        "tuning.oscillation.roll", "tuning.oscillation.yaw", "tuning.oscillation.motors",
+    ]
+    assert groups["Limits"] == [
+        "tuning.limits.integrator.roll", "tuning.limits.integrator.yaw", "tuning.limits.motors",
+        "tuning.limits.torque",
+    ]
+
+
 def test_group_rows_show_the_worst_level(panel):
     panel.set_results(
         make_results(

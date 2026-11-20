@@ -36,6 +36,17 @@ TUNING_GROUPS = {
     "noise": "Noise",
 }
 
+# Within a tuning group the axes read in their natural order, then anything else (motors,
+# torque); the engine's id order is alphabetical (pitch, roll, yaw).
+AXIS_ORDER = ("roll", "pitch", "yaw", "north", "east", "down")
+
+
+def _axis_rank(f: Finding) -> int:
+    for part in f.id.split(".")[2:]:
+        if part in AXIS_ORDER:
+            return AXIS_ORDER.index(part)
+    return len(AXIS_ORDER)
+
 
 class FindingsPanel(QWidget):
     """Summary form above a tree: jobs, each with its findings, failures first."""
@@ -167,7 +178,8 @@ class FindingsPanel(QWidget):
         known = [p for p in TUNING_GROUPS if p in by_part]
         others = sorted(p for p in by_part if p not in TUNING_GROUPS)
         for part in known + others:
-            members = by_part[part]
+            # failures first, then axes in natural order; stable, so ids order the rest
+            members = sorted(by_part[part], key=lambda f: (LEVELS.index(f.level), _axis_rank(f)))
             title = TUNING_GROUPS.get(part, part.capitalize())
             group = self._row(title, members[0].level)
             for f in members:

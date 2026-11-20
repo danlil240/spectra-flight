@@ -148,6 +148,25 @@ def test_finding_without_a_plot_shows_its_signals_in_one_panel(window, qtbot, re
     assert len(window.plot_view._panels) == 1
 
 
+def test_a_bare_panel_is_labelled_by_its_signals_not_the_findings_unit(
+    window, qtbot, results_file, log
+):
+    # A step finding without a curve, or a limits finding without a number, has the unit "%"
+    # (its value's) over signals in rad/s, m/s or m.
+    with qtbot.waitSignal(window.plot_shown, timeout=10000):
+        window.load_results(results_file, log)
+    roll = next(f for f in window.results.findings if f.id == ROLL)
+    bare = replace(roll, id="x", plot=None, unit="%", value=None)
+    derived = window.spec_for(replace(bare, signals=["derived:rate.roll.error"]))
+    assert derived.panels[0].ylabel == "[rad/s]"  # the derived signal's own unit
+    logged = window.spec_for(replace(bare, signals=["vehicle_angular_velocity.xyz[0]"]))
+    assert logged.panels[0].ylabel == ""  # a log field has no unit: a neutral label
+    mixed = window.spec_for(
+        replace(bare, signals=["derived:rate.roll.error", "vehicle_angular_velocity.xyz[0]"])
+    )
+    assert mixed.panels[0].ylabel == ""
+
+
 def test_finding_without_plot_or_signals_leaves_the_plot_alone(window, qtbot, results_file, log):
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
         window.load_results(results_file, log)
