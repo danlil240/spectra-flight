@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,24 +10,20 @@ from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
-    QDockWidget,
     QFileDialog,
     QLabel,
     QMainWindow,
     QProgressBar,
     QSplitter,
     QStackedWidget,
-    QToolBar,
     QWidget,
 )
 
-from spectra_flight.app import px4_handoff
 from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.plot_panel import PlotView
-from spectra_flight.app.signal_browser import SignalBrowser
-from spectra_flight.app.timeline import TimelineWidget
-from spectra_flight.app.worker import AnalysisWorker, BackgroundTask
-from spectra_flight.engine.reader import ensure_topics, load_ulog
+from spectra_flight.app.window_docks import DocksMixin
+from spectra_flight.app.window_tasks import TasksMixin
+from spectra_flight.app.worker import AnalysisWorker
 from spectra_flight.engine.results import (
     Finding,
     PlotPanel,
@@ -36,28 +31,13 @@ from spectra_flight.engine.results import (
     Results,
     read_derived,
     read_results,
-    referenced_topics,
 )
 from spectra_flight.engine.signals import FlightLog, Signal, parse_ref
 
-_LOADING = "Loading signals..."
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
-def _topics_for(json_path: Path) -> set[str]:
-    """The topics the results' findings and plots draw, loaded with the log in one pass.
-
-    Clicking a finding then draws at once instead of parsing the log again (2 to 3 s on a large
-    log). The signal browser still loads other topics on demand. An unreadable results file
-    preloads nothing; load_results reports it.
-    """
-    try:
-        return referenced_topics(read_results(json_path))
-    except (OSError, ValueError):
-        return set()
-
-
-class MainWindow(QMainWindow):
+class MainWindow(DocksMixin, TasksMixin, QMainWindow):
     """Open a log, list its findings, show a finding's plots at its time window.
 
     Attributes for the docks and tools built on top of this window: `plot_view`,
@@ -142,73 +122,6 @@ class MainWindow(QMainWindow):
 
     # ── Opening a log ────────────────────────────────────────────────────
 
-    def _build_docks(self) -> None:
-        """Timeline (bottom), signal browser (right), the spectra-px4 action, View toggles."""
-        self.timeline = TimelineWidget()
-        self.timeline_dock = QDockWidget("Timeline", self)
-        self.timeline_dock.setObjectName("timeline_dock")
-        self.timeline_dock.setWidget(self.timeline)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.timeline_dock)
-        self.signal_browser = SignalBrowser(self.run_with_topics)
-        self.signal_browser_dock = QDockWidget("Signals", self)
-        self.signal_browser_dock.setObjectName("signal_browser_dock")
-        self.signal_browser_dock.setWidget(self.signal_browser)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.signal_browser_dock)
-        self.resizeDocks([self.timeline_dock], [250], Qt.Orientation.Vertical)
-        self.resizeDocks([self.signal_browser_dock], [300], Qt.Orientation.Horizontal)
-
-        self.px4_action = QAction("Open in spectra-&px4", self)
-        self.px4_action.triggered.connect(self._open_in_px4)
-        self.menuBar().addMenu("&Tools").addAction(self.px4_action)
-        toolbar = QToolBar("Tools", self)
-        toolbar.setObjectName("tools_toolbar")
-        toolbar.addAction(self.px4_action)
-        self.addToolBar(toolbar)
-        view_menu = next(a.menu() for a in self.menuBar().actions() if a.text() == "&View")
-        view_menu.addSeparator()
-        view_menu.addAction(self.timeline_dock.toggleViewAction())
-        view_menu.addAction(self.signal_browser_dock.toggleViewAction())
-        self._update_px4_action()
-
-    def _wire_docks(self) -> None:
-        self.timeline.time_selected.connect(self._centre_on)
-        self.timeline.range_selected.connect(self.plot_view.set_time_range)
-        self.plot_view.time_range_changed.connect(self.timeline.set_view_range)
-        self.signal_browser.signal_activated.connect(self.add_signal)
-        self.results_loaded.connect(self._show_in_docks)
-
-    def _show_in_docks(self, results: Results) -> None:
-        self.timeline.set_results(results)
-        self.signal_browser.set_log(self.log)
-        self._update_px4_action()
-
-    def _centre_on(self, t: float) -> None:
-        """Centre the plots on `t`, keeping the span they show now."""
-        t0, t1 = self.plot_view.time_range()
-        half = (t1 - t0) / 2
-        self.plot_view.set_time_range(t - half, t + half)
-
-    def add_signal(self, ref: str) -> None:
-        """Add a signal to the plot once its topic is in memory (never loads on the GUI thread)."""
-
-        def add() -> None:
-            self._center.setCurrentWidget(self.plot_view)
-            self.plot_view.add_signal(ref)
-
-        self.run_with_topics([ref], add)
-
-    def _update_px4_action(self) -> None:
-        path = self.log.path if self.log is not None else None
-        _exe, enabled, tip = px4_handoff.action_state(path)
-        self.px4_action.setEnabled(enabled)
-        self.px4_action.setToolTip(tip)
-
-    def _open_in_px4(self) -> None:
-        path = self.log.path if self.log is not None else None
-        exe, enabled, _tip = px4_handoff.action_state(path)
-        if enabled and not px4_handoff.open_in_spectra_px4(exe, Path(path)):
-            self.statusBar().showMessage(f"Could not start {exe}")
-
     def _choose_log(self) -> None:
         name, _ = QFileDialog.getOpenFileName(
             self, "Open PX4 log", "", "PX4 logs (*.ulg);;All files (*)"
@@ -251,16 +164,6 @@ class MainWindow(QMainWindow):
     def _on_progress(self, stage: str, fraction: float) -> None:
         self._progress.setValue(round(fraction * 100))
         self.statusBar().showMessage(f"Analysing: {stage}")
-
-    def _on_analysed(self, generation: int, log_path: Path, json_path: Path) -> None:
-        if generation != self._open_generation:
-            return
-        self.statusBar().showMessage("Loading the log...")
-        self._run_task(
-            lambda: load_ulog(log_path, topics=_topics_for(json_path)),
-            lambda log: self._on_log_loaded(generation, json_path, log),
-            lambda text: self._on_failed(generation, text),
-        )
 
     def _on_log_loaded(self, generation: int, json_path: Path, log: FlightLog) -> None:
         if generation != self._open_generation:
@@ -323,102 +226,6 @@ class MainWindow(QMainWindow):
         if self.log is None:
             raise KeyError(ref)
         return self.log.signal(ref)
-
-    def _missing_topics(self, refs: Iterable[str]) -> set[str]:
-        """Topics the refs need that the log holds on disk but not yet in memory."""
-        if self.log is None:
-            return set()
-        loaded = {name for name, _ in self.log.topics}
-        in_file = {name for name, _ in self.log.logged_topics}
-        needed = set()
-        for ref in refs:
-            try:
-                kind, topic, _multi_id, _field = parse_ref(ref)
-            except ValueError:
-                continue
-            if kind == "topic" and topic in in_file and topic not in loaded:
-                needed.add(topic)
-        return needed
-
-    def run_with_topics(self, refs: Iterable[str], callback: Callable[[], None]) -> None:
-        """Call `callback` once the topics behind `refs` are in memory, without blocking the GUI.
-
-        Loading runs on a pool thread into a scratch log; the result is merged into the real
-        log here on the GUI thread, so nothing reads `log.topics` while it is being filled.
-        The callback is dropped when another log was opened meanwhile.
-        """
-        log = self.log
-        needed = self._missing_topics(refs)
-        if log is None or not needed:
-            callback()
-            return
-
-        def load() -> dict:
-            scratch = replace(log, topics={})
-            ensure_topics(scratch, needed)
-            return scratch.topics
-
-        def merge(topics: dict) -> None:
-            for key, data in topics.items():
-                log.topics.setdefault(key, data)
-
-        def done(topics: dict) -> None:
-            merge(topics)
-            if log is self.log:
-                callback()
-
-        def failed(text: str) -> None:
-            if log is self.log:
-                callback()  # the plot then shows "signal not in this log" for what is missing
-            self.statusBar().showMessage(f"Could not load signals: {text}")
-
-        def finished() -> None:
-            self._busy(-1)
-            if self.statusBar().currentMessage() == _LOADING:
-                self.statusBar().clearMessage()  # the handlers below may set a message of their own
-
-        self._busy(+1)
-        self.statusBar().showMessage(_LOADING)
-        self._run_task(load, done, failed, on_finish=finished)
-
-    def _run_task(
-        self,
-        fn: Callable[[], object],
-        on_done: Callable[[object], None],
-        on_failed: Callable[[str], None],
-        on_finish: Callable[[], None] | None = None,
-    ) -> None:
-        """Run `fn` on a pool thread; one of the handlers then runs here, on the GUI thread."""
-        self._task_counter += 1
-        tag = self._task_counter
-        task = BackgroundTask(fn, tag)
-        self._tasks[tag] = (task, on_done, on_failed, on_finish)
-        task.signals.done.connect(self._on_task_done)
-        task.signals.failed.connect(self._on_task_failed)
-        task.start()
-
-    def _finish_task(self, tag: int) -> tuple[Callable, Callable]:
-        _task, on_done, on_failed, on_finish = self._tasks.pop(tag)
-        if on_finish is not None and not self._closed:
-            on_finish()
-        return on_done, on_failed
-
-    def _on_task_done(self, tag: int, result: object) -> None:
-        handlers = self._finish_task(tag)
-        if not self._closed:
-            handlers[0](result)
-
-    def _on_task_failed(self, tag: int, text: str) -> None:
-        handlers = self._finish_task(tag)
-        if not self._closed:
-            handlers[1](text)
-
-    def _busy(self, delta: int) -> None:
-        self._busy_count += delta
-        if delta > 0 and self._busy_count == 1:
-            QApplication.setOverrideCursor(Qt.CursorShape.BusyCursor)
-        elif delta < 0 and self._busy_count == 0:
-            QApplication.restoreOverrideCursor()
 
     # ── Showing a finding ────────────────────────────────────────────────
 

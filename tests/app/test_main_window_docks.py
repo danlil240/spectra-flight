@@ -10,8 +10,8 @@ import pytest
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication
 
-from spectra_flight.app import main_window as main_window_module
 from spectra_flight.app import px4_handoff
+from spectra_flight.app import window_tasks as window_tasks_module
 from spectra_flight.app.main_window import MainWindow
 from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.results import write_results
@@ -107,7 +107,7 @@ def test_expanding_and_adding_a_signal_of_an_unloaded_topic_loads_off_the_gui_th
         seen.append((threading.current_thread(), set(topics)))
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
-    monkeypatch.setattr(main_window_module, "ensure_topics", fake_ensure)
+    monkeypatch.setattr(window_tasks_module, "ensure_topics", fake_ensure)
     loaded(window, results_file, lazy)
     browser = window.signal_browser
     model = browser.tree.model()

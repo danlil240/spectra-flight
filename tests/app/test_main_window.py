@@ -10,6 +10,7 @@ from PySide6.QtGui import QDropEvent
 from PySide6.QtWidgets import QApplication
 
 from spectra_flight.app import main_window as main_window_module
+from spectra_flight.app import window_tasks as window_tasks_module
 from spectra_flight.app import worker as worker_module
 from spectra_flight.app.main_window import MainWindow
 from spectra_flight.engine.pipeline import analyze_log
@@ -183,7 +184,7 @@ def test_topics_load_off_the_gui_thread_and_merge_on_it(
         seen["topics"] = set(topics)
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
-    monkeypatch.setattr(main_window_module, "ensure_topics", fake_ensure)
+    monkeypatch.setattr(window_tasks_module, "ensure_topics", fake_ensure)
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
         window.load_results(results_file, lazy)  # selects the failing finding, loads its topic
     assert seen["thread"] is not threading.main_thread()
@@ -206,7 +207,7 @@ def test_a_failed_topic_load_still_draws_with_notices(
     def broken(scratch, topics):
         raise ValueError("disk gone")
 
-    monkeypatch.setattr(main_window_module, "ensure_topics", broken)
+    monkeypatch.setattr(window_tasks_module, "ensure_topics", broken)
     with qtbot.waitSignal(window.plot_shown, timeout=10000):
         window.load_results(results_file, lazy)
     qtbot.waitUntil(lambda: "disk gone" in window.statusBar().currentMessage(), timeout=5000)
@@ -229,7 +230,7 @@ def test_a_newer_selection_wins_over_a_slow_load(window, qtbot, results_file, lo
         gate.wait(5)
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
-    monkeypatch.setattr(main_window_module, "ensure_topics", slow)
+    monkeypatch.setattr(window_tasks_module, "ensure_topics", slow)
     shown = []
     window.plot_shown.connect(shown.append)
     window.load_results(results_file, lazy)  # auto-selects ROLL, which waits on the gate
@@ -273,7 +274,7 @@ def test_open_log_uses_the_cache_and_loads_the_log_in_the_background(
         assert threading.current_thread() is not threading.main_thread()
         return log
 
-    monkeypatch.setattr(main_window_module, "load_ulog", fake_load)
+    monkeypatch.setattr(window_tasks_module, "load_ulog", fake_load)
     with qtbot.waitSignal(window.results_loaded, timeout=10000):
         window.open_log(ulg)
     # one pass loads exactly the topics the findings and plots need, so a click draws at once
@@ -300,7 +301,7 @@ def test_a_malformed_results_file_shows_the_error_instead_of_raising(
     data = json.loads(cached.read_text(encoding="utf-8"))
     data["findings"].append(5)  # passes the cache check, breaks the reader
     cached.write_text(json.dumps(data), encoding="utf-8")
-    monkeypatch.setattr(main_window_module, "load_ulog", lambda path, topics=None: log)
+    monkeypatch.setattr(window_tasks_module, "load_ulog", lambda path, topics=None: log)
     window.open_log(ulg)
     qtbot.waitUntil(lambda: "could not be read" in window._message.text(), timeout=10000)
     assert "quad.results.json" in window._message.text()
@@ -369,7 +370,7 @@ def test_opening_twice_shows_only_the_second_log(
             return log_one
         return log_two
 
-    monkeypatch.setattr(main_window_module, "load_ulog", slow_load)
+    monkeypatch.setattr(window_tasks_module, "load_ulog", slow_load)
     loaded = []
     window.results_loaded.connect(loaded.append)
     window.open_log(one)  # its log load is stuck on the gate
@@ -398,7 +399,7 @@ def test_closing_while_a_task_runs_is_safe(window, qtbot, results_file, log, mon
         gate.wait(10)
         scratch.topics[(needed, 0)] = log.topics[(needed, 0)]
 
-    monkeypatch.setattr(main_window_module, "ensure_topics", slow)
+    monkeypatch.setattr(window_tasks_module, "ensure_topics", slow)
     shown = []
     window.plot_shown.connect(shown.append)
     window.load_results(results_file, lazy)  # starts the slow load; busy cursor is set
