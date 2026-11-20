@@ -1,5 +1,6 @@
 import functools
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -56,11 +57,12 @@ def test_fit_recovers_the_generator_system(zeta, delay):
     assert isinstance(fit, StepFit), fit
     true_overshoot = math.exp(-zeta * math.pi / math.sqrt(1 - zeta * zeta))
     true_rise = _true_rise_time(zeta)
-    assert fit.delay_s == pytest.approx(delay, abs=0.003)
+    assert fit.delay_s == pytest.approx(delay, abs=0.001)
     assert fit.overshoot * 100 == pytest.approx(true_overshoot * 100, abs=2.0)
     assert fit.rise_time_s == pytest.approx(true_rise, rel=0.10)
     assert set(fit.std) == {"delay_s", "rise_time_s", "overshoot"}
-    assert all(math.isfinite(v) and v >= 0 for v in fit.std.values())
+    assert all(math.isfinite(v) and v > 0 for v in fit.std.values())
+    assert fit.note == ""
 
 
 def test_curve_spread_is_reported(default_curve):
@@ -69,8 +71,21 @@ def test_curve_spread_is_reported(default_curve):
     assert np.isfinite(c.std).all() and (c.std > 0).all()
     assert len(c.windows) == len(c.inputs) >= MIN_WINDOWS
     assert c.curves.shape == (BOOTSTRAP, len(c.t))  # one bootstrap resample per row
-    assert np.allclose(c.std, c.curves.std(axis=0, ddof=1))
     assert (c.inputs >= RATE.min_input).all()
+
+
+def test_curve_spread_shrinks_with_more_windows(default_curve):
+    sp, meas, fs = _roll()
+    short = deconvolve(sp, meas, [(8.0, 50.0)], RATE, fs)
+    assert isinstance(short, StepCurve), short
+    assert len(short.windows) < len(default_curve.windows)
+    assert np.mean(default_curve.std) < np.mean(short.std)
+
+
+def test_windows_start_on_measurement_samples(default_curve):
+    _, meas, _ = _roll()
+    for w0, _w1 in default_curve.windows:
+        assert np.min(np.abs(meas.t - w0)) < 1e-9, w0
 
 
 def test_flat_setpoint_gives_a_reason():
@@ -88,6 +103,7 @@ def test_slow_logging_gives_a_reason():
     assert isinstance(out, str)
     assert "logged too slowly" in out
     assert "50 Hz" in out
+    assert "SDLOG_PROFILE" in out
 
 
 def test_windows_never_cross_a_span_gap():
@@ -106,3 +122,36 @@ def test_empty_signals_and_unknown_rate_give_reasons():
     assert isinstance(deconvolve(empty, meas, IN_AIR, RATE, fs), str)
     assert isinstance(deconvolve(sp, empty, IN_AIR, RATE, fs), str)
     assert isinstance(deconvolve(sp, meas, IN_AIR, RATE, float("nan")), str)
+
+
+def test_too_few_bootstrap_blocks_give_a_reason():
+    # 800 s of quiet flight at 50 Hz with one doublet: over 2000 candidate windows make the
+    # blocks 11 windows long, and the handful of windows that see the doublet fill one block.
+    fs = 50.0
+    t = np.arange(int(800 * fs)) / fs
+    x = np.where((t >= 400.0) & (t < 400.5), 0.8, 0.0) - np.where(
+        (t >= 400.5) & (t < 401.0), 0.8, 0.0
+    )
+    y = np.interp(t - 0.02, t, x, left=0.0)
+    sp, meas = Signal("sp", t, x, "rad/s"), Signal("m", t, y, "rad/s")
+    out = deconvolve(sp, meas, [(0.0, 800.0)], RATE, fs)
+    assert isinstance(out, str)
+    assert "spread" in out
+
+
+def test_empty_curve_gives_a_reason():
+    empty = np.array([])
+    curve = StepCurve(empty, empty, empty, [], empty, np.empty((0, 0)))
+    assert isinstance(fit_step(curve, 250.0), str)
+
+
+def test_failed_bootstrap_refits_make_the_spread_unknown(default_curve):
+    c = default_curve
+    rows = np.vstack([np.zeros((20, len(c.t))), np.tile(c.mean, (10, 1))])
+    curve = StepCurve(c.t, c.mean, c.std, c.windows, c.inputs, rows)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit = fit_step(curve, 250.0)
+    assert isinstance(fit, StepFit), fit
+    assert all(math.isnan(v) for v in fit.std.values())
+    assert "20 of 30 bootstrap" in fit.note

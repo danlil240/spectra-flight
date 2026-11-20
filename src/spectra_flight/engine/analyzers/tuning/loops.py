@@ -56,8 +56,8 @@ def split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[
     return out
 
 
-def _clean(s: Signal) -> tuple[np.ndarray, np.ndarray]:
-    """Time-sorted samples, one per timestamp (the last of a repeat wins)."""
+def clean(s: Signal) -> tuple[np.ndarray, np.ndarray]:
+    """Time-sorted float samples, one per timestamp (the last of a repeat wins)."""
     t = np.asarray(s.t, dtype=np.float64)
     y = np.asarray(s.y, dtype=np.float64)
     order = np.argsort(t, kind="stable")
@@ -66,17 +66,31 @@ def _clean(s: Signal) -> tuple[np.ndarray, np.ndarray]:
     return t[keep], y[keep]
 
 
+def pair_on_grid(
+    sp: tuple[np.ndarray, np.ndarray],
+    meas: tuple[np.ndarray, np.ndarray],
+    t0: float,
+    t1: float,
+    fs: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """uniform_pair on signals already passed through `clean`, so a caller resampling many
+    windows sorts each signal once. A setpoint sample within a millionth of a period after a
+    grid point counts as at it, so float rounding of the grid never delays the hold."""
+    n = int(np.floor((t1 - t0) * fs + 1e-9)) + 1
+    grid = t0 + np.arange(n) / fs
+    st, sy = sp
+    mt, my = meas
+    idx = np.searchsorted(st, grid + 1e-6 / fs, side="right") - 1
+    idx = np.clip(idx, 0, len(st) - 1)
+    return grid, sy[idx], np.interp(grid, mt, my)
+
+
 def uniform_pair(
     sp: Signal, meas: Signal, t0: float, t1: float, fs: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Grid t0 + k/fs over [t0, t1], the setpoint held (zero order; the first value before its
     first sample) and the measurement linearly interpolated onto it."""
-    n = int(np.floor((t1 - t0) * fs + 1e-9)) + 1
-    grid = t0 + np.arange(n) / fs
-    st, sy = _clean(sp)
-    mt, my = _clean(meas)
-    idx = np.clip(np.searchsorted(st, grid, side="right") - 1, 0, len(st) - 1)
-    return grid, sy[idx], np.interp(grid, mt, my)
+    return pair_on_grid(clean(sp), clean(meas), t0, t1, fs)
 
 
 def median_rate(t: np.ndarray) -> float:

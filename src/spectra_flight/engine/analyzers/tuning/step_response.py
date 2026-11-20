@@ -18,7 +18,7 @@ from scipy.optimize import least_squares
 
 from ...signals import Signal
 from .._common import Span
-from .loops import Loop, uniform_pair
+from .loops import Loop, clean, pair_on_grid
 
 HOP_FRACTION = 0.25  # window hop as a fraction of the window length
 REGULARISATION = 1e-3  # ridge, as a fraction of the mean diagonal of the normal equations
@@ -28,9 +28,13 @@ MIN_RISE_SAMPLES = 5  # a rise shorter than this many samples is not resolved by
 BOOTSTRAP = 30  # resamples of the kept windows for the spread of the curve and the fit
 _SEED = 0  # the bootstrap's, so results are reproducible
 _FINE = 10  # rise time and overshoot are read off the model on a grid this much finer
-# Per-window normal equations are kept for the bootstrap; above this many bytes consecutive
-# windows are pooled into blocks and the blocks are resampled instead.
-_MAX_EQUATION_BYTES = 256 * 2**20
+# The bootstrap resamples blocks of consecutive kept windows, not single windows: windows
+# overlap (4 at a hop of 0.25 cover one window of new data), so single ones are not independent.
+# Blocks are at least _MIN_BLOCK windows and there are at most about _MAX_BLOCKS of them, which
+# also bounds the memory the normal equations take.
+_MIN_BLOCK = 4
+_MAX_BLOCKS = 200
+_HINT = "log at a higher rate (SDLOG_PROFILE bit 4, High rate, value 16)"
 
 
 @dataclass
@@ -52,19 +56,29 @@ class StepFit:
     rise_time_s: float  # 10 to 90 % of the gain
     overshoot: float  # (peak - gain) / gain, 0 when the response never exceeds its gain
     nrmse: float  # fit residual RMS over the range of the averaged curve
-    std: dict[str, float]  # bootstrap spread of delay_s, rise_time_s and overshoot
+    std: dict[str, float]  # bootstrap spread of delay_s, rise_time_s and overshoot (NaN: unknown)
+    note: str = ""  # why the spread is unknown, when it is
 
 
-def _windows(spans: list[Span], window_s: float) -> list[Span]:
-    """Windows of window_s, hopped by HOP_FRACTION of it, each inside one span."""
+def _windows(spans: list[Span], window_s: float, t_meas: np.ndarray) -> list[Span]:
+    """Windows of window_s, hopped by HOP_FRACTION of it, each inside one span and starting on
+    the first measurement sample at or after its nominal start. Starting on a sample keeps the
+    held setpoint and the interpolated measurement in phase; a start between samples would bias
+    the delay by up to a sample."""
     hop = HOP_FRACTION * window_s
     out: list[Span] = []
     for t0, t1 in spans:
         k = 0
         while t0 + k * hop + window_s <= t1 + 1e-9:
-            w0 = t0 + k * hop
-            out.append((w0, w0 + window_s))
+            i = int(np.searchsorted(t_meas, t0 + k * hop - 1e-9, side="left"))
             k += 1
+            if i >= len(t_meas):
+                break
+            w0 = float(t_meas[i])
+            if w0 + window_s > t1 + 1e-9:
+                break
+            if not out or w0 != out[-1][0]:
+                out.append((w0, w0 + window_s))
     return out
 
 
@@ -95,39 +109,52 @@ def deconvolve(
         return f"the {loop.name} measurement has too few samples to tell its sample rate"
     n_resp = int(round(loop.response_s * fs))
     if n_resp < 2:
-        return f"the {loop.name} loop is logged too slowly ({fs:.0f} Hz) to follow a response"
+        return (
+            f"the {loop.name} loop is logged too slowly ({fs:.0f} Hz) to follow a response; "
+            + _HINT
+        )
+    sp_clean, meas_clean = clean(sp), clean(meas)
+    candidates = _windows(spans, loop.window_s, meas_clean[0])
+    block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
+    n_blocks = math.ceil(len(candidates) / block)
+    # Zeros are allocated lazily, so unused blocks cost nothing.
+    a_blocks = np.zeros((n_blocks, n_resp, n_resp))
+    b_blocks = np.zeros((n_blocks, n_resp))
     windows: list[Span] = []
     inputs: list[float] = []
-    equations: list[tuple[np.ndarray, np.ndarray]] = []
-    for w0, w1 in _windows(spans, loop.window_s):
-        x, y = uniform_pair(sp, meas, w0, w1, fs)[1:]
+    for w0, w1 in candidates:
+        x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs)[1:]
         if len(x) <= n_resp or not (np.isfinite(x).all() and np.isfinite(y).all()):
             continue
         spread = float(np.std(x))
         if spread < loop.min_input:
             continue
-        windows.append((float(w0), float(w1)))
+        j = len(windows) // block
+        a, b = _normal_equations(x, y, n_resp)
+        a_blocks[j] += a
+        b_blocks[j] += b
+        windows.append((w0, w1))
         inputs.append(spread)
-        equations.append(_normal_equations(x, y, n_resp))
-    if len(equations) < MIN_WINDOWS:
+    if len(windows) < MIN_WINDOWS:
         return (
-            f"only {len(equations)} windows of {loop.window_s:g} s have enough setpoint input "
+            f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint input "
             f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
             f"{MIN_WINDOWS} are needed"
         )
-    # Resampling units: the windows, or blocks of consecutive windows when they would not fit.
-    max_units = max(MIN_WINDOWS, _MAX_EQUATION_BYTES // (8 * n_resp * (n_resp + 1)))
-    per_unit = math.ceil(len(equations) / max_units)
-    units = [equations[i:i + per_unit] for i in range(0, len(equations), per_unit)]
-    a_units = np.stack([sum(a for a, _ in u) for u in units])
-    b_units = np.stack([sum(b for _, b in u) for u in units])
-    mean = _step(a_units.sum(axis=0), b_units.sum(axis=0))
+    used = math.ceil(len(windows) / block)
+    if used < 2:
+        return (
+            f"the {len(windows)} windows with enough setpoint input fill one block of "
+            f"{block}; the spread of the step response needs at least two"
+        )
+    a_blocks, b_blocks = a_blocks[:used], b_blocks[:used]
+    mean = _step(a_blocks.sum(axis=0), b_blocks.sum(axis=0))
     rng = np.random.default_rng(_SEED)
     curves = np.empty((BOOTSTRAP, n_resp))
     for i in range(BOOTSTRAP):
-        counts = np.bincount(rng.integers(0, len(units), len(units)), minlength=len(units))
+        counts = np.bincount(rng.integers(0, used, used), minlength=used).astype(np.float64)
         curves[i] = _step(
-            np.tensordot(counts, a_units, axes=1), np.tensordot(counts, b_units, axes=1)
+            np.tensordot(counts, a_blocks, axes=1), np.tensordot(counts, b_blocks, axes=1)
         )
     return StepCurve(
         np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows, np.array(inputs),
@@ -194,6 +221,8 @@ def _measures(p: np.ndarray, t_end: float, fs: float) -> tuple[float, float]:
 def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
     """A second-order-plus-delay fit to curve.mean; a str says why it cannot be trusted."""
     t, mean = curve.t, curve.mean
+    if len(t) < 4 or len(mean) != len(t):
+        return "the step response is too short to fit"
     t_end = float(t[-1])
     lo = np.array([0.2, 1.0, 0.05, 0.0])
     hi = np.array([2.0, math.pi * fs, 3.0, len(t) / fs / 2.0])  # delay up to response_s / 2
@@ -210,8 +239,7 @@ def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
     if rise < MIN_RISE_SAMPLES / fs:
         return (
             f"logged too slowly: the response rises in {rise * 1000:.0f} ms, under "
-            f"{MIN_RISE_SAMPLES} samples at {fs:.0f} Hz; log at a higher rate "
-            "(SDLOG_PROFILE bit 4, High rate, value 16)"
+            f"{MIN_RISE_SAMPLES} samples at {fs:.0f} Hz; " + _HINT
         )
     if not math.isfinite(rise):
         return f"the step response does not reach 90 % of its gain within {len(t) / fs:g} s"
@@ -223,16 +251,25 @@ def fit_step(curve: StepCurve, fs: float) -> StepFit | str:
             f"range, over the {MAX_NRMSE:.0%} limit)"
         )
 
-    samples: list[tuple[float, float, float]] = []
-    for row in curve.curves:
-        pb = _fit(row, t, [p], lo, hi)
-        samples.append((float(pb[3]), *_measures(pb, t_end, fs)))
-    arr = np.array(samples)
-    arr[~np.isfinite(arr)] = np.nan
-    spread = np.nanstd(arr, axis=0, ddof=1)
+    samples = np.array([
+        (float(pb[3]), *_measures(pb, t_end, fs))
+        for pb in (_fit(row, t, [p], lo, hi) for row in curve.curves)
+    ]).reshape(-1, 3)
+    good = np.isfinite(samples).all(axis=1)
+    failed = len(samples) - int(good.sum())
+    note = ""
+    if int(good.sum()) < 2 or failed > len(samples) / 2:
+        spread = np.full(3, np.nan)
+        note = (
+            f"spread unknown: {failed} of {len(samples)} bootstrap refits never reached 90 % "
+            "of their gain"
+        )
+    else:
+        spread = samples[good].std(axis=0, ddof=1)
     gain, wn, zeta, delay = (float(v) for v in p)
     return StepFit(
         gain, wn, zeta, delay, float(rise), float(overshoot), nrmse,
         {"delay_s": float(spread[0]), "rise_time_s": float(spread[1]),
          "overshoot": float(spread[2])},
+        note,
     )
