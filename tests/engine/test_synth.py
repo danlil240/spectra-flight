@@ -1,9 +1,9 @@
 import numpy as np
 import pytest
-from scipy.signal import correlate
+from scipy.signal import cont2discrete, correlate, lfilter
 
 from spectra_flight.engine.topic_map import get, resolve
-from tests.synth import EVENTS, quad_hover_log
+from tests.synth import ACRO_RATE_SCALE, EVENTS, TILT_SCALE, quad_hover_log
 
 
 def first_time(sig, predicate):
@@ -129,3 +129,108 @@ def test_duration_and_rate_arguments():
     log = quad_hover_log(duration_s=120.0, rate_hz=100.0)
     assert len(log.topics[("vehicle_angular_velocity", 0)]["timestamp"]) == 12000
     assert resolve(log, "rate.roll.measured") is not None
+
+
+def _rate_through_g(setpoint, lag, wn=40.0, zeta=0.6, dt=0.004):
+    num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), dt, method="zoh")
+    delayed = np.concatenate([np.zeros(lag), setpoint[:-lag]]) if lag else setpoint
+    return lfilter(num.ravel(), den, delayed)
+
+
+def _closed_loop_rates(log):
+    rate = log.topics[("vehicle_angular_velocity", 0)]
+    sp = log.topics[("vehicle_rates_setpoint", 0)]
+    return (
+        [rate[f"xyz[{i}]"] for i in range(3)],
+        [sp[name] for name in ("roll", "pitch", "yaw")],
+    )
+
+
+def _roll(q):
+    return np.arctan2(2 * (q[0] * q[1] + q[2] * q[3]), 1 - 2 * (q[1] ** 2 + q[2] ** 2))
+
+
+def _quaternions(log, topic, prefix):
+    data = log.topics[(topic, 0)]
+    return [data[f"{prefix}[{i}]"] for i in range(4)]
+
+
+def test_closed_loop_rate_follows_its_setpoint_through_the_generator():
+    log = quad_hover_log(closed_loop=True, rate_noise=0.0)
+    rate, sp = _closed_loop_rates(log)
+    for axis in range(3):
+        assert np.max(np.abs(sp[axis])) > 0.1
+        expected = _rate_through_g(sp[axis], lag=5)
+        assert np.max(np.abs(rate[axis] - expected)) < 1e-9
+    disturbed = quad_hover_log(closed_loop=True, rate_noise=0.0, rate_disturbance=0.3)
+    rate, sp = _closed_loop_rates(disturbed)
+    for axis in range(3):
+        residual = rate[axis] - _rate_through_g(sp[axis], lag=5)
+        assert residual.std() == pytest.approx(0.3, rel=0.10)
+
+
+def test_closed_loop_rate_setpoint_is_the_attitude_controller():
+    log = quad_hover_log(closed_loop=True)
+    _, sp = _closed_loop_rates(log)
+    theta = _roll(_quaternions(log, "vehicle_attitude", "q"))
+    theta_sp = _roll(_quaternions(log, "vehicle_attitude_setpoint", "q_d"))
+    assert np.max(np.abs(theta_sp)) > 0.1
+    assert np.max(np.abs(sp[0] - 6.5 * (theta_sp - theta))) < 1e-9
+
+
+def test_closed_loop_flies_altctl_with_a_stick_topic():
+    log = quad_hover_log(closed_loop=True)
+    assert set(get(log, "status.nav_state").y) == {1}
+    assert not any("AUTO_MISSION" in m.text for m in log.messages)
+    stick = log.topics[("manual_control_setpoint", 0)]
+    assert np.allclose(np.diff(stick["timestamp"]), 0.02)
+    assert np.max(np.abs(stick["roll"])) <= 1.0
+    assert np.max(np.abs(stick["roll"])) > 0.25
+    yaw = stick["yaw"]
+    first = np.flatnonzero(yaw)[0]
+    assert np.all(yaw[first:first + 75] == yaw[first])
+    assert yaw[first + 75] == -yaw[first]
+    assert log.params["MC_ROLL_P"] == 6.5 and log.params["MC_YAW_WEIGHT"] == 0.4
+
+
+def test_closed_loop_with_mode_flicker_keeps_one_blip_on_altctl():
+    log = quad_hover_log(closed_loop=True, mode_flicker=True)
+    nav = get(log, "status.nav_state").y
+    assert set(nav) == {1, 4} and np.count_nonzero(nav == 4) == 1
+
+
+def test_closed_loop_needs_a_whole_sample_delay():
+    with pytest.raises(ValueError):
+        quad_hover_log(closed_loop=True, rate_delay_s=0.021)
+
+
+def test_stick_end_stops_the_doublets():
+    log = quad_hover_log(closed_loop=True, stick_end_s=30.0)
+    stick = log.topics[("manual_control_setpoint", 0)]
+    last = stick["timestamp"][np.flatnonzero(stick["roll"] + stick["pitch"] + stick["yaw"])[-1]]
+    assert 30.0 < last < 36.0
+
+
+def test_acro_stick_reproduces_the_rate_setpoint():
+    log = quad_hover_log(acro=True)
+    stick = log.topics[("manual_control_setpoint", 0)]
+    sp = log.topics[("vehicle_rates_setpoint", 0)]
+    assert set(get(log, "status.nav_state").y) == {10}
+    for name in ("roll", "pitch", "yaw"):
+        held = np.repeat(stick[name], 5)[: len(sp[name])]
+        assert np.array_equal(held * ACRO_RATE_SCALE, sp[name])
+    assert np.max(np.abs(sp["roll"])) > 0.3
+
+
+def test_pilot_feedback_moves_the_stick_with_the_attitude():
+    plain = quad_hover_log(closed_loop=True)
+    fed = quad_hover_log(closed_loop=True, pilot_feedback=1.0)
+    a = plain.topics[("manual_control_setpoint", 0)]["roll"]
+    b = fed.topics[("manual_control_setpoint", 0)]["roll"]
+    assert np.all(np.isfinite(b)) and np.max(np.abs(a - b)) > 0.01
+    assert TILT_SCALE == pytest.approx(np.radians(35))
+
+
+def test_pilot_feedback_needs_the_closed_loop():
+    with pytest.raises(ValueError):
+        quad_hover_log(pilot_feedback=1.0)

@@ -7,6 +7,7 @@ rate-setpoint doublets, never over samples.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime
 
@@ -19,9 +20,11 @@ from spectra_flight.engine.signals import FlightLog, LogMessage
 # vehicle never lands or disarms, so "land" and "disarm" do not happen.
 EVENTS = {"arm": 5.0, "takeoff": 8.0, "mission": 60.0, "land": 110.0, "disarm": 112.0}
 
+NAV_ALTCTL = 1
 NAV_POSCTL = 2
 NAV_AUTO_MISSION = 3
 NAV_AUTO_LOITER = 4
+NAV_ACRO = 10
 MODE_FLICKER_S = 30.0
 ARMING_DISARMED = 1
 ARMING_ARMED = 2
@@ -62,7 +65,34 @@ DEFAULTS: dict[str, float | int | bool] = {
     # IMU_DGYRO_CUTOFF 20, SENS_BOARD_ROT 0.
     # vehicle_angular_velocity is unchanged.
     "gyro_fifo": False,
+    # True: the rate setpoint comes from a closed attitude loop (ATTITUDE_P) on a stick
+    # (manual_control_setpoint at STICK_HZ) flown in ALTCTL: stick doublets on one axis at a time,
+    # roll/pitch the tilt command (TILT_SCALE), yaw a held rate command (YAW_RATE_SCALE) that is
+    # also fed forward to the rate setpoint, as PX4 does. Needs rate_delay_s a whole number of
+    # samples.
+    "closed_loop": False,
+    # rad/s std: closed loop only; a low-passed (DISTURBANCE_CORNER_HZ) white disturbance added
+    # to the vehicle's rate, independent per axis
+    "rate_disturbance": 0.0,
+    # closed loop only: the pilot corrects roll and pitch, the attitude setpoint is the command
+    # minus this gain times the attitude PILOT_DELAY_S ago
+    "pilot_feedback": 0.0,
+    # True: ACRO throughout; the rate setpoints are the usual doublets and the stick topic is that
+    # setpoint over ACRO_RATE_SCALE
+    "acro": False,
+    # > 0: closed loop only; no stick doublet starts after this time (s)
+    "stick_end_s": 0.0,
 }
+
+TILT_SCALE = math.radians(35)  # rad of roll/pitch per unit stick
+YAW_RATE_SCALE = math.radians(150)  # rad/s of yaw rate per unit stick
+ACRO_RATE_SCALE = 1.0  # rad/s per unit stick
+ATTITUDE_P = (6.5, 6.5, 2.8 * 0.4)  # roll, pitch, yaw (MC_*_P, yaw times MC_YAW_WEIGHT)
+PILOT_DELAY_S = 0.25
+STICK_HZ = 50.0
+DISTURBANCE_CORNER_HZ = 1.0
+_STICK_AMPLITUDE = (0.3, 0.5)
+_STICK_HALF_S = (0.5, 0.5, 1.5)  # roll, pitch, yaw
 
 VELOCITY_WN = 4.0  # rad/s
 VELOCITY_ZETA = 0.7
@@ -137,6 +167,80 @@ def _rate_setpoints(t: np.ndarray, rate_hz: float, last_s: float, rng) -> np.nda
         sp[axis, i0:i0 + half] = amplitude
         sp[axis, i0 + half:i0 + 2 * half] = -amplitude
     return sp
+
+
+def _stick_doublets(n: int, last_s: float, stick_end_s: float, rng) -> np.ndarray:
+    """Roll/pitch/yaw stick on the STICK_HZ grid: a +a/-a doublet on one axis every 3 s from 12 s,
+    a in 0.3..0.5 with the sign alternating each round of three axes."""
+    stick = np.zeros((3, n))
+    n_doublets = int((last_s - 12.0) // _DOUBLET_SPACING_S)
+    if stick_end_s > 0:
+        n_doublets = min(n_doublets, max(0, int((stick_end_s - 12.0) // _DOUBLET_SPACING_S) + 1))
+    for k in range(n_doublets):
+        axis = k % 3
+        amplitude = rng.uniform(*_STICK_AMPLITUDE) * (-1) ** (k // 3)
+        i0 = int(round((12.0 + _DOUBLET_SPACING_S * k) * STICK_HZ))
+        half = int(round(_STICK_HALF_S[axis] * STICK_HZ))
+        stick[axis, i0:i0 + half] = amplitude
+        stick[axis, i0 + half:i0 + 2 * half] = -amplitude
+    return stick
+
+
+def _lowpassed_noise(shape: tuple[int, int], rate_hz: float, std: float, rng) -> np.ndarray:
+    """White noise through a first-order low-pass at DISTURBANCE_CORNER_HZ, scaled to `std`."""
+    a = math.exp(-2 * math.pi * DISTURBANCE_CORNER_HZ / rate_hz)
+    filtered = lfilter([1.0 - a], [1.0, -a], rng.normal(0.0, 1.0, shape), axis=1)
+    return filtered * std / math.sqrt((1.0 - a) / (1.0 + a))
+
+
+def _closed_attitude_loop(
+    stick: np.ndarray, d: np.ndarray, rate_hz: float, wn: float, zeta: float, lag: int,
+    pilot_feedback: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rate setpoint, rate, attitude and attitude setpoint of the closed attitude loop.
+
+    omega = G(omega_sp) + d with G = z^-lag N/D the generator's zoh response, theta = integral of
+    omega, theta_sp = r - g theta(t - PILOT_DELAY_S), omega_sp = K (theta_sp - theta) + f, where r
+    is the stick's attitude command and f the yaw feedforward. Solved per axis with one lfilter:
+    omega [D (1-z^-1) + K dt z^-lag N (1 + g z^-P)]
+        = K z^-lag N (1-z^-1) r + z^-lag N (1-z^-1) f + D (1-z^-1) d.
+    """
+    dt = 1.0 / rate_hz
+    num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), dt, method="zoh")
+    delayed_num = np.concatenate([np.zeros(lag), num.ravel()])
+    differentiate = np.array([1.0, -1.0])
+    d_diff = np.convolve(den, differentiate)
+    n_diff = np.convolve(delayed_num, differentiate)
+    pilot_lag = int(round(PILOT_DELAY_S * rate_hz))
+    omega, theta, theta_sp, omega_sp = (np.empty_like(stick) for _ in range(4))
+    for axis in range(3):
+        k_p = ATTITUDE_P[axis]
+        if axis == 2:
+            feedforward = stick[axis] * YAW_RATE_SCALE
+            command = np.cumsum(feedforward) * dt
+            g = 0.0
+        else:
+            feedforward = np.zeros(stick.shape[1])
+            command = stick[axis] * TILT_SCALE
+            g = pilot_feedback
+        feedback = np.zeros(pilot_lag + 1)
+        feedback[0] = 1.0
+        feedback[pilot_lag] += g
+        loop = np.convolve(delayed_num, feedback) * k_p * dt
+        denominator = np.zeros(max(len(d_diff), len(loop)))
+        denominator[:len(d_diff)] += d_diff
+        denominator[:len(loop)] += loop
+        omega[axis] = (
+            lfilter(k_p * n_diff, denominator, command)
+            + lfilter(n_diff, denominator, feedforward)
+            + lfilter(d_diff, denominator, d[axis])
+        )
+        theta[axis] = np.cumsum(omega[axis]) * dt
+        theta_sp[axis] = command
+        if g:
+            theta_sp[axis, pilot_lag:] -= g * theta[axis, :-pilot_lag]
+        omega_sp[axis] = k_p * (theta_sp[axis] - theta[axis]) + feedforward
+    return omega_sp, omega, theta, theta_sp
 
 
 def _velocity_profile(t: np.ndarray, end_in_air: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -256,21 +360,52 @@ def quad_hover_log(
     land, disarm = EVENTS["land"], EVENTS["disarm"]
 
     # --- rates ---------------------------------------------------------------------------
+    closed_loop, acro = bool(opts["closed_loop"]), bool(opts["acro"])
+    if closed_loop and acro:
+        raise ValueError("closed_loop and acro are exclusive")
+    if float(opts["pilot_feedback"]) and not closed_loop:
+        raise ValueError("pilot_feedback needs closed_loop")
     t = _grid(duration_s, rate_hz)
     dt = 1.0 / rate_hz
     last_doublet_s = duration_s - 3.0 if end_in_air else land - 12.0
-    setpoint = _rate_setpoints(t, rate_hz, last_doublet_s, rng)
-    if opts["flat_setpoint"]:
-        setpoint = np.zeros_like(setpoint)
     wn, zeta = float(opts["natural_freq"]), float(opts["damping"])
+    stick = None
+    if closed_loop:
+        lag = rate_hz * float(opts["rate_delay_s"])
+        if abs(lag - round(lag)) > 1e-6:
+            raise ValueError("closed_loop needs rate_delay_s a whole number of samples")
+        t_stick = _grid(duration_s, STICK_HZ)
+        stick = _stick_doublets(len(t_stick), last_doublet_s, float(opts["stick_end_s"]), rng)
+        if opts["flat_setpoint"]:
+            stick = np.zeros_like(stick)
+        # The stick is sampled at STICK_HZ and held onto the fast grid.
+        held = stick[:, np.minimum(np.floor(t * STICK_HZ + 1e-9).astype(int), len(t_stick) - 1)]
+        disturbance = np.zeros((3, len(t)))
+        if float(opts["rate_disturbance"]) > 0:
+            disturbance = _lowpassed_noise(
+                disturbance.shape, rate_hz, float(opts["rate_disturbance"]), rng)
+        setpoint, response, angles, angles_sp = _closed_attitude_loop(
+            held, disturbance, rate_hz, wn, zeta, int(round(lag)), float(opts["pilot_feedback"]))
+        if float(opts["pilot_feedback"]):
+            at_stick = np.minimum(np.round(t_stick * rate_hz).astype(int), len(t) - 1)
+            stick[:2] = angles_sp[:2, at_stick] / TILT_SCALE
+    else:
+        setpoint = _rate_setpoints(t, rate_hz, last_doublet_s, rng)
+        if opts["flat_setpoint"]:
+            setpoint = np.zeros_like(setpoint)
+        if acro:
+            t_stick = _grid(duration_s, STICK_HZ)
+            at_stick = np.minimum(np.round(t_stick * rate_hz).astype(int), len(t) - 1)
+            stick = setpoint[:, at_stick] / ACRO_RATE_SCALE
     # Zero-order hold of a piecewise-constant input is exact at the sample instants, so the
     # response is the continuous one sampled; its first numerator coefficient is 0 (y[k]
     # reflects u[k-1]), which is the physics, not an extra delay.
-    num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), dt, method="zoh")
-    delayed = np.stack([
-        np.interp(t - float(opts["rate_delay_s"]), t, sp, left=0.0) for sp in setpoint
-    ])
-    response = lfilter(num.ravel(), den, delayed, axis=1)
+    if not closed_loop:
+        num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), dt, method="zoh")
+        delayed = np.stack([
+            np.interp(t - float(opts["rate_delay_s"]), t, sp, left=0.0) for sp in setpoint
+        ])
+        response = lfilter(num.ravel(), den, delayed, axis=1)
     measured = response + rng.normal(0.0, float(opts["rate_noise"]), response.shape)
     if float(opts["rate_osc_hz"]) > 0:
         burst = (t >= 30.0) & (t < 40.0)
@@ -278,9 +413,11 @@ def quad_hover_log(
             2 * np.pi * float(opts["rate_osc_hz"]) * t
         )
 
-    angles = np.cumsum(measured, axis=1) * dt
+    if not closed_loop:
+        angles = np.cumsum(measured, axis=1) * dt
+        angles_sp = np.cumsum(setpoint, axis=1) * dt
     q = _euler_to_quaternion(*angles)
-    q_d = _euler_to_quaternion(*(np.cumsum(setpoint, axis=1) * dt))
+    q_d = _euler_to_quaternion(*angles_sp)
 
     # --- motors --------------------------------------------------------------------------
     armed_fast = (t >= arm) if end_in_air else (t >= arm) & (t < disarm)
@@ -324,7 +461,10 @@ def quad_hover_log(
     if opts["never_armed"]:
         armed = np.zeros_like(armed)
         landed = np.ones_like(landed)
-    nav_state = np.where(t10 >= mission, NAV_AUTO_MISSION, NAV_POSCTL).astype(np.uint8)
+    if closed_loop or acro:
+        nav_state = np.full(len(t10), NAV_ALTCTL if closed_loop else NAV_ACRO, np.uint8)
+    else:
+        nav_state = np.where(t10 >= mission, NAV_AUTO_MISSION, NAV_POSCTL).astype(np.uint8)
     if opts["mode_flicker"]:
         nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
@@ -400,6 +540,9 @@ def quad_hover_log(
         t_pos, **{f"unallocated_torque[{i}]": zeros(n_pos, np.float32) for i in range(3)})
     if position_setpoint is not None:
         topics[("vehicle_local_position_setpoint", 0)] = position_setpoint
+    if stick is not None:
+        topics[("manual_control_setpoint", 0)] = _topic(
+            _grid(duration_s, STICK_HZ), roll=stick[0], pitch=stick[1], yaw=stick[2])
     if opts["gyro_fifo"]:
         topics.update(_gyro_fifo(duration_s, t, measured))
     if opts["integrator_windup"]:
@@ -419,6 +562,8 @@ def quad_hover_log(
     }
     if opts["gyro_fifo"]:
         params.update({"IMU_GYRO_CUTOFF": 30.0, "IMU_DGYRO_CUTOFF": 20.0, "SENS_BOARD_ROT": 0.0})
+    if closed_loop or acro:
+        params.update({"MC_ROLL_P": 6.5, "MC_PITCH_P": 6.5, "MC_YAW_P": 2.8, "MC_YAW_WEIGHT": 0.4})
     for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
         params[f"CA_ROTOR{i}_PX"] = sx * _ARM_LENGTH
         params[f"CA_ROTOR{i}_PY"] = sy * _ARM_LENGTH
@@ -428,8 +573,9 @@ def quad_hover_log(
     messages = [
         LogMessage(arm, "info", "[commander] Armed by RC switch"),
         LogMessage(takeoff, "info", "[commander] Takeoff detected"),
-        LogMessage(mission, "info", "[commander] Switched to AUTO_MISSION"),
     ]
+    if not (closed_loop or acro):
+        messages.append(LogMessage(mission, "info", "[commander] Switched to AUTO_MISSION"))
     if not end_in_air:
         messages += [
             LogMessage(land, "info", "[commander] Landing detected"),
