@@ -39,15 +39,15 @@ def _pm(value: float, spread: float, unit: str) -> str:
     return f"{value:.1f} ± {pm} {unit}"
 
 
-def _reading(title: str, fit: StepFit, n_windows: int, vaf: float) -> str:
-    """The fit read out; the share of the measurement the model explains is rounded down, so
-    it never claims 100 %."""
+def _reading(title: str, fit: StepFit, n_windows: int, skill: float) -> str:
+    """The fit read out; the model's skill (the share of the error a model with no response
+    leaves that it removes) is rounded down, so it never claims 100 %."""
     std = fit.std
     text = (
         f"{title}: rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}, "
         f"overshoot {_pm(fit.overshoot * 100, std['overshoot'] * 100, '%')}, "
         f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({n_windows} windows, "
-        f"model explains {math.floor(vaf * 100):.0f} %)"
+        f"model explains {math.floor(skill * 100):.0f} % of what the setpoint alone does not)"
     )
     return text + (f"; {fit.note}." if fit.note else ".")
 
@@ -114,7 +114,7 @@ def _axis(
 
     overshoot_pct = float(fitted.overshoot * 100.0)
     level = "warning" if limit is not None and overshoot_pct > limit else "info"
-    detail = _reading(title, fitted, len(curve.windows), curve.vaf)
+    detail = _reading(title, fitted, len(curve.windows), curve.skill)
     finding = Finding(
         fid, "tuning", level, title, detail, overshoot_pct, "%", limit, limit_kind, window,
         signals, fid,
@@ -126,8 +126,10 @@ def _axis(
         f"{base}.delay_s": float(fitted.delay_s),
         f"{base}.damping": float(fitted.zeta),
         f"{base}.natural_freq_rad_s": float(fitted.wn),
-        f"{base}.step_vaf": float(curve.vaf),  # fraction
+        f"{base}.step_skill": float(curve.skill),  # fraction
     }
+    if math.isfinite(curve.vaf):  # differenced loops are judged by skill alone
+        measures[f"{base}.step_vaf"] = float(curve.vaf)  # fraction
     for key, spread in fitted.std.items():
         if math.isfinite(spread):  # unknown spreads are explained in the detail, not stored
             measures[f"{base}.{key}_std"] = float(spread)

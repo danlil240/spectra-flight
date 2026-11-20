@@ -169,17 +169,24 @@ def test_a_missing_axis_costs_only_that_axis():
     assert "yaw" in na[0]["reason"] and "rate.yaw.setpoint" in na[0]["reason"]
 
 
-def test_an_axis_without_overlap_in_flight_costs_only_that_axis():
+def test_an_axis_without_overlap_in_flight_gives_a_finding_without_a_number():
     log = quad_hover_log()
     topics = dict(log.topics)
     rates = dict(topics[("vehicle_angular_velocity", 0)])
     rates["xyz[2]"] = np.full_like(rates["xyz[2]"], np.nan)
     topics[("vehicle_angular_velocity", 0)] = rates
     out, na = _run(dataclasses.replace(log, topics=topics))
-    assert _rate_ids(out.findings) == {
-        "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
-    }
-    assert len(na) == 1 and "yaw" in na[0]["reason"]
+    assert na == []  # the data is there, it is just unusable (Ruling 3)
+    yaw = _finding(out, "yaw")
+    assert yaw.value is None and yaw.level == "info"
+    assert yaw.detail == (
+        "Yaw rate tracking not measured: the setpoint and the measurement never overlap in "
+        "flight."
+    )
+    assert yaw.window == (8.0, 110.0)  # the in-air hull
+    assert yaw.plot is None
+    assert "rate.yaw.tracking_error_rms" not in out.measures
+    assert _finding(out, "roll").value is not None
 
 
 def test_no_flight_is_not_applicable():

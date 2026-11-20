@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
 from spectra_flight.engine.analyzers.tuning import step, tracking
 from spectra_flight.engine.analyzers.tuning.attitude import (
@@ -13,7 +14,10 @@ from spectra_flight.engine.analyzers.tuning.attitude import (
     quat_to_euler,
 )
 from spectra_flight.engine.analyzers.tuning.loops import LOOPS, loop_pair
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import EVENTS, _euler_to_quaternion, quad_hover_log
 
@@ -219,6 +223,8 @@ def test_attitude_step_matches_the_rate_system():
         assert f.title == f"{axis.capitalize()} attitude step response"
         assert out.measures[f"attitude.{axis}.delay_s"] == pytest.approx(0.020, abs=0.003)
         assert out.measures[f"attitude.{axis}.overshoot"] == pytest.approx(OVERSHOOT, abs=0.02)
+        assert out.measures[f"attitude.{axis}.step_skill"] > 0.9
+        assert f"attitude.{axis}.step_vaf" not in out.measures  # judged by skill alone
         plot = next(p for p in out.plots if p.id == f"tuning.attitude.{axis}.step")
         assert plot.panels[1].signals == [
             f"derived:attitude.{axis}.setpoint", f"derived:attitude.{axis}.measured",
@@ -273,7 +279,7 @@ def test_attitude_jitter_does_not_refuse_the_curve():
     assert na == []
     f = next(f for f in out.findings if f.id == "tuning.attitude.roll.step")
     assert f.value is not None, f.detail
-    assert out.measures["attitude.roll.step_vaf"] > 0.9  # judged on the angles
+    assert out.measures["attitude.roll.step_skill"] > 0.9  # judged on the angles
     assert out.measures["attitude.roll.delay_s"] == pytest.approx(0.020, abs=0.005)
     assert out.measures["attitude.roll.overshoot"] == pytest.approx(OVERSHOOT, abs=0.03)
 
@@ -295,3 +301,93 @@ def test_a_stale_setpoint_is_not_held():
     expected = [np.nan] + [0.1] * 5 + [np.nan] * 4 + [0.1]
     np.testing.assert_allclose(setpoint[2].y, expected, atol=1e-12)
     np.testing.assert_allclose(error[2].y, expected, atol=1e-12)
+
+
+SKILL_REASON = (
+    "follows its setpoint without measurable dynamics: a model with no response explains it as "
+    "well (skill "
+)
+
+
+def _with_setpoint(log, q_d):
+    topics = dict(log.topics)
+    t = topics[("vehicle_attitude", 0)]["timestamp"]
+    topics[("vehicle_attitude_setpoint", 0)] = {
+        "timestamp": t, **{f"q_d[{i}]": q_d[i] for i in range(4)}
+    }
+    return dataclasses.replace(log, topics=topics)
+
+
+def test_a_setpoint_made_from_the_attitude_is_refused():
+    # PX4 regenerates the yaw setpoint from the heading while the pilot yaws: the setpoint is
+    # then the measurement, and any curve read from it would look precise and not be.
+    log = quad_hover_log()
+    q = np.stack([log.topics[("vehicle_attitude", 0)][f"q[{i}]"] for i in range(4)])
+    n = q.shape[1]
+    rng = np.random.default_rng(11)
+    noise = _euler_to_quaternion(*(rng.normal(0.0, 0.001, n) for _ in range(3)))
+    out, na = _run(_with_setpoint(log, _quat_mul(q, noise)), [tracking.ANALYZER, step.ANALYZER])
+    assert na == []
+    for axis in AXES:
+        f = next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.step")
+        assert f.value is None and f.level == "info"
+        assert f"the measured attitude {SKILL_REASON}" in f.detail
+        assert f"attitude.{axis}.delay_s" not in out.measures
+        assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(0.020, abs=0.003)
+
+
+def test_a_setpoint_stale_throughout_the_flight_gives_findings_without_numbers():
+    log = quad_hover_log()
+    topics = dict(log.topics)
+    sp = topics[("vehicle_attitude_setpoint", 0)]
+    on_ground = sp["timestamp"] < 5.0  # Acro from takeoff on: no setpoint in flight
+    topics[("vehicle_attitude_setpoint", 0)] = {k: v[on_ground] for k, v in sp.items()}
+    out, na = _run(dataclasses.replace(log, topics=topics), [tracking.ANALYZER, step.ANALYZER])
+    assert na == []
+    for axis in AXES:
+        f = next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.tracking")
+        assert f.value is None and f.level == "info" and f.unit == "rad"
+        assert "never overlap in flight" in f.detail
+        assert f.window == (8.0, 110.0)
+        assert f.signals == [
+            f"derived:attitude.{axis}.setpoint", f"derived:attitude.{axis}.measured",
+        ]
+        for name in f.signals:
+            assert name.removeprefix("derived:") in out.derived
+        assert next(
+            f for f in out.findings if f.id == f"tuning.attitude.{axis}.step"
+        ).value is None
+
+
+# --- real logs ---------------------------------------------------------------------------------
+def _real_step(path):
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    out, na = _run(load_ulog(path, topics), [step.ANALYZER])
+    assert na == []
+    return out
+
+
+def _att_step(out, axis):
+    return next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.step")
+
+
+@pytest.mark.reallog
+def test_octo_log_attitude_step(octo_log_path):
+    out = _real_step(octo_log_path)
+    for axis in ("roll", "pitch"):
+        f = _att_step(out, axis)
+        assert f.value is not None, f.detail
+        assert out.measures[f"attitude.{axis}.step_skill"] >= 0.5
+    yaw = _att_step(out, "yaw")  # the yaw setpoint follows the heading: no dynamics to read
+    assert yaw.value is None and yaw.level == "info"
+    assert f"the measured attitude {SKILL_REASON}" in yaw.detail
+    assert "attitude.yaw.delay_s" not in out.measures
+
+
+@pytest.mark.reallog
+def test_fifo_clean_log_attitude_step(fifo_clean_path):
+    out = _real_step(fifo_clean_path)
+    for axis in ("roll", "pitch"):
+        f = _att_step(out, axis)
+        assert f.value is not None, f.detail
+        assert out.measures[f"attitude.{axis}.step_skill"] >= 0.5

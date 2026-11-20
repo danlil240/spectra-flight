@@ -24,7 +24,10 @@ from tests.synth import quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
 RATE = LOOPS["rate"]
-FITTED = ("rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s", "step_vaf")
+FITTED = (
+    "rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s", "step_vaf",
+    "step_skill",
+)
 SPREAD = ("rise_time_s_std", "overshoot_std", "delay_s_std")
 
 
@@ -71,7 +74,10 @@ def test_rate_step_findings_on_the_synthetic_flight():
         assert f.plot == f"tuning.rate.{axis}.step"
         assert f.detail.startswith(f"{axis.capitalize()} rate step response: rise ")
         assert "overshoot" in f.detail and "delay" in f.detail
-        assert re.search(r"\(\d+ windows, model explains \d+ %\)\.$", f.detail)
+        assert re.search(
+            r"\(\d+ windows, model explains \d+ % of what the setpoint alone does not\)\.$",
+            f.detail,
+        )
         for name in FITTED + SPREAD:
             assert f"rate.{axis}.{name}" in out.measures
         assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(0.020, abs=0.003)
@@ -88,10 +94,13 @@ def test_the_detail_reads_the_fit_with_its_spread():
         f"overshoot {step._pm(m['overshoot'] * 100, m['overshoot_std'] * 100, '%')}, "
         f"delay {step._pm(m['delay_s'] * 1000, m['delay_s_std'] * 1000, 'ms')} "
         f"({len(_roll_curve().windows)} windows, "
-        f"model explains {math.floor(m['step_vaf'] * 100)} %)."
+        f"model explains {math.floor(m['step_skill'] * 100)} % of what the setpoint alone does "
+        "not)."
     )
     assert m["step_vaf"] == pytest.approx(_roll_curve().vaf)
     assert m["step_vaf"] > 0.95
+    assert m["step_skill"] == pytest.approx(_roll_curve().skill)
+    assert m["step_skill"] > 0.9
     assert _finding(out, "roll").detail == expected
 
 
@@ -113,7 +122,7 @@ def test_an_unknown_spread_is_explained_in_the_detail():
     )
     assert step._reading("Roll rate step response", fit, 41, 0.9996) == (
         "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms "
-        "(41 windows, model explains 99 %); "
+        "(41 windows, model explains 99 % of what the setpoint alone does not); "
         "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
     )
 

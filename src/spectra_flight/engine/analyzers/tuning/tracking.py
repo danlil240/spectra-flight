@@ -59,37 +59,48 @@ def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Spa
 
 def _axis(
     loop: Loop, axis: str, sp: Signal, meas: Signal, err: Signal, spans: list[Span]
-) -> tuple[Finding, PlotSpec, dict[str, float], Signal]:
+) -> tuple[Finding, PlotSpec | None, dict[str, float], Signal | None]:
+    """The axis's finding, plot, measures and in-air error. When setpoint and measurement
+    never overlap in flight (a setpoint logged only on the ground, or never held in the air)
+    the data is there but unusable: a finding without a number, on the in-air hull."""
     t = err.t
     inside = _air_samples(t, spans)
     error = np.where(inside, np.asarray(err.y, dtype=np.float64), np.nan)  # NaN on the ground
     valid = np.isfinite(error)
-    if not valid.any():
-        raise NotApplicable(f"no {axis} {loop.name} setpoint and measurement overlap in flight")
-    sq = error**2
-    rms = float(np.sqrt(np.mean(sq[valid])))
     sp_y = np.asarray(sp.y, dtype=np.float64)[_air_samples(sp.t, spans)]
     sp_y = sp_y[np.isfinite(sp_y)]
     sp_rms = float(np.sqrt(np.mean(sp_y**2))) if len(sp_y) else 0.0
-
-    window, _ = _worst_window(t, sq, spans)
     warn = WARN_LIMITS.get(loop.name)
     limit = max(warn[0], warn[1] * sp_rms) if warn is not None else None
+    limit_kind = None if limit is None else "max"
+    limit = None if limit is None else float(limit)
     name = axis.capitalize()
     unit = loop.unit
+    title = f"{name} {loop.name} tracking"
+    fid = f"tuning.{loop.name}.{axis}"
+    if not valid.any():
+        hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
+        finding = Finding(
+            f"{fid}.tracking", "tuning", "info", title,
+            f"{title} not measured: the setpoint and the measurement never overlap in flight.",
+            None, unit, limit, limit_kind, hull, [sp.name, meas.name],
+        )
+        return finding, None, {}, None
+    sq = error**2
+    rms = float(np.sqrt(np.mean(sq[valid])))
+
+    window, _ = _worst_window(t, sq, spans)
     detail = (
         f"{name} {loop.name} follows its setpoint with "
         f"{rms:.{_DECIMALS.get(unit, 2)}f} {unit} RMS error."
     )
-    fid = f"tuning.{loop.name}.{axis}"
     level = "warning" if limit is not None and rms > limit else "info"
     finding = Finding(
-        f"{fid}.tracking", "tuning", level, f"{name} {loop.name} tracking", detail, rms, unit,
-        None if limit is None else float(limit), None if limit is None else "max", window,
+        f"{fid}.tracking", "tuning", level, title, detail, rms, unit, limit, limit_kind, window,
         [sp.name, meas.name, err.name], fid,
     )
     plot = PlotSpec(
-        fid, "tuning", f"{name} {loop.name} tracking",
+        fid, "tuning", title,
         [
             PlotPanel(f"{name} {loop.name} [{unit}]", [sp.name, meas.name],
                       ["setpoint", "measured"]),
@@ -124,21 +135,17 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
     for loop, axis, (sp, meas, err) in found:
-        try:
-            finding, plot, measures, error = _axis(loop, axis, sp, meas, err, spans)
-        except NotApplicable as exc:
-            reasons.append(f"{loop.name} {axis}: {exc}")
-            continue
+        finding, plot, measures, error = _axis(loop, axis, sp, meas, err, spans)
         out.findings.append(finding)
-        out.plots.append(plot)
+        if plot is not None:
+            out.plots.append(plot)
         out.measures.update(measures)
         for signal in (sp, meas):  # derived inputs (attitude angles) are saved so plots find them
             key = _derived_key(signal)
             if key is not None:
                 out.derived[key] = signal
-        out.derived[error.name.removeprefix("derived:")] = error
-    if not out.findings:
-        raise NotApplicable("; ".join(reasons))
+        if error is not None:
+            out.derived[error.name.removeprefix("derived:")] = error
     out.not_applicable = reasons
     return out
 

@@ -7,10 +7,15 @@ sum of the impulse response is the step response. A loop whose signals are integ
 others (attitude angles of rates) is deconvolved on its sample-to-sample changes (Loop.
 differenced): a linear system maps the changes through the same impulse response, the offset
 (heading, say) drops out, and the changes' flatter spectrum keeps the ridge from smoothing the
-response; its fit is still judged on the signals themselves (_level_vaf). When that model
-explains under MIN_VAF of the measurement's variance in the kept windows, there is no curve.
-A second-order system with a pure delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) *
-e^(-s delay), is fitted to it.
+response; its fit is still judged on the signals themselves (_level_skill).
+
+Two gates refuse the curve. Variance accounted for (not differenced loops): when the model
+explains under MIN_VAF of the measurement's variance in the kept windows, the response is
+mostly not the setpoint's doing. Skill (every loop): when the model's squared error is not
+under 1 - MIN_SKILL of that of a model with no response (measured = setpoint), the measurement
+follows its setpoint without dynamics the log can show; a setpoint regenerated from the
+measurement (PX4's yaw while the pilot yaws) is the case. A second-order system with a pure
+delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to the curve.
 """
 
 from __future__ import annotations
@@ -33,6 +38,10 @@ MIN_WINDOWS = 5  # fewer windows with enough input give no curve
 # over the kept windows (variance accounted for); below it the response is mostly not the
 # setpoint's doing and a fitted curve would look precise and not be.
 MIN_VAF = 0.5
+# The model's squared error must be at most 1 - MIN_SKILL of a model with no response
+# (measured = setpoint), over the same rows: a curve that does no better than passing the
+# setpoint straight through reads dynamics into a measurement that shows none.
+MIN_SKILL = 0.5
 MAX_NRMSE = 0.1  # fit residual RMS over the curve's range above which the fit is refused
 MIN_RISE_SAMPLES = 5  # a rise shorter than this many samples is not resolved by the log
 BOOTSTRAP = 30  # resamples of the kept windows for the spread of the curve and the fit
@@ -55,7 +64,8 @@ class StepCurve:
     windows: list[Span]  # one per kept window
     inputs: np.ndarray  # setpoint standard deviation in each kept window
     curves: np.ndarray  # the step response of each bootstrap resample, one row per resample
-    vaf: float  # fraction of the measurement's variance in the kept windows the model explains
+    vaf: float  # fraction of the measurement's variance the model explains; NaN if differenced
+    skill: float  # 1 - the model's squared error over that of a model with no response
 
 
 @dataclass
@@ -113,27 +123,42 @@ def _step(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.cumsum(_impulse(a, b))
 
 
-def _level_vaf(
+def _detrended_sse(r: np.ndarray) -> float:
+    """Sum of squares of r after removing its least-squares straight line."""
+    k = np.arange(len(r), dtype=np.float64)
+    k -= k.mean()
+    r = r - r.mean()
+    kk = float(k @ k)
+    if kk > 0:
+        r = r - (float(k @ r) / kk) * k
+    return float(r @ r)
+
+
+def _skill(model_sse: float, baseline_sse: float) -> float:
+    """1 - model / baseline; 0 when the baseline is perfect (nothing left to explain)."""
+    return 1.0 - model_sse / baseline_sse if baseline_sse > 0 else 0.0
+
+
+def _level_skill(
     h: np.ndarray,
     windows: list[Span],
     sp: tuple[np.ndarray, np.ndarray],
     meas: tuple[np.ndarray, np.ndarray],
     fs: float,
 ) -> float:
-    """Variance accounted for of a differenced loop, judged on the signals themselves: the
-    measurement predicted by convolving the setpoint with h, each window's offset removed from
-    the residual and from the measurement (heading and the like are no evidence either way).
+    """Skill of a differenced loop, judged on the signals themselves: the measurement predicted
+    by convolving the setpoint with h against the setpoint passed straight through, each
+    residual detrended per window (an offset or drift, heading say, is no evidence either way).
     Judged on the changes instead, the disturbances that dominate an attitude's sample-to-sample
     motion would refuse curves the angles are well explained by."""
     n = len(h)
-    residual, total = 0.0, 0.0
+    model, baseline = 0.0, 0.0
     for w0, w1 in windows:
         x, y = pair_on_grid(sp, meas, w0, w1, fs)[1:]
         y = y[n - 1:]
-        r = y - np.convolve(x, h, mode="valid")
-        residual += float(np.sum((r - r.mean()) ** 2))
-        total += float(np.sum((y - y.mean()) ** 2))
-    return 1.0 - residual / total if total > 0 else 0.0
+        model += _detrended_sse(y - np.convolve(x, h, mode="valid"))
+        baseline += _detrended_sse(y - x[n - 1:])
+    return _skill(model, baseline)
 
 
 def deconvolve(
@@ -161,9 +186,10 @@ def deconvolve(
     b_blocks = np.zeros((n_blocks, n_resp))
     windows: list[Span] = []
     inputs: list[float] = []
-    # For the variance accounted for: sum of y^2, sum of y and the number of regression rows.
-    # Scalars, so they are kept as totals; the residual follows from A and b (see below).
-    yty, y_sum, rows = 0.0, 0.0, 0
+    # Not differenced, for the gates: sum of y^2, sum of y, the number of regression rows and
+    # the squared error of a model with no response (y = x). Scalars, so they are kept as
+    # totals; the model's residual follows from A and b (see below).
+    yty, y_sum, rows, identity_sse = 0.0, 0.0, 0, 0.0
     for w0, w1 in candidates:
         x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs)[1:]
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
@@ -179,10 +205,13 @@ def deconvolve(
         a, b = _normal_equations(x, y, n_resp)
         a_blocks[j] += a
         b_blocks[j] += b
-        y_rows = y[n_resp - 1:]
-        yty += float(y_rows @ y_rows)
-        y_sum += float(y_rows.sum())
-        rows += len(y_rows)
+        if not loop.differenced:
+            y_rows = y[n_resp - 1:]
+            yty += float(y_rows @ y_rows)
+            y_sum += float(y_rows.sum())
+            rows += len(y_rows)
+            d = y_rows - x[n_resp - 1:]
+            identity_sse += float(d @ d)
         windows.append((w0, w1))
         inputs.append(spread)
     if len(windows) < MIN_WINDOWS:
@@ -201,16 +230,23 @@ def deconvolve(
     a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
     h = _impulse(a_all, b_all)
     if loop.differenced:
-        vaf = _level_vaf(h, windows, sp_clean, meas_clean, fs)
+        vaf = math.nan
+        skill = _level_skill(h, windows, sp_clean, meas_clean, fs)
     else:
         # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
         residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
         total = yty - y_sum * y_sum / rows
         vaf = 1.0 - residual / total if total > 0 else 0.0
-    if not vaf >= MIN_VAF:
+        if not vaf >= MIN_VAF:
+            return (
+                f"the measured {loop.name} follows its setpoint too loosely to estimate a step "
+                f"response: the model explains {max(vaf, 0.0):.0%} of it, under {MIN_VAF:.0%}"
+            )
+        skill = _skill(residual, identity_sse)
+    if not skill >= MIN_SKILL:
         return (
-            f"the measured {loop.name} follows its setpoint too loosely to estimate a step "
-            f"response: the model explains {max(vaf, 0.0):.0%} of it, under {MIN_VAF:.0%}"
+            f"the measured {loop.name} follows its setpoint without measurable dynamics: a "
+            f"model with no response explains it as well (skill {skill:.0%})"
         )
     mean = np.cumsum(h)
     rng = np.random.default_rng(_SEED)
@@ -222,7 +258,7 @@ def deconvolve(
         )
     return StepCurve(
         np.arange(n_resp) / fs, mean, curves.std(axis=0, ddof=1), windows, np.array(inputs),
-        curves, float(vaf),
+        curves, float(vaf), float(skill),
     )
 
 

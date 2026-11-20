@@ -9,6 +9,7 @@ from scipy.signal import step as lti_step
 from spectra_flight.engine.analyzers.tuning.loops import LOOPS, median_rate
 from spectra_flight.engine.analyzers.tuning.step_response import (
     BOOTSTRAP,
+    MIN_SKILL,
     MIN_WINDOWS,
     StepCurve,
     StepFit,
@@ -86,6 +87,23 @@ def test_clean_data_is_mostly_explained_by_the_model(default_curve):
     assert default_curve.vaf > 0.95
 
 
+def test_clean_data_beats_a_model_with_no_response(default_curve):
+    assert MIN_SKILL == 0.5
+    assert default_curve.skill > 0.9
+
+
+def test_a_setpoint_that_is_the_measurement_gives_the_skill_reason():
+    _, meas, fs = _roll()
+    rng = np.random.default_rng(7)
+    sp = Signal("sp", meas.t, meas.y + rng.normal(0.0, 0.005, len(meas.t)), "rad/s")
+    out = deconvolve(sp, meas, IN_AIR, RATE, fs)
+    assert isinstance(out, str)
+    assert out.startswith(
+        "the measured rate follows its setpoint without measurable dynamics: a model with no "
+        "response explains it as well (skill "
+    )
+
+
 def test_a_response_unrelated_to_the_setpoint_gives_the_vaf_reason():
     sp, meas, fs = _roll(rate_noise=1.0)  # noise std 1 rad/s over doublets of ~0.7
     out = deconvolve(sp, meas, IN_AIR, RATE, fs)
@@ -153,14 +171,14 @@ def test_too_few_bootstrap_blocks_give_a_reason():
 
 def test_empty_curve_gives_a_reason():
     empty = np.array([])
-    curve = StepCurve(empty, empty, empty, [], empty, np.empty((0, 0)), math.nan)
+    curve = StepCurve(empty, empty, empty, [], empty, np.empty((0, 0)), math.nan, math.nan)
     assert isinstance(fit_step(curve, 250.0), str)
 
 
 def test_failed_bootstrap_refits_make_the_spread_unknown(default_curve):
     c = default_curve
     rows = np.vstack([np.zeros((20, len(c.t))), np.tile(c.mean, (10, 1))])
-    curve = StepCurve(c.t, c.mean, c.std, c.windows, c.inputs, rows, c.vaf)
+    curve = StepCurve(c.t, c.mean, c.std, c.windows, c.inputs, rows, c.vaf, c.skill)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         fit = fit_step(curve, 250.0)
