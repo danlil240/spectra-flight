@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field, fields
@@ -134,20 +135,44 @@ def _derived_path(json_path: Path) -> Path:
     return json_path.with_name(json_path.stem + ".derived.npz")
 
 
+# In the .derived.npz: "<name>/y" per signal, "<name>/t" per distinct time vector, "__units__"
+# (JSON, name -> unit) and "__time_of__" (JSON, name -> the name whose "/t" it shares; only for
+# signals that share one). Many derived signals share their time vector (the attitude angles
+# and errors, the step curves of a loop), which stored once each took most of the file. A file
+# without "__time_of__" (written before it) holds "<name>/t" for every signal.
+_TIME_OF = "__time_of__"
+
+
+def _time_key(t: np.ndarray) -> tuple:
+    return (t.dtype.str, t.shape, hashlib.sha1(np.ascontiguousarray(t).tobytes()).hexdigest())
+
+
 def write_results(
     results: Results, json_path: str | Path, derived: dict[str, Signal] | None = None
 ) -> None:
-    """Write the results JSON and, when derived signals are given, the .derived.npz beside it."""
+    """Write the results JSON and, when derived signals are given, the .derived.npz beside it
+    (a time vector several signals share identically is stored once)."""
     json_path = Path(json_path)
     if derived:
         npz_path = _derived_path(json_path)
         arrays: dict[str, np.ndarray] = {}
         units: dict[str, str] = {}
+        time_of: dict[str, str] = {}
+        owners: dict[tuple, list[str]] = {}  # time key -> names that stored that vector
         for name, sig in derived.items():
-            arrays[f"{name}/t"] = np.asarray(sig.t)
+            t = np.asarray(sig.t)
+            same = owners.setdefault(_time_key(t), [])
+            owner = next((o for o in same if np.array_equal(arrays[f"{o}/t"], t)), None)
+            if owner is None:
+                arrays[f"{name}/t"] = t
+                same.append(name)
+            else:
+                time_of[name] = owner
             arrays[f"{name}/y"] = np.asarray(sig.y)
             units[name] = sig.unit
         arrays["__units__"] = np.array([json.dumps(units)])
+        if time_of:
+            arrays[_TIME_OF] = np.array([json.dumps(time_of)])
         np.savez_compressed(npz_path, **arrays)
         results.derived_file = npz_path.name
     data = _clean(asdict(results))
@@ -245,7 +270,12 @@ def read_derived(json_path: str | Path) -> dict[str, Signal]:
     out: dict[str, Signal] = {}
     with np.load(npz_path, allow_pickle=False) as npz:
         units = json.loads(str(npz["__units__"][0]))
+        time_of = json.loads(str(npz[_TIME_OF][0])) if _TIME_OF in npz.files else {}
+        times: dict[str, np.ndarray] = {}  # one array per stored vector, shared by its users
         for name, unit in units.items():
             ref = f"derived:{name}"
-            out[ref] = Signal(ref, npz[f"{name}/t"], npz[f"{name}/y"], unit)
+            owner = time_of.get(name, name)
+            if owner not in times:
+                times[owner] = npz[f"{owner}/t"]
+            out[ref] = Signal(ref, times[owner], npz[f"{name}/y"], unit)
     return out

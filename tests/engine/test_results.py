@@ -158,6 +158,51 @@ def test_derived_round_trip(tmp_path):
     assert s2.unit == ""
 
 
+def test_shared_time_vectors_are_stored_once(tmp_path):
+    t = np.linspace(0.0, 10.0, 1001)
+    derived = {
+        f"attitude.{axis}.{kind}": Signal(f"derived:attitude.{axis}.{kind}", t.copy(),
+                                          np.full(len(t), float(i)), "rad")
+        for i, (axis, kind) in enumerate(
+            (a, k) for a in ("roll", "pitch", "yaw") for k in ("setpoint", "measured", "error")
+        )
+    }
+    derived["step"] = Signal("derived:step", t[:50] / 100, np.ones(50), "")
+    derived["step_hi"] = Signal("derived:step_hi", t[:50] / 100, np.ones(50) * 2, "")
+    derived["other"] = Signal("derived:other", t + 1e-9, np.zeros(len(t)), "")  # not identical
+    r = full_results()
+    p = tmp_path / "log.results.json"
+    write_results(r, p, derived)
+    with np.load(tmp_path / "log.results.derived.npz") as npz:
+        stored_t = [k for k in npz.files if k.endswith("/t")]
+    assert len(stored_t) == 3  # one per distinct time vector
+    got = read_derived(p)
+    assert set(got) == {f"derived:{name}" for name in derived}
+    for name, sig in derived.items():
+        back = got[f"derived:{name}"]
+        np.testing.assert_array_equal(back.t, sig.t)
+        np.testing.assert_array_equal(back.y, sig.y)
+        assert back.unit == sig.unit
+
+
+def test_a_derived_file_without_time_references_still_reads(tmp_path):
+    # files written before time vectors were shared hold one "<name>/t" per signal
+    r = full_results()
+    r.derived_file = "old.npz"
+    p = tmp_path / "log.results.json"
+    write_results(r, p)
+    t = np.arange(4.0)
+    np.savez_compressed(
+        tmp_path / "old.npz",
+        **{"a/t": t, "a/y": t * 2, "b/t": t, "b/y": t * 3},
+        __units__=np.array([json.dumps({"a": "m", "b": "s"})]),
+    )
+    got = read_derived(p)
+    np.testing.assert_array_equal(got["derived:b"].t, t)
+    np.testing.assert_array_equal(got["derived:b"].y, t * 3)
+    assert got["derived:a"].unit == "m"
+
+
 def test_no_derived_file(tmp_path):
     r = full_results()
     r.derived_file = None
