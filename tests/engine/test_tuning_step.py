@@ -155,7 +155,7 @@ def _spread_fit(delay, delay_std, rise, rise_std):
     (_spread_fit(0.010, 0.020, 0.100, 0.060), "rise 100 ± 60 ms, delay 10 ± 20 ms"),
 ])
 def test_a_spread_wider_than_the_value_withholds_the_numbers(fit, why):
-    assert step._too_spread(fit) == (
+    assert step._too_spread(fit, 100.0) == (
         f"the response varies too much between windows to give a number ({why})"
     )
 
@@ -165,7 +165,19 @@ def test_a_spread_wider_than_the_value_withholds_the_numbers(fit, why):
     _spread_fit(0.020, math.nan, 0.100, math.nan),  # unknown: the detail explains it
 ])
 def test_a_spread_within_the_limits_keeps_the_numbers(fit):
-    assert step._too_spread(fit) is None
+    assert step._too_spread(fit, 100.0) is None
+
+
+def test_the_delay_spread_is_held_against_one_sample_period_when_the_delay_is_smaller():
+    # The vibrating quad's attitude roll: delay 3.0 ± 3.4 ms, rise 184 ± 8 ms, at 250 Hz (4 ms)
+    fit = _spread_fit(0.0030, 0.0034, 0.184, 0.008)
+    assert step._too_spread(fit, 250.0) is None
+    # the same spread at 1 kHz (1 ms) exceeds both the delay and the sample period
+    assert step._too_spread(fit, 1000.0) == (
+        "the response varies too much between windows to give a number (delay 3 ± 3 ms)"
+    )
+    # the rise rule is untouched by the floor
+    assert "rise" in step._too_spread(_spread_fit(0.0030, 0.0010, 0.100, 0.060), 250.0)
 
 
 def test_a_withheld_fit_still_plots_its_curve(monkeypatch):

@@ -814,13 +814,22 @@ Step 4: `graphify update .` is skipped (Ruling 4: the project has no `graphify-o
   orders axes roll, pitch, yaw and north, east, down within a group, then the rest (motors,
   torque), failures first.
 - Real-log pins moved: the 48 Hz quad's rate yaw step (withheld), the vibrating quad's
-  attitude roll step (withheld), the clean quad's rate roll inverse fraction -1.09 to -1.08 and
+  attitude roll step (withheld, later published again by the floor), the clean quad's rate roll inverse fraction -1.09 to -1.08 and
   the unstable quad's attitude roll -0.71 to -0.65 (both from the setpoint silences: windows
   after a dropout start on the setpoint's first sample), octo FIFO rate tracking 0.385, 0.3269,
   0.1087 to 0.3882, 0.3300, 0.1091 and octo quiet FIFO roll and pitch 0.2452, 0.2201 to
   0.2464, 0.2231 (setpoint no longer interpolated across logging gaps), the octo FIFO logs'
   oscillation and noise reasons (dropouts), and VAF wording "40 %". New pin: the shortest
   tracking window on each FIFO log.
+- Residual fix, worst-window fallback: when none of the floored evidence spans holds a valid
+  sample, `tracking._worst_window` re-applies the floor (`evidence_spans`) to the spans that do
+  hold one, and only then falls back to the longest span, so a sliver never beats a longer span
+  with data (spans (0, 20) all NaN, (30, 39), (40, 40.004) gave a 4 ms window).
+- Residual fix, delay-spread floor: the withholding rule compares the delay's spread with
+  max(delay, 1 / fs) (one sample period of the measured signal), `step._too_spread(fit, fs)`;
+  the rise-time rule and the reason text are unchanged. The vibrating quad's attitude roll
+  (rise 184 ± 8 ms, overshoot 6 ± 2 %, delay 3.0 ± 3.4 ms at 250 Hz) is published again; no
+  other public-log axis changes.
 
 ## Deferred
 
@@ -840,10 +849,6 @@ Found in review or on the real logs and left for later, roughly by value:
   response holds it: two setpoint models.
 - The overshoot level uses the point value, not value minus spread. ("0 +- 31 %" is gone:
   that fit is now withheld by the spread ruling.)
-- The spread ruling withholds a fit whose delay is near zero whatever its other numbers: on the
-  vibrating quad's attitude roll a delay of 3.0 ± 3.4 ms hides rise 184 ± 8 ms and overshoot
-  6 ± 2 %. A floor (a spread under one sample period never withholds) would keep them; needs a
-  ruling.
 - The 48 Hz quad's roll and pitch lost their logging-rate hint to the VAF reason, which could
   add an fs-aware hint on slow logs.
 - Noise: the FIFO instance is not matched by `device_id` to the gyro the filter uses;

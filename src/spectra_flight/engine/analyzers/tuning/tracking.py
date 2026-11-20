@@ -44,7 +44,8 @@ def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Spa
     inside one in-air span) with the largest RMS of the error; `sq` is the squared error, NaN
     outside the air. Only spans of at least min(WINDOW_S, the longest span) are looked at
     (loops.evidence_spans), and a span shorter than the window is taken whole. When none of
-    them holds a valid sample, every span is; the caller has checked that one does."""
+    them holds a valid sample, the floor is applied again to the spans that do hold one, so a
+    sliver never beats a longer span with data; the caller has checked that one does."""
     csum = np.concatenate([[0.0], np.cumsum(np.nan_to_num(sq))])
     cnt = np.concatenate([[0.0], np.cumsum(np.isfinite(sq))])
 
@@ -69,7 +70,14 @@ def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Spa
                     best = ((float(start), float(start + length)), rms)
         return best
 
-    best = worst(evidence_spans(spans, WINDOW_S)) or worst(spans)
+    best = worst(evidence_spans(spans, WINDOW_S))
+    if best is None:
+        with_data = [
+            (t0, t1) for t0, t1 in spans
+            if cnt[int(np.searchsorted(t, t1, side="right"))]
+            > cnt[int(np.searchsorted(t, t0, side="left"))]
+        ]
+        best = worst(evidence_spans(with_data, WINDOW_S)) if with_data else None
     if best is None:  # no valid sample at all: the longest span, without a number
         t0, t1 = max(spans, key=lambda s: s[1] - s[0])
         return (float(t0), float(t1)), math.nan

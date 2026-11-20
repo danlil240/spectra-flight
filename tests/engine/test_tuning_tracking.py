@@ -173,6 +173,17 @@ def test_a_short_span_between_dropouts_never_takes_the_window():
     assert window == (0.0, 5.0)
 
 
+def test_no_valid_sample_in_the_floored_spans_never_falls_back_to_a_sliver():
+    t = np.concatenate([np.arange(0.0, 20.0, 0.01), np.arange(30.0, 39.0, 0.01), [40.0, 40.004]])
+    sq = np.full(len(t), 0.01)
+    sq[t < 20.0] = np.nan  # the 20 s span (the only one at the floor) holds no valid error
+    sq[t >= 40.0] = 100.0  # the sliver carries a large error
+    spans = [(0.0, 20.0), (30.0, 39.0), (40.0, 40.004)]
+    window, rms = tracking._worst_window(t, sq, spans)
+    assert 30.0 <= window[0] and window[1] <= 39.0
+    assert rms == pytest.approx(0.1)
+
+
 def test_the_worst_window_counts_a_sample_on_the_span_end():
     t = np.array([0.0, 5.0, 10.0])
     sq = np.array([np.nan, np.nan, 4.0])  # the only valid sample sits on the span's end

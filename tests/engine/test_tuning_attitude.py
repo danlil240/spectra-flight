@@ -425,15 +425,17 @@ def test_vibrating_and_unstable_quad_attitude_steps(fifo_vibrating_path, fifo_un
             assert m[f"attitude.{axis}.step_skill"] >= 0.85
         yaw = _att_step(out, "yaw")
         assert yaw.value is None and yaw.level == "info"
-    # The vibrating quad's roll fits (rise 184 ± 8 ms, overshoot 6 ± 2 %) but its delay's spread
-    # exceeds the delay, so its numbers are withheld (controller ruling, final fix wave).
+    # The vibrating quad's roll: rise 184 ± 8 ms, overshoot 6 ± 2 %, delay 3.0 ± 3.4 ms. The
+    # delay's spread exceeds the delay but not one sample period (4 ms at 250 Hz), so the
+    # numbers are published (final residual fix: the delay-spread floor).
     roll = _att_step(_real_step(fifo_vibrating_path), "roll")
-    assert roll.value is None and roll.level == "info"
-    assert roll.plot == "tuning.attitude.roll.step"  # the curve is still plotted
-    assert roll.detail.endswith(
-        "not measured: the response varies too much between windows to give a number "
-        "(delay 3 ± 3 ms)."
-    ), roll.detail
+    assert roll.value is not None and roll.level == "info", roll.detail
+    out = _real_step(fifo_vibrating_path)
+    m = out.measures
+    assert m["attitude.roll.rise_time_s"] == pytest.approx(0.184, rel=0.10)
+    assert m["attitude.roll.overshoot"] == pytest.approx(0.06, abs=0.03)
+    assert m["attitude.roll.delay_s"] == pytest.approx(0.003, abs=0.005)
+    assert m["attitude.roll.step_skill"] >= 0.85
     # The unstable quad's roll fitted (68 % overshoot, 112 ms delay) until the inverse-response
     # gate: its 42 Hz oscillation keeps the curve near -0.3 for 100 ms, -0.65 at its lowest
     # (-0.71 until stretches without a setpoint sample were cut out, final fix wave: after each

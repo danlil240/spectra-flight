@@ -31,8 +31,9 @@ from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
 # limit and their findings are info (design: rate-loop overshoot above 30 % is a warning).
 OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
 # A fit whose numbers the kept windows disagree on is withheld (controller ruling): when the
-# bootstrap spread of the delay exceeds MAX_DELAY_SPREAD times the delay, or that of the rise
-# time MAX_RISE_SPREAD times the rise time. The curve is still plotted.
+# bootstrap spread of the delay exceeds MAX_DELAY_SPREAD times the delay (or one sample period
+# of the measured signal, when that is longer: a delay of a few ms cannot be told from none),
+# or that of the rise time MAX_RISE_SPREAD times the rise time. The curve is still plotted.
 MAX_DELAY_SPREAD = 1.0
 MAX_RISE_SPREAD = 0.5
 
@@ -69,14 +70,15 @@ def _reading(title: str, fit: StepFit, n_windows: int, skill: float) -> str:
     return text + (f"; {fit.note}." if fit.note else ".")
 
 
-def _too_spread(fit: StepFit) -> str | None:
+def _too_spread(fit: StepFit, fs: float) -> str | None:
     """Why the fit's numbers are withheld when the windows disagree on them; None when they
-    agree well enough, or when the spread is unknown (the detail says why)."""
+    agree well enough, or when the spread is unknown (the detail says why). The delay's
+    spread is held against max(delay, 1 / fs): below one sample period it is not resolved."""
     std = fit.std
     wide = []
     if std["rise_time_s"] > MAX_RISE_SPREAD * fit.rise_time_s:
         wide.append(f"rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}")
-    if std["delay_s"] > MAX_DELAY_SPREAD * fit.delay_s:
+    if std["delay_s"] > MAX_DELAY_SPREAD * max(fit.delay_s, 1.0 / fs):
         wide.append(f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')}")
     if not wide:
         return None
@@ -134,7 +136,7 @@ def _axis(
 
     fit = fit_step(curve, fs, loop.name, _mode(curve.windows, modes or []))
     if isinstance(fit, StepFit):
-        fit = _too_spread(fit) or fit
+        fit = _too_spread(fit, fs) or fit
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
     i = int(np.argmax(curve.inputs))  # the window with the most stick input
