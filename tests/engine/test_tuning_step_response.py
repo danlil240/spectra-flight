@@ -81,7 +81,7 @@ def test_fit_recovers_the_generator_system(zeta, delay):
     assert fit.delay_s == pytest.approx(delay, abs=0.001)
     assert fit.overshoot * 100 == pytest.approx(true_overshoot * 100, abs=2.0)
     assert fit.rise_time_s == pytest.approx(true_rise, rel=0.10)
-    assert set(fit.std) == {"delay_s", "rise_time_s", "overshoot", "zeta", "wn"}
+    assert set(fit.std) == {"delay_s", "rise_time_s", "overshoot", "zeta", "wn", "gain"}
     assert all(math.isfinite(v) and v > 0 for v in fit.std.values())
     # the spread of the model's own parameters, small on the clean synthetic flight
     assert fit.std["zeta"] < 0.1 * zeta
@@ -302,6 +302,25 @@ def test_too_few_bootstrap_blocks_give_a_reason():
     out = deconvolve(sp, meas, [(0.0, 800.0)], RATE, fs)
     assert isinstance(out, str)
     assert "spread" in out
+
+
+def test_the_stick_path_words_its_refusals_as_stick_input():
+    fs = 50.0
+    x = np.sin(np.arange(40) / 3.0)
+    for stick in (False, True):
+        pool = step_response._Pool(10, 40)
+        pool.stick = stick
+        pool.add(x, x, x, (0.0, 1.0), 0.7)
+        kind = "stick" if stick else "setpoint"
+        assert pool.curve(RATE, (fs, x), (fs, x), fs) == (
+            f"only 1 windows of {RATE.window_s:g} s have enough {kind} input "
+            + (
+                f"(the stick's part of the setpoint moving at least {RATE.min_input:g} "
+                f"{RATE.unit}); {MIN_WINDOWS} are needed" if stick else
+                f"(standard deviation at least {RATE.min_input:g} {RATE.unit}); "
+                f"{MIN_WINDOWS} are needed"
+            )
+        )
 
 
 def test_empty_curve_gives_a_reason():

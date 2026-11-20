@@ -42,6 +42,7 @@ FITTED = (
 )
 SPREAD = (
     "rise_time_s_std", "overshoot_std", "delay_s_std", "damping_std", "natural_freq_rad_s_std",
+    "step_gain_std",
 )
 
 
@@ -57,6 +58,9 @@ def _analyze(log, segments=None, analyzer_list=None):
     out, not_applicable = _run(log, segments, analyzer_list)
     assert other_reasons(not_applicable) == []
     return out
+
+
+LONG = {"duration_s": 300.0, "end_in_air": True}
 
 
 @functools.cache
@@ -194,6 +198,79 @@ def test_a_withheld_fit_still_plots_its_curve(monkeypatch):
     lag = _plot(out, "roll").panels[0]
     assert lag.labels == ["mean", "+1 std", "-1 std"]  # the curve, no fitted line
     assert not any(k.startswith("rate.roll.") for k in out.measures)
+
+
+def _gain_fit(gain, gain_std):
+    return step.StepFit(
+        gain, 40.0, 0.6, 0.020, 0.046, 0.094, 0.01,
+        {"delay_s": 0.002, "rise_time_s": 0.002, "overshoot": 0.01, "zeta": 0.02, "wn": 1.0,
+         "gain": gain_std},
+    )
+
+
+def test_a_gain_off_one_is_refused(monkeypatch):
+    fit = _gain_fit(1.48, 0.05)
+    monkeypatch.setattr(step, "fit_step", lambda *args, **kwargs: fit)
+    out = _analyze(quad_hover_log())
+    f = _finding(out, "roll")
+    assert f.value is None and f.level == "info"
+    assert f.detail == (
+        "Roll rate step response not measured: the response settles at 1.48 of its setpoint, "
+        "where a rate loop settles at 1: the estimate is biased."
+    )
+    assert f.plot == "tuning.rate.roll.step"
+    assert _plot(out, "roll").panels[0].labels == ["mean", "+1 std", "-1 std"]
+    assert not any(k.startswith("rate.roll.") for k in out.measures)
+
+
+def test_a_gain_within_its_spread_is_kept(monkeypatch):
+    fit = _gain_fit(1.3, 0.1)
+    monkeypatch.setattr(step, "fit_step", lambda *args, **kwargs: fit)
+    f = _finding(_analyze(quad_hover_log()), "roll")
+    assert f.value is not None and "not measured" not in f.detail
+
+
+def test_only_a_unit_gain_loop_is_gated():
+    assert step.UNIT_GAIN_LOOPS == frozenset({"rate"})
+    assert step._gain_off(_gain_fit(1.0, 0.0)) is None
+    assert step._gain_off(_gain_fit(1.2, math.nan)) is None
+    assert step._gain_off(_gain_fit(0.7, 0.0)) is not None
+
+
+def test_a_closed_loop_flight_reads_through_the_stick():
+    out = _synth(closed_loop=True, rate_disturbance=0.3, **LONG)
+    for axis in ("roll", "pitch"):
+        f = _finding(out, axis)
+        assert re.search(
+            r"\(\d+ windows, separated through the stick in ALTCTL, model explains \d+ % of "
+            r"what the setpoint alone does not\)\.$",
+            f.detail,
+        ), f.detail
+        assert out.measures[f"rate.{axis}.step_instrument"] >= 0.2
+        assert out.measures[f"rate.{axis}.step_gain"] == pytest.approx(1.0, abs=0.1)
+        assert f"rate.{axis}.step_gain_std" in out.measures
+
+
+def test_an_acro_flight_reads_in_acro():
+    out = _synth(acro=True, **LONG)
+    f = _finding(out, "roll")
+    assert re.search(r"\(\d+ windows, in ACRO, model explains", f.detail), f.detail
+    assert "rate.roll.step_instrument" not in out.measures
+
+
+def test_the_stick_path_words_its_wrong_way_reason():
+    curve = StepCurve(
+        np.arange(4) / 250.0, np.zeros(4), np.zeros(4), [(0.0, 1.0)], np.ones(1),
+        np.zeros((1, 4)), 0.9, 0.9, path="stick", mode="ALTCTL",
+    )
+    t = np.arange(40) / 250.0
+    mean = np.where(t < 0.04, -0.43, 1.0)
+    curve = dataclasses.replace(curve, t=t, mean=mean, std=0 * t, curves=np.tile(mean, (3, 1)))
+    assert step.fit_step(curve, 250.0, "rate", "ALTCTL") == (
+        "the step response first moves the wrong way (to -0.43 of its final value): even "
+        "separated through the stick, an oscillation or a pilot reacting to the motion masks "
+        "the response, so the step cannot be separated; fly with sharp stick inputs"
+    )
 
 
 def test_overshoot_above_30_percent_warns():

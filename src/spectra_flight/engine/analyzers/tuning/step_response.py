@@ -25,9 +25,9 @@ predicts the setpoint from the stick (x-hat), and stage two is the deconvolution
 as an instrumental-variable regression, (X-hat^T X) h = X-hat^T y: x-hat's lags instrument the
 actual setpoint's lags. Regressing on x-hat's lags instead (plain two-stage least squares) is
 consistent only if stage one's residual is orthogonal to every lag of x-hat, which a stage one
-of finite horizon does not give: on the synthetic closed loop without a disturbance it put the
-delay at 20.81 +- 0.26 ms against a true 20, where the instrumental-variable solve gives 19.74.
-That solve needs only x-hat to be exogenous, which it is, being a function of the stick alone.
+of finite horizon does not give: on the synthetic closed loop without a disturbance it puts the
+delay measurably off the true one, where the instrumental-variable solve does not. That solve
+needs only x-hat to be exogenous, which it is, being a function of the stick alone.
 """
 
 from __future__ import annotations
@@ -94,9 +94,15 @@ _NEUTRAL = (
 )
 
 
-def _closed_loop(loop: str, mode: str | None) -> tuple[str, str]:
+def _closed_loop(loop: str, mode: str | None, path: str = "setpoint") -> tuple[str, str]:
     """(why, what to fly) for a curve that moves the wrong way first, from the loop and the
-    flight mode over its kept windows; a cause is named only when the mode implies it."""
+    flight mode over its kept windows; a cause is named only when the mode implies it. On the
+    stick path the reaction through the stick is what is left."""
+    if path == "stick":
+        return (
+            "even separated through the stick, an oscillation or a pilot reacting to the "
+            "motion masks the response", "fly with sharp stick inputs",
+        )
     in_position = mode is not None and (mode in POSITION_MODES or mode.startswith("AUTO_"))
     if loop == "rate" and mode is not None and mode != "ACRO":
         return ("the rate setpoint follows the measured attitude in this mode (closed loop)",
@@ -146,7 +152,7 @@ class StepFit:
     rise_time_s: float  # 10 to 90 % of the gain
     overshoot: float  # (peak - gain) / gain, 0 when the response never exceeds its gain
     nrmse: float  # fit residual RMS over the range of the averaged curve
-    # bootstrap spread of delay_s, rise_time_s, overshoot, zeta and wn (NaN: unknown)
+    # bootstrap spread of delay_s, rise_time_s, overshoot, zeta, wn and gain (NaN: unknown)
     std: dict[str, float]
     note: str = ""  # why the spread is unknown, when it is
 
@@ -321,6 +327,7 @@ class _Pool:
         self.setpoint_b = np.zeros(n_resp)
         self.setpoint_yty = 0.0
         self.missing = 0.0  # s of air time without a setpoint, for the "too few windows" reason
+        self.stick = False  # some window is the stick path's: its refusals say "stick input"
 
     def add(
         self,
@@ -360,27 +367,34 @@ class _Pool:
     def curve(self, loop: Loop, sp_clean, meas_clean, fs: float) -> StepCurve | str:
         """The checks (windows, blocks, VAF, skill) and the bootstrap; a str says why none."""
         windows, block, n_resp = self.windows, self.block, self.n_resp
+        kind = "stick" if self.stick else "setpoint"
         if len(windows) < MIN_WINDOWS:
-            need = (
-                f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
-                f"{MIN_WINDOWS} are needed"
-            )
+            if self.stick:
+                need = (
+                    f"(the stick's part of the setpoint moving at least {loop.min_input:g} "
+                    f"{loop.unit}); {MIN_WINDOWS} are needed"
+                )
+            else:
+                need = (
+                    f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
+                    f"{MIN_WINDOWS} are needed"
+                )
             # Named as a cause only when it could have cost a window: a few seconds missing
             # beside a quiet setpoint is not why there are no windows.
             if self.missing >= loop.window_s:
                 return (
                     f"the {loop.name} setpoint is missing for {self.missing:.0f} s of the air "
                     f"time, leaving only {len(windows)} windows of {loop.window_s:g} s with "
-                    f"enough setpoint input {need}"
+                    f"enough {kind} input {need}"
                 )
             return (
-                f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint "
+                f"only {len(windows)} windows of {loop.window_s:g} s have enough {kind} "
                 f"input " + need
             )
         used = math.ceil(len(windows) / block)
         if used < 2:
             return (
-                f"the {len(windows)} windows with enough setpoint input fill one block of "
+                f"the {len(windows)} windows with enough {kind} input fill one block of "
                 f"{block}; the spread of the step response needs at least two"
             )
         a_blocks, b_blocks = self.a_blocks[:used], self.b_blocks[:used]
@@ -681,6 +695,7 @@ def estimate(
         pool.add(sw.xhat, sw.measured - sw.measured.mean(), sw.setpoint - sw.setpoint.mean(),
                  w, spread)
         kept_stick += 1
+    pool.stick = kept_stick > 0
     if len(pool.windows) >= MIN_WINDOWS:
         curve = pool.curve(loop, sp_clean, meas_clean, fs)
         if isinstance(curve, str):
@@ -817,7 +832,7 @@ def fit_step(
     gain0 = float(np.median(tail)) if len(tail) else 1.0
     inverse = _inverse(mean, gain0)
     if inverse is not None:
-        why, fix = _closed_loop(loop, mode)
+        why, fix = _closed_loop(loop, mode, curve.path)
         return (
             f"the step response first moves the wrong way (to {inverse:.2f} of its final "
             f"value): {why}, so the step cannot be separated; {fix}"
@@ -847,9 +862,9 @@ def fit_step(
     if not math.isfinite(rise):
         return f"the step response does not reach 90 % of its gain within {len(t) / fs:g} s"
 
-    keys = ("delay_s", "rise_time_s", "overshoot", "zeta", "wn")
+    keys = ("delay_s", "rise_time_s", "overshoot", "zeta", "wn", "gain")
     samples = np.array([
-        (float(pb[3]), *_measures(pb, t_end, fs), float(pb[2]), float(pb[1]))
+        (float(pb[3]), *_measures(pb, t_end, fs), float(pb[2]), float(pb[1]), float(pb[0]))
         for pb in (_fit(row, t, [p], lo, hi) for row in curve.curves)
     ]).reshape(-1, len(keys))
     good = np.isfinite(samples).all(axis=1)

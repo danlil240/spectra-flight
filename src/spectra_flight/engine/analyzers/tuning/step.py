@@ -20,12 +20,13 @@ from .loops import (
     LOOPS,
     Loop,
     hull,
+    loop_instrument,
     loop_pair,
     median_rate,
     no_setpoint_in_flight,
     split_spans,
 )
-from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
+from .step_response import StepCurve, StepFit, deconvolve, estimate, fit_step, fitted_step
 
 # Overshoot (%) above which a loop's step response is a warning. Loops not listed have no
 # limit and their findings are info (design: rate-loop overshoot above 30 % is a warning).
@@ -36,14 +37,23 @@ OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
 # or that of the rise time MAX_RISE_SPREAD times the rise time. The curve is still plotted.
 MAX_DELAY_SPREAD = 1.0
 MAX_RISE_SPREAD = 0.5
+# A rate loop settles at its setpoint (gain 1). A fit whose gain is further off than this, plus
+# its bootstrap spread, is biased (the setpoint still carries the attitude controller's
+# reaction) and is withheld. Loops whose gain is not 1 by design are not gated.
+MAX_GAIN_ERROR = 0.25
+UNIT_GAIN_LOOPS = frozenset({"rate"})
 
 CANONICALS = tuple(
-    dict.fromkeys(name for loop in LOOPS.values() for name in (*loop.setpoint, *loop.measured))
+    dict.fromkeys(
+        name
+        for loop in LOOPS.values()
+        for name in (*loop.setpoint, *loop.measured, *(loop.instrument or ()))
+    )
 )
 
 
 # StepFit.std keys whose measure is named after the fitted value's own measure
-_STD_NAMES = {"zeta": "damping", "wn": "natural_freq_rad_s"}
+_STD_NAMES = {"zeta": "damping", "wn": "natural_freq_rad_s", "gain": "step_gain"}
 
 
 def _pm(value: float, spread: float, unit: str) -> str:
@@ -57,17 +67,35 @@ def _pm(value: float, spread: float, unit: str) -> str:
     return f"{value:.1f} ± {pm} {unit}"
 
 
-def _reading(title: str, fit: StepFit, n_windows: int, skill: float) -> str:
+def _reading(
+    title: str, fit: StepFit, n_windows: int, skill: float, how: str = ""
+) -> str:
     """The fit read out; the model's skill (the share of the error a model with no response
-    leaves that it removes) is rounded down, so it never claims 100 %."""
+    leaves that it removes) is rounded down, so it never claims 100 %. `how` says what the
+    windows were separated by ("separated through the stick in ALTCTL", "in ACRO")."""
     std = fit.std
+    windows = f"{n_windows} windows, {how}" if how else f"{n_windows} windows"
     text = (
         f"{title}: rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}, "
         f"overshoot {_pm(fit.overshoot * 100, std['overshoot'] * 100, '%')}, "
-        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({n_windows} windows, "
+        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({windows}, "
         f"model explains {math.floor(skill * 100):.0f} % of what the setpoint alone does not)"
     )
     return text + (f"; {fit.note}." if fit.note else ".")
+
+
+def _gain_off(fit: StepFit) -> str | None:
+    """Why a rate loop's fit is withheld when its gain is not 1 beyond its spread; None when it
+    is. An unknown spread counts as none."""
+    spread = fit.std.get("gain", math.nan)
+    if not math.isfinite(spread):
+        spread = 0.0
+    if abs(fit.gain - 1.0) <= MAX_GAIN_ERROR + spread:
+        return None
+    return (
+        f"the response settles at {fit.gain:.2f} of its setpoint, where a rate loop settles at "
+        "1: the estimate is biased"
+    )
 
 
 def _too_spread(fit: StepFit, fs: float) -> str | None:
@@ -115,6 +143,7 @@ def _mode(windows: list[Span], modes: list[Segment]) -> str | None:
 def _axis(
     loop: Loop, axis: str, sp: Signal, meas: Signal, spans: list[Span],
     in_air: list[Span] | None = None, modes: list[Segment] | None = None,
+    stick: Signal | None = None,
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], dict[str, Signal]]:
     sp_ref, meas_ref = sp.name, meas.name
     fs = median_rate(meas.t)
@@ -124,8 +153,10 @@ def _axis(
     limit = OVERSHOOT_LIMIT_PCT.get(loop.name)
     limit_kind = "max" if limit is not None else None
 
-    curve = no_setpoint_in_flight(loop, sp, spans) or deconvolve(
-        sp, meas, spans, loop, fs, in_air
+    curve = no_setpoint_in_flight(loop, sp, spans) or (
+        estimate(sp, meas, stick, spans, loop, fs, modes or [], in_air)
+        if loop.instrument is not None
+        else deconvolve(sp, meas, spans, loop, fs, in_air)
     )
     if isinstance(curve, str):
         finding = Finding(
@@ -134,9 +165,11 @@ def _axis(
         )
         return finding, None, {}, {}
 
-    fit = fit_step(curve, fs, loop.name, _mode(curve.windows, modes or []))
+    mode = curve.mode if curve.mode is not None else _mode(curve.windows, modes or [])
+    fit = fit_step(curve, fs, loop.name, mode)
     if isinstance(fit, StepFit):
-        fit = _too_spread(fit, fs) or fit
+        gated = _gain_off(fit) if loop.name in UNIT_GAIN_LOOPS else None
+        fit = gated or _too_spread(fit, fs) or fit
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
     i = int(np.argmax(curve.inputs))  # the window with the most stick input
@@ -162,7 +195,13 @@ def _axis(
 
     overshoot_pct = float(fitted.overshoot * 100.0)
     level = "warning" if limit is not None and overshoot_pct > limit else "info"
-    detail = _reading(title, fitted, len(curve.windows), curve.skill)
+    if curve.path == "stick":
+        how = f"separated through the stick in {mode}" if mode else "separated through the stick"
+    elif curve.path == "acro":
+        how = "in ACRO"
+    else:
+        how = ""
+    detail = _reading(title, fitted, len(curve.windows), curve.skill, how)
     finding = Finding(
         fid, "tuning", level, title, detail, overshoot_pct, "%", limit, limit_kind, window,
         signals, fid,
@@ -174,8 +213,11 @@ def _axis(
         f"{base}.delay_s": float(fitted.delay_s),
         f"{base}.damping": float(fitted.zeta),
         f"{base}.natural_freq_rad_s": float(fitted.wn),
+        f"{base}.step_gain": float(fitted.gain),  # the level the response settles at
         f"{base}.step_skill": float(curve.skill),  # fraction
     }
+    if curve.path == "stick":
+        measures[f"{base}.step_instrument"] = float(curve.instrument)  # fraction
     if math.isfinite(curve.vaf):  # differenced loops are judged by skill alone
         measures[f"{base}.step_vaf"] = float(curve.vaf)  # fraction
     for key, spread in fitted.std.items():
@@ -187,7 +229,7 @@ def _axis(
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     """One finding per loop and axis whose signals the log holds; missing ones are listed as
     not applicable. Raises NotApplicable only when nothing can be looked at."""
-    pairs: list[tuple[Loop, str, Signal, Signal]] = []
+    pairs: list[tuple[Loop, str, Signal, Signal, Signal | None]] = []
     reasons: list[str] = []
     for loop in LOOPS.values():
         for axis in loop.axes:
@@ -195,7 +237,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             if isinstance(got, str):
                 reasons.append(f"{loop.name} {axis}: {got}")
             else:
-                pairs.append((loop, axis, *got))
+                pairs.append((loop, axis, *got, loop_instrument(ctx, loop, axis)))
     if not pairs:
         raise NotApplicable("; ".join(reasons))
     in_air = air(ctx)
@@ -203,9 +245,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
-    for loop, axis, sp, meas in pairs:
+    for loop, axis, sp, meas, stick in pairs:
         finding, plot, measures, derived = _axis(
-            loop, axis, sp, meas, spans, in_air, ctx.segments.modes
+            loop, axis, sp, meas, spans, in_air, ctx.segments.modes, stick
         )
         out.findings.append(finding)
         if plot is not None:
