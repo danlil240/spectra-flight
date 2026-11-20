@@ -26,6 +26,15 @@ NOT_APPLICABLE = "Not applicable"
 _MARKER_SIZE = 10
 _SUMMARY_SHARE = 3  # the summary block takes at most 1/_SUMMARY_SHARE of the panel's height
 _SUMMARY_MIN_HEIGHT = 72
+TUNING_GROUPS = {
+    "rate": "Rate",
+    "attitude": "Attitude",
+    "velocity": "Velocity",
+    "position": "Position",
+    "oscillation": "Oscillation",
+    "limits": "Limits",
+    "noise": "Noise",
+}
 
 
 class FindingsPanel(QWidget):
@@ -86,11 +95,11 @@ class FindingsPanel(QWidget):
                 continue
             found.sort(key=lambda f: LEVELS.index(f.level))  # stable: failures first
             group = self._row(job.capitalize(), found[0].level)
-            for f in found:
-                row = self._row(f.title, f.level, value_text(f), limit_text(f), f.detail)
-                row[0].setData(f, Qt.ItemDataRole.UserRole)
-                self._items[f.id] = row[0]
-                group[0].appendRow(row)
+            if job == "tuning":
+                self._fill_tuning(group[0], found)
+            else:
+                for f in found:
+                    group[0].appendRow(self._finding_row(f))
             self._model.appendRow(group)
         if results.not_applicable:
             group = self._row(NOT_APPLICABLE)
@@ -105,13 +114,17 @@ class FindingsPanel(QWidget):
 
     def first_needing_attention(self) -> Finding | None:
         """First failure in display order, else the first warning; None when there is neither."""
-        ordered = [
-            self._model.index(r, 0, group).data(Qt.ItemDataRole.UserRole)
-            for g in range(self._model.rowCount())
-            for group in [self._model.index(g, 0)]
-            for r in range(self._model.rowCount(group))
-        ]
-        findings = [f for f in ordered if isinstance(f, Finding)]
+        findings: list[Finding] = []
+
+        def walk(parent: QModelIndex) -> None:
+            for r in range(self._model.rowCount(parent)):
+                index = self._model.index(r, 0, parent)
+                data = index.data(Qt.ItemDataRole.UserRole)
+                if isinstance(data, Finding):
+                    findings.append(data)
+                walk(index)
+
+        walk(QModelIndex())
         for level in ("fail", "warning"):
             for f in findings:
                 if f.level == level:
@@ -134,6 +147,34 @@ class FindingsPanel(QWidget):
         return True
 
     # ── Building ─────────────────────────────────────────────────────────
+
+    def _finding_row(self, f: Finding) -> list[QStandardItem]:
+        row = self._row(f.title, f.level, value_text(f), limit_text(f), f.detail)
+        row[0].setData(f, Qt.ItemDataRole.UserRole)
+        self._items[f.id] = row[0]
+        return row
+
+    def _fill_tuning(self, job_item: QStandardItem, found: list[Finding]) -> None:
+        """Tuning findings under one group per loop (the id's second part), then loose ones."""
+        by_part: dict[str, list[Finding]] = {}
+        loose: list[Finding] = []
+        for f in found:  # already failures first
+            parts = f.id.split(".")
+            if len(parts) > 2:
+                by_part.setdefault(parts[1], []).append(f)
+            else:
+                loose.append(f)
+        known = [p for p in TUNING_GROUPS if p in by_part]
+        others = sorted(p for p in by_part if p not in TUNING_GROUPS)
+        for part in known + others:
+            members = by_part[part]
+            title = TUNING_GROUPS.get(part, part.capitalize())
+            group = self._row(title, members[0].level)
+            for f in members:
+                group[0].appendRow(self._finding_row(f))
+            job_item.appendRow(group)
+        for f in loose:
+            job_item.appendRow(self._finding_row(f))
 
     def _fill_summary(self, results: Results) -> None:
         for entry in results.summary.values():

@@ -217,3 +217,59 @@ def test_the_summary_is_capped_and_the_tree_gets_the_larger_share(qtbot, panel):
     assert panel.tree.height() > 1.5 * summary_h
     bar = panel._summary_scroll.verticalScrollBar()
     assert bar.maximum() > 0  # the rest of the summary scrolls
+
+
+def test_tuning_findings_are_grouped_by_loop(panel):
+    panel.set_results(
+        make_results(
+            [
+                finding("tuning.oscillation.roll", "tuning", "pass", "osc"),
+                finding("tuning.rate.roll.tracking", "tuning", "pass", "track"),
+                finding("tuning.extra.x", "tuning", "pass", "extra"),
+            ]
+        )
+    )
+    (tuning,) = top_rows(panel)
+    groups = children(panel, tuning)
+    assert [text(g) for g in groups] == ["Rate", "Oscillation", "Extra"]
+    assert [text(c) for c in children(panel, groups[0])] == ["track"]
+    assert [text(c) for c in children(panel, groups[1])] == ["osc"]
+
+
+def test_group_rows_show_the_worst_level(panel):
+    panel.set_results(
+        make_results(
+            [
+                finding("tuning.rate.roll.tracking", "tuning", "pass"),
+                finding("tuning.rate.roll.step", "tuning", "warning"),
+                finding("tuning.noise.yaw", "tuning", "pass"),
+            ]
+        )
+    )
+    (tuning,) = top_rows(panel)
+    rate, noise = children(panel, tuning)
+    assert text(rate, 1) == "warning"
+    assert text(noise, 1) == "pass"
+    assert text(tuning, 1) == "warning"
+    assert [text(c, 1) for c in children(panel, rate)] == ["warning", "pass"]
+
+
+def test_first_needing_attention_finds_a_nested_failure(panel, qtbot):
+    panel.set_results(
+        make_results(
+            [
+                finding("tuning.rate.roll.step", "tuning", "warning"),
+                finding("tuning.limits.motors", "tuning", "fail"),
+            ]
+        )
+    )
+    assert panel.first_needing_attention().id == "tuning.limits.motors"
+    with qtbot.waitSignal(panel.finding_selected):
+        assert panel.select_finding("tuning.limits.motors")
+
+
+def test_summary_findings_stay_one_level_deep(panel):
+    panel.set_results(make_results([finding("summary.flight.time", "summary", "info")]))
+    (summary,) = top_rows(panel)
+    (child,) = children(panel, summary)
+    assert panel.tree.model().rowCount(child) == 0
