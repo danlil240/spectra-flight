@@ -1,0 +1,558 @@
+# Tuning milestone, multicopter: implementation plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Measure how well each multicopter control loop works from an ordinary high-rate
+flight log: tracking, step response, oscillation, limits and gyro noise, each with its plot.
+
+**Architecture:** Tuning becomes a package of independent analyzers under
+`engine/analyzers/tuning/` that share one loop table and pure-math modules (deconvolution and
+fit, spectra). Step responses and spectra are written as derived signals whose `t` holds lag
+or frequency, drawn by `PlotView` in panels that are not linked to the timeline.
+
+**Tech Stack:** Python 3.10+, NumPy, SciPy (`signal`, `optimize`), pyulog, PySide6, Spectra.
+
+**Spec:** `docs/design/2026-11-20-tuning-multicopter.md` (binding), on top of
+`docs/design/design.md`. The previous plan
+`docs/plans/2026-11-19-engine-core-app-shell.md` describes the code this plan changes.
+
+## Global Constraints
+
+- Everything in the previous plan's Global Constraints still holds (engine never imports the
+  app; canonical names through `engine/topic_map.py`; SI units on every value; ruff clean; no
+  new dependencies; tools through `.venv/Scripts/python.exe`; commit only the files a task
+  names, never `git add -A`).
+- PX4 1.14 and later, public topics only. No gain suggestions anywhere, in findings or details.
+- `SCHEMA_VERSION` stays 1. New results fields are optional additions with defaults.
+- A measure the log cannot support gives no number: the finding has `value=None`, level
+  `info`, and its detail says why and, where it helps, which logging setting fixes it
+  (`SDLOG_PROFILE` bit 4 "High rate", value 16; bit 8 "Raw FIFO high-rate IMU (Gyro)",
+  value 256).
+- No analysis window spans a logging dropout (`log.dropouts`, `(t, duration_s)`) or the gap
+  between two in-air spans.
+- Comparisons resample onto a uniform grid at the measured signal's median sample rate,
+  holding the setpoint (previous value) between its samples.
+- Level starting points (spec): rate-loop overshoot above 30 % is `warning`; a reported
+  oscillation peak is `warning`; a motor at a limit, or an integrator above 90 % of its
+  limit, for more than 5 % of air time is `warning`; everything else `info`.
+- Finding ids `tuning.<loop>.<axis>.<measure>`; existing `tuning.rate.<axis>.tracking` ids
+  stay. Loops `rate`, `attitude`, `velocity`, `position`; axes `roll`, `pitch`, `yaw` and
+  `north`, `east`, `down`.
+- Public test logs live in `spike/logs/` (git-ignored), fixtures skip when absent, tests on
+  them are marked `reallog`.
+
+## Review Focus
+
+1. Logs with dropouts (the octo test logs lost 12.5 s of 38 s): every windowed analysis must
+   skip the gap, not smear across it. Pinned in Task 4 (`split_spans`) and Task 6.
+2. Velocity and position setpoints that are NaN in modes that do not control them: those
+   samples are excluded, and an axis that is NaN throughout is not applicable, never a crash.
+   Pinned in Task 9.
+3. Attitude yaw crossing plus or minus 180 degrees: no 360-degree error spike, no step-response
+   artefact. Pinned in Task 8.
+4. Repeated or non-increasing timestamps in a topic (seen after dropouts): resampling must
+   not raise or produce NaN. Pinned in Task 4 (`uniform_pair`).
+5. `sensor_gyro_fifo` messages with fewer than 32 valid samples, or zero: only the first
+   `samples` values are used. Pinned in Task 10.
+
+## Shared facts
+
+- Test logs (all in `spike/logs/`, add constants and session fixtures to `tests/conftest.py`
+  in Task 12, same `_require` pattern as today):
+
+  | Fixture | File | What it is |
+  |---|---|---|
+  | `quad_log_path` | `47d788e6-2ce2-44d3-a9ff-fc62a00c3a3f.ulg` | 50 Hz default profile: must give "too slow" reasons |
+  | `octo_log_path` | `34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg` | 286 Hz high-rate, no FIFO, modified PX4 |
+  | `fifo_clean_path` | `bf15f2d3-34b1-43b2-883f-41e83f98993c.ulg` | Quad, 59 s in air, flies well |
+  | `fifo_vibrating_path` | `fe53b4ce-501f-4772-9b26-0740dc411402.ulg` | Same quad, vibrating |
+  | `fifo_unstable_path` | `0e913883-de30-43f4-8539-aa82b6da9375.ulg` | Same quad, unstable, motors 0 to 100 % |
+  | `fifo_octo_path` | `e8a25ffb-249b-42d0-9ce6-2e71cb0885d6.ulg` | Coax octo, 12.5 s dropouts, no position setpoint |
+  | `fifo_octo_quiet_path` | `5bb11f24-a27a-4ac2-a00a-ac00abca78be.ulg` | Same octo, little stick input |
+
+- Quad FIFO logs: rate setpoint 220 Hz, body rate and motors 659 Hz, attitude 220 Hz,
+  attitude setpoint 110 Hz, local position and setpoint 10 Hz, `rate_ctrl_status` 49 Hz,
+  `control_allocator_status` 5 Hz, `sensor_gyro_fifo` 659 msg/s with 3 samples each at
+  `dt` 500 us, `scale` 0.00106526, `SENS_BOARD_ROT` 0.
+- `sensor_gyro_fifo` fields: `timestamp`, `timestamp_sample`, `device_id`, `dt` (us),
+  `scale`, `samples`, `x[0..31]`, `y[0..31]`, `z[0..31]` (int16 counts, board frame FRD).
+- `tests/synth.py` `quad_hover_log` already drives the rate response through
+  `wn² / (s² + 2·ζ·wn·s + wn²)` with a pure delay (`natural_freq` 40 rad/s, `damping` 0.6,
+  `rate_delay_s` 0.020), at `rate_hz` 250 for setpoint and response. Attitude setpoint and
+  attitude are the integrals of rate setpoint and measured rate, so the attitude loop has the
+  same transfer function: a known answer for Task 8 too.
+- Known answers for a step of that system with gain 1: overshoot
+  `exp(-ζπ/√(1-ζ²))` (9.48 % at ζ 0.6); rise time (10 to 90 %) is computed in the test by
+  `scipy.signal.step` on a fine grid, never hard-coded.
+
+## File structure
+
+```
+src/spectra_flight/
+  engine/
+    fifo.py                        Task 10  unroll_fifo
+    topic_map.py                   Tasks 4, 7, 8, 9, 10  new canonicals
+    results.py                     Task 3   PlotPanel.x
+    analyzers/
+      __init__.py                  Tasks 1, 4  registry
+      summary/                     Task 1   was summary.py
+        __init__.py                run, ANALYZER, CANONICALS, constants
+        flight.py                  speed, altitude, tilt, distance, battery, summary entries
+        health.py                  the _Check producers
+        events.py                  timeline events and message events
+      tuning/                      Task 4
+        __init__.py                ANALYZERS
+        loops.py                   Loop, LOOPS, loop_pair, split_spans, uniform_pair
+        tracking.py                Task 4 (was rate_tracking.py); Tasks 8, 9 add loops
+        step_response.py           Task 5   pure math
+        step.py                    Task 6   step-response analyzer
+        spectrum.py                Task 7   welch_in_air, find_peaks_db, strongest_window
+        oscillation.py             Task 7
+        limits.py                  Task 7
+        attitude.py                Task 8   quaternion helpers
+        noise.py                   Task 10
+  app/
+    main_window.py                 Task 2   keeps the public API
+    window_docks.py                Task 2   DocksMixin
+    window_tasks.py                Task 2   TasksMixin
+    plot_panel.py                  Task 3
+    findings_panel.py              Task 11
+tests/
+  synth.py                         Tasks 6, 9, 10 new knobs
+  engine/test_tuning_*.py          one per tuning module
+```
+
+---
+
+### Task 1: Split `summary.py` into a package
+
+Pure move: no behaviour change, no test changes except imports.
+
+**Files:**
+- Create: `src/spectra_flight/engine/analyzers/summary/{__init__,flight,health,events}.py`
+- Delete: `src/spectra_flight/engine/analyzers/summary.py`
+- Test: existing `tests/engine/test_summary.py`, `tests/engine/test_pipeline.py`
+
+**Interfaces:**
+- Produces: `spectra_flight.engine.analyzers.summary` still exports `ANALYZER`, `CANONICALS`,
+  `run`, `RESET_ROUTINE_S`, `MESSAGE_MERGE_GAP_S` and every other public constant the module
+  has today.
+
+- [ ] **Step 1:** Move code: `flight.py` gets `_horizontal_speed` through `_summary_entries`
+  and `_overview`; `health.py` gets `_Check` and every `_vibration`..`_abnormal_end`
+  producer; `events.py` gets `_events`, `_message_events`; shared helpers (`_within`,
+  `_hull`, `_around`, `_plot`, `_level`, `_first_hit`, `_entry`) go in `__init__.py` only if
+  two modules need them, else in their one user. `run` and `ANALYZER` stay in `__init__.py`.
+- [ ] **Step 2:** Run `.venv/Scripts/python.exe -m pytest -q` and `ruff check src tests`.
+  Expected: same pass count as before the move (347), ruff clean.
+- [ ] **Step 3:** Commit `src/spectra_flight/engine/analyzers/summary*` with message
+  "Split the summary analyzer into flight, health and events modules".
+
+### Task 2: Split `main_window.py`
+
+Pure move into mixins. `MainWindow`'s public API and the private attributes tests use
+(`_center`, `_message`, `_reset_views`) stay on `MainWindow`.
+
+**Files:**
+- Create: `src/spectra_flight/app/window_docks.py`, `src/spectra_flight/app/window_tasks.py`
+- Modify: `src/spectra_flight/app/main_window.py`
+- Test: existing `tests/app/test_main_window*.py`
+
+**Interfaces:**
+- Produces: `class DocksMixin` with `_build_docks`, `_wire_docks`, `_show_in_docks`,
+  `_centre_on`, `add_signal`, `_update_px4_action`, `_open_in_px4`;
+  `class TasksMixin` with `_topics_for` (module function), `_missing_topics`,
+  `run_with_topics`, `_run_task`, `_finish_task`, `_on_task_done`, `_on_task_failed`,
+  `_busy`. `class MainWindow(DocksMixin, TasksMixin, QMainWindow)`.
+
+- [ ] **Step 1:** Move the methods. `load_ulog` and `ensure_topics` are now imported in
+  `window_tasks.py`, so change the tests that monkeypatch `main_window_module.load_ulog` to
+  patch `spectra_flight.app.window_tasks.load_ulog`, in the same commit.
+- [ ] **Step 2:** Run the full suite and ruff. Expected: all pass, ruff clean.
+- [ ] **Step 3:** Commit the three app files and any test whose monkeypatch target changed:
+  "Split the main window into docks and background-task mixins".
+
+### Task 3: Plots that are not over time
+
+**Files:**
+- Modify: `src/spectra_flight/engine/results.py`, `src/spectra_flight/app/plot_panel.py`,
+  `src/spectra_flight/app/main_window.py` (`whole_flight_action` stays on time panels)
+- Test: `tests/engine/test_results.py`, `tests/app/test_plot_panel.py`
+
+**Interfaces:**
+- Produces: `PlotPanel.x: str = "time"`, one of `PANEL_X = ("time", "lag", "frequency")`;
+  `read_results` rejects another value with ValueError naming the plot. `PlotView` labels:
+  `"time since log start (s)"`, `"time after step (s)"`, `"frequency (Hz)"`.
+
+- [ ] **Step 1: Failing tests**
+  - `test_panel_x_round_trips_and_defaults_to_time`: write a plot with a `"lag"` panel and a
+    default panel; read back `x == "lag"` and `x == "time"`; a file without `x` reads `"time"`.
+  - `test_invalid_panel_x_rejected`: `x="bogus"` raises ValueError matching `"bogus"`.
+  - `test_lag_panel_is_not_linked_to_the_time_range` (gui): a spec with a time panel and a lag
+    panel (`derived:` signal with `t` 0..0.5); `set_time_range(10, 20)` changes the time
+    panel's x limits only; the lag panel keeps `(0, 0.5)`; `time_range_changed` carries
+    `(10, 20)`.
+  - `test_zooming_a_lag_panel_emits_no_time_range` (gui): simulate `_on_view` on the lag panel;
+    no `time_range_changed` emission.
+  - `test_each_panel_kind_gets_its_own_x_label` (gui): last time panel shows the time label,
+    the lag panel `"time after step (s)"`, a frequency panel `"frequency (Hz)"`.
+  - `test_highlight_shades_time_panels_only` (gui): with a highlight, only time panels get the
+    shading bar.
+- [ ] **Step 2:** Run them; expect failures (`PlotPanel` has no `x`).
+- [ ] **Step 3:** Implement. `_Panel` gets `x: str`; `show_plot` copies `x`; `_apply_range`,
+  `_on_view`, `_full` and the window zoom consider time panels only; a lag or frequency panel
+  sets its x limits once to its data span and keeps them. `add_signal` always adds to (or
+  creates) a time panel.
+- [ ] **Step 4:** Run the two test files, then the full suite. Expected: pass.
+- [ ] **Step 5:** Commit: "Plot panels over lag or frequency, not linked to the timeline".
+
+### Task 4: Tuning package, loop table, resampling helpers
+
+Moves `rate_tracking.py` into the package without changing its findings (delay included for
+now) and adds the shared helpers later tasks use.
+
+**Files:**
+- Create: `src/spectra_flight/engine/analyzers/tuning/{__init__,loops,tracking}.py`
+- Delete: `src/spectra_flight/engine/analyzers/rate_tracking.py`
+- Modify: `src/spectra_flight/engine/analyzers/__init__.py`
+- Test: rename `tests/engine/test_rate_tracking.py` to `tests/engine/test_tuning_tracking.py`;
+  create `tests/engine/test_tuning_loops.py`
+
+**Interfaces:**
+- Produces, in `loops.py`:
+  - `@dataclass(frozen=True) class Loop: name: str; axes: tuple[str, ...];
+    setpoint: tuple[str, ...]; measured: tuple[str, ...]; unit: str; window_s: float;
+    response_s: float; min_input: float` (canonical names per axis, same order as `axes`).
+  - `LOOPS: dict[str, Loop]`, now only `"rate"`: axes roll/pitch/yaw, canonicals
+    `rate.<axis>.setpoint` / `rate.<axis>.measured`, unit `rad/s`, `window_s` 1.5,
+    `response_s` 0.5, `min_input` 0.05.
+  - `split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[Span]`:
+    in-air spans cut at every dropout.
+  - `uniform_pair(sp: Signal, meas: Signal, t0: float, t1: float, fs: float)
+    -> tuple[np.ndarray, np.ndarray, np.ndarray]`: grid, held setpoint, interpolated
+    measurement; tolerates repeated or non-increasing timestamps (sort, drop duplicates).
+  - `median_rate(t: np.ndarray) -> float` (Hz, from positive diffs).
+- `tuning.ANALYZERS: list[Analyzer]`, registry `ALL = [summary.ANALYZER, *tuning.ANALYZERS]`.
+- `tracking.ANALYZER` keeps the analyzer name `"rate_tracking"` until Task 8 renames it
+  `"loop_tracking"`.
+
+- [ ] **Step 1: Failing tests** in `test_tuning_loops.py`:
+  - `test_split_spans_cuts_at_dropouts`: `[(0, 10)]` with dropout `(4.0, 1.0)` gives
+    `[(0, 4), (5, 10)]`; a dropout outside every span changes nothing.
+  - `test_uniform_pair_holds_the_setpoint`: setpoint samples at 0, 0.1 with values 1, 2;
+    grid at 100 Hz; held values are 1 up to 0.09 and 2 from 0.1.
+  - `test_uniform_pair_tolerates_repeated_timestamps`: measurement with a repeated time
+    gives finite output and no exception.
+- [ ] **Step 2:** Run; expect ImportError.
+- [ ] **Step 3:** Implement `loops.py`; move `rate_tracking.py` to `tuning/tracking.py`,
+  using `split_spans` for its spans; update imports in the renamed test file.
+- [ ] **Step 4:** Full suite. Expected: all pass (the tracking tests unchanged in substance).
+- [ ] **Step 5:** Commit the package, registry and both test files: "Tuning package with a
+  loop table and shared resampling helpers".
+
+### Task 5: Step response math
+
+Pure functions, no `AnalysisContext`.
+
+**Files:**
+- Create: `src/spectra_flight/engine/analyzers/tuning/step_response.py`
+- Test: `tests/engine/test_tuning_step_response.py`
+
+**Interfaces:**
+- Produces:
+  - `@dataclass class StepCurve: t: np.ndarray; mean: np.ndarray; std: np.ndarray;
+    windows: list[Span]; inputs: np.ndarray; curves: np.ndarray` (one entry or row per
+    kept window; `inputs` is the setpoint std in that window).
+  - `deconvolve(sp: Signal, meas: Signal, spans: list[Span], loop: Loop, fs: float)
+    -> StepCurve | str` (a str is the reason nothing came out).
+  - `@dataclass class StepFit: gain: float; wn: float; zeta: float; delay_s: float;
+    rise_time_s: float; overshoot: float; nrmse: float; std: dict[str, float]`
+    (std keys `delay_s`, `rise_time_s`, `overshoot`).
+  - `fit_step(curve: StepCurve, fs: float) -> StepFit | str`.
+  - Constants: `HOP_FRACTION = 0.25`, `REGULARISATION = 0.01`, `MIN_WINDOWS = 5`,
+    `MAX_NRMSE = 0.1`, `MIN_RISE_SAMPLES = 5`, `BOOTSTRAP = 30`.
+
+Algorithm for `deconvolve` (the spec leaves the details; these are the decisions):
+
+```python
+# for each span, windows of loop.window_s with hop HOP_FRACTION * window_s
+x, y = uniform_pair(sp, meas, w0, w1, fs)[1:]       # setpoint, measured on the grid
+if np.std(x) < loop.min_input: skip window
+taper = np.hanning(n); X = rfft((x - x.mean()) * taper); Y = rfft((y - y.mean()) * taper)
+H = Y * conj(X) / (abs(X)**2 + REGULARISATION * mean(abs(X)**2))
+step = cumsum(irfft(H, n))[: round(loop.response_s * fs)]
+# mean and std over kept windows; fewer than MIN_WINDOWS -> reason string
+```
+
+`fit_step` fits `gain · wn² / (s² + 2ζ·wn·s + wn²) · e^(-s·delay)` to `curve.mean` with
+`scipy.optimize.least_squares` (bounds gain 0.2..2, wn 1..π·fs, ζ 0.05..3, delay
+0..response_s/2), computes rise time (10 to 90 % of gain) and overshoot ((peak − gain)/gain)
+from the fitted model on a 10x finer grid, and the std of those three from `BOOTSTRAP`
+refits on windows resampled with replacement (fixed seed). Reasons: `nrmse > MAX_NRMSE`
+("the step response does not fit a second-order loop"); rise time shorter than
+`MIN_RISE_SAMPLES / fs` ("logged too slowly: ...", naming the measured rate in Hz and
+`SDLOG_PROFILE` bit 4).
+
+- [ ] **Step 1: Failing tests** (inputs from `quad_hover_log`, rate loop, roll axis):
+  - `test_fit_recovers_the_generator_system` parametrised over (ζ, delay) in
+    (0.6, 0.020), (0.35, 0.020), (0.9, 0.050): delay within 3 ms; overshoot within 2
+    percentage points of `exp(-ζπ/√(1-ζ²))·100`; rise time within 10 % of the value from
+    `scipy.signal.step` of the true system.
+  - `test_curve_spread_is_reported`: `std` has the curve's length and is finite and > 0.
+  - `test_flat_setpoint_gives_a_reason` (`flat_setpoint=True`): returns a str containing
+    `"input"`.
+  - `test_slow_logging_gives_a_reason` (`rate_hz=50`): `fit_step` returns a str containing
+    `"logged too slowly"` and `"50 Hz"`.
+  - `test_windows_never_cross_a_span_gap`: spans `[(8, 50), (70, 110)]`: every kept window
+    lies inside one span.
+- [ ] **Step 2:** Run; expect ImportError.
+- [ ] **Step 3:** Implement.
+- [ ] **Step 4:** Run the file; expected pass, under 10 s.
+- [ ] **Step 5:** Commit: "Step response by deconvolution with a second-order-plus-delay fit".
+
+### Task 6: Step-response analyzer for the rate loop
+
+The fitted delay replaces the cross-correlation delay, which is deleted from `tracking.py`.
+
+**Files:**
+- Create: `src/spectra_flight/engine/analyzers/tuning/step.py`
+- Modify: `tuning/tracking.py` (remove `_delay_s`, `_segment_curve`, the delay constants and
+  delay text), `tuning/__init__.py`, `tests/synth.py` (knob `dropout_s: float = 0.0`, a 1 s
+  dropout at that time added to `dropouts`)
+- Test: `tests/engine/test_tuning_step.py`; move the delay tests out of
+  `test_tuning_tracking.py`
+
+**Interfaces:**
+- Consumes: `deconvolve`, `fit_step`, `LOOPS`, `split_spans`, `median_rate`.
+- Produces: analyzer `"step_response"`, job `tuning`, multicopter. Per loop and axis:
+  - Finding `tuning.<loop>.<axis>.step`, title `"Roll rate step response"`, value overshoot
+    in `%`, `limit` 30 with `limit_kind="max"` for the rate loop only, level per Global
+    Constraints, detail e.g. `"Roll rate step response: rise 32 ± 3 ms, overshoot 28 ± 4 %,
+    delay 14 ± 2 ms (41 windows)."`; when gated, `value=None` and the reason.
+  - Plot `tuning.<loop>.<axis>.step`: panel 1 `x="lag"` with `derived:<loop>.<axis>.step`,
+    `.step_hi`, `.step_lo` (mean, ±1 std) and, when fitted, `.step_fit`; panel 2 `x="time"`
+    setpoint and measured. Finding window and plot window: the kept window with the largest
+    `inputs` value.
+  - Measures `<loop>.<axis>.{rise_time_s, overshoot, delay_s, damping, natural_freq_rad_s}`
+    and `<loop>.<axis>.{rise_time_s, overshoot, delay_s}_std` when fitted.
+  - A curve that exists but does not fit still gets its plot.
+
+- [ ] **Step 1: Failing tests:** `test_rate_step_findings_on_the_synthetic_flight` (three
+  findings, measures present, delay within 3 ms of 0.020); `test_overshoot_above_30_percent_
+  warns` (`damping=0.3`); `test_delay_follows_the_injected_delay` (0.020 vs 0.050, difference
+  within 3 ms); `test_a_dropout_is_not_crossed` (`dropout_s=40`: no kept window contains
+  40..41, checked on `deconvolve(..., split_spans(air, log.dropouts), ...)`);
+  `test_step_plot_has_a_lag_panel_and_a_time_panel`; and the moved
+  `test_flat_setpoint_gives_no_delay_number` now asserting `rate.roll.delay_s` absent and the
+  step finding's detail mentions the input.
+- [ ] **Step 2:** Run; expect failures.
+- [ ] **Step 3:** Implement `step.py`; strip the delay from `tracking.py` (detail becomes
+  `"Roll rate follows its setpoint with 0.08 rad/s RMS error."`).
+- [ ] **Step 4:** Full suite; update `test_pipeline.py` / app tests only where they asserted
+  the old delay text. Expected: pass.
+- [ ] **Step 5:** Commit: "Rate-loop step response; the fitted delay replaces correlation".
+
+### Task 7: Oscillation and limits
+
+**Files:**
+- Create: `tuning/spectrum.py`, `tuning/oscillation.py`, `tuning/limits.py`
+- Modify: `engine/topic_map.py` (canonicals `rate_ctrl.<axis>_integ` →
+  `rate_ctrl_status.{rollspeed,pitchspeed,yawspeed}_integ`;
+  `allocator.unallocated_torque{0,1,2}` → `control_allocator_status.unallocated_torque[i]`),
+  `tuning/__init__.py`, `tests/synth.py` (knobs `motor_saturation_s: float = 0.0` pins motor 0
+  at 1.0 for that many seconds from 30 s; `integrator_windup: bool = False` adds a
+  `rate_ctrl_status` topic at 50 Hz whose roll integrator sits at 0.95 · `MC_RR_INT_LIM`
+  from 30 to 40 s and is 0 otherwise; params gain `MC_RR_INT_LIM` 0.3)
+- Test: `tests/engine/test_tuning_spectrum.py`, `test_tuning_oscillation.py`,
+  `test_tuning_limits.py`
+
+**Interfaces:**
+- `spectrum.py`: `welch_in_air(sig: Signal, spans: list[Span]) -> tuple[np.ndarray,
+  np.ndarray] | None` (frequency Hz, PSD, averaged over spans weighted by length, segments of
+  about 1 s, None when no span holds one segment); `find_peaks_db(f, psd, f_max: float)
+  -> list[tuple[float, float]]` (frequency, RMS amplitude in the band ±2 bins), peaks at least
+  `PEAK_PROMINENCE_DB = 10` above a 15-bin median floor, between `MIN_PEAK_HZ = 2` and
+  `0.8 · f_max`, at most 3, strongest first; `strongest_window(sig, spans, band: tuple[float,
+  float], length_s: float = 5.0) -> Span`.
+- `oscillation.py`: analyzer `"oscillation"`. Findings `tuning.oscillation.<axis>` (body
+  rate) and `tuning.oscillation.motors` (mean of the motors' PSDs; detail names the motor
+  with the largest peak). Value: largest peak amplitude (rad/s, or unitless for motors) or
+  0.0 with detail "no oscillation peak" (`info`); any peak is `warning`. Plot: panel 1
+  `x="frequency"` PSD in dB (`derived:oscillation.<axis>.psd`), panel 2 time, the signal over
+  `strongest_window` of the largest peak. Body-rate Nyquist below 25 Hz: `value=None`, reason
+  names the rate and `SDLOG_PROFILE` bit 4.
+- `limits.py`: analyzer `"limits"`. `tuning.limits.motors` (worst motor's fraction of air
+  time at ≤ 0.01 or ≥ 0.99, in %; detail lists each motor above 1 % and the command rate in
+  Hz); `tuning.limits.torque` (fraction of air time any `|unallocated_torque|` > 0.05, per
+  axis in detail); `tuning.limits.integrator.<axis>` (fraction of air time
+  `|integ| ≥ 0.9 · MC_{RR,PR,YR}_INT_LIM`). Levels: > 5 % is `warning`. Missing topic or
+  parameter: not applicable for that item only (`AnalyzerOutput.not_applicable`).
+
+- [ ] **Step 1: Failing tests:** spectrum: a 14 Hz sine plus noise gives one peak at
+  14 ± 1 Hz with amplitude within 10 % of `A/√2`; white noise gives no peak.
+  Oscillation: `rate_osc_hz=14` gives `tuning.oscillation.roll` warning at 14 ± 1 Hz with
+  window inside 30..40 s; the clean synthetic flight gives `info` with value 0.0; `rate_hz=40`
+  gives the "too slow" reason. Limits: `motor_saturation_s=5` gives motors warning near
+  `5 / air_time · 100` % (within 1 point); the clean flight is `info`;
+  `integrator_windup=True` gives roll integrator warning about `10 / air_time · 100` %; no
+  `rate_ctrl_status` topic gives a not-applicable entry for the integrators only.
+- [ ] **Step 2:** Run; expect ImportError.
+- [ ] **Step 3:** Implement the three modules and register both analyzers.
+- [ ] **Step 4:** Run the files and the full suite. Expected: pass.
+- [ ] **Step 5:** Commit: "Oscillation peaks and limits (motors, torque, integrators)".
+
+### Task 8: Attitude loop
+
+**Files:**
+- Create: `tuning/attitude.py`
+- Modify: `tuning/loops.py` (add `"attitude"`), `tuning/tracking.py` and `tuning/step.py` (use
+  a per-loop signal source, below), rename tracking analyzer to `"loop_tracking"`
+- Test: `tests/engine/test_tuning_attitude.py`, extend `test_tuning_tracking.py`,
+  `test_tuning_step.py`
+
+**Interfaces:**
+- `attitude.py`: `quat_to_euler(q: np.ndarray) -> np.ndarray` (shape (3, n), rad, yaw
+  unwrapped with `np.unwrap`); `attitude_error(q_sp: np.ndarray, q: np.ndarray) -> np.ndarray`
+  ((3, n) roll, pitch, yaw error from the rotation `q⁻¹ ⊗ q_sp` as a rotation vector, so no
+  wrap); `attitude_signals(log, t_ref: np.ndarray) -> tuple[list[Signal], list[Signal],
+  list[Signal]] | str` (setpoint angles, measured angles, errors on the measured attitude's
+  times; setpoint quaternion held then normalised).
+- `loops.py`: `Loop` gains `source: str` (`"canonical"` or `"attitude"`); a helper
+  `loop_pair(ctx, loop, axis) -> tuple[Signal, Signal] | str` hides the difference.
+  `"attitude"`: unit `rad`, `window_s` 3.0, `response_s` 1.0, `min_input` 0.02. Derived
+  signals `attitude.<axis>.setpoint`, `.measured`, `.error` are saved so findings can point
+  at them.
+
+- [ ] **Step 1: Failing tests:** `test_quat_to_euler_round_trips` (the synth's
+  `_euler_to_quaternion` inverse within 1e-9); `test_yaw_wrap_gives_no_error_spike`
+  (setpoint yaw 179°, measured −179°: error 2° not 358°); `test_attitude_step_matches_the_rate
+  _system` (synthetic: delay within 3 ms of 0.020, overshoot within 2 points of 9.48 %);
+  `test_attitude_tracking_findings` (three `tuning.attitude.<axis>.tracking` findings, unit
+  `rad`).
+- [ ] **Step 2:** Run the new tests; expect failures.
+- [ ] **Step 3:** Implement to the Interfaces above.
+- [ ] **Step 4:** Run the task's test files, then the full suite and ruff; expect pass.
+- [ ] **Step 5:** Commit: "Attitude loop: tracking and step response from quaternions".
+
+### Task 9: Velocity and position loops
+
+**Files:**
+- Modify: `engine/topic_map.py` (`velocity_setpoint.{x,y,z}` →
+  `vehicle_local_position_setpoint.v{x,y,z}`, `position_setpoint.{x,y,z}` →
+  `vehicle_local_position_setpoint.{x,y,z}`), `tuning/loops.py` (add loops), `tests/synth.py`
+  (knob `velocity_loop: bool = False`: adds `vehicle_local_position_setpoint` at 10 Hz with
+  velocity steps of ±2 m/s every 8 s on one axis at a time, and makes measured velocity the
+  setpoint through `wn` 4 rad/s, ζ 0.7, delay 0.2 s; positions are the integrals; with the
+  knob off nothing changes)
+- Test: extend `test_tuning_tracking.py`, `test_tuning_step.py`
+
+**Interfaces:**
+- `"velocity"`: axes north/east/down mapped to x/y/z, unit `m/s`, `window_s` 10.0,
+  `response_s` 3.0, `min_input` 0.2. `"position"`: unit `m`, `window_s` 20.0,
+  `response_s` 5.0, `min_input` 0.3.
+- Samples where the setpoint is NaN are excluded before windowing; an axis NaN throughout the
+  air is not applicable for that axis with reason "no <loop> setpoint in flight (not
+  controlled in the modes flown)".
+
+- [ ] **Step 1: Failing tests:** `test_velocity_step_matches_the_generator` (delay within
+  0.05 s of 0.2, overshoot within 3 points of the ζ 0.7 value); `test_position_tracking_
+  findings_exist`; `test_nan_setpoint_axis_is_not_applicable` (velocity setpoint z all NaN);
+  `test_partial_nan_setpoint_is_excluded` (NaN for 20 s: findings still present, no NaN in
+  measures).
+- [ ] **Step 2:** Run the new tests; expect failures.
+- [ ] **Step 3:** Implement to the Interfaces above.
+- [ ] **Step 4:** Run the task's test files, then the full suite and ruff; expect pass.
+- [ ] **Step 5:** Commit: "Velocity and position loops".
+
+### Task 10: Raw gyro FIFO and noise
+
+**Files:**
+- Create: `src/spectra_flight/engine/fifo.py`, `tuning/noise.py`
+- Modify: `engine/topic_map.py` (canonical `gyro_fifo.dt` → `sensor_gyro_fifo.dt`, used only
+  so filtered loading includes the topic), `tuning/__init__.py`, `tests/synth.py` (knob
+  `gyro_fifo: bool = False`: a `sensor_gyro_fifo` topic, 2 kHz, 4 samples per message with
+  the last message of each second holding 2, counts = (measured rate + 0.05 rad/s sine at
+  120 Hz) / scale; `vehicle_angular_velocity` unchanged; params `IMU_GYRO_CUTOFF` 30,
+  `IMU_DGYRO_CUTOFF` 20, `SENS_BOARD_ROT` 0)
+- Test: `tests/engine/test_fifo.py`, `tests/engine/test_tuning_noise.py`
+
+**Interfaces:**
+- `unroll_fifo(fields: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]`: times
+  (s, shape (n,)) and rad/s (shape (3, n)), using only the first `samples` of each message,
+  sample k at `timestamp_sample` offset by `k · dt` in the direction the PX4
+  `SensorGyroFifo.msg` defines (check the message definition; spectra do not depend on it,
+  ordering does).
+- `board_to_body(xyz: np.ndarray, rotation: int) -> np.ndarray | None`: PX4 rotations 0 to 7
+  (yaw 0..315 in 45° steps) and 8 to 15 (roll 180 then the same yaw); None for any other value.
+- `noise.py`: analyzer `"noise"`. Applies when `sensor_gyro_fifo` exists, or `sensor_gyro` is
+  logged at 400 Hz or more; else not applicable naming `SDLOG_PROFILE` bit 8 (value 256).
+  Rotation None: not applicable with reason naming the `SENS_BOARD_ROT` value. Findings
+  `tuning.noise.<axis>`, level `info`, value: raw noise RMS above `NOISE_FROM_HZ = 20` in
+  rad/s; detail: raw and filtered RMS above 20 Hz, the filter parameters (`IMU_GYRO_CUTOFF`,
+  `IMU_DGYRO_CUTOFF`, `IMU_GYRO_NF0_FRQ`/`_BW`, `IMU_GYRO_NF1_FRQ`/`_BW`,
+  `IMU_GYRO_DNF_EN`), the up-to-3 dominant raw peaks. Plot: one `x="frequency"` panel, raw
+  and filtered PSD in dB (`derived:noise.<axis>.raw_psd`, `.filtered_psd`). Measures
+  `noise.<axis>.raw_rms`, `noise.<axis>.filtered_rms`.
+
+- [ ] **Step 1: Failing tests:** `test_unroll_uses_only_valid_samples` (a message with
+  `samples=2` contributes 2 values; `samples=0` none); `test_unrolled_times_are_increasing_
+  at_dt`; `test_board_rotation_yaw_90_swaps_axes`; `test_noise_finds_the_120_hz_line`
+  (`gyro_fifo=True`: a raw peak at 120 ± 2 Hz, raw RMS above the filtered RMS);
+  `test_no_raw_gyro_is_not_applicable_with_the_profile_bit` (reason contains `"256"`).
+- [ ] **Step 2:** Run the new tests; expect failures.
+- [ ] **Step 3:** Implement to the Interfaces above.
+- [ ] **Step 4:** Run the task's test files, then the full suite and ruff; expect pass.
+- [ ] **Step 5:** Commit: "Raw gyro FIFO and noise before and after filtering".
+
+### Task 11: Second level in the findings tree
+
+**Files:**
+- Modify: `src/spectra_flight/app/findings_panel.py`
+- Test: `tests/app/test_findings_panel.py`
+
+**Interfaces:**
+- `TUNING_GROUPS = {"rate": "Rate", "attitude": "Attitude", "velocity": "Velocity",
+  "position": "Position", "oscillation": "Oscillation", "limits": "Limits", "noise": "Noise"}`,
+  keyed by the finding id's second part; ids with another second part go in a group titled
+  with that part capitalised. Other jobs keep one level. A group row shows its worst level.
+- `first_needing_attention` and `select_finding` work at any depth.
+
+- [ ] **Step 1: Failing tests:** `test_tuning_findings_are_grouped_by_loop` (findings
+  `tuning.rate.roll.tracking`, `tuning.oscillation.roll` give groups Rate and Oscillation
+  under Tuning); `test_group_rows_show_the_worst_level`;
+  `test_first_needing_attention_finds_a_nested_failure`; `test_summary_findings_stay_one_
+  level_deep`.
+- [ ] **Step 2:** Run the new tests; expect failures.
+- [ ] **Step 3:** Implement to the Interfaces above.
+- [ ] **Step 4:** Run the task's test files, then the full suite and ruff; expect pass.
+- [ ] **Step 5:** Commit: "Group tuning findings by loop in the findings tree".
+
+### Task 12: Real logs, level check, and the record
+
+**Files:**
+- Modify: `tests/conftest.py` (five fixtures from Shared facts), every
+  `tests/engine/test_tuning_*.py` (one `reallog` test each), `README.md` (what works today,
+  the logging profile to use), `docs/plans/2026-11-20-tuning-multicopter.md` (amendments)
+
+- [ ] **Step 1: Regression tests (`reallog`):**
+  - `fifo_clean_path`: rate step fitted on roll and pitch; no oscillation warning on any axis;
+    noise findings on all three axes.
+  - `fifo_vibrating_path` and `fifo_unstable_path`: an oscillation warning on roll or pitch.
+  - `fifo_unstable_path`: `tuning.limits.motors` warning.
+  - `fifo_octo_path`: analysis completes; no kept step window overlaps a dropout; position
+    loop not applicable (no setpoint logged).
+  - `fifo_octo_quiet_path`: rate step gated by input on at least one axis.
+  - `quad_log_path` (50 Hz): rate step gives "logged too slowly" on every axis.
+  - `octo_log_path`: completes; values recorded as regression numbers with tolerances.
+- [ ] **Step 2:** Run them. Where a level starting point contradicts a row above (for
+  example the clean log warns), adjust the constant, record old and new value and the reason
+  under Amendments in this plan; never adjust the test to fit.
+- [ ] **Step 3:** Open `bf15f2d3` and `fe53b4ce` on Flight Review and compare its rate step
+  response plots with the app's by eye; note differences under Amendments.
+- [ ] **Step 4:** Full suite and ruff; `graphify update .`.
+- [ ] **Step 5:** Commit the tests, conftest, README and plan: "Tuning: regression on the
+  public high-rate logs; record level changes".
+
+## Amendments made during execution
+
+(Filled in while executing. Supersedes the task text above where they differ.)
