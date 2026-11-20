@@ -406,12 +406,19 @@ def _within_tolerances(got, truth):
 
 
 def _assert_known_answer(fit, zeta=0.6, delay=0.020):
-    """The spec's tolerances against the generator: delay within 2 ms, rise within 10 %,
-    overshoot within 5 points, and each within two bootstrap spreads."""
+    """The spec's absolute tolerances against the generator: delay within 2 ms, rise within
+    10 %, overshoot within 5 points. The two-spread requirement is statistical and belongs to
+    the seed sweep (_within_two_spreads): three 2-sigma checks on one seed fail about 14 % of
+    the time even with a well calibrated spread (Ruling K)."""
     got, truth = _got(fit), _truth(zeta, delay)
     assert _within_tolerances(got, truth), (got, truth)
-    for key in got:
-        assert abs(got[key] - truth[key]) <= 2.0 * fit.std[key], (key, got, truth, fit.std)
+
+
+def _within_two_spreads(fit, zeta=0.6, delay=0.020):
+    """Per quantity (delay_s, rise_time_s, overshoot): whether the truth lies within two
+    bootstrap spreads of the fit, for the seed sweep."""
+    got, truth = _got(fit), _truth(zeta, delay)
+    return {key: abs(got[key] - truth[key]) <= 2.0 * fit.std[key] for key in got}
 
 
 def test_todays_estimate_is_biased_in_closed_loop():
@@ -426,13 +433,8 @@ def test_todays_estimate_is_biased_in_closed_loop():
         assert not _within_tolerances(_got(fit), _truth(0.6, 0.020)), _got(fit)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "spread calibration is Task 6's: on seed 1 (300 s, instrumental-variable stage two) delay "
-    "20.36 ms, rise 47.13 ms and overshoot 7.43 % are all within the tolerances, but the "
-    "overshoot is 2.05 points from 9.48 % against two spreads of 1.99 (std 0.99); seeds 2-6 "
-    "pass every check (task-4-report.md, fix report)"
-))
 def test_the_stick_separates_the_closed_loop():
+    # Absolute tolerances only; "within two spreads" is Task 6's seed sweep (Ruling K).
     curve, fs = _estimate(**LONG_CLOSED_LOOP)
     assert isinstance(curve, StepCurve), curve
     assert curve.path == "stick"
