@@ -188,6 +188,11 @@ def _model(p: np.ndarray, t: np.ndarray) -> np.ndarray:
     return gain * _unit_step(td, wn, zeta)
 
 
+def fitted_step(fit: StepFit, t: np.ndarray) -> np.ndarray:
+    """The fitted model's step response at the lags t (s after the step)."""
+    return _model(np.array([fit.gain, fit.wn, fit.zeta, fit.delay_s]), np.asarray(t, float))
+
+
 def _fit(mean: np.ndarray, t: np.ndarray, starts: list[np.ndarray], lo, hi) -> np.ndarray:
     best = None
     for x0 in starts:

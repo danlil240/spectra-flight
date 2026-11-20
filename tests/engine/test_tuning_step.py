@@ -1,0 +1,328 @@
+import dataclasses
+import functools
+import json
+import math
+
+import numpy as np
+import pytest
+
+from spectra_flight.engine import analyzers
+from spectra_flight.engine.analyzers import tuning
+from spectra_flight.engine.analyzers._common import air
+from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
+from spectra_flight.engine.analyzers.tuning import step
+from spectra_flight.engine.analyzers.tuning.loops import LOOPS, median_rate, split_spans
+from spectra_flight.engine.analyzers.tuning.step_response import StepCurve, deconvolve
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.results import Segment
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
+from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
+from spectra_flight.engine.vehicle import detect_vehicle
+from tests.synth import quad_hover_log
+
+AXES = ("roll", "pitch", "yaw")
+RATE = LOOPS["rate"]
+FITTED = ("rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s")
+SPREAD = ("rise_time_s_std", "overshoot_std", "delay_s_std")
+
+
+def _ctx(log, segments=None):
+    return AnalysisContext(log, detect_vehicle(log), segments or segment_flight(log))
+
+
+def _run(log, segments=None, analyzer_list=None):
+    return run_analyzers(_ctx(log, segments), analyzer_list or [step.ANALYZER])
+
+
+def _analyze(log, segments=None, analyzer_list=None):
+    out, not_applicable = _run(log, segments, analyzer_list)
+    assert not_applicable == []
+    return out
+
+
+@functools.cache
+def _synth(**overrides):
+    return _analyze(quad_hover_log(**overrides))
+
+
+def _finding(out, axis, loop="rate"):
+    return next(f for f in out.findings if f.id == f"tuning.{loop}.{axis}.step")
+
+
+def _plot(out, axis, loop="rate"):
+    return next(p for p in out.plots if p.id == f"tuning.{loop}.{axis}.step")
+
+
+# --- on the synthetic flight -------------------------------------------------------------------
+def test_rate_step_findings_on_the_synthetic_flight():
+    out = _synth()
+    assert {f.id for f in out.findings} == {f"tuning.rate.{a}.step" for a in AXES}
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.job == "tuning"
+        assert f.title == f"{axis.capitalize()} rate step response"
+        assert f.level == "info"  # zeta 0.6 overshoots by 9.5 %
+        assert f.unit == "%"
+        assert f.limit == 30.0 and f.limit_kind == "max"
+        assert f.value == pytest.approx(100 * out.measures[f"rate.{axis}.overshoot"])
+        assert f.plot == f"tuning.rate.{axis}.step"
+        assert f.detail.startswith(f"{axis.capitalize()} rate step response: rise ")
+        assert "overshoot" in f.detail and "delay" in f.detail
+        assert f.detail.endswith(" windows).")
+        for name in FITTED + SPREAD:
+            assert f"rate.{axis}.{name}" in out.measures
+        assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(0.020, abs=0.003)
+        assert out.measures[f"rate.{axis}.damping"] == pytest.approx(0.6, abs=0.05)
+        assert out.measures[f"rate.{axis}.natural_freq_rad_s"] == pytest.approx(40.0, rel=0.1)
+
+
+def test_the_detail_reads_the_fit_with_its_spread():
+    out = _synth()
+    m = {k.removeprefix("rate.roll."): v for k, v in out.measures.items()}
+    expected = (
+        "Roll rate step response: "
+        f"rise {step._pm(m['rise_time_s'] * 1000, m['rise_time_s_std'] * 1000, 'ms')}, "
+        f"overshoot {step._pm(m['overshoot'] * 100, m['overshoot_std'] * 100, '%')}, "
+        f"delay {step._pm(m['delay_s'] * 1000, m['delay_s_std'] * 1000, 'ms')} "
+        f"({len(_roll_curve().windows)} windows)."
+    )
+    assert _finding(out, "roll").detail == expected
+
+
+@pytest.mark.parametrize(("value", "spread", "text"), [
+    (32.4, 3.2, "32 ± 3 ms"),
+    (46.54, 0.12, "46.5 ± 0.1 ms"),
+    (9.43, 0.01, "9.4 ± <0.1 ms"),
+    (14.2, math.nan, "14 ms"),
+])
+def test_a_value_reads_with_its_spread(value, spread, text):
+    assert step._pm(value, spread, "ms") == text
+
+
+def test_an_unknown_spread_is_explained_in_the_detail():
+    fit = step.StepFit(
+        1.0, 40.0, 0.6, 0.02, 0.046, 0.094, 0.01,
+        {"delay_s": math.nan, "rise_time_s": math.nan, "overshoot": math.nan},
+        "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain",
+    )
+    assert step._reading("Roll rate step response", fit, 41) == (
+        "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms (41 windows); "
+        "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
+    )
+
+
+def test_overshoot_above_30_percent_warns():
+    out = _synth(damping=0.3)  # 37 % overshoot
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.value > 30.0
+        assert f.level == "warning"
+
+
+def test_delay_follows_the_injected_delay():
+    est = {d: _synth(rate_delay_s=d).measures["rate.roll.delay_s"] for d in (0.020, 0.050)}
+    assert est[0.050] - est[0.020] == pytest.approx(0.030, abs=0.003)
+
+
+@functools.cache
+def _roll_curve(**overrides):
+    log = quad_hover_log(**overrides)
+    sp = log.signal("vehicle_rates_setpoint.roll")
+    meas = log.signal("vehicle_angular_velocity.xyz[0]")
+    spans = split_spans(air(_ctx(log)), log.dropouts)
+    curve = deconvolve(sp, meas, spans, RATE, median_rate(meas.t))
+    assert isinstance(curve, StepCurve), curve
+    return curve
+
+
+def test_a_dropout_is_not_crossed():
+    log = quad_hover_log(dropout_s=40.0)
+    assert log.dropouts == [(40.0, 1.0)]
+    curve = _roll_curve(dropout_s=40.0)
+    for w0, w1 in curve.windows:
+        assert w1 <= 40.0 or w0 >= 41.0
+    window = _finding(_synth(dropout_s=40.0), "roll").window
+    assert window[1] <= 40.0 or window[0] >= 41.0
+
+
+def test_the_synthetic_flight_has_no_dropout_by_default():
+    assert quad_hover_log().dropouts == []
+
+
+def test_step_plot_has_a_lag_panel_and_a_time_panel():
+    out = _synth()
+    plot = _plot(out, "roll")
+    assert plot.job == "tuning"
+    assert plot.title == "Roll rate step response"
+    lag, time = plot.panels
+    assert lag.x == "lag"
+    assert lag.signals == [
+        "derived:rate.roll.step", "derived:rate.roll.step_hi", "derived:rate.roll.step_lo",
+        "derived:rate.roll.step_fit",
+    ]
+    assert len(lag.labels) == len(lag.signals)
+    assert time.x == "time"
+    assert time.signals == ["vehicle_rates_setpoint.roll", "vehicle_angular_velocity.xyz[0]"]
+    curve = _roll_curve()
+    best = curve.windows[int(np.argmax(curve.inputs))]
+    assert plot.window == best
+    assert _finding(out, "roll").window == best
+
+    mean = out.derived["rate.roll.step"]
+    hi, lo, fit = (out.derived[f"rate.roll.{k}"] for k in ("step_hi", "step_lo", "step_fit"))
+    np.testing.assert_allclose(mean.t, curve.t)  # lag seconds
+    assert mean.t[0] == 0.0 and len(mean.t) == round(RATE.response_s * 250)
+    np.testing.assert_allclose(mean.y, curve.mean)
+    np.testing.assert_allclose(hi.y, curve.mean + curve.std)
+    np.testing.assert_allclose(lo.y, curve.mean - curve.std)
+    np.testing.assert_allclose(fit.t, curve.t)
+    assert np.max(np.abs(fit.y - mean.y)) < 0.1  # the fit follows the curve
+
+
+def test_flat_setpoint_gives_no_delay_number():
+    out = _analyze(quad_hover_log(flat_setpoint=True), analyzer_list=tuning.ANALYZERS)
+    for axis in AXES:
+        assert f"rate.{axis}.delay_s" not in out.measures
+        f = _finding(out, axis)
+        assert f.value is None
+        assert f.level == "info"
+        assert "input" in f.detail
+        assert f.detail.startswith(f"{axis.capitalize()} rate step response not measured: ")
+        assert f.plot is None  # no curve, nothing to plot
+        assert f"rate.{axis}.tracking_error_rms" in out.measures
+
+
+def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
+    out = _synth(rate_hz=50.0)
+    for axis in AXES:
+        f = _finding(out, axis)
+        assert f.value is None and f.level == "info"
+        assert "SDLOG_PROFILE" in f.detail
+        assert f"rate.{axis}.delay_s" not in out.measures
+        plot = _plot(out, axis)  # a curve that does not fit still gets its plot
+        assert f.plot == plot.id
+        assert plot.panels[0].signals == [
+            f"derived:rate.{axis}.step", f"derived:rate.{axis}.step_hi",
+            f"derived:rate.{axis}.step_lo",
+        ]
+        assert f"rate.{axis}.step_fit" not in out.derived
+
+
+def test_a_delay_beyond_the_response_window_gives_no_numbers():
+    out = _synth(rate_delay_s=0.4)  # the response starts after 0.4 of its 0.5 s
+    f = _finding(out, "roll")
+    assert f.value is None and f.level == "info"
+    assert "does not fit a second-order loop" in f.detail
+    assert "rate.roll.delay_s" not in out.measures
+    assert f.plot == "tuning.rate.roll.step"
+
+
+def test_two_flights_are_not_analysed_across_the_gap():
+    log = quad_hover_log()
+    two = dataclasses.replace(
+        segment_flight(log),
+        in_air=[Segment("in_air", "in_air", 8.0, 50.0), Segment("in_air", "in_air", 70.0, 110.0)],
+    )
+    out = _analyze(log, two)
+    assert out.measures["rate.roll.delay_s"] == pytest.approx(0.020, abs=0.003)
+    window = _finding(out, "roll").window
+    assert window[1] <= 50.0 or window[0] >= 70.0
+
+
+def test_values_are_plain_python():
+    out = _synth()
+    for value in out.measures.values():
+        assert type(value) is float and math.isfinite(value)
+    for f in out.findings:
+        assert type(f.value) is float and type(f.limit) is float
+        assert all(type(w) is float for w in f.window)
+    json.dumps([dataclasses.asdict(f) for f in out.findings])
+
+
+# --- not applicable ----------------------------------------------------------------------------
+def test_missing_setpoint_topic_is_not_applicable():
+    log = quad_hover_log()
+    log = dataclasses.replace(
+        log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"}
+    )
+    out, na = _run(log)
+    assert out.findings == []
+    assert len(na) == 1 and na[0]["analyzer"] == "step_response"
+    assert "rate.roll.setpoint" in na[0]["reason"]
+
+
+def test_a_missing_axis_costs_only_that_axis():
+    log = quad_hover_log()
+    topics = dict(log.topics)
+    topics[("vehicle_rates_setpoint", 0)] = {
+        k: v for k, v in topics[("vehicle_rates_setpoint", 0)].items() if k != "yaw"
+    }
+    out, na = _run(dataclasses.replace(log, topics=topics))
+    assert {f.id for f in out.findings} == {"tuning.rate.roll.step", "tuning.rate.pitch.step"}
+    assert len(na) == 1 and na[0]["analyzer"] == "step_response"
+    assert "yaw" in na[0]["reason"] and "rate.yaw.setpoint" in na[0]["reason"]
+
+
+def test_no_flight_is_not_applicable():
+    out, na = _run(quad_hover_log(never_armed=True))
+    assert out.findings == []
+    assert "in-air" in na[0]["reason"]
+
+
+def test_registered_for_multicopters_only():
+    assert step.ANALYZER in tuning.ANALYZERS
+    assert step.ANALYZER in analyzers.ALL
+    assert step.ANALYZER.name == "step_response"
+    assert step.ANALYZER.job == "tuning"
+    assert step.ANALYZER.vehicle_classes == ("multicopter",)
+
+
+# --- real logs ---------------------------------------------------------------------------------
+def _real(path):
+    topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
+    return _analyze(load_ulog(path, topics))
+
+
+def _check_real(out, expected):
+    """expected: axis -> text the detail holds when there are no numbers, or
+    (rise s, overshoot fraction, delay s, level); 10 % / 3 pp / 3 ms."""
+    for axis, want in expected.items():
+        f = _finding(out, axis)
+        if isinstance(want, str):
+            assert f.value is None and f.level == "info"
+            assert want in f.detail
+            assert f"rate.{axis}.delay_s" not in out.measures
+            continue
+        rise, overshoot, delay, level = want
+        assert out.measures[f"rate.{axis}.rise_time_s"] == pytest.approx(rise, rel=0.10)
+        assert out.measures[f"rate.{axis}.overshoot"] == pytest.approx(overshoot, abs=0.03)
+        assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(delay, abs=0.003)
+        assert f.level == level
+    json.dumps([dataclasses.asdict(f) for f in out.findings])
+
+
+# Values measured when the analyzer was written (task 6 report). The octo logs rates at 286 Hz:
+# roll and pitch fit, yaw does not (residual 15 %). The quad logs them at 48 Hz: its roll rises
+# in under five samples, so it gives the slow-logging reason; pitch and yaw rise slowly enough
+# to fit, with wide spreads.
+OCTO_EXPECTED = {
+    "roll": (0.1175, 0.0, 0.0564, "info"),
+    "pitch": (0.1006, 0.444, 0.0907, "warning"),
+    "yaw": "does not fit a second-order loop",
+}
+QUAD_EXPECTED = {
+    "roll": "SDLOG_PROFILE",
+    "pitch": (0.297, 0.0, 0.0632, "info"),
+    "yaw": (0.194, 0.0, 0.0521, "info"),
+}
+
+
+@pytest.mark.reallog
+def test_octo_log_rate_step_response(octo_log_path):
+    _check_real(_real(octo_log_path), OCTO_EXPECTED)
+
+
+@pytest.mark.reallog
+def test_quad_log_rate_step_response(quad_log_path):
+    _check_real(_real(quad_log_path), QUAD_EXPECTED)

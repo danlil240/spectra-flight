@@ -44,6 +44,7 @@ DEFAULTS: dict[str, float | int | bool] = {
     "flat_setpoint": False,  # True: the rate setpoints stay at zero (no excitation)
     "accel_clip_s": 0.0,  # > 0: IMU 0 accel_clipping[0] counter steps from 0 to 7 at this time (s)
     "battery_packs": 1,  # battery_status instances; pack k: 0.4 V lower, 20 % more charge per k
+    "dropout_s": 0.0,  # > 0: a 1 s logging dropout at this time (s) in FlightLog.dropouts
 }
 
 _HOVER_THROTTLE = 0.5
@@ -298,5 +299,5 @@ def quad_hover_log(
         changed_params=[],
         messages=messages,
         info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
-        dropouts=[],
+        dropouts=[(float(opts["dropout_s"]), 1.0)] if float(opts["dropout_s"]) > 0 else [],
     )

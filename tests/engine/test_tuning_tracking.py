@@ -3,7 +3,6 @@ import json
 
 import numpy as np
 import pytest
-from scipy.signal import cont2discrete, lfilter
 
 from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
@@ -14,7 +13,7 @@ from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import DEFAULTS, EVENTS, quad_hover_log
+from tests.synth import EVENTS, quad_hover_log
 
 AXES = ("roll", "pitch", "yaw")
 
@@ -32,28 +31,6 @@ def _analyze(log, segments=None):
 
 def _finding(out, axis):
     return next(f for f in out.findings if f.id == f"tuning.rate.{axis}.tracking")
-
-
-def _total_delay_s(pure_delay_s):
-    """Delay a cross-correlation sees in the synthetic rate response.
-
-    The response is a second-order system plus a pure delay, so the lag of the correlation peak
-    is the pure delay plus the system's own phase lag, not the pure delay alone. This is the lag
-    of that peak for one noise-free doublet through the exact system (generator parameters,
-    5 kHz grid), found by the definition of the correlation, independent of the analyzer.
-    """
-    fs = 5000.0
-    wn, zeta = DEFAULTS["natural_freq"], DEFAULTS["damping"]
-    num, den, _ = cont2discrete(([wn * wn], [1.0, 2 * zeta * wn, wn * wn]), 1 / fs, method="zoh")
-    half = int(0.5 * fs)
-    x = np.zeros(int(4 * fs))
-    x[int(fs):int(fs) + half] = 1.0
-    x[int(fs) + half:int(fs) + 2 * half] = -1.0
-    x_delayed = np.interp(np.arange(len(x)) / fs - pure_delay_s, np.arange(len(x)) / fs, x, left=0)
-    y = lfilter(num.ravel(), den, x_delayed)
-    lags = np.arange(int(0.3 * fs))
-    c = np.array([np.dot(y[k:], x[:len(x) - k]) for k in lags])
-    return float(np.argmax(c)) / fs
 
 
 @pytest.fixture(scope="module")
@@ -89,48 +66,6 @@ def test_error_is_saved_as_a_derived_signal(synth_out):
     assert np.isnan(err.y[int(2 * 250)])  # on the ground
 
 
-# --- delay -------------------------------------------------------------------------------------
-@pytest.mark.parametrize("pure_delay", [0.020, 0.050])
-def test_delay_matches_the_known_total_delay_of_the_synthetic_system(pure_delay):
-    out = _analyze(quad_hover_log(rate_delay_s=pure_delay))
-    for axis in AXES:
-        assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(
-            _total_delay_s(pure_delay), abs=0.003
-        )
-
-
-def test_changing_the_injected_delay_moves_the_estimate_by_the_same_amount():
-    est = {
-        d: _analyze(quad_hover_log(rate_delay_s=d)).measures["rate.roll.delay_s"]
-        for d in (0.020, 0.050)
-    }
-    assert est[0.050] - est[0.020] == pytest.approx(0.030, abs=0.003)
-
-
-def test_flat_setpoint_gives_no_delay_number():
-    out = _analyze(quad_hover_log(flat_setpoint=True))
-    for axis in AXES:
-        assert f"rate.{axis}.delay_s" not in out.measures
-        assert "setpoint too quiet to measure delay" in _finding(out, axis).detail
-        assert f"rate.{axis}.tracking_error_rms" in out.measures
-
-
-def test_a_delay_beyond_the_search_range_is_not_reported():
-    out = _analyze(quad_hover_log(rate_delay_s=0.4))
-    assert "rate.roll.delay_s" not in out.measures
-    assert "not similar enough" in _finding(out, "roll").detail
-
-
-def test_a_response_that_is_mostly_unrelated_noise_gives_no_delay():
-    out = _analyze(quad_hover_log(rate_noise=1.0))  # noise std 1 rad/s over doublets of ~0.7
-    for axis in AXES:
-        assert f"rate.{axis}.delay_s" not in out.measures
-        assert "setpoint and response not similar enough to measure delay" in (
-            _finding(out, axis).detail
-        )
-        assert f"rate.{axis}.tracking_error_rms" in out.measures
-
-
 # --- findings and plots ------------------------------------------------------------------------
 def test_finding_fields_on_the_clean_flight(synth_out):
     finding = _finding(synth_out, "roll")
@@ -143,9 +78,9 @@ def test_finding_fields_on_the_clean_flight(synth_out):
         "vehicle_rates_setpoint.roll", "vehicle_angular_velocity.xyz[0]",
         "derived:rate.roll.error",
     ]
-    assert "Roll rate follows its setpoint with" in finding.detail
-    assert "rad/s RMS error and" in finding.detail
-    assert "ms delay" in finding.detail
+    assert finding.detail == (
+        f"Roll rate follows its setpoint with {finding.value:.2f} rad/s RMS error."
+    )
     assert 8.0 <= finding.window[0] and finding.window[1] <= 110.5
     assert finding.window[1] - finding.window[0] == pytest.approx(10.0)
 
@@ -181,14 +116,19 @@ def test_values_are_plain_python():
     json.dumps([dataclasses.asdict(f) for f in out.findings])
 
 
-def test_two_flights_are_not_correlated_across_the_gap():
+def test_tracking_reports_no_delay(synth_out):
+    for axis in AXES:
+        assert f"rate.{axis}.delay_s" not in synth_out.measures
+        assert "delay" not in _finding(synth_out, axis).detail
+
+
+def test_the_worst_window_never_straddles_the_gap_between_two_flights():
     log = quad_hover_log()
     two = dataclasses.replace(
         segment_flight(log),
         in_air=[Segment("in_air", "in_air", 8.0, 50.0), Segment("in_air", "in_air", 70.0, 110.0)],
     )
     out = _analyze(log, two)
-    assert out.measures["rate.roll.delay_s"] == pytest.approx(_total_delay_s(0.020), abs=0.003)
     window = _finding(out, "roll").window
     assert window[1] <= 50.0 or window[0] >= 70.0  # never straddles the gap
 
@@ -255,32 +195,26 @@ def _real(path):
 
 
 def _check_real(out, expected):
-    """expected: axis -> (rms rad/s, delay s or None, level, worst window start s); 3% / 4 ms."""
-    for axis, (rms, delay, level, start) in expected.items():
+    """expected: axis -> (rms rad/s, level, worst window start s); 3 % / 1.5 s."""
+    for axis, (rms, level, start) in expected.items():
         assert out.measures[f"rate.{axis}.tracking_error_rms"] == pytest.approx(rms, rel=0.03)
-        if delay is None:
-            assert f"rate.{axis}.delay_s" not in out.measures
-        else:
-            assert out.measures[f"rate.{axis}.delay_s"] == pytest.approx(delay, abs=0.004)
+        assert f"rate.{axis}.delay_s" not in out.measures  # the step analyzer's now
         finding = _finding(out, axis)
         assert finding.level == level
         assert finding.window[0] == pytest.approx(start, abs=1.5)
     json.dumps([dataclasses.asdict(f) for f in out.findings])
 
 
-# Values measured when the analyzer was written (see the task 5 report). The quad's setpoint
-# barely moves in flight (std 0.04 rad/s) so it has no delay; the octo's roll setpoint is under the
-# excitation limit, and its pitch and yaw correlations are flat (peak minus median 0.03 and 0.02,
-# under the 0.1 gate), so no real log reports a delay.
+# Values measured when the analyzer was written (see the task 5 report of the first cut).
 QUAD_EXPECTED = {
-    "roll": (0.0434, None, "info", 1236.0),
-    "pitch": (0.0382, None, "info", 7.0),
-    "yaw": (0.0388, None, "info", 1115.0),
+    "roll": (0.0434, "info", 1236.0),
+    "pitch": (0.0382, "info", 7.0),
+    "yaw": (0.0388, "info", 1115.0),
 }
 OCTO_EXPECTED = {
-    "roll": (0.0459, None, "info", 1522.4),
-    "pitch": (0.0641, None, "info", 1522.4),
-    "yaw": (0.0868, None, "info", 679.1),
+    "roll": (0.0459, "info", 1522.4),
+    "pitch": (0.0641, "info", 1522.4),
+    "yaw": (0.0868, "info", 679.1),
 }
 
 
