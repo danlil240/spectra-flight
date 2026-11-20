@@ -7,6 +7,7 @@ rate-setpoint doublets, never over samples.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 import numpy as np
@@ -63,10 +64,15 @@ _VELOCITY_STEP = 2.0  # m/s
 _VELOCITY_STEP_S = 8.0
 
 
+_NO_LOCAL_SETPOINT = re.compile(
+    r"(velocity|position) (north|east|down): the log has no \1_setpoint\.[xyz]"
+)
+
+
 def other_reasons(not_applicable: list[dict]) -> list[dict]:
-    """The not-applicable entries other than the velocity and position loops', whose setpoint
-    the synthetic log holds only with velocity_loop=True."""
-    return [r for r in not_applicable if not r["reason"].startswith(("velocity ", "position "))]
+    """The not-applicable entries other than the velocity and position loops' missing
+    setpoint, which the synthetic log holds only with velocity_loop=True."""
+    return [r for r in not_applicable if not _NO_LOCAL_SETPOINT.fullmatch(r["reason"])]
 
 _HOVER_THROTTLE = 0.5
 _IDLE_THROTTLE = 0.1

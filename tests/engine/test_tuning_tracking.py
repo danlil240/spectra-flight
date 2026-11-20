@@ -6,8 +6,11 @@ import numpy as np
 import pytest
 
 from spectra_flight.engine import analyzers
+from spectra_flight.engine.analyzers._common import air
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
 from spectra_flight.engine.analyzers.tuning import step, tracking
+from spectra_flight.engine.analyzers.tuning.loops import LOOPS, loop_pair, median_rate, split_spans
+from spectra_flight.engine.analyzers.tuning.step_response import StepCurve, deconvolve
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
@@ -235,10 +238,24 @@ def test_position_tracking_findings_exist():
             assert out.derived[f"{loop}.{axis}.error"].unit == unit
 
 
-NO_SETPOINT = "no velocity setpoint in flight (not controlled in the modes flown)"
+NO_SETPOINT = "no velocity setpoint in flight (likely not controlled in the modes flown)"
 
 
-def test_nan_setpoint_axis_is_not_applicable():
+def test_the_default_log_lacks_exactly_the_local_position_setpoint():
+    # without velocity_loop the synthetic log has no vehicle_local_position_setpoint: each loop
+    # analyzer lists exactly the 3 axes x 2 loops as not applicable, naming the setpoint
+    _, na = _run(quad_hover_log(), analyzer_list=(tracking.ANALYZER, step.ANALYZER))
+    expected = sorted(
+        f"{loop} {axis}: the log has no {loop}_setpoint.{c}"
+        for loop in ("velocity", "position")
+        for axis, c in zip(NED_AXES, "xyz", strict=True)
+    )
+    for name in ("loop_tracking", "step_response"):
+        assert sorted(r["reason"] for r in na if r["analyzer"] == name) == expected
+    assert other_reasons(na) == []
+
+
+def test_nan_setpoint_axis_gives_findings_without_numbers():
     # "Not applicable" in the brief's words; by Ruling 3 the data is there (the field is
     # logged, NaN), so the axis gets findings without a number, not a not-applicable entry.
     log = _with_nan_setpoint(quad_hover_log(velocity_loop=True), ["vz"])
@@ -259,17 +276,36 @@ def test_nan_setpoint_axis_is_not_applicable():
 
 def test_partial_nan_setpoint_is_excluded():
     fields = ["vx", "vy", "vz", "x", "y", "z"]
-    log = _with_nan_setpoint(quad_hover_log(velocity_loop=True), fields, 40.0, 60.0)
+    clean_log = quad_hover_log(velocity_loop=True)
+    log = _with_nan_setpoint(clean_log, fields, 40.0, 60.0)
     out, na = _run(log, analyzer_list=(tracking.ANALYZER, step.ANALYZER))
     assert na == []
-    for loop in ("velocity", "position"):
+    meas = clean_log.topics[("vehicle_local_position", 0)]
+    sps = clean_log.topics[("vehicle_local_position_setpoint", 0)]
+    t = meas["timestamp"]
+    # the NaN samples run 40.0 .. 59.9 s; interpolated, they spoil (39.9, 60.0)
+    kept = (t >= EVENTS["takeoff"]) & (t <= EVENTS["land"]) & ((t <= 39.9) | (t >= 60.0))
+    for loop, prefix in (("velocity", "v"), ("position", "")):
+        for axis, c in zip(NED_AXES, "xyz", strict=True):
+            f = _tracking(out, loop, axis)
+            err = np.interp(t, sps["timestamp"], sps[f"{prefix}{c}"]) - meas[f"{prefix}{c}"]
+            reference = float(np.sqrt(np.mean(err[kept] ** 2)))  # the clean log, NaN span cut
+            assert f.value == pytest.approx(reference, rel=1e-6)
+            assert out.measures[f"{loop}.{axis}.tracking_error_rms"] == f.value
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    spans = split_spans(air(ctx), log.dropouts)
+    for loop, last_held in (("velocity", 40.0), ("position", 39.9)):
         for axis in NED_AXES:
-            assert _tracking(out, loop, axis).value is not None
-            assert math.isfinite(out.measures[f"{loop}.{axis}.tracking_error_rms"])
+            sp, m = loop_pair(ctx, LOOPS[loop], axis)
+            curve = deconvolve(sp, m, spans, LOOPS[loop], median_rate(m.t))
+            assert isinstance(curve, StepCurve), curve
+            for w0, w1 in curve.windows:  # no kept window touches the missing setpoint
+                assert w1 <= last_held or w0 >= 60.0, (loop, axis, w0, w1)
     for axis in NED_AXES:
         f = next(f for f in out.findings if f.id == f"tuning.velocity.{axis}.step")
         assert f.value is not None, f.detail
         assert f.window[1] <= 40.0 or f.window[0] >= 60.0
+        assert out.measures[f"velocity.{axis}.delay_s"] == pytest.approx(0.2, abs=0.05)
     for key, value in out.measures.items():
         assert math.isfinite(value), key
     for f in out.findings:
@@ -292,7 +328,9 @@ def test_registered_for_multicopters_only():
 # --- real logs ---------------------------------------------------------------------------------
 def _real(path):
     topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
-    return _analyze(load_ulog(path, topics))
+    out, na = _run(load_ulog(path, topics))
+    assert na == []  # real logs hold every loop's topics: nothing filtered
+    return out
 
 
 def _check_real(out, expected):

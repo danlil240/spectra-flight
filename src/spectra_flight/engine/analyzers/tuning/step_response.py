@@ -29,7 +29,7 @@ from scipy.optimize import least_squares
 
 from ...signals import Signal
 from .._common import Span
-from .loops import Loop, clean, pair_on_grid
+from .loops import Loop, clean, pair_on_grid, split_spans
 
 HOP_FRACTION = 0.25  # window hop as a fraction of the window length
 REGULARISATION = 1e-3  # ridge, as a fraction of the mean diagonal of the normal equations
@@ -103,6 +103,40 @@ def _windows(spans: list[Span], window_s: float, t_meas: np.ndarray) -> list[Spa
     return out
 
 
+def _length(spans: list[Span]) -> float:
+    return float(sum(t1 - t0 for t0, t1 in spans))
+
+
+def _setpoint_gaps(
+    sp: tuple[np.ndarray, np.ndarray], hold: bool, margin: float, spans: list[Span]
+) -> list[tuple[float, float]]:
+    """(start, duration) of each time the setpoint is missing on the grid, for split_spans:
+    a run of non-finite samples, held (zero order), spoils the grid from its first sample to
+    the next finite one; interpolated, from the finite sample before it to the one after.
+    Each is widened by `margin` (a grid step) so float rounding never lets a spoilt point in;
+    unbounded ends are clipped just outside the spans."""
+    st, sy = sp
+    bad = np.flatnonzero(~np.isfinite(sy))
+    if len(bad) == 0 or not spans:
+        return []
+    lo = min(t0 for t0, _ in spans) - 1.0
+    hi = max(t1 for _, t1 in spans) + 1.0
+    breaks = np.flatnonzero(np.diff(bad) > 1)
+    firsts = bad[np.concatenate([[0], breaks + 1])]
+    lasts = bad[np.concatenate([breaks, [len(bad) - 1]])]
+    gaps: list[tuple[float, float]] = []
+    for i, j in zip(firsts, lasts, strict=True):
+        if i == 0:
+            a = lo  # held or interpolated, the grid before the first sample takes its value
+        else:
+            a = float(st[i] if hold else st[i - 1]) - margin
+        b = float(st[j + 1]) + margin if j + 1 < len(st) else hi
+        a, b = max(a, lo), min(b, hi)
+        if b > a:
+            gaps.append((a, b - a))
+    return gaps
+
+
 def _normal_equations(x: np.ndarray, y: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     """(X^T X, X^T y) of the covariance method: y[k] regressed on x[k], x[k-1] .. x[k-n+1],
     only rows whose whole input history lies inside the window; no taper, no mean removal.
@@ -167,7 +201,8 @@ def deconvolve(
 ) -> StepCurve | str:
     """The loop's step response from the windows of `spans` whose setpoint moves at least
     loop.min_input (standard deviation), with its bootstrap spread; a str says why there is
-    none."""
+    none. The spans are first cut where the setpoint is missing (NaN: an axis the flight mode
+    does not control), so windows are laid on the time it exists."""
     if len(sp.t) == 0 or len(meas.t) == 0:
         return f"the log has no {loop.name} setpoint or measurement samples"
     if not math.isfinite(fs) or fs <= 0:
@@ -179,7 +214,12 @@ def deconvolve(
             + _HINT
         )
     sp_clean, meas_clean = clean(sp), clean(meas)
-    candidates = _windows(spans, loop.window_s, meas_clean[0])
+    # Windows are laid on the time the setpoint exists, so a finite run is never lost to the
+    # hop grid; the in-air time without one is counted for the reason.
+    gaps = _setpoint_gaps(sp_clean, loop.hold_setpoint, 1.0 / fs, spans)
+    covered = split_spans(spans, gaps)
+    missing = _length(spans) - _length(covered)
+    candidates = _windows(covered, loop.window_s, meas_clean[0])
     block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
     n_blocks = math.ceil(len(candidates) / block)
     # Zeros are allocated lazily, so unused blocks cost nothing.
@@ -216,10 +256,21 @@ def deconvolve(
         windows.append((w0, w1))
         inputs.append(spread)
     if len(windows) < MIN_WINDOWS:
-        return (
-            f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint input "
+        need = (
             f"(standard deviation at least {loop.min_input:g} {loop.unit}); "
             f"{MIN_WINDOWS} are needed"
+        )
+        # Named as a cause only when it could have cost a window: a few seconds missing beside
+        # a quiet setpoint is not why there are no windows.
+        if missing >= loop.window_s:
+            return (
+                f"the {loop.name} setpoint is missing for {missing:.0f} s of the air time, "
+                f"leaving only {len(windows)} windows of {loop.window_s:g} s with enough "
+                f"setpoint input {need}"
+            )
+        return (
+            f"only {len(windows)} windows of {loop.window_s:g} s have enough setpoint input "
+            + need
         )
     used = math.ceil(len(windows) / block)
     if used < 2:

@@ -137,7 +137,7 @@ def no_setpoint_in_flight(loop: Loop, sp: Signal, spans: list[Span]) -> str | No
     y = np.asarray(sp.y, dtype=np.float64)
     if np.isfinite(y[labels(t, spans) >= 0]).any():
         return None
-    return f"no {loop.name} setpoint in flight (not controlled in the modes flown)"
+    return f"no {loop.name} setpoint in flight (likely not controlled in the modes flown)"
 
 
 def split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[Span]:

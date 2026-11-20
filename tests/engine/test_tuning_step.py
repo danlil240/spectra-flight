@@ -11,13 +11,20 @@ from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers import tuning
 from spectra_flight.engine.analyzers._common import air
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
-from spectra_flight.engine.analyzers.tuning import step
-from spectra_flight.engine.analyzers.tuning.loops import LOOPS, median_rate, split_spans
+from spectra_flight.engine.analyzers.tuning import step, tracking
+from spectra_flight.engine.analyzers.tuning.loops import (
+    LOOPS,
+    loop_pair,
+    loop_signals,
+    median_rate,
+    split_spans,
+)
 from spectra_flight.engine.analyzers.tuning.step_response import StepCurve, deconvolve
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
 from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.topic_map import topics_for
 from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import VELOCITY_DELAY_S, VELOCITY_ZETA, other_reasons, quad_hover_log
@@ -262,6 +269,52 @@ def test_position_step_matches_the_generator():
         assert f"position.{axis}.step_vaf" not in out.measures  # differenced: skill alone
 
 
+# Finite runs of the north velocity setpoint, NaN elsewhere: each starts 1.25 s after a point
+# of the 2.5 s hop grid laid from takeoff (8 s), so a window of the grid never fits in one.
+_OFF_GRID_RUNS = [19.25 + 12.5 * k for k in range(6)]
+
+
+def _north_velocity_runs(length_s):
+    """Signals and spans of the velocity_loop flight with its north velocity setpoint finite
+    only in _OFF_GRID_RUNS, each length_s long."""
+    log = quad_hover_log(velocity_loop=True)
+    topics = dict(log.topics)
+    data = dict(topics[("vehicle_local_position_setpoint", 0)])
+    t = data["timestamp"]
+    finite = np.zeros(len(t), bool)
+    for a in _OFF_GRID_RUNS:
+        finite |= (t >= a) & (t <= a + length_s)
+    data["vx"] = np.where(finite, data["vx"], np.nan)
+    topics[("vehicle_local_position_setpoint", 0)] = data
+    log = dataclasses.replace(log, topics=topics)
+    sp, meas = loop_pair(_ctx(log), LOOPS["velocity"], "north")
+    return sp, meas, split_spans(air(_ctx(log)), log.dropouts)
+
+
+def test_windows_are_laid_on_the_finite_setpoint_runs():
+    sp, meas, spans = _north_velocity_runs(11.0)
+    curve = deconvolve(sp, meas, spans, LOOPS["velocity"], median_rate(meas.t))
+    assert isinstance(curve, StepCurve), curve  # the hop grid alone finds no window
+    assert len(curve.windows) == len(_OFF_GRID_RUNS)  # one in each run
+    for w0, w1 in curve.windows:
+        assert any(a <= w0 and w1 <= a + 11.0 for a in _OFF_GRID_RUNS), (w0, w1)
+
+
+def test_a_missing_setpoint_is_named_when_it_costs_every_window():
+    sp, meas, spans = _north_velocity_runs(8.0)  # every run shorter than a window
+    reason = deconvolve(sp, meas, spans, LOOPS["velocity"], median_rate(meas.t))
+    assert isinstance(reason, str)
+    missing = re.fullmatch(
+        r"the velocity setpoint is missing for (\d+) s of the air time, leaving only 0 windows "
+        r"of 10 s with enough setpoint input \(standard deviation at least 0\.2 m/s\); 5 are "
+        r"needed",
+        reason,
+    )
+    assert missing, reason
+    # 102 s in the air, about 6 x 8 s of it with a setpoint
+    assert int(missing.group(1)) == pytest.approx(102 - 6 * 8, abs=2)
+
+
 def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
     out = _synth(rate_hz=50.0)
     for axis in AXES:
@@ -373,7 +426,9 @@ def test_registered_for_multicopters_only():
 # --- real logs ---------------------------------------------------------------------------------
 def _real(path):
     topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
-    return _analyze(load_ulog(path, topics))
+    out, na = _run(load_ulog(path, topics))
+    assert na == []  # real logs hold every loop's topics: nothing filtered
+    return out
 
 
 def _check_real(out, expected):
@@ -419,3 +474,65 @@ def test_octo_log_rate_step_response(octo_log_path):
 @pytest.mark.reallog
 def test_quad_log_rate_step_response(quad_log_path):
     _check_real(_real(quad_log_path), QUAD_EXPECTED)
+
+
+def _local_findings(path):
+    """Tracking and step findings of the velocity and position loops, by id; only the topics
+    they and the flight segmentation need are loaded."""
+    names = [n for loop in ("velocity", "position") for n in (*LOOPS[loop].setpoint,
+                                                              *LOOPS[loop].measured)]
+    log = load_ulog(path, topics_for(names) | SEGMENT_TOPICS | VEHICLE_TOPICS)
+    ctx = _ctx(log)
+    spans = split_spans(air(ctx), log.dropouts)
+    out = {}
+    for name in ("velocity", "position"):
+        loop = LOOPS[name]
+        for axis in loop.axes:
+            got = loop_signals(ctx, loop, axis)
+            assert not isinstance(got, str), got  # every log here holds the fields
+            out[f"tuning.{name}.{axis}.tracking"] = tracking._axis(loop, axis, *got, spans)[0]
+            out[f"tuning.{name}.{axis}.step"] = step._axis(loop, axis, *got[:2], spans)[0]
+    return out
+
+
+def _no_setpoint(loop):
+    return f"no {loop} setpoint in flight (likely not controlled in the modes flown)."
+
+
+@pytest.mark.reallog
+def test_octo_log_velocity_steps_are_refused_by_the_skill_gate(octo_log_path):
+    # POSCTL: the measured velocity follows its smoothed 10 Hz setpoint as closely as the
+    # setpoint itself predicts it (skill 13 to 32 %)
+    found = _local_findings(octo_log_path)
+    for axis in NED_AXES:
+        f = found[f"tuning.velocity.{axis}.step"]
+        assert f.value is None and f.level == "info"
+        assert "the measured velocity follows its setpoint without measurable dynamics" in (
+            f.detail
+        )
+        assert found[f"tuning.velocity.{axis}.tracking"].value is not None
+
+
+@pytest.mark.reallog
+def test_fifo_clean_log_horizontal_loops_have_no_setpoint_in_flight(fifo_clean_path):
+    # ALTCTL: only the vertical axis is controlled, north and east setpoints are NaN
+    found = _local_findings(fifo_clean_path)
+    for loop in ("velocity", "position"):
+        for axis in ("north", "east"):
+            for kind in ("tracking", "step"):
+                f = found[f"tuning.{loop}.{axis}.{kind}"]
+                assert f.value is None and f.level == "info"
+                assert f.detail.endswith(_no_setpoint(loop)), f.detail
+        assert found[f"tuning.{loop}.down.tracking"].value is not None
+
+
+@pytest.mark.reallog
+def test_fifo_octo_log_position_has_no_setpoint_in_flight(fifo_octo_path):
+    # STAB throughout: the setpoint topic holds one NaN sample from before the log starts, so
+    # the fields exist (no not-applicable entry) and nothing is controlled in flight
+    found = _local_findings(fifo_octo_path)
+    for axis in NED_AXES:
+        for kind in ("tracking", "step"):
+            f = found[f"tuning.position.{axis}.{kind}"]
+            assert f.value is None and f.level == "info"
+            assert f.detail.endswith(_no_setpoint("position")), f.detail

@@ -15,6 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 QUAD_LOG_NAME = "47d788e6-2ce2-44d3-a9ff-fc62a00c3a3f.ulg"  # 60 MB, 21 min quadrotor
 OCTO_LOG_NAME = "34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg"  # 228 MB, 30 min octorotor
 FIFO_CLEAN_LOG_NAME = "bf15f2d3-34b1-43b2-883f-41e83f98993c.ulg"  # quad, 59 s in air, flies well
+# octo, 36 s in air in STAB: no position or velocity setpoint
+FIFO_OCTO_LOG_NAME = "e8a25ffb-249b-42d0-9ce6-2e71cb0885d6.ulg"
 
 
 def log_dir() -> Path:
@@ -42,6 +44,11 @@ def octo_log_path() -> Path:
 @pytest.fixture(scope="session")
 def fifo_clean_path() -> Path:
     return _require(FIFO_CLEAN_LOG_NAME)
+
+
+@pytest.fixture(scope="session")
+def fifo_octo_path() -> Path:
+    return _require(FIFO_OCTO_LOG_NAME)
 
 
 @pytest.fixture(scope="session")

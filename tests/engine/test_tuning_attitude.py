@@ -349,7 +349,8 @@ def test_a_setpoint_stale_throughout_the_flight_gives_findings_without_numbers()
         f = next(f for f in out.findings if f.id == f"tuning.attitude.{axis}.tracking")
         assert f.value is None and f.level == "info" and f.unit == "rad"
         assert f.detail.endswith(
-            "not measured: no attitude setpoint in flight (not controlled in the modes flown)."
+            "not measured: no attitude setpoint in flight "
+            "(likely not controlled in the modes flown)."
         )
         assert f.window == (8.0, 110.0)
         assert f.signals == [
