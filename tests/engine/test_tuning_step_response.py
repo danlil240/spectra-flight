@@ -577,22 +577,35 @@ def test_a_mode_flicker_drops_only_the_windows_it_touches():
 
 def test_a_pool_mixing_setpoint_and_split_windows_judges_the_setpoint(default_curve):
     # Acro windows (regressor is the setpoint) pool with stick windows (another array): the
-    # gates then use the setpoint totals. A copy of the setpoint as the "other" regressor must
-    # give the same curve and gates as the setpoint itself.
+    # gates then use the setpoint totals. With a copy of the setpoint as the "other" regressor
+    # the curve is today's but for the split windows' intercept (_iv_equations), and VAF and
+    # skill are those of its impulse response convolved with the setpoint in every window.
     sp, meas, fs = _roll()
     sp_clean, meas_clean = clean(sp), clean(meas)
     n_resp = int(round(RATE.response_s * fs))
     windows = default_curve.windows
     pool = step_response._Pool(n_resp, len(windows))
+    pairs = []
     for k, w in enumerate(windows):
         x, y, spread = step_response._setpoint_window(sp_clean, meas_clean, w, RATE, fs, n_resp)
         pool.add(x.copy() if k % 2 else x, y, x, w, spread)
+        pairs.append((x, y))
     curve = pool.curve(RATE, sp_clean, meas_clean, fs)
     assert isinstance(curve, StepCurve), curve
     assert pool.split
-    np.testing.assert_allclose(curve.mean, default_curve.mean, rtol=0, atol=1e-12)
-    assert curve.vaf == pytest.approx(default_curve.vaf, abs=1e-12)
-    assert curve.skill == pytest.approx(default_curve.skill, abs=1e-12)
+    np.testing.assert_allclose(curve.mean, default_curve.mean, rtol=0, atol=1e-3)
+    h = np.diff(curve.mean, prepend=0.0)
+    residual, identity, rows = 0.0, 0.0, []
+    for x, y in pairs:
+        y_rows = y[n_resp - 1:]
+        r = y_rows - np.convolve(x, h, mode="valid")
+        d = y_rows - x[n_resp - 1:]
+        residual, identity = residual + r @ r, identity + d @ d
+        rows.append(y_rows)
+    y_all = np.concatenate(rows)
+    total = float(np.sum((y_all - y_all.mean()) ** 2))
+    assert curve.vaf == pytest.approx(1.0 - residual / total, rel=1e-9)
+    assert curve.skill == pytest.approx(1.0 - residual / identity, rel=1e-9)
 
 
 def test_the_dropout_reason_leads_the_stick_reasons():
@@ -601,3 +614,136 @@ def test_the_dropout_reason_leads_the_stick_reasons():
     out = estimate(sp, meas, stick, spans, RATE, fs, modes, in_air=IN_AIR)
     assert isinstance(out, str), out
     assert out.startswith("no in-air span between logging dropouts holds"), out
+
+
+# --- known answers, robustness and the spread's calibration ---------------------------------
+
+AXIS_INDEX = {"roll": 0, "pitch": 1, "yaw": 2}
+# (damping, rate_delay_s) of the generator: two damping ratios and three delays, each delay a
+# whole number of 250 Hz samples as closed_loop needs
+KNOWN_ANSWERS = [(0.6, 0.020), (0.4, 0.020), (0.6, 0.012), (0.8, 0.032)]
+
+
+@functools.cache
+def _closed_loop_fits(seed=1, axes=tuple(AXIS_INDEX), **overrides):
+    """{axis: (curve, fit)} of the 300 s closed-loop flight (LONG_CLOSED_LOOP plus
+    `overrides`) for each of `axes`; fit is None when estimate refuses. Only the results are
+    cached, not the log."""
+    log = quad_hover_log(seed=seed, **{**LONG_CLOSED_LOOP, **overrides})
+    modes, air_spans = segment_flight(log).modes, _air(log)
+    out = {}
+    for axis in axes:
+        i = AXIS_INDEX[axis]
+        meas = log.signal(f"vehicle_angular_velocity.xyz[{i}]")
+        fs = median_rate(meas.t)
+        curve = estimate(
+            log.signal(f"vehicle_rates_setpoint.{axis}"), meas,
+            log.signal(f"manual_control_setpoint.{axis}"), air_spans, RATE, fs, modes,
+        )
+        fit = fit_step(curve, fs, "rate", curve.mode) if isinstance(curve, StepCurve) else None
+        out[axis] = (curve, fit)
+    return out
+
+
+def _assert_separated(curve, fit):
+    assert isinstance(curve, StepCurve), curve
+    assert curve.path == "stick"
+    assert curve.mode == "ALTCTL"
+    assert curve.instrument >= step_response.MIN_INSTRUMENT
+    assert isinstance(fit, StepFit), fit
+    assert fit.gain == pytest.approx(1.0, abs=0.1), fit.gain  # a rate loop settles at 1
+
+
+@pytest.mark.parametrize("axis", list(AXIS_INDEX))
+@pytest.mark.parametrize(("zeta", "delay"), KNOWN_ANSWERS)
+def test_the_stick_recovers_the_generator(zeta, delay, axis):
+    # Absolute tolerances per case; "within two spreads" is the seed sweep's (Ruling K). Yaw's
+    # held 1.5 s rate command exercises stage one's level term.
+    curve, fit = _closed_loop_fits(damping=zeta, rate_delay_s=delay)[axis]
+    _assert_separated(curve, fit)
+    _assert_known_answer(fit, zeta, delay)
+
+
+def test_a_pilot_reacting_to_the_motion_does_not_bias_the_estimate():
+    # The stick also corrects the attitude seen 0.25 s ago: the instrument is no longer the
+    # pilot's alone, but the disturbance it carries is too old to bias the response.
+    curve, fit = _closed_loop_fits(
+        1, ("roll",), damping=0.6, rate_delay_s=0.020, pilot_feedback=1.0
+    )["roll"]
+    _assert_separated(curve, fit)
+    _assert_known_answer(fit)
+
+
+def test_the_spread_covers_the_truth_across_seeds():
+    # The bootstrap holds stage one fixed (spec, "The spread"): if that made the spread too
+    # small, the truth would fall outside two spreads more often than 1 seed in 8.
+    hits = {"delay_s": 0, "rise_time_s": 0, "overshoot": 0}
+    for seed in range(1, 9):
+        curve, fit = _closed_loop_fits(seed, ("roll",), damping=0.6, rate_delay_s=0.020)["roll"]
+        _assert_separated(curve, fit)
+        assert all(math.isfinite(v) and v > 0 for v in fit.std.values()), (seed, fit.std)
+        for key, within in _within_two_spreads(fit).items():
+            hits[key] += within
+    assert min(hits.values()) >= 7, hits
+
+
+def test_quiet_hover_does_not_dilute_the_instrument():
+    # The same stick doublets until 117 s, then 180 s of hover with the stick still: the
+    # instrument strength is judged on the windows where the stick moves.
+    short, _ = _estimate(closed_loop=True, rate_disturbance=0.3, end_in_air=True)
+    long, _ = _estimate(closed_loop=True, rate_disturbance=0.3, end_in_air=True,
+                        duration_s=300.0, stick_end_s=117.0)
+    assert isinstance(short, StepCurve), short
+    assert isinstance(long, StepCurve), long
+    assert short.instrument >= step_response.MIN_INSTRUMENT
+    assert long.instrument >= step_response.MIN_INSTRUMENT
+    assert abs(short.instrument - long.instrument) < 0.1, (short.instrument, long.instrument)
+
+
+def test_stage_one_history_never_crosses_a_span_edge(monkeypatch):
+    # Ruling E: a stick window starts STAGE1_S + 1/fs after its span's start (the in-air start,
+    # the end of a mode flicker, the end of a stick gap), so stage one's history lies inside it;
+    # and no later than the first measurement sample after that.
+    sp, meas, stick, fs, _ = _inputs(_log(closed_loop=True, mode_flicker=True))
+    t = np.asarray(stick.t)
+    keep = (t <= 40.0) | (t >= 41.2)
+    gappy = Signal(stick.name, t[keep], np.asarray(stick.y)[keep], stick.unit)
+    modes = [
+        Segment("mode", "ALTCTL", 5.0, 30.0),
+        Segment("mode", "AUTO_LOITER", 30.0, 30.1),
+        Segment("mode", "ALTCTL", 30.1, 112.0),
+    ]
+    seen = []
+    stage_one = step_response._stage_one
+
+    def spy(stick_clean, sp_clean, meas_clean, candidates, loop, fs):
+        seen.extend(candidates)
+        return stage_one(stick_clean, sp_clean, meas_clean, candidates, loop, fs)
+
+    monkeypatch.setattr(step_response, "_stage_one", spy)
+    curve = estimate(sp, meas, gappy, IN_AIR, RATE, fs, modes)
+    assert isinstance(curve, StepCurve), curve
+    assert set(curve.windows) <= set(seen)
+    lead = step_response.STAGE1_S + 1.0 / fs
+    starts = [w0 for w0, _ in seen]
+    for edge in (IN_AIR[0][0], 30.1, float(t[keep][t[keep] >= 41.2][0])):
+        assert not any(edge <= w0 < edge + lead - 1e-9 for w0 in starts), edge
+        first = min(w0 for w0 in starts if w0 >= edge)
+        assert first < edge + lead + 1.0 / fs + 1e-9, (edge, first)
+
+
+def test_stage_one_rows_hold_the_stick_changes_then_its_level():
+    # Row i is the window's sample K = i + m + 1 of the stick grid: the changes s[K] - s[K-1]
+    # .. s[K-m+1] - s[K-m], then the level s[K-m] demeaned over the rows.
+    m = 3
+    s = np.random.default_rng(3).normal(size=11)
+    rows = step_response._stage1_rows(s, m)
+    n = len(s) - m - 1
+    assert rows.shape == (n, m + 1)
+    levels = s[1:n + 1]  # s[K - m] of each row
+    for i in range(n):
+        k = i + m + 1
+        np.testing.assert_allclose(
+            rows[i, :m], [s[k - j] - s[k - j - 1] for j in range(m)], rtol=0, atol=1e-15
+        )
+        assert rows[i, m] == pytest.approx(s[k - m] - levels.mean(), abs=1e-15)

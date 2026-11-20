@@ -22,12 +22,13 @@ model separates.
 Outside Acro the rate setpoint is the attitude controller's reaction to the measured attitude,
 so least squares on it is biased. `estimate` separates it through the pilot's stick: stage one
 predicts the setpoint from the stick (x-hat), and stage two is the deconvolution above solved
-as an instrumental-variable regression, (X-hat^T X) h = X-hat^T y: x-hat's lags instrument the
-actual setpoint's lags. Regressing on x-hat's lags instead (plain two-stage least squares) is
-consistent only if stage one's residual is orthogonal to every lag of x-hat, which a stage one
-of finite horizon does not give: on the synthetic closed loop without a disturbance it puts the
-delay measurably off the true one, where the instrumental-variable solve does not. That solve
-needs only x-hat to be exogenous, which it is, being a function of the stick alone.
+as an instrumental-variable regression, (X-hat^T X) h = X-hat^T y with an intercept per window
+(_iv_equations): x-hat's lags instrument the actual setpoint's lags. Regressing on x-hat's lags
+instead (plain two-stage least squares) is consistent only if stage one's residual is
+orthogonal to every lag of x-hat, which a stage one of finite horizon does not give: on the
+synthetic closed loop without a disturbance it puts the delay measurably off the true one,
+where the instrumental-variable solve does not. That solve needs only x-hat to be exogenous,
+which it is, being a function of the stick alone.
 """
 
 from __future__ import annotations
@@ -233,11 +234,19 @@ def _iv_equations(
     z: np.ndarray, x: np.ndarray, y: np.ndarray, n: int
 ) -> tuple[np.ndarray, np.ndarray]:
     """(Z^T X, Z^T y): the instrumental-variable normal equations of y[k] on x[k] .. x[k-n+1]
-    with z[k] .. z[k-n+1] as the instruments, on the covariance method's rows. Not symmetric;
-    with z = x they are _normal_equations'."""
+    with z[k] .. z[k-n+1] as the instruments, on the covariance method's rows, with an
+    intercept per window: X's columns and y are demeaned over those rows. Not symmetric.
+
+    The intercept keeps the solve consistent. Demeaned over the whole window instead, y and x
+    leave a constant per window in the structural error (y lags x, so y's window mean is not
+    the gain times x's), and the instruments' lags correlate with it: a held stick (yaw) then
+    biases gain and delay even without a disturbance. Demeaned over the rows, the constant is
+    gone; z needs no demeaning, as Z^T X~ = Z~^T X~ when X~'s columns sum to zero."""
     zr = sliding_window_view(z, n)[:, ::-1]
     xr = sliding_window_view(x, n)[:, ::-1]
-    return zr.T @ xr, zr.T @ y[n - 1:]
+    xr = xr - xr.mean(axis=0)
+    y_rows = y[n - 1:]
+    return zr.T @ xr, zr.T @ (y_rows - y_rows.mean())
 
 
 def _impulse(a: np.ndarray, b: np.ndarray, iv: bool = False) -> np.ndarray:
