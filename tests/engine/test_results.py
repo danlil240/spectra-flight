@@ -165,3 +165,51 @@ def test_no_derived_file(tmp_path):
     assert not list(tmp_path.glob("*.npz"))
     assert read_results(p).derived_file is None
     assert read_derived(p) == {}
+
+
+def test_unknown_keys_from_a_newer_engine_are_ignored(tmp_path):
+    # Optional additions keep SCHEMA_VERSION, so an older reader must accept them.
+    p = tmp_path / "r.json"
+    write_results(full_results(), p)
+
+    def add_keys(d):
+        d["future_top"] = 1
+        d["findings"][0]["future_finding"] = "x"
+        d["plots"][0]["future_plot"] = [1]
+        d["plots"][0]["panels"][0]["future_panel"] = None
+        d["segments"][0]["future_segment"] = 2.0
+
+    edit_json(p, add_keys)
+    r = read_results(p)
+    assert r.findings[0].id == "tuning.rate.roll.tracking"
+    assert r.plots[0].panels[0].signals == ["a.x", "a.y"]
+    assert r.segments[0] == Segment("armed", "armed", 1.0, 11.0)
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        lambda d: d.pop("findings"),
+        lambda d: d["findings"][0].pop("title"),
+        lambda d: d["findings"].append(5),
+        lambda d: d["plots"][0].update(panels=None),
+        lambda d: d["segments"][0].pop("t0"),
+        lambda d: d.update(log=None) or d.pop("vehicle"),
+    ],
+    ids=["no-findings", "finding-no-title", "finding-not-object", "panels-null",
+         "segment-no-t0", "no-vehicle"],
+)
+def test_a_malformed_file_raises_value_error_naming_the_file(tmp_path, corrupt):
+    p = tmp_path / "r.json"
+    write_results(full_results(), p)
+    edit_json(p, corrupt)
+    with pytest.raises(ValueError, match="r.json"):
+        read_results(p)
+
+
+def test_a_file_that_is_not_an_object_raises_value_error(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ValueError, match="r.json"):
+        read_results(p)
+

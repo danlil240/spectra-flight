@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -145,9 +145,33 @@ def _check(kind: str, value: str, allowed: tuple[str, ...], where: str) -> None:
         raise ValueError(f"invalid {kind} {value!r} in {where}; expected one of {allowed}")
 
 
+def _build(cls: type, data: Any) -> Any:
+    """`cls(**data)` without the keys `cls` does not know.
+
+    Optional additions keep SCHEMA_VERSION (see Results), so a file from a newer engine of the
+    same schema may carry keys this version has never heard of.
+    """
+    known = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in known})
+
+
 def read_results(json_path: str | Path) -> Results:
-    """Read a results file. Raises ValueError for a newer schema or invalid job/level values."""
-    data = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    """Read a results file.
+
+    Unknown keys are ignored. Raises ValueError for a file that is not JSON, a newer schema,
+    invalid job/level values, or a missing or ill-typed entry (the message names the file).
+    """
+    json_path = Path(json_path)
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    try:
+        return _parse(data)
+    except (TypeError, KeyError, AttributeError) as exc:
+        raise ValueError(
+            f"malformed results file {json_path}: {type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def _parse(data: dict) -> Results:
     version = data.get("schema_version", 1)
     if version > SCHEMA_VERSION:
         raise ValueError(
@@ -158,26 +182,28 @@ def read_results(json_path: str | Path) -> Results:
     for f in data["findings"]:
         _check("level", f["level"], LEVELS, f"finding {f['id']!r}")
         _check("job", f["job"], JOBS, f"finding {f['id']!r}")
-        findings.append(Finding(**{**f, "window": _window(f.get("window"))}))
+        findings.append(_build(Finding, {**f, "window": _window(f.get("window"))}))
     plots = []
     for p in data["plots"]:
         _check("job", p["job"], JOBS, f"plot {p['id']!r}")
         plots.append(
-            PlotSpec(
-                **{
+            _build(
+                PlotSpec,
+                {
                     **p,
-                    "panels": [PlotPanel(**panel) for panel in p["panels"]],
+                    "panels": [_build(PlotPanel, panel) for panel in p["panels"]],
                     "window": _window(p.get("window")),
-                }
+                },
             )
         )
-    return Results(
-        **{
+    return _build(
+        Results,
+        {
             **data,
-            "segments": [Segment(**s) for s in data["segments"]],
+            "segments": [_build(Segment, s) for s in data["segments"]],
             "findings": findings,
             "plots": plots,
-        }
+        },
     )
 
 

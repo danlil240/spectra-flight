@@ -281,6 +281,30 @@ def test_open_log_uses_the_cache_and_loads_the_log_in_the_background(
     assert window.windowTitle().startswith("quad.ulg")
 
 
+def test_a_malformed_results_file_shows_the_error_instead_of_raising(
+    window, qtbot, tmp_path, results_file, log, monkeypatch
+):
+    import json
+
+    from spectra_flight.app.worker import cache_dir_for
+
+    ulg = tmp_path / "quad.ulg"
+    ulg.write_bytes(b"x")
+    directory = cache_dir_for(ulg, tmp_path / "cache")
+    directory.mkdir(parents=True)
+    for source in results_file.parent.glob("quad.*"):
+        (directory / source.name).write_bytes(source.read_bytes())
+    cached = directory / "quad.results.json"
+    data = json.loads(cached.read_text(encoding="utf-8"))
+    data["findings"].append(5)  # passes the cache check, breaks the reader
+    cached.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(main_window_module, "load_ulog", lambda path, topics=None: log)
+    window.open_log(ulg)
+    qtbot.waitUntil(lambda: "could not be read" in window._message.text(), timeout=10000)
+    assert "quad.results.json" in window._message.text()
+    assert window.results is None
+
+
 def test_drop_of_a_ulg_opens_it(window, tmp_path, monkeypatch):
     opened = []
     monkeypatch.setattr(window, "open_log", opened.append)
