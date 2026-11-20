@@ -601,7 +601,8 @@ These supersede the task text above where they differ.
 - None moved. `MIN_INSTRUMENT` 0.2, `STICK_MIN_INPUT` 0.02, `MAX_GAIN_ERROR` 0.25,
   `STICK_HOLD_S` 0.5 s, `STAGE1_S` 0.5 s and `STAGE1_RIDGE` 1e-6 stay at their starting points.
   The strengths on the public logs' axes with enough windows are 0.61 to 0.90; synthetic gains
-  are 0.98 to 1.05, real ones 0.83 and 1.21 (below). On the clean quad, `STAGE1_S` 0.25 s and
+  are 0.98 to 1.05, real ones 0.83 and 1.21 (below). The gate is `MAX_GAIN_ERROR` alone
+  (Ruling Q). On the clean quad, `STAGE1_S` 0.25 s and
   1.0 s give roll rise 90 and 95 ms, delay 12.1 and 11.8 ms, gain 1.22 and 1.29; pitch rise
   116 and 92 ms, delay 18.8 and 20.6 ms, gain 0.89 and 0.75, all within their spreads of the
   0.5 s values.
@@ -647,8 +648,8 @@ curve's lowest value before it reaches 10 % of its final value, over that final 
   (−2.89) and yaw was VAF-refused at 33 %.
 - Every other public-log pin is unchanged: the 286 Hz octo and the 48 Hz quad stay on today's
   path with today's reasons (the 48 Hz quad's yaw is still withheld by the spread rule, so the
-  steady-gain gate, which runs first, passes it), and both octo FIFO logs keep their dropout
-  reason. The steady-gain gate moved no pin.
+  steady-gain gate, which runs first, passed it on its 0.4 spread), and both octo FIFO logs
+  keep their dropout reason. The steady-gain gate moved no pin (but see Ruling Q).
 - Judgement of `bf15f2d3`'s numbers (P 0.15, D 0.003, `IMU_GYRO_CUTOFF` 20 Hz,
   `IMU_DGYRO_CUTOFF` 15 Hz). Roll's 12 ± 4 ms delay is consistent with the group delay of
   PX4's second-order 20 Hz gyro low-pass on the measured rate (about 11 ms), plus a sample;
@@ -657,43 +658,107 @@ curve's lowest value before it reaches 10 % of its final value, over that final 
   121 ± 19 ms and 17 ± 12 ms come from a noisier curve (spread 0.05 to 0.18 per lag sample) with
   a plateau near 0.1 between 30 and 50 ms; the wide delay spread says so honestly. The concern
   is the **steady gain**: a rate loop settles at its setpoint, and the curves settle at 1.21
-  (roll) and 0.83 (pitch), against 0.98 to 1.05 on every synthetic case. Both pass the gate
-  (0.25 plus the spread), and a gain-1 model does not fit roll (residual 13 %), so the fitted
-  shape is self-consistent. The offset holds over stage-one horizons of 0.25 to 1.0 s and does
-  not shrink when only the windows with the most stick input are kept (roll 1.26 and 1.34 at
-  x-hat thresholds 0.1 and 0.15 rad/s), so it is not variance and not a weak instrument. The
-  likely cause is a path from the stick to the rate outside the rate setpoint, or a pilot whose
-  small corrections (stick std 0.05 roll, 0.085 pitch of full stick) follow the disturbance;
-  the synthetic flight has neither. A pure scale error leaves rise, overshoot and delay
-  unchanged; a slow component would not, so these two readings may carry a bias their spreads
-  do not show (Deferred).
+  (roll) and 0.83 (pitch), against 0.98 to 1.05 on every synthetic case. Roll is 1.8 sigma from
+  1 (1.214 ± 0.117) and pitch 1.4 sigma (0.828 ± 0.126): chi-squared is about 5.2 on 2 degrees of
+  freedom, p about 0.07, so neither is distinguishable from 1 at 2 sigma. A gain-1 model does
+  not fit roll (residual 13 %), so the fitted shape is self-consistent. The checks on the same
+  data do not separate bias from variance: the offset holds over stage-one horizons of 0.25 to
+  1.0 s and x-hat thresholds of 0.1 and 0.15 rad/s (roll 1.26 and 1.34), and the final review's
+  cross-fitted stage one (5 time folds) gives roll 1.24 and pitch 0.83 (strength 0.81 to 0.79 and
+  0.70 to 0.69). A rate loop may settle below 1 within 0.5 s when the I term is slow against
+  rotor damping (PX4's I/P ratio gives a time constant of about 0.75 s), which could read as
+  pitch's 0.83; roll above 1 has no such reading. It stays an open item (Deferred). A pure scale
+  error leaves rise, overshoot and delay unchanged; a slow component would not, so these two
+  readings may carry a bias their spreads do not show.
 - Runtime on `bf15f2d3` (668 Hz, 59 s in the air, 101 stick candidate windows): `estimate` takes
   0.96 s on roll and 1.04 s on pitch, of which stage one is 0.21 s; `fit_step` 0.1 s. Today's
   `deconvolve` on the same spans takes 0.76 to 0.80 s. Stage one is about a quarter of stage
   two, not three times it as estimated in Task 4's review; the multicopter plan's high-rate
   scaling item (the n_resp² bootstrap blocks) is still the cost that grows.
 
+### Final review
+
+- Ruling Q: the steady-gain gate is `abs(gain - 1) > MAX_GAIN_ERROR` (0.25), without the
+  bootstrap spread. A spread that is wide only because the data are few widened the gate, so the
+  noisier the fit the more bias it let through. bf15 roll (0.214 off, sigma 0.117) and pitch
+  (0.172 off, sigma 0.126) pass as before, and the synthetic gains (0.98 to 1.05, sigma at most
+  0.03) pass. No outcome changes on the pinned axes: published stays published, refused stays
+  refused. The one reason that moved: the 48 Hz quad's yaw (gain 0.60) was refused by the spread
+  rule because the gain gate passed it on its spread; it is now refused by the gain gate, the
+  gate that runs first (0.40 off 1), so it is refused as before with the new reason. The refusal
+  now reads "the response settles at 0.60 of its setpoint within 0.5 s, where a rate loop
+  settles at 1: the estimate is biased or the loop has not settled".
+- Ruling R: the rate-loop reading (loops in `UNIT_GAIN_LOOPS`, on both paths) shows the steady
+  gain with its spread after the delay: "..., delay 12 ± 4 ms, settles at 1.21 ± 0.12 of its
+  setpoint (39 windows, separated through the stick in ALTCTL, model explains ...)", with two
+  decimals, and without the ± when the spread is unknown. Other loops' readings are unchanged.
+  The bf15 roll and pitch pins carry the gain and its spread (1.21 ± 0.12, 0.83 ± 0.13).
+- Ruling A (Task 1): the synthetic flight's `mode_flicker` AUTO_LOITER blip is applied on top of
+  whatever nav state `closed_loop` or `acro` set, the knob's documented meaning. Cost if wrong:
+  one Task 4 test reshaped.
+- Ruling N (Task 6): Task 6 also adds the two pin tests Task 4 parked: the stage-one history
+  edge (Ruling E) and the `_stage1_rows` lag layout on a known stick.
+- `_Pool`'s docstring now says that the gates judge the structural model without the per-window
+  intercept the IV solve allows for. That is conservative: VAF and skill can only fall.
+- **The spread on short flights is too tight** (final review, issue 1). Shipped code, roll. Each
+  cell is the RMS of error over spread (about 1 for a calibrated spread) with the number of
+  seeds whose truth fell within two spreads:
+
+  | Flight | Delay | Rise | Overshoot |
+  |---|---|---|---|
+  | 70 s, 250 Hz, seeds 1 to 8 | 1.54 (6/8) | 1.83 (5/8) | 1.82 (6/8) |
+  | 70 s, 250 Hz, seeds 9 to 16 | 1.02 (8/8) | 0.93 (8/8) | 1.73 (7/8) |
+  | 70 s, 250 Hz, 16 seeds pooled | 1.31 (14/16) | 1.45 (13/16) | 1.78 (13/16) |
+  | 70 s, 500 Hz, seeds 1 to 8 | 1.74 (6/8) | 1.17 (8/8) | 1.14 (7/8) |
+  | 300 s, 500 Hz, seeds 1 to 8 | 1.48 (7/8) | 1.03 (7/8) | 1.40 (7/8) |
+
+  A 70 s flight keeps about 42 windows, about 10 blocks. Pooled coverage is 81 to 88 %, against
+  about 95 % for a calibrated spread. Refitting stage one in each bootstrap resample (probe 6,
+  seeds 1 to 8, 70 s, 250 Hz) brings overshoot to 0.95 (8/8) and rise to 1.47, and leaves delay
+  at 1.53. A `_MIN_BLOCK` of 8 made it worse (too few blocks). `bf15f2d3` roll is published from
+  39 windows (about 10 blocks) at 668 Hz. The 300 s sweep of Ruling K and Task 6 is calibrated
+  at 250 Hz; the short and the fast cases were not in it. Deferred item 1.
+
 ## Deferred
 
 Found in review or on the real logs and left for later, roughly by value:
 
-- The steady gain off 1 on `bf15f2d3` (roll 1.21 ± 0.12, pitch 0.83 ± 0.13, above). Find the
-  path the instrument does not exclude (pilot corrections, the tilt to velocity to rotor-drag
-  moment path, roll-pitch coupling), and decide whether `MAX_GAIN_ERROR` 0.25 is the right
-  gate or whether the gain should be shown in the reading. A flight with deliberate sharp
-  doublets on these vehicles would tell the pilot-correction case apart.
-- An overdamped fit reads its overshoot spread from a quantity clipped at 0: `bf15f2d3` pitch
-  reads "overshoot 0 ± 1 %" with ζ 0.89 ± 0.30, from a curve that swings by up to 0.25 after
-  its rise. The ± looks tighter than the curve.
+- **bf15's published spreads may be 1.3 to 1.8 times too tight** (short flight, about 10
+  blocks; Amendments, "Final review"). Daniel decides (Ruling S) which remedy to take: refit
+  stage one per resample (cost at 668 Hz: x-hat and the IV equations per kept window per
+  resample; or decimate the stick path, which changes the fs-based gates); add a 70 s case and a
+  500 Hz case to the seed sweep; and a minimum block count for the stick path, below which the
+  spread is not published.
+- The steady gain off 1 on `bf15f2d3` (roll 1.21 ± 0.12, pitch 0.83 ± 0.13, above) is not
+  settled as bias or variance (1.8 and 1.4 sigma; p about 0.07 together). Find the path the
+  instrument does not exclude (pilot corrections, the tilt to velocity to rotor-drag moment path,
+  roll-pitch coupling) and whether a rate loop with a slow I term settles below 1 within 0.5 s
+  (pitch, not roll). A flight with deliberate sharp doublets on these vehicles would tell the
+  pilot-correction case apart. The gate is 0.25 without the spread and the reading now shows
+  the gain.
+- Overshoot is clipped at 0, so its bootstrap std understates the upper tail: `bf15f2d3` pitch
+  has 15 of 30 resamples at exactly 0, with a maximum of 4.7 % (a multi-start refit gives the
+  same). Read it one-sided or by percentile. The overdamped fit reads "overshoot 0 ± 1 %" with
+  ζ 0.89 ± 0.30, from a curve that swings by up to 0.25 after its rise: the ± looks tighter than
+  the curve.
+- Instrument strength is in-sample, with 335 parameters at 668 Hz. Cross-fitted on `fe53b4ce`
+  roll (10 windows with stick motion) it is −2.0 at 5 folds, −2.1 at 3 folds and 0.83 at 10
+  folds; on `bf15f2d3` it is unchanged (0.81 to 0.79, 0.70 to 0.69). Cross-fit it, or space the
+  stage-one lags at the stick's rate.
+- The weak-stick reason lacks the axis.
+- The synthetic sweep runs only at 250 Hz with a regular 50 Hz stick.
+- The `fe53b4ce` roll pin ("residual 11 %") sits 1 point above the 10 % limit, so it is fragile
+  to numerical drift.
+- Pilot feedback 1.0 with a 0.2 Hz disturbance corner gives gain 0.965 to 0.98, inside the
+  tolerances.
 - Position mode and missions (POSCTL, AUTO) still run today's least squares on the setpoint,
   which is biased there; the attitude loop in POSCTL has the same problem (its setpoint comes
   from the velocity controller). The design keeps the instrument a property of the loop, so
   these can follow. The 286 Hz octo's spike curves through the stick in POSCTL were implausible
   (gains 1.3 to 1.5), so the stick alone is not the instrument there.
 - The gates judge the structural model without the per-window intercept that the IV solve
-  uses: conservative (the residual can only be larger), but undocumented in `_Pool`'s
-  docstring. The pool-mixing test's 1e-3 curve check cannot see the intercept, and no unit test
-  pins it.
+  uses: conservative (the residual can only be larger), and now said in `_Pool`'s docstring. The
+  pool-mixing test's 1e-3 curve check cannot see the intercept, and no unit test pins it.
 - Acro windows and today's path keep the per-window constant in the structural error that the
   intercept removed from the stick path (no mean removal at all on those rows). Its size on a
   held Acro rate command is not measured.
@@ -701,7 +766,7 @@ Found in review or on the real logs and left for later, roughly by value:
   stick path's "fill one block" and missing-setpoint wording; that the gain gate skips non-rate
   loops through `_axis` and runs before `_too_spread`; Acro and stick windows in one flight
   through `estimate` (the VAF denominator then mixes demeaned and undemeaned rows); `stick_gaps`
-  edge cases. A NaN gain would print "settles at nan".
+  edge cases.
 - Synthetic generator: the `pilot_feedback` path has no rate = G(rate setpoint) consistency test
   (checked by hand in review: residual std 0.19 to 0.20 with d = 0.2); `pilot_feedback` 1.0 is
   marginally stable (0.26 rad phase margin); the pilot lag rounds to 62 samples (0.248 s); the

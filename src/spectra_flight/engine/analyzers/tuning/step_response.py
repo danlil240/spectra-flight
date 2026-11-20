@@ -316,7 +316,10 @@ class _Pool:
     setpoint) makes the pool `split`: its blocks then hold the instrumental-variable equations
     (that array's lags as instruments, the setpoint's as regressors; _iv_equations), and the
     residual uses the setpoint totals. A pool with no split window computes it from the pooled
-    blocks, exactly as it always was."""
+    blocks, exactly as it always was.
+
+    On a split pool the gates judge the structural model without the per-window intercept the IV
+    solve allows for. That is conservative: VAF and skill can only fall."""
 
     def __init__(self, n_resp: int, n_candidates: int):
         self.n_resp = n_resp

@@ -93,6 +93,7 @@ def test_rate_step_findings_on_the_synthetic_flight():
         assert f.detail.startswith(f"{axis.capitalize()} rate step response: rise ")
         assert "overshoot" in f.detail and "delay" in f.detail
         assert re.search(
+            r"delay [^,]+, settles at \d\.\d\d ± \d\.\d\d of its setpoint "
             r"\(\d+ windows, model explains \d+ % of what the setpoint alone does not\)\.$",
             f.detail,
         )
@@ -110,7 +111,8 @@ def test_the_detail_reads_the_fit_with_its_spread():
         "Roll rate step response: "
         f"rise {step._pm(m['rise_time_s'] * 1000, m['rise_time_s_std'] * 1000, 'ms')}, "
         f"overshoot {step._pm(m['overshoot'] * 100, m['overshoot_std'] * 100, '%')}, "
-        f"delay {step._pm(m['delay_s'] * 1000, m['delay_s_std'] * 1000, 'ms')} "
+        f"delay {step._pm(m['delay_s'] * 1000, m['delay_s_std'] * 1000, 'ms')}, "
+        f"settles at {m['step_gain']:.2f} ± {m['step_gain_std']:.2f} of its setpoint "
         f"({len(_roll_curve().windows)} windows, "
         f"model explains {math.floor(m['step_skill'] * 100)} % of what the setpoint alone does "
         "not)."
@@ -142,6 +144,22 @@ def test_an_unknown_spread_is_explained_in_the_detail():
         "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms "
         "(41 windows, model explains 99 % of what the setpoint alone does not); "
         "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
+    )
+    # a rate loop adds its steady gain, without a spread when the spread is unknown
+    assert step._reading("Roll rate step response", fit, 41, 0.9996, gain=True) == (
+        "Roll rate step response: rise 46 ms, overshoot 9 %, delay 20 ms, settles at 1.00 of "
+        "its setpoint (41 windows, model explains 99 % of what the setpoint alone does not); "
+        "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
+    )
+
+
+def test_a_rate_reading_gives_the_steady_gain_with_its_spread():
+    fit = _gain_fit(1.214, 0.117)
+    assert step._reading("Roll rate step response", fit, 39, 0.9, "separated through the stick "
+                         "in ALTCTL", gain=True) == (
+        "Roll rate step response: rise 46 ± 2 ms, overshoot 9 ± 1 %, delay 20 ± 2 ms, settles "
+        "at 1.21 ± 0.12 of its setpoint (39 windows, separated through the stick in ALTCTL, "
+        "model explains 90 % of what the setpoint alone does not)."
     )
 
 
@@ -215,16 +233,17 @@ def test_a_gain_off_one_is_refused(monkeypatch):
     f = _finding(out, "roll")
     assert f.value is None and f.level == "info"
     assert f.detail == (
-        "Roll rate step response not measured: the response settles at 1.48 of its setpoint, "
-        "where a rate loop settles at 1: the estimate is biased."
+        "Roll rate step response not measured: the response settles at 1.48 of its setpoint "
+        "within 0.5 s, where a rate loop settles at 1: the estimate is biased or the loop has "
+        "not settled."
     )
     assert f.plot == "tuning.rate.roll.step"
     assert _plot(out, "roll").panels[0].labels == ["mean", "+1 std", "-1 std"]
     assert not any(k.startswith("rate.roll.") for k in out.measures)
 
 
-def test_a_gain_within_its_spread_is_kept(monkeypatch):
-    fit = _gain_fit(1.3, 0.1)
+def test_a_gain_within_the_limit_is_kept_whatever_its_spread(monkeypatch):
+    fit = _gain_fit(1.2, 0.1)
     monkeypatch.setattr(step, "fit_step", lambda *args, **kwargs: fit)
     f = _finding(_analyze(quad_hover_log()), "roll")
     assert f.value is not None and "not measured" not in f.detail
@@ -232,9 +251,11 @@ def test_a_gain_within_its_spread_is_kept(monkeypatch):
 
 def test_only_a_unit_gain_loop_is_gated():
     assert step.UNIT_GAIN_LOOPS == frozenset({"rate"})
-    assert step._gain_off(_gain_fit(1.0, 0.0)) is None
-    assert step._gain_off(_gain_fit(1.2, math.nan)) is None
-    assert step._gain_off(_gain_fit(0.7, 0.0)) is not None
+    assert step._gain_off(_gain_fit(1.0, 0.0), RATE) is None
+    assert step._gain_off(_gain_fit(1.2, math.nan), RATE) is None
+    assert step._gain_off(_gain_fit(0.7, 0.0), RATE) is not None
+    # the spread is not added to the limit: 1.3 is refused even with a spread of 0.1
+    assert step._gain_off(_gain_fit(1.3, 0.1), RATE) is not None
 
 
 def test_a_closed_loop_flight_reads_through_the_stick():
@@ -242,6 +263,7 @@ def test_a_closed_loop_flight_reads_through_the_stick():
     for axis in ("roll", "pitch"):
         f = _finding(out, axis)
         assert re.search(
+            r"settles at \d\.\d\d ± \d\.\d\d of its setpoint "
             r"\(\d+ windows, separated through the stick in ALTCTL, model explains \d+ % of "
             r"what the setpoint alone does not\)\.$",
             f.detail,
@@ -664,7 +686,7 @@ def _check_real(out, expected):
 # crossing), so both are refused; yaw explains 98 % but does not fit a second-order loop
 # (residual 15 %). The quad logs them at 48 Hz: roll and pitch follow
 # their setpoints too loosely (40 % and 32 % explained, under the 50 % gate); yaw (76 %) fits
-# with spreads so wide (delay 52 ± 76 ms) that its numbers are withheld.
+# with spreads so wide (delay 52 ± 76 ms) and a gain of 0.60 that its numbers are withheld.
 OCTO_EXPECTED = {
     "roll": "the step response first moves the wrong way (to -0.25 of its final value)",
     "pitch": "the step response first moves the wrong way (to -0.31 of its final value)",
@@ -673,8 +695,11 @@ OCTO_EXPECTED = {
 QUAD_EXPECTED = {
     "roll": "the model explains 40 %",
     "pitch": "the model explains 32 %",
-    # fitted rise 194 ± 47 ms, overshoot 0 ± 31 %, delay 52 ± 76 ms: withheld (ruling)
-    "yaw": "the response varies too much between windows to give a number (delay 52 ± 76 ms)",
+    # fitted rise 194 ± 47 ms, overshoot 0 ± 31 %, delay 52 ± 76 ms, gain 0.60: withheld. The
+    # spread rule refused it first (ruling); with the gain gate no longer widened by the gain's
+    # spread, the gain gate refuses it (0.40 off 1), the same outcome for the same flight.
+    "yaw": "the response settles at 0.60 of its setpoint within 0.5 s, where a rate loop "
+           "settles at 1: the estimate is biased or the loop has not settled",
 }
 
 
@@ -711,7 +736,8 @@ def test_quad_log_at_48_hz_never_reads_a_rise_it_cannot_resolve(quad_log_path):
 # loop's reaction to the measured motion, so each axis takes the stick-separated path (the
 # closed-loop rate plan, Task 7). Values measured when that path was written; the plan's
 # Amendments hold the per-axis table (instrument strength, windows, VAF, skill, gain).
-_THROUGH_THE_STICK = re.compile(r"\(\d+ windows, separated through the stick in ALTCTL, model "
+_THROUGH_THE_STICK = re.compile(r"settles at (\d\.\d\d) ± (\d\.\d\d) of its setpoint "
+                                r"\(\d+ windows, separated through the stick in ALTCTL, model "
                                 r"explains \d+ % of what the setpoint alone does not\)\.$")
 _WRONG_WAY = re.compile(r"first moves the wrong way \(to (-?[\d.]+) of its final value\): even "
                         r"separated through the stick")
@@ -719,8 +745,9 @@ _WRONG_WAY = re.compile(r"first moves the wrong way \(to (-?[\d.]+) of its final
 
 def _check_stick(out, expected):
     """expected: axis -> refusal text (as _check_real), or (rise s, overshoot fraction, delay s,
-    gain, instrument strength): published through the stick, within _check_real's tolerances,
-    the gain within 0.05 and the strength within 0.05."""
+    gain, instrument strength, gain spread): published through the stick, within _check_real's
+    tolerances, the gain within 0.05, the strength within 0.05 and the reading's spread within
+    0.03."""
     _check_real(out, {
         axis: want if isinstance(want, str) else (*want[:3], "info")
         for axis, want in expected.items()
@@ -729,8 +756,11 @@ def _check_stick(out, expected):
         if isinstance(want, str):
             assert f"rate.{axis}.step_gain" not in out.measures
             continue
-        gain, instrument = want[3:]
-        assert _THROUGH_THE_STICK.search(_finding(out, axis).detail), _finding(out, axis).detail
+        gain, instrument = want[3:5]
+        m = _THROUGH_THE_STICK.search(_finding(out, axis).detail)
+        assert m, _finding(out, axis).detail
+        assert float(m.group(1)) == pytest.approx(gain, abs=0.05)  # the reading shows the gain
+        assert float(m.group(2)) == pytest.approx(want[5], abs=0.03)  # and its spread
         assert out.measures[f"rate.{axis}.step_gain"] == pytest.approx(gain, abs=0.05)
         assert out.measures[f"rate.{axis}.step_instrument"] == pytest.approx(instrument, abs=0.05)
         assert _plot(out, axis) is not None
@@ -745,8 +775,8 @@ def test_fifo_clean_log_rate_steps_through_the_stick(fifo_clean_path):
     # (std at least 0.02), but its part of the yaw-rate setpoint never reaches 0.05 rad/s, so
     # the reason is the window count, not "the stick does not move" (plan Amendments).
     _check_stick(_real(fifo_clean_path), {
-        "roll": (0.085, 0.01, 0.012, 1.21, 0.81),
-        "pitch": (0.121, 0.0, 0.017, 0.83, 0.70),
+        "roll": (0.085, 0.01, 0.012, 1.21, 0.81, 0.12),
+        "pitch": (0.121, 0.0, 0.017, 0.83, 0.70, 0.13),
         "yaw": "not measured: only 0 windows of 1.5 s in ALTCTL have enough stick input",
     })
 

@@ -37,9 +37,10 @@ OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
 # or that of the rise time MAX_RISE_SPREAD times the rise time. The curve is still plotted.
 MAX_DELAY_SPREAD = 1.0
 MAX_RISE_SPREAD = 0.5
-# A rate loop settles at its setpoint (gain 1). A fit whose gain is further off than this, plus
-# its bootstrap spread, is biased (the setpoint still carries the attitude controller's
-# reaction) and is withheld. Loops whose gain is not 1 by design are not gated.
+# A rate loop settles at its setpoint (gain 1). A fit whose gain is further off than this is
+# biased (the setpoint still carries the attitude controller's reaction) or has not settled, and
+# is withheld. The bootstrap spread is not added: a spread that is wide only because the data
+# are few must not widen the gate. Loops whose gain is not 1 by design are not gated.
 MAX_GAIN_ERROR = 0.25
 UNIT_GAIN_LOOPS = frozenset({"rate"})
 
@@ -68,33 +69,35 @@ def _pm(value: float, spread: float, unit: str) -> str:
 
 
 def _reading(
-    title: str, fit: StepFit, n_windows: int, skill: float, how: str = ""
+    title: str, fit: StepFit, n_windows: int, skill: float, how: str = "", gain: bool = False
 ) -> str:
     """The fit read out; the model's skill (the share of the error a model with no response
     leaves that it removes) is rounded down, so it never claims 100 %. `how` says what the
     windows were separated by ("separated through the stick in ALTCTL", "in ACRO")."""
     std = fit.std
     windows = f"{n_windows} windows, {how}" if how else f"{n_windows} windows"
+    settles = ""
+    if gain:
+        spread = std.get("gain", math.nan)
+        level = f"{fit.gain:.2f} ± {spread:.2f}" if math.isfinite(spread) else f"{fit.gain:.2f}"
+        settles = f", settles at {level} of its setpoint"
     text = (
         f"{title}: rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}, "
         f"overshoot {_pm(fit.overshoot * 100, std['overshoot'] * 100, '%')}, "
-        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')} ({windows}, "
+        f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')}{settles} ({windows}, "
         f"model explains {math.floor(skill * 100):.0f} % of what the setpoint alone does not)"
     )
     return text + (f"; {fit.note}." if fit.note else ".")
 
 
-def _gain_off(fit: StepFit) -> str | None:
-    """Why a rate loop's fit is withheld when its gain is not 1 beyond its spread; None when it
-    is. An unknown spread counts as none."""
-    spread = fit.std.get("gain", math.nan)
-    if not math.isfinite(spread):
-        spread = 0.0
-    if abs(fit.gain - 1.0) <= MAX_GAIN_ERROR + spread:
+def _gain_off(fit: StepFit, loop: Loop) -> str | None:
+    """Why a rate loop's fit is withheld when its gain is not 1 within MAX_GAIN_ERROR (the
+    spread is not added); None when it is."""
+    if abs(fit.gain - 1.0) <= MAX_GAIN_ERROR:
         return None
     return (
-        f"the response settles at {fit.gain:.2f} of its setpoint, where a rate loop settles at "
-        "1: the estimate is biased"
+        f"the response settles at {fit.gain:.2f} of its setpoint within {loop.response_s:g} s, "
+        "where a rate loop settles at 1: the estimate is biased or the loop has not settled"
     )
 
 
@@ -168,7 +171,7 @@ def _axis(
     mode = curve.mode if curve.mode is not None else _mode(curve.windows, modes or [])
     fit = fit_step(curve, fs, loop.name, mode)
     if isinstance(fit, StepFit):
-        gated = _gain_off(fit) if loop.name in UNIT_GAIN_LOOPS else None
+        gated = _gain_off(fit, loop) if loop.name in UNIT_GAIN_LOOPS else None
         fit = gated or _too_spread(fit, fs) or fit
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
@@ -201,7 +204,9 @@ def _axis(
         how = "in ACRO"
     else:
         how = ""
-    detail = _reading(title, fitted, len(curve.windows), curve.skill, how)
+    detail = _reading(
+        title, fitted, len(curve.windows), curve.skill, how, loop.name in UNIT_GAIN_LOOPS
+    )
     finding = Finding(
         fid, "tuning", level, title, detail, overshoot_pct, "%", limit, limit_kind, window,
         signals, fid,
