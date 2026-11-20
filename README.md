@@ -26,7 +26,8 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   - Velocity and position: rarely measurable from ordinary flight; none of the public test
     logs gives one.
   - A refused measure gives no number and says why (too little input, logged too slowly,
-    closed loop, poor fit, dropouts); the curve is still shown when there is one.
+    closed loop, poor fit, dropouts, windows that disagree); the curve is still shown when
+    there is one.
 - The step-response measure `<loop>.<axis>.overshoot` is a fraction of the gain; the
   finding's value is the same overshoot in %.
 - The app: open a log, see the summary and the findings grouped by job, click a finding to

@@ -751,6 +751,77 @@ most rate numbers (above).
 
 Step 4: `graphify update .` is skipped (Ruling 4: the project has no `graphify-out/`).
 
+### Final fix wave (whole-branch review)
+
+- Rulings (controller, binding):
+  - A fitted step result is **withheld** when the bootstrap spread of the delay exceeds the
+    delay (`MAX_DELAY_SPREAD` 1.0) or that of the rise time exceeds half the rise time
+    (`MAX_RISE_SPREAD` 0.5): value None, info, no fitted measures, the curve still plotted
+    without the fitted line, and the reason "the response varies too much between windows to
+    give a number (delay 52 ± 76 ms)". The 48 Hz quad's yaw rate step, which published
+    "delay 52 ± 76 ms, overshoot 0 ± 31 %", now reads that. The vibrating quad's attitude
+    roll (rise 184 ± 8 ms, overshoot 6 ± 2 %, delay 3.0 ± 3.4 ms) is withheld too, by the
+    letter of the ruling: its delay is near zero, so any spread exceeds it (see Deferred).
+  - Rate tracking keeps the warning level it had before this milestone,
+    max(0.15 rad/s, 25 % of the setpoint RMS), **carried over from the engine-core plan**
+    (2026-11-19, Task 5, rate loop tracking); for Daniel to confirm. On the clean reference quad
+    (bf15f2d3) it gives two rate-tracking warnings: pitch 0.236 rad/s and yaw 0.169 rad/s.
+- Evidence windows no longer land on slivers. `split_spans` ignores dropouts shorter than
+  `MIN_DROPOUT_S` (1 ms): ULog stores dropout durations in whole milliseconds, and a 0 ms one
+  lost under a millisecond, at most one sample of a loop signal logged at up to 1 kHz (the raw
+  FIFO finds its own holes). Callers cutting at their own gaps pass `min_s=0`. Tracking's
+  `_worst_window` and `spectrum.strongest_window` look only at spans of at least
+  min(window, longest span) (`loops.evidence_spans`), falling back to every span when none of
+  those holds a valid sample; the worst window's last start is flush with the span's end and
+  both ends are inclusive, which removes the assert on a valid sample sitting on a span end.
+  Before, the unstable quad's rate roll and yaw tracking warnings pointed at 0.5 ms, pitch at
+  4.2 ms, the clean quad's rate yaw at 11.9 ms, the unstable quad's attitude roll at 15.9 ms.
+- A setpoint that **stops being published** is missing, not held or interpolated. PX4
+  publishes `vehicle_local_position_setpoint` only while position control runs; in Stabilized
+  or Acro the topic stops rather than turning NaN. `loops.setpoint_silences`: before the first
+  sample, after the last, and inside every gap longer than `STALE_PERIODS` (5) median sample
+  periods (0.5 s at 10 Hz, the attitude loop's `HOLD_MAX_S`). Held, a silence starts five
+  periods after the last sample; interpolated, at that sample. Tracking excludes it like NaN;
+  `_setpoint_gaps` cuts it, so the step's missing-setpoint reason names it ("the velocity
+  setpoint is missing for N s"). One rule for every canonical loop, k = 5 rather than per-loop
+  constants. On the public logs it only cuts the rate setpoint where the logger lost messages
+  (they line up with the dropouts): rate tracking RMS moves by at most 1.4 % (octo quiet FIFO
+  pitch 0.2201 to 0.2231 rad/s), no rate step outcome changes, and step windows start a few
+  milliseconds later after a dropout. The reviewer's case (setpoint silent 20 to 60 s while
+  the vehicle drifts 5 m) went from velocity north 0.45 to 2.72 m/s and position north 1.49
+  to 13.99 m with refused steps ("skill 3 %"); now 0.47 m/s and 1.52 m, and every velocity
+  and position step fits.
+- `StepFit.std` also holds the bootstrap spread of `zeta` and `wn`; measures
+  `<loop>.<axis>.damping_std` and `natural_freq_rad_s_std`.
+- Oscillation and noise name the logging dropouts when they are why no 1 s spectrum segment
+  fits, with the step analyzer's wording (`loops.no_room`): "no in-air span between logging
+  dropouts holds a 1 s spectrum segment (the longest is 0.15 s)". Noise adds the FIFO's own
+  missing share after it ("the raw gyro also misses 43 % of its samples outside the
+  dropouts"); without dropouts the FIFO-hole reason stands.
+- The noise detail lists `IMU_GYRO_DNF_HMC`, `IMU_GYRO_DNF_BW` and `IMU_GYRO_DNF_MIN` after
+  `IMU_GYRO_DNF_EN` when the log has them (not named when absent).
+- Percent in every tuning detail is whole percent with a space, "40 %", never "-0 %"
+  (`loops.percent`).
+- `derived.npz` stores a time vector several derived signals share identically once
+  (`__time_of__`, name to the name holding the vector); files without it still read. The 228 MB
+  octo log's file went from 45.8 MB to 24.1 MB.
+- Helpers consolidated in `loops.py` without behaviour change: `hull`, `AXES` (topic_map's),
+  `NED_AXES`, `N_MOTORS`, `motor_number`, `RATE_HINT`, `longest`; `spectrum.band_rms` replaces
+  the two `_band_rms`; `spectrum.sample_rate` is gone (`loops.median_rate`). The noise band
+  keeps its exact 20 Hz edge (`lo_tol=0`), see Deferred.
+- App: a finding without a plot draws its signals in one panel labelled with their own unit
+  ("[rad]" for derived attitude angles) or nothing, never the finding's "%"; the findings tree
+  orders axes roll, pitch, yaw and north, east, down within a group, then the rest (motors,
+  torque), failures first.
+- Real-log pins moved: the 48 Hz quad's rate yaw step (withheld), the vibrating quad's
+  attitude roll step (withheld), the clean quad's rate roll inverse fraction -1.09 to -1.08 and
+  the unstable quad's attitude roll -0.71 to -0.65 (both from the setpoint silences: windows
+  after a dropout start on the setpoint's first sample), octo FIFO rate tracking 0.385, 0.3269,
+  0.1087 to 0.3882, 0.3300, 0.1091 and octo quiet FIFO roll and pitch 0.2452, 0.2201 to
+  0.2464, 0.2231 (setpoint no longer interpolated across logging gaps), the octo FIFO logs'
+  oscillation and noise reasons (dropouts), and VAF wording "40 %". New pin: the shortest
+  tracking window on each FIFO log.
+
 ## Deferred
 
 Found in review or on the real logs and left for later, roughly by value:
@@ -767,34 +838,42 @@ Found in review or on the real logs and left for later, roughly by value:
   trajectory (possible half-sample bias), hidden today because real velocity steps are refused
   by the skill gate. Tracking error interpolates the setpoint for every loop while the step
   response holds it: two setpoint models.
-- The overshoot level uses the point value, not value minus spread; "0 +- 31 %" reads oddly.
+- The overshoot level uses the point value, not value minus spread. ("0 +- 31 %" is gone:
+  that fit is now withheld by the spread ruling.)
+- The spread ruling withholds a fit whose delay is near zero whatever its other numbers: on the
+  vibrating quad's attitude roll a delay of 3.0 ± 3.4 ms hides rise 184 ± 8 ms and overshoot
+  6 ± 2 %. A floor (a spread under one sample period never withholds) would keep them; needs a
+  ruling.
 - The 48 Hz quad's roll and pitch lost their logging-rate hint to the VAF reason, which could
-  add an fs-aware hint on slow logs; "explains 40%" in the reason against "explains 99 %" in a
-  detail.
+  add an fs-aware hint on slow logs.
 - Noise: the FIFO instance is not matched by `device_id` to the gyro the filter uses;
   `SENS_BOARD_*_OFF` trims are not applied; narrow lines between 800 Hz and Nyquist are
   counted but never named; the FIFO-hole test passes the old code's failure by only about 0.8
-  points; the wording when the filtered spectrum is missing.
+  points; the wording when the filtered spectrum is missing. The 20 Hz lower band edge is
+  exact (`band_rms(..., lo_tol=0)`), so a bin a float rounding under 20 Hz stays out; the
+  oscillation band tolerates 1e-9 Hz. Making it inclusive moves the vibrating quad's pitch raw
+  RMS by 1.4 % (0.2736 to 0.2773 rad/s); kept as it was in the consolidation.
 - Limits: the land detector's lag counts spool-down as motors at zero (the octo FIFO log's
   17.6 % motor warning is 6 s of descent and touchdown before ground contact); NaN torque samples count
   as allocated; the slow-log detail should name the actual Nyquist; "strongest 5 s" when the
-  span is shorter; `_hull`, motor numbering, `N_MOTORS`, `AXES` and motor-topic choice are
-  repeated in `oscillation.py` and `limits.py`.
+  span is shorter; the motor-topic choice (normalised against raw outputs) is repeated in
+  `oscillation.py` and `limits.py`.
 - Step math: the last bootstrap block can be partial (unequal weights); 1 to 50 % failed
   refits drop silently from the spread; the rate-path skill can round to "100 %" on synthetic
   data; the n_resp < 2 reason lacks the profile hint; tests check `fit.std` only for >= 0, and
   the spread against `curves.std` is near-tautological.
 - Loops and attitude: `uniform_pair` on an empty signal raises an unhelpful error; NaN
-  timestamps are not filtered; a zero-duration dropout splits a span (immaterial on the octo
-  FIFO logs: without them the longest span is still 0.15 s); `split_spans` edge cases are
-  untested; `_worst_window` can assert when valid samples sit exactly on a span end; a
-  no-overlap tracking finding keeps a limit with value None; gimbal lock near +-90 degrees
+  timestamps are not filtered; a no-overlap tracking finding keeps a limit with value None; gimbal lock near +-90 degrees
   pitch is undocumented; the quaternion maths runs six times per analysis; the missing-setpoint
   time is summed across spans and its below-threshold wording is not asserted.
 - App tests: adding a signal to a lag-only plot does not assert the emitted range; the findings
   tree has no tests for the loose path (ids under three parts), a failing group row, a click on
   a group row, or a later job's failure outranking a tuning warning.
 - Whitespace and blank-line nits from Tasks 1 and 2.
+- High-rate scaling of the step deconvolution: at 2 kHz over 15 min it takes 9.4 s per axis
+  and about 300 MB more memory, growing as 200 x n_resp^2 x 8 bytes (the bootstrap blocks'
+  normal equations, n_resp = response_s x fs). Decimating to a few hundred Hz before the
+  rate loop's deconvolution, or fewer blocks, would bound it.
 
 Resolved or moot:
 
