@@ -26,6 +26,8 @@ class AnalyzerOutput:
     summary: dict[str, dict] = field(default_factory=dict)
     events: list[dict] = field(default_factory=list)
     derived: dict[str, Signal] = field(default_factory=dict)  # key is the name after "derived:"
+    # Reasons a part of the analyzer could not run (one axis, say) while the rest did.
+    not_applicable: list[str] = field(default_factory=list)
 
 
 class NotApplicable(Exception):
@@ -69,7 +71,8 @@ def run_analyzers(
 ) -> tuple[AnalyzerOutput, list[dict]]:
     """Run every analyzer that applies to the vehicle class and merge what they produce.
 
-    Returns the merged output and the not-applicable list ({"analyzer", "reason"}). An analyzer
+    Returns the merged output and the not-applicable list ({"analyzer", "reason"}), which also
+    holds the reasons in each output's `not_applicable` (parts that could not run). An analyzer
     that raises anything but NotApplicable becomes one warning finding, so it never costs the
     other analyzers' results.
     """
@@ -98,4 +101,5 @@ def run_analyzers(
                 detail=f"{type(exc).__name__}: {exc}",
             )])
         _merge(merged, part)
+        not_applicable.extend({"analyzer": analyzer.name, "reason": r} for r in part.not_applicable)
     return merged, not_applicable

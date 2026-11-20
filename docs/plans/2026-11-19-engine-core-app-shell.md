@@ -695,6 +695,22 @@ These supersede the task text above where they differ.
   of the engine sources to the cache key; File > Re-analyse (F5) bypasses the cache.
 - Number formatting is shared by the CLI and the app (`engine/formatting.py`).
 
+## Cleanup pass, 2026-11-20
+
+Four of the deferred items below were fixed after the plan was done:
+
+- `read_results` ignores keys it does not know, since optional additions keep the schema
+  version. A missing or ill-typed entry raises ValueError naming the file, and the main window
+  shows it.
+- Each analysis run writes into a temporary folder of its own. A cancelled run's folder is
+  removed again once its process has really ended, because on Windows it can still hold files
+  just after the kill.
+- After analysis the log loads with the topics the findings and plots refer to, in the same
+  single pass. On the 228 MB log that adds 0.4 s and 63 MB to opening, and the first click
+  on a finding no longer re-parses the log (about 2 s each time before).
+- Rate tracking measures every axis it can. An axis without data is listed as not
+  applicable, through the new `AnalyzerOutput.not_applicable`.
+
 ## Deferred
 
 Found in review and left for later, roughly by value:
@@ -703,11 +719,6 @@ Found in review and left for later, roughly by value:
   with the step-response work in the tuning milestone.
 - Vibration verdict uses a single-sample peak; a percentile or time above the limit would be
   steadier. Distance on a hover is integrated velocity noise.
-- Every first click on a finding re-parses the log for its topics (2 to 3 s on a 228 MB
-  log); preload the topics the results reference in one pass after analysis.
-- `read_results` raises TypeError on an unknown key, which the main window does not catch.
-- Re-opening a log right after cancelling can collide on the fixed temporary folder name.
-- One missing axis makes rate tracking not applicable for all three.
 - On a pyulog without the private subscription hook, a filtered load lists only the
   requested topics, so the signal browser would be incomplete (pinned to pyulog 1.3 to 2).
 - Vehicle fallbacks behind `vehicle_status`: MAV_TYPE 3 is a coaxial helicopter, default

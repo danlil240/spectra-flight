@@ -205,6 +205,37 @@ def test_missing_setpoint_topic_is_not_applicable():
     assert "rate.roll.setpoint" in na[0]["reason"]
 
 
+def _without_field(log, topic, field_name):
+    topics = dict(log.topics)
+    topics[(topic, 0)] = {k: v for k, v in topics[(topic, 0)].items() if k != field_name}
+    return dataclasses.replace(log, topics=topics)
+
+
+def test_a_missing_axis_costs_only_that_axis():
+    log = _without_field(quad_hover_log(), "vehicle_rates_setpoint", "yaw")
+    out, na = _run(log)
+    assert {f.id for f in out.findings} == {
+        "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
+    }
+    assert {p.id for p in out.plots} == {"tuning.rate.roll", "tuning.rate.pitch"}
+    assert set(out.derived) == {"rate.roll.error", "rate.pitch.error"}
+    assert len(na) == 1 and na[0]["analyzer"] == "rate_tracking"
+    assert "yaw" in na[0]["reason"] and "rate.yaw.setpoint" in na[0]["reason"]
+
+
+def test_an_axis_without_overlap_in_flight_costs_only_that_axis():
+    log = quad_hover_log()
+    topics = dict(log.topics)
+    rates = dict(topics[("vehicle_angular_velocity", 0)])
+    rates["xyz[2]"] = np.full_like(rates["xyz[2]"], np.nan)
+    topics[("vehicle_angular_velocity", 0)] = rates
+    out, na = _run(dataclasses.replace(log, topics=topics))
+    assert {f.id for f in out.findings} == {
+        "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
+    }
+    assert len(na) == 1 and "yaw" in na[0]["reason"]
+
+
 def test_no_flight_is_not_applicable():
     out, na = _run(quad_hover_log(never_armed=True))
     assert out.findings == []

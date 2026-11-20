@@ -177,27 +177,45 @@ def _axis(
 
 
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
-    missing = [
-        f"rate.{axis}.{kind}" for axis in AXES for kind in ("setpoint", "measured")
-        if topic_map.resolve(ctx.log, f"rate.{axis}.{kind}") is None
-    ]
-    if missing:
-        raise NotApplicable(f"the log has no {', '.join(missing)}")
+    """One finding per axis that can be measured; the others are listed as not applicable.
+
+    Raises NotApplicable only when no axis can be measured.
+    """
+    refs: dict[str, tuple[str, str]] = {}
+    reasons: list[str] = []
+    for axis in AXES:
+        sp_ref = topic_map.resolve(ctx.log, f"rate.{axis}.setpoint")
+        meas_ref = topic_map.resolve(ctx.log, f"rate.{axis}.measured")
+        if sp_ref is None or meas_ref is None:
+            missing = [
+                f"rate.{axis}.{kind}"
+                for kind, ref in (("setpoint", sp_ref), ("measured", meas_ref))
+                if ref is None
+            ]
+            reasons.append(f"{axis}: the log has no {', '.join(missing)}")
+        else:
+            refs[axis] = (sp_ref, meas_ref)
+    if not refs:
+        raise NotApplicable("; ".join(reasons))
     spans = air(ctx)
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
-    for axis in AXES:
-        sp_ref = topic_map.resolve(ctx.log, f"rate.{axis}.setpoint")
-        meas_ref = topic_map.resolve(ctx.log, f"rate.{axis}.measured")
-        assert sp_ref is not None and meas_ref is not None
-        finding, plot, measures, derived = _axis(
-            axis, ctx.log.signal(sp_ref), ctx.log.signal(meas_ref), sp_ref, meas_ref, spans
-        )
+    for axis, (sp_ref, meas_ref) in refs.items():
+        try:
+            finding, plot, measures, derived = _axis(
+                axis, ctx.log.signal(sp_ref), ctx.log.signal(meas_ref), sp_ref, meas_ref, spans
+            )
+        except NotApplicable as exc:
+            reasons.append(f"{axis}: {exc}")
+            continue
         out.findings.append(finding)
         out.plots.append(plot)
         out.measures.update(measures)
         out.derived[f"rate.{axis}.error"] = derived
+    if not out.findings:
+        raise NotApplicable("; ".join(reasons))
+    out.not_applicable = reasons
     return out
 
 

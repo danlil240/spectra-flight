@@ -135,3 +135,14 @@ def test_registry_lists_the_summary_analyzer_and_its_topics():
     assert analyzers.required_topics(
         [_analyzer("x", lambda _: AnalyzerOutput(), canonicals=("battery.voltage",))]
     ) == {"battery_status"}
+
+
+def test_partial_not_applicable_reasons_join_the_list_beside_the_output(ctx):
+    def run(_):
+        out = AnalyzerOutput(findings=[_finding("a.one")])
+        out.not_applicable.append("axis two: no data")
+        return out
+
+    merged, na = run_analyzers(ctx, [_analyzer("partial", run)])
+    assert [f.id for f in merged.findings] == ["a.one"]
+    assert na == [{"analyzer": "partial", "reason": "axis two: no data"}]
