@@ -220,6 +220,13 @@ def deconvolve(
     covered = split_spans(spans, gaps)
     missing = _length(spans) - _length(covered)
     candidates = _windows(covered, loop.window_s, meas_clean[0])
+    if not candidates and missing < loop.window_s:
+        # Dense logging dropouts, not a quiet stick: no window was there to look at.
+        longest = max((t1 - t0 for t0, t1 in covered), default=0.0)
+        return (
+            f"no in-air span between logging dropouts holds one {loop.window_s:g} s window "
+            f"(the longest is {longest:.2g} s)"
+        )
     block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
     n_blocks = math.ceil(len(candidates) / block)
     # Zeros are allocated lazily, so unused blocks cost nothing.

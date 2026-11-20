@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 from scipy.signal import step as lti_step
 
-from spectra_flight.engine.analyzers.tuning.loops import LOOPS, median_rate
+from spectra_flight.engine.analyzers._common import air
+from spectra_flight.engine.analyzers.base import AnalysisContext
+from spectra_flight.engine.analyzers.tuning.loops import LOOPS, loop_pair, median_rate, split_spans
 from spectra_flight.engine.analyzers.tuning.step_response import (
     BOOTSTRAP,
     MIN_SKILL,
@@ -16,7 +18,13 @@ from spectra_flight.engine.analyzers.tuning.step_response import (
     deconvolve,
     fit_step,
 )
+from spectra_flight.engine.reader import load_ulog
+from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
+from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.signals import Signal
+from spectra_flight.engine.topic_map import topics_for
+from spectra_flight.engine.vehicle import REQUIRED_TOPICS as VEHICLE_TOPICS
+from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import DEFAULTS, quad_hover_log
 
 RATE = LOOPS["rate"]
@@ -146,6 +154,18 @@ def test_windows_never_cross_a_span_gap():
         assert any(t0 <= w0 and w1 <= t1 + 1e-9 for t0, t1 in spans), (w0, w1)
 
 
+def test_spans_shorter_than_a_window_blame_the_dropouts_not_the_input():
+    # dense logging dropouts (the public FIFO octo logs) leave no span as long as one window:
+    # the stick input is never looked at, so it must not be named as the cause
+    spans = [(t, t + 0.15) for t in np.arange(8.0, 110.0, 0.2)]
+    sp, meas, fs = _roll()
+    out = deconvolve(sp, meas, spans, RATE, fs)
+    assert isinstance(out, str)
+    assert "input" not in out
+    assert "no in-air span between logging dropouts holds one 1.5 s window" in out
+    assert "the longest is 0.15 s" in out
+
+
 def test_empty_signals_and_unknown_rate_give_reasons():
     sp, meas, fs = _roll()
     empty = Signal("e", np.array([]), np.array([]), "rad/s")
@@ -185,3 +205,21 @@ def test_failed_bootstrap_refits_make_the_spread_unknown(default_curve):
     assert isinstance(fit, StepFit), fit
     assert all(math.isnan(v) for v in fit.std.values())
     assert "20 of 30 bootstrap" in fit.note
+
+
+@pytest.mark.reallog
+def test_clean_quad_roll_curve_dips_before_it_rises(fifo_clean_path):
+    # Why the clean quad's rate steps are refused (plan Amendments): the curve passes both
+    # gates, but its first 25 ms swing to about -0.7 (the rate setpoint reacts to the measured
+    # motion through the attitude loop), which no second-order loop does.
+    names = [*RATE.setpoint, *RATE.measured]
+    log = load_ulog(fifo_clean_path, topics_for(names) | SEGMENT_TOPICS | VEHICLE_TOPICS)
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    sp, meas = loop_pair(ctx, RATE, "roll")
+    fs = median_rate(meas.t)
+    curve = deconvolve(sp, meas, split_spans(air(ctx), log.dropouts), RATE, fs)
+    assert isinstance(curve, StepCurve), curve
+    assert curve.vaf >= 0.5 and curve.skill >= MIN_SKILL
+    assert curve.mean[: int(0.025 * fs)].min() < -0.5
+    fit = fit_step(curve, fs)
+    assert isinstance(fit, str) and "does not fit a second-order loop" in fit
