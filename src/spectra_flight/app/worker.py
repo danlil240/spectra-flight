@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -145,9 +146,16 @@ class AnalysisWorker(QObject):
             self.finished.emit(cached)
             return
         self._directory = directory
-        self._tmp = directory.with_name(directory.name + ".tmp")
-        shutil.rmtree(self._tmp, ignore_errors=True)  # a killed earlier run may have left it
-        self._tmp.mkdir(parents=True)
+        self._tmp = None
+        try:
+            # A folder of its own per run: a cancelled run's process may still hold files in
+            # its folder for a moment after the kill, and must never meet this one.
+            directory.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.mkdtemp(prefix=directory.name + ".tmp-", dir=directory.parent)
+            self._tmp = Path(tmp)
+        except OSError as exc:
+            self._fail(f"cannot create the results folder in {directory.parent}: {exc}")
+            return
         process = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONUTF8", "1")  # one encoding for the error text we decode
@@ -178,9 +186,11 @@ class AnalysisWorker(QObject):
                 process.setParent(None)  # outlives this worker until it is really gone
                 _dying.add(process)
 
-                def reap(*_args, p=process) -> None:
+                def reap(*_args, p=process, tmp=self._tmp) -> None:
                     _dying.discard(p)
                     p.deleteLater()
+                    if tmp is not None:  # it may have held files the first removal could not
+                        shutil.rmtree(tmp, ignore_errors=True)
 
                 process.finished.connect(reap)
                 process.kill()

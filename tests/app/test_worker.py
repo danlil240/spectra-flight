@@ -77,7 +77,7 @@ def test_exit_1_with_done_line_is_a_finished_analysis(qtbot, tmp_path, log):
     assert events["progress"] == [("x", 0.5)]
     (path,) = events["finished"]
     assert path == cache_dir_for(log, tmp_path / "c") / "a.results.json" and path.is_file()
-    assert not path.parent.with_name(path.parent.name + ".tmp").exists()
+    assert list(path.parent.parent.glob("*.tmp*")) == []  # the temporary folder moved
     assert cached_results(path.parent, "a") == path  # a later open reuses it
 
 
@@ -284,3 +284,32 @@ def test_start_without_the_cache_runs_the_analysis_even_with_a_valid_entry(qtbot
     with qtbot.waitSignal(w.finished, timeout=30000):
         w.start(log, use_cache=False)
     assert events["progress"] == [("again", 0.5)]
+
+
+def test_reopening_right_after_cancel_does_not_collide_with_the_dying_run(qtbot, tmp_path, log):
+    # The first run holds a file open in its output folder (on Windows the folder cannot be
+    # removed until the killed process is really gone); a new run must start at once anyway.
+    slow = "\n".join(
+        [
+            "h = open(out / 'held.bin', 'wb')",
+            "h.write(b'x' * 1000); h.flush()",
+            "emit({'stage': 'holding', 'fraction': 0.1})",
+            "time.sleep(30)",
+        ]
+    )
+    first = AnalysisWorker(tmp_path / "c", command=fake(slow))
+    first_events = collect(first)
+    first.start(log)
+    qtbot.waitUntil(lambda: bool(first_events["progress"]), timeout=30000)
+    first.cancel()
+
+    quick = "p = write()\nemit({'done': str(p)})"
+    second = AnalysisWorker(tmp_path / "c", command=fake(quick))
+    events = collect(second)
+    with qtbot.waitSignal(second.finished, timeout=30000):
+        second.start(log)
+    assert events["failed"] == []
+    assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is not None
+    # once the killed process has ended, nothing but the cache folder is left
+    results = tmp_path / "c" / "results"
+    qtbot.waitUntil(lambda: len(list(results.iterdir())) == 1, timeout=10000)
