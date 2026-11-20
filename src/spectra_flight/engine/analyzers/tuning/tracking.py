@@ -7,11 +7,12 @@ import math
 import numpy as np
 from scipy.signal import correlate
 
-from .. import topic_map
-from ..results import Finding, PlotPanel, PlotSpec
-from ..signals import Signal
-from ._common import Span, air, labels
-from .base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ... import topic_map
+from ...results import Finding, PlotPanel, PlotSpec
+from ...signals import Signal
+from .._common import Span, air, labels
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from .loops import split_spans
 
 AXES = ("roll", "pitch", "yaw")
 # A setpoint that barely moves cannot show a delay: the correlation peak would be noise's.
@@ -197,7 +198,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             refs[axis] = (sp_ref, meas_ref)
     if not refs:
         raise NotApplicable("; ".join(reasons))
-    spans = air(ctx)
+    spans = split_spans(air(ctx), ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()

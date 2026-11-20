@@ -6,8 +6,8 @@ import pytest
 from scipy.signal import cont2discrete, lfilter
 
 from spectra_flight.engine import analyzers
-from spectra_flight.engine.analyzers import rate_tracking
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
+from spectra_flight.engine.analyzers.tuning import tracking as rate_tracking
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
