@@ -3,9 +3,14 @@
 The impulse response is found by least-squares (Wiener-Hopf) deconvolution in the time domain
 over windows with stick input: every window whose setpoint moves enough contributes its normal
 equations, the pooled equations are solved with a little ridge regularisation, and the running
-sum of the impulse response is the step response. When that model explains under MIN_VAF of
-the measurement's variance in the kept windows, there is no curve. A second-order system with a
-pure delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) * e^(-s delay), is fitted to it.
+sum of the impulse response is the step response. A loop whose signals are integrals of
+others (attitude angles of rates) is deconvolved on its sample-to-sample changes (Loop.
+differenced): a linear system maps the changes through the same impulse response, the offset
+(heading, say) drops out, and the changes' flatter spectrum keeps the ridge from smoothing the
+response; its fit is still judged on the signals themselves (_level_vaf). When that model
+explains under MIN_VAF of the measurement's variance in the kept windows, there is no curve.
+A second-order system with a pure delay, gain * wn^2 / (s^2 + 2 zeta wn s + wn^2) *
+e^(-s delay), is fitted to it.
 """
 
 from __future__ import annotations
@@ -108,6 +113,29 @@ def _step(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.cumsum(_impulse(a, b))
 
 
+def _level_vaf(
+    h: np.ndarray,
+    windows: list[Span],
+    sp: tuple[np.ndarray, np.ndarray],
+    meas: tuple[np.ndarray, np.ndarray],
+    fs: float,
+) -> float:
+    """Variance accounted for of a differenced loop, judged on the signals themselves: the
+    measurement predicted by convolving the setpoint with h, each window's offset removed from
+    the residual and from the measurement (heading and the like are no evidence either way).
+    Judged on the changes instead, the disturbances that dominate an attitude's sample-to-sample
+    motion would refuse curves the angles are well explained by."""
+    n = len(h)
+    residual, total = 0.0, 0.0
+    for w0, w1 in windows:
+        x, y = pair_on_grid(sp, meas, w0, w1, fs)[1:]
+        y = y[n - 1:]
+        r = y - np.convolve(x, h, mode="valid")
+        residual += float(np.sum((r - r.mean()) ** 2))
+        total += float(np.sum((y - y.mean()) ** 2))
+    return 1.0 - residual / total if total > 0 else 0.0
+
+
 def deconvolve(
     sp: Signal, meas: Signal, spans: list[Span], loop: Loop, fs: float
 ) -> StepCurve | str:
@@ -138,10 +166,14 @@ def deconvolve(
     yty, y_sum, rows = 0.0, 0.0, 0
     for w0, w1 in candidates:
         x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs)[1:]
-        if len(x) <= n_resp or not (np.isfinite(x).all() and np.isfinite(y).all()):
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
             continue
         spread = float(np.std(x))
         if spread < loop.min_input:
+            continue
+        if loop.differenced:  # same impulse response, no offset, input spectrum flattened
+            x, y = np.diff(x), np.diff(y)
+        if len(x) <= n_resp:
             continue
         j = len(windows) // block
         a, b = _normal_equations(x, y, n_resp)
@@ -168,10 +200,13 @@ def deconvolve(
     a_blocks, b_blocks = a_blocks[:used], b_blocks[:used]
     a_all, b_all = a_blocks.sum(axis=0), b_blocks.sum(axis=0)
     h = _impulse(a_all, b_all)
-    # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
-    residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
-    total = yty - y_sum * y_sum / rows
-    vaf = 1.0 - residual / total if total > 0 else 0.0
+    if loop.differenced:
+        vaf = _level_vaf(h, windows, sp_clean, meas_clean, fs)
+    else:
+        # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
+        residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
+        total = yty - y_sum * y_sum / rows
+        vaf = 1.0 - residual / total if total > 0 else 0.0
     if not vaf >= MIN_VAF:
         return (
             f"the measured {loop.name} follows its setpoint too loosely to estimate a step "

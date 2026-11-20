@@ -12,12 +12,11 @@ import math
 
 import numpy as np
 
-from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import LOOPS, Loop, median_rate, split_spans
+from .loops import LOOPS, Loop, loop_pair, median_rate, split_spans
 from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
 
 # Overshoot (%) above which a loop's step response is a warning. Loops not listed have no
@@ -25,15 +24,8 @@ from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
 OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
 
 CANONICALS = tuple(
-    name for loop in LOOPS.values() for pair in zip(loop.setpoint, loop.measured, strict=True)
-    for name in pair
+    dict.fromkeys(name for loop in LOOPS.values() for name in (*loop.setpoint, *loop.measured))
 )
-
-
-def _sample_rate(t: np.ndarray) -> float:
-    """median_rate, NaN (not a warning) when there are not two distinct times."""
-    dt = np.diff(np.asarray(t, dtype=np.float64))
-    return median_rate(t) if (dt > 0).any() else math.nan
 
 
 def _pm(value: float, spread: float, unit: str) -> str:
@@ -77,10 +69,10 @@ def _derived(
 
 
 def _axis(
-    ctx: AnalysisContext, loop: Loop, axis: str, sp_ref: str, meas_ref: str, spans: list[Span]
+    loop: Loop, axis: str, sp: Signal, meas: Signal, spans: list[Span]
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], dict[str, Signal]]:
-    sp, meas = ctx.log.signal(sp_ref), ctx.log.signal(meas_ref)
-    fs = _sample_rate(meas.t)
+    sp_ref, meas_ref = sp.name, meas.name
+    fs = median_rate(meas.t)
     name = axis.capitalize()
     title = f"{name} {loop.name} step response"
     fid = f"tuning.{loop.name}.{axis}.step"
@@ -145,30 +137,31 @@ def _axis(
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     """One finding per loop and axis whose signals the log holds; missing ones are listed as
     not applicable. Raises NotApplicable only when nothing can be looked at."""
-    refs: list[tuple[Loop, str, str, str]] = []
+    pairs: list[tuple[Loop, str, Signal, Signal]] = []
     reasons: list[str] = []
     for loop in LOOPS.values():
-        for axis, sp_name, meas_name in zip(loop.axes, loop.setpoint, loop.measured, strict=True):
-            sp_ref = topic_map.resolve(ctx.log, sp_name)
-            meas_ref = topic_map.resolve(ctx.log, meas_name)
-            missing = [n for n, r in ((sp_name, sp_ref), (meas_name, meas_ref)) if r is None]
-            if missing:
-                reasons.append(f"{loop.name} {axis}: the log has no {', '.join(missing)}")
+        for axis in loop.axes:
+            got = loop_pair(ctx, loop, axis)
+            if isinstance(got, str):
+                reasons.append(f"{loop.name} {axis}: {got}")
             else:
-                refs.append((loop, axis, sp_ref, meas_ref))
-    if not refs:
+                pairs.append((loop, axis, *got))
+    if not pairs:
         raise NotApplicable("; ".join(reasons))
     spans = split_spans(air(ctx), ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
-    for loop, axis, sp_ref, meas_ref in refs:
-        finding, plot, measures, derived = _axis(ctx, loop, axis, sp_ref, meas_ref, spans)
+    for loop, axis, sp, meas in pairs:
+        finding, plot, measures, derived = _axis(loop, axis, sp, meas, spans)
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)
         out.measures.update(measures)
         out.derived.update(derived)  # keyed by the name after "derived:"
+        for signal in (sp, meas):  # derived inputs (attitude angles) are saved so plots find them
+            if signal.name.startswith("derived:"):
+                out.derived[signal.name.removeprefix("derived:")] = signal
     out.not_applicable = reasons
     return out
 

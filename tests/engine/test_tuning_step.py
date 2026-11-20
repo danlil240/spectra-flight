@@ -58,7 +58,8 @@ def _plot(out, axis, loop="rate"):
 # --- on the synthetic flight -------------------------------------------------------------------
 def test_rate_step_findings_on_the_synthetic_flight():
     out = _synth()
-    assert {f.id for f in out.findings} == {f"tuning.rate.{a}.step" for a in AXES}
+    rate_ids = {f.id for f in out.findings if f.id.startswith("tuning.rate.")}
+    assert rate_ids == {f"tuning.rate.{a}.step" for a in AXES}
     for axis in AXES:
         f = _finding(out, axis)
         assert f.job == "tuning"
@@ -270,7 +271,9 @@ def test_values_are_plain_python():
     for value in out.measures.values():
         assert type(value) is float and math.isfinite(value)
     for f in out.findings:
-        assert type(f.value) is float and type(f.limit) is float
+        assert type(f.value) is float
+        # only the rate loop's overshoot has a limit
+        assert type(f.limit) is float if f.id.startswith("tuning.rate.") else f.limit is None
         assert all(type(w) is float for w in f.window)
     json.dumps([dataclasses.asdict(f) for f in out.findings])
 
@@ -282,8 +285,8 @@ def test_missing_setpoint_topic_is_not_applicable():
         log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"}
     )
     out, na = _run(log)
-    assert out.findings == []
-    assert len(na) == 1 and na[0]["analyzer"] == "step_response"
+    assert {f.id for f in out.findings} == {f"tuning.attitude.{a}.step" for a in AXES}
+    assert len(na) == 3 and all(r["analyzer"] == "step_response" for r in na)
     assert "rate.roll.setpoint" in na[0]["reason"]
 
 
@@ -294,7 +297,8 @@ def test_a_missing_axis_costs_only_that_axis():
         k: v for k, v in topics[("vehicle_rates_setpoint", 0)].items() if k != "yaw"
     }
     out, na = _run(dataclasses.replace(log, topics=topics))
-    assert {f.id for f in out.findings} == {"tuning.rate.roll.step", "tuning.rate.pitch.step"}
+    rate_ids = {f.id for f in out.findings if f.id.startswith("tuning.rate.")}
+    assert rate_ids == {"tuning.rate.roll.step", "tuning.rate.pitch.step"}
     assert len(na) == 1 and na[0]["analyzer"] == "step_response"
     assert "yaw" in na[0]["reason"] and "rate.yaw.setpoint" in na[0]["reason"]
 

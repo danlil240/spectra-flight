@@ -6,7 +6,7 @@ import pytest
 
 from spectra_flight.engine import analyzers
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
-from spectra_flight.engine.analyzers.tuning import tracking as rate_tracking
+from spectra_flight.engine.analyzers.tuning import tracking
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import Segment
 from spectra_flight.engine.segments import REQUIRED_TOPICS as SEGMENT_TOPICS
@@ -20,7 +20,7 @@ AXES = ("roll", "pitch", "yaw")
 
 def _run(log, segments=None):
     ctx = AnalysisContext(log, detect_vehicle(log), segments or segment_flight(log))
-    return run_analyzers(ctx, [rate_tracking.ANALYZER])
+    return run_analyzers(ctx, [tracking.ANALYZER])
 
 
 def _analyze(log, segments=None):
@@ -31,6 +31,10 @@ def _analyze(log, segments=None):
 
 def _finding(out, axis):
     return next(f for f in out.findings if f.id == f"tuning.rate.{axis}.tracking")
+
+
+def _rate_ids(items):
+    return {x.id for x in items if x.id.startswith("tuning.rate.")}
 
 
 @pytest.fixture(scope="module")
@@ -140,8 +144,8 @@ def test_missing_setpoint_topic_is_not_applicable():
         log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"}
     )
     out, na = _run(log)
-    assert out.findings == []
-    assert len(na) == 1 and na[0]["analyzer"] == "rate_tracking"
+    assert {f.id for f in out.findings} == {f"tuning.attitude.{a}.tracking" for a in AXES}
+    assert len(na) == 3 and all(r["analyzer"] == "loop_tracking" for r in na)
     assert "rate.roll.setpoint" in na[0]["reason"]
 
 
@@ -154,12 +158,14 @@ def _without_field(log, topic, field_name):
 def test_a_missing_axis_costs_only_that_axis():
     log = _without_field(quad_hover_log(), "vehicle_rates_setpoint", "yaw")
     out, na = _run(log)
-    assert {f.id for f in out.findings} == {
+    assert _rate_ids(out.findings) == {
         "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
     }
-    assert {p.id for p in out.plots} == {"tuning.rate.roll", "tuning.rate.pitch"}
-    assert set(out.derived) == {"rate.roll.error", "rate.pitch.error"}
-    assert len(na) == 1 and na[0]["analyzer"] == "rate_tracking"
+    assert _rate_ids(out.plots) == {"tuning.rate.roll", "tuning.rate.pitch"}
+    assert {k for k in out.derived if k.startswith("rate.")} == {
+        "rate.roll.error", "rate.pitch.error"
+    }
+    assert len(na) == 1 and na[0]["analyzer"] == "loop_tracking"
     assert "yaw" in na[0]["reason"] and "rate.yaw.setpoint" in na[0]["reason"]
 
 
@@ -170,7 +176,7 @@ def test_an_axis_without_overlap_in_flight_costs_only_that_axis():
     rates["xyz[2]"] = np.full_like(rates["xyz[2]"], np.nan)
     topics[("vehicle_angular_velocity", 0)] = rates
     out, na = _run(dataclasses.replace(log, topics=topics))
-    assert {f.id for f in out.findings} == {
+    assert _rate_ids(out.findings) == {
         "tuning.rate.roll.tracking", "tuning.rate.pitch.tracking"
     }
     assert len(na) == 1 and "yaw" in na[0]["reason"]
@@ -183,9 +189,10 @@ def test_no_flight_is_not_applicable():
 
 
 def test_registered_for_multicopters_only():
-    assert rate_tracking.ANALYZER in analyzers.ALL
-    assert rate_tracking.ANALYZER.job == "tuning"
-    assert rate_tracking.ANALYZER.vehicle_classes == ("multicopter",)
+    assert tracking.ANALYZER in analyzers.ALL
+    assert tracking.ANALYZER.name == "loop_tracking"
+    assert tracking.ANALYZER.job == "tuning"
+    assert tracking.ANALYZER.vehicle_classes == ("multicopter",)
 
 
 # --- real logs ---------------------------------------------------------------------------------

@@ -1,6 +1,7 @@
-"""How well each body rate follows its setpoint in flight: RMS error and the worst window.
+"""How well each control loop follows its setpoint in flight: RMS error and the worst window.
 
-The delay from setpoint to response is the step-response analyzer's (step.py)."""
+One finding per loop and axis (LOOPS). The delay from setpoint to response is the
+step-response analyzer's (step.py)."""
 
 from __future__ import annotations
 
@@ -8,21 +9,22 @@ import math
 
 import numpy as np
 
-from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import split_spans
+from .loops import LOOPS, Loop, loop_signals, split_spans
 
-AXES = ("roll", "pitch", "yaw")
-# Warning when the RMS error exceeds max(0.15 rad/s, 25% of the setpoint RMS) (task brief).
-WARN_ABS_RAD_S = 0.15
-WARN_REL = 0.25
+# Loops whose tracking can warn: the RMS error above max(absolute, relative * setpoint RMS)
+# (task brief: 0.15 rad/s and 25 % for the rate loop). Loops not listed are info, no limit.
+WARN_LIMITS: dict[str, tuple[float, float]] = {"rate": (0.15, 0.25)}
 WINDOW_S = 10.0  # evidence window: the 10 s span with the largest RMS error
 WINDOW_STEP_S = 1.0
+_DECIMALS = {"rad": 3}  # in the detail; other units take 2
 
-CANONICALS = tuple(f"rate.{axis}.{kind}" for axis in AXES for kind in ("setpoint", "measured"))
+CANONICALS = tuple(
+    dict.fromkeys(name for loop in LOOPS.values() for name in (*loop.setpoint, *loop.measured))
+)
 
 
 def _air_samples(t: np.ndarray, spans: list[Span]) -> np.ndarray:
@@ -56,84 +58,89 @@ def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Spa
 
 
 def _axis(
-    axis: str, sp: Signal, meas: Signal, sp_ref: str, meas_ref: str, spans: list[Span]
+    loop: Loop, axis: str, sp: Signal, meas: Signal, err: Signal, spans: list[Span]
 ) -> tuple[Finding, PlotSpec, dict[str, float], Signal]:
-    t = meas.t
-    y = meas.y.astype(np.float64)
+    t = err.t
     inside = _air_samples(t, spans)
-    error = np.where(inside, sp.at(t) - y, np.nan)  # NaN on the ground and outside the setpoint
+    error = np.where(inside, np.asarray(err.y, dtype=np.float64), np.nan)  # NaN on the ground
     valid = np.isfinite(error)
     if not valid.any():
-        raise NotApplicable(f"no {axis} rate setpoint and measurement overlap in flight")
+        raise NotApplicable(f"no {axis} {loop.name} setpoint and measurement overlap in flight")
     sq = error**2
     rms = float(np.sqrt(np.mean(sq[valid])))
-    sp_air = sp.y.astype(np.float64)[_air_samples(sp.t, spans)]
-    sp_rms = float(np.sqrt(np.mean(sp_air**2))) if len(sp_air) else 0.0
+    sp_y = np.asarray(sp.y, dtype=np.float64)[_air_samples(sp.t, spans)]
+    sp_y = sp_y[np.isfinite(sp_y)]
+    sp_rms = float(np.sqrt(np.mean(sp_y**2))) if len(sp_y) else 0.0
 
     window, _ = _worst_window(t, sq, spans)
-    limit = max(WARN_ABS_RAD_S, WARN_REL * sp_rms)
+    warn = WARN_LIMITS.get(loop.name)
+    limit = max(warn[0], warn[1] * sp_rms) if warn is not None else None
     name = axis.capitalize()
-    detail = f"{name} rate follows its setpoint with {rms:.2f} rad/s RMS error."
-    fid = f"tuning.rate.{axis}"
-    derived_ref = f"derived:rate.{axis}.error"
+    unit = loop.unit
+    detail = (
+        f"{name} {loop.name} follows its setpoint with "
+        f"{rms:.{_DECIMALS.get(unit, 2)}f} {unit} RMS error."
+    )
+    fid = f"tuning.{loop.name}.{axis}"
+    level = "warning" if limit is not None and rms > limit else "info"
     finding = Finding(
-        f"{fid}.tracking", "tuning", "warning" if rms > limit else "info",
-        f"{name} rate tracking", detail, rms, "rad/s", float(limit), "max", window,
-        [sp_ref, meas_ref, derived_ref], fid,
+        f"{fid}.tracking", "tuning", level, f"{name} {loop.name} tracking", detail, rms, unit,
+        None if limit is None else float(limit), None if limit is None else "max", window,
+        [sp.name, meas.name, err.name], fid,
     )
     plot = PlotSpec(
-        fid, "tuning", f"{name} rate tracking",
+        fid, "tuning", f"{name} {loop.name} tracking",
         [
-            PlotPanel(f"{name} rate [rad/s]", [sp_ref, meas_ref], ["setpoint", "measured"]),
-            PlotPanel(f"{name} rate error [rad/s]", [derived_ref]),
+            PlotPanel(f"{name} {loop.name} [{unit}]", [sp.name, meas.name],
+                      ["setpoint", "measured"]),
+            PlotPanel(f"{name} {loop.name} error [{unit}]", [err.name]),
         ],
         window,
     )
-    measures = {f"rate.{axis}.tracking_error_rms": rms}
-    return finding, plot, measures, Signal(derived_ref, t, error, "rad/s")
+    measures = {f"{loop.name}.{axis}.tracking_error_rms": rms}
+    return finding, plot, measures, Signal(err.name, t, error, unit)
+
+
+def _derived_key(signal: Signal) -> str | None:
+    return signal.name.removeprefix("derived:") if signal.name.startswith("derived:") else None
 
 
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
-    """One finding per axis that can be measured; the others are listed as not applicable.
-
-    Raises NotApplicable only when no axis can be measured.
-    """
-    refs: dict[str, tuple[str, str]] = {}
+    """One finding per loop and axis that can be measured; the others are listed as not
+    applicable. Raises NotApplicable only when nothing can be measured."""
     reasons: list[str] = []
-    for axis in AXES:
-        sp_ref = topic_map.resolve(ctx.log, f"rate.{axis}.setpoint")
-        meas_ref = topic_map.resolve(ctx.log, f"rate.{axis}.measured")
-        if sp_ref is None or meas_ref is None:
-            missing = [
-                f"rate.{axis}.{kind}"
-                for kind, ref in (("setpoint", sp_ref), ("measured", meas_ref))
-                if ref is None
-            ]
-            reasons.append(f"{axis}: the log has no {', '.join(missing)}")
-        else:
-            refs[axis] = (sp_ref, meas_ref)
-    if not refs:
+    found: list[tuple[Loop, str, tuple[Signal, Signal, Signal]]] = []
+    for loop in LOOPS.values():
+        for axis in loop.axes:
+            got = loop_signals(ctx, loop, axis)
+            if isinstance(got, str):
+                reasons.append(f"{loop.name} {axis}: {got}")
+            else:
+                found.append((loop, axis, got))
+    if not found:
         raise NotApplicable("; ".join(reasons))
     spans = split_spans(air(ctx), ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
-    for axis, (sp_ref, meas_ref) in refs.items():
+    for loop, axis, (sp, meas, err) in found:
         try:
-            finding, plot, measures, derived = _axis(
-                axis, ctx.log.signal(sp_ref), ctx.log.signal(meas_ref), sp_ref, meas_ref, spans
-            )
+            finding, plot, measures, error = _axis(loop, axis, sp, meas, err, spans)
         except NotApplicable as exc:
-            reasons.append(f"{axis}: {exc}")
+            reasons.append(f"{loop.name} {axis}: {exc}")
             continue
         out.findings.append(finding)
         out.plots.append(plot)
         out.measures.update(measures)
-        out.derived[f"rate.{axis}.error"] = derived
+        for signal in (sp, meas):  # derived inputs (attitude angles) are saved so plots find them
+            key = _derived_key(signal)
+            if key is not None:
+                out.derived[key] = signal
+        out.derived[error.name.removeprefix("derived:")] = error
     if not out.findings:
         raise NotApplicable("; ".join(reasons))
     out.not_applicable = reasons
     return out
 
 
-ANALYZER = Analyzer("rate_tracking", "tuning", ("multicopter",), CANONICALS, run)
+ANALYZER = Analyzer("loop_tracking", "tuning", ("multicopter",), CANONICALS, run)

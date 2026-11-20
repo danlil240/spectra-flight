@@ -1,3 +1,6 @@
+import math
+import warnings
+
 import numpy as np
 
 from spectra_flight.engine.analyzers.tuning.loops import (
@@ -37,3 +40,10 @@ def test_median_rate_and_loop_table():
     assert rate.axes == ("roll", "pitch", "yaw")
     assert rate.setpoint[0] == "rate.roll.setpoint" and rate.measured[2] == "rate.yaw.measured"
     assert (rate.unit, rate.window_s, rate.response_s, rate.min_input) == ("rad/s", 1.5, 0.5, 0.05)
+
+
+def test_median_rate_without_two_distinct_times_is_nan():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert math.isnan(median_rate(np.array([1.0, 1.0])))
+        assert math.isnan(median_rate(np.array([])))
