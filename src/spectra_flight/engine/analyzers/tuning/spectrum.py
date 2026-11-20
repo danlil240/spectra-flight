@@ -14,7 +14,7 @@ from scipy.signal import butter, sosfiltfilt, welch
 
 from ...signals import Signal
 from .._common import Span
-from .loops import clean, median_rate
+from .loops import clean, evidence_spans, median_rate
 
 # Peak detector starting points (Task 12 tunes them on the public logs).
 PEAK_PROMINENCE_DB = 10.0  # a peak stands at least this far above the local floor
@@ -25,12 +25,6 @@ MAX_PEAKS = 3
 PEAK_HALF_BINS = 2  # a peak's band is its bin ±2 bins
 SEGMENT_S = 1.0  # Welch segment length: about 1 Hz resolution
 DB_FLOOR = 1e-12  # PSD floor relative to the largest bin, so the dB values stay finite
-
-
-def sample_rate(t: np.ndarray) -> float:
-    """median_rate, NaN when there are not two distinct times."""
-    dt = np.diff(np.asarray(t, dtype=np.float64))
-    return median_rate(t) if (dt > 0).any() else math.nan
 
 
 def to_db(psd: np.ndarray) -> np.ndarray:
@@ -72,7 +66,7 @@ def unbroken_runs(sig: Signal, spans: list[Span]) -> tuple[list[Span], float]:
     For a signal with holes that are not in log.dropouts, such as a gyro FIFO whose logger
     skipped messages: spectra on the runs never interpolate across a hole."""
     t, _ = _finite(sig)
-    fs = sample_rate(t)
+    fs = median_rate(t)
     if not math.isfinite(fs):
         return [], 1.0
     limit = MAX_STEP_PERIODS / fs
@@ -101,7 +95,7 @@ def welch_in_air(sig: Signal, spans: list[Span]) -> tuple[np.ndarray, np.ndarray
     SEGMENT_S, averaged over the spans weighted by their length. None when no span holds
     one segment."""
     t, y = _finite(sig)
-    fs = sample_rate(t)
+    fs = median_rate(t)
     if not math.isfinite(fs):
         return None
     nperseg = max(int(round(fs * SEGMENT_S)), 4)
@@ -151,6 +145,16 @@ def find_peaks_db(f: np.ndarray, psd: np.ndarray, f_max: float) -> list[tuple[fl
     return [(float(f[i]), rms) for i, rms in peaks]
 
 
+def band_rms(
+    f: np.ndarray, psd: np.ndarray, lo: float, hi: float, lo_tol: float = 1e-9
+) -> float:
+    """RMS amplitude (the signal's unit) of a one-sided PSD over the bins from lo to hi Hz,
+    both ends included to within float rounding (1e-9 Hz). The noise analyzer passes lo_tol 0,
+    as it always has: a bin a rounding error under its 20 Hz edge stays out (see Deferred)."""
+    inside = (f >= lo - lo_tol) & (f <= hi + 1e-9)
+    return math.sqrt(float(np.sum(psd[inside])) * float(f[1] - f[0]))
+
+
 def peak_band(f: np.ndarray, hz: float) -> tuple[float, float]:
     """The band a peak's amplitude is measured over: ±PEAK_HALF_BINS bins around it."""
     df = float(f[1] - f[0])
@@ -169,16 +173,17 @@ def strongest_window(
     sig: Signal, spans: list[Span], band: tuple[float, float], length_s: float = 5.0
 ) -> Span:
     """The length_s window, inside one span, where the signal's power in `band` (Hz) is
-    largest. A span shorter than the window is a candidate whole. Falls back to the hull of
-    the spans when no span has enough samples to filter."""
+    largest. Only spans of at least min(length_s, the longest span) are candidates
+    (loops.evidence_spans), and one shorter than the window is a candidate whole. Falls back
+    to the hull of the spans when no candidate has enough samples to filter."""
     t, y = _finite(sig)
-    fs = sample_rate(t)
+    fs = median_rate(t)
     best: tuple[Span, float] | None = None
     if math.isfinite(fs) and band[0] < 0.99 * fs / 2.0:
         sos = _band_sos(band, fs)
         min_len = 3 * (2 * len(sos) + 1) + 1  # sosfiltfilt's padding
         n_win = max(int(round(length_s * fs)), 1)
-        for t0, t1 in spans:
+        for t0, t1 in evidence_spans(spans, length_s):
             start, grid_y = _on_grid(t, y, t0, t1, fs)
             if len(grid_y) < min_len:
                 continue

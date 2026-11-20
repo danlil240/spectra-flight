@@ -17,25 +17,31 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import split_spans
+from .loops import (
+    AXES,
+    N_MOTORS,
+    RATE_HINT,
+    hull,
+    median_rate,
+    motor_number,
+    no_room,
+    split_spans,
+)
 from .spectrum import (
     MAX_PEAK_FRACTION,
     MIN_PEAK_HZ,
     SEGMENT_S,
+    band_rms,
     find_peaks_db,
     peak_band,
-    sample_rate,
     strongest_window,
     to_db,
     welch_in_air,
 )
 
-AXES = ("roll", "pitch", "yaw")
-N_MOTORS = 12
 # A signal whose Nyquist frequency is under this cannot show the oscillations that matter.
 MIN_NYQUIST_HZ = 25.0
 WINDOW_S = 5.0  # evidence window: where the largest peak is strongest
-_HINT = "log at a higher rate (SDLOG_PROFILE bit 4, High rate, value 16)"
 
 CANONICALS = (
     *(f"rate.{axis}.measured" for axis in AXES),
@@ -50,15 +56,6 @@ class _Source:
     unit: str  # the signal's unit, "" for the normalised motor commands
     psd_unit: str  # the dB unit of its PSD
     signals: list[Signal]  # one for a body rate, one per motor
-
-
-def _hull(spans: list[Span]) -> Span:
-    return float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans))
-
-
-def _band_rms(f: np.ndarray, psd: np.ndarray, band: tuple[float, float]) -> float:
-    inside = (f >= band[0] - 1e-9) & (f <= band[1] + 1e-9)
-    return math.sqrt(float(np.sum(psd[inside])) * float(f[1] - f[0]))
 
 
 def _amount(value: float, unit: str) -> str:
@@ -78,28 +75,30 @@ def _mean_psd(source: _Source, spans: list[Span]) -> tuple[np.ndarray, np.ndarra
 
 
 def _finding(
-    spans: list[Span], source: _Source, hull: Span
+    spans: list[Span], source: _Source, in_air: list[Span]
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], dict[str, Signal]]:
+    """`spans`: the in-air spans cut at the logging dropouts; `in_air`: before the cut."""
     fid = f"tuning.oscillation.{source.name}"
     title = f"{source.title} oscillation"
     refs = [s.name for s in source.signals]
     psd_ref = f"derived:oscillation.{source.name}.psd"
-    fs = sample_rate(source.signals[0].t)
+    fs = median_rate(source.signals[0].t)
+    whole = hull(spans)
 
     def no_number(why: str) -> Finding:
         return Finding(fid, "tuning", "info", title, f"{title}: {why}.", None, source.unit,
-                       None, None, hull, refs)
+                       None, None, whole, refs)
 
     if not math.isfinite(fs) or fs / 2.0 < MIN_NYQUIST_HZ:
         rate = f"{fs:.0f} Hz" if math.isfinite(fs) else "too few samples"
         why = (
             f"logged too slowly ({rate}) to look for oscillations: frequencies above "
-            f"{MIN_NYQUIST_HZ:.0f} Hz are not in the log; " + _HINT
+            f"{MIN_NYQUIST_HZ:.0f} Hz are not in the log; " + RATE_HINT
         )
         return no_number(why), None, {}, {}
     spectrum = _mean_psd(source, spans)
     if spectrum is None:
-        why = f"no in-air span is long enough for a {SEGMENT_S:.0f} s spectrum segment"
+        why = no_room(f"a {SEGMENT_S:g} s spectrum segment", SEGMENT_S, spans, in_air)
         return no_number(why), None, {}, {}
     f, psd, each = spectrum
     f_max = fs / 2.0
@@ -112,23 +111,23 @@ def _finding(
             f"{title}: no oscillation peak between {MIN_PEAK_HZ:.0f} and "
             f"{MAX_PEAK_FRACTION * f_max:.0f} Hz (logged at {fs:.0f} Hz)."
         )
-        value, level, window, time_signals = 0.0, "info", hull, source.signals
+        value, level, window, time_signals = 0.0, "info", whole, source.signals
         measures[f"oscillation.{source.name}.peak_rms"] = 0.0
     else:
         hz, rms = peaks[0]
         band = peak_band(f, hz)
         # The signal that carries the peak most: the only one for a body rate, else the motor
         # whose own spectrum holds the most power in the peak's band.
-        powers = [-1.0 if e is None else _band_rms(e[0], e[1], band) for e in each]
+        powers = [-1.0 if e is None else band_rms(e[0], e[1], *band) for e in each]
         k = int(np.argmax(powers))
         carrier = source.signals[k]
         window = strongest_window(carrier, spans, band, WINDOW_S)
         local = welch_in_air(carrier, [window])
         detail = f"{title} at {hz:.0f} Hz: {_amount(rms, source.unit)} over the air time"
         if local is not None:
-            detail += f", {_amount(_band_rms(*local, band), source.unit)} in its strongest 5 s"
+            detail += f", {_amount(band_rms(*local, *band), source.unit)} in its strongest 5 s"
         if len(source.signals) > 1:
-            detail += f"; strongest on motor {_motor_number(carrier.name)}"
+            detail += f"; strongest on motor {motor_number(carrier.name)}"
         if len(peaks) > 1:
             others = ", ".join(f"{p:.0f} Hz ({_amount(a, source.unit)})" for p, a in peaks[1:])
             detail += f"; other peaks at {others}"
@@ -138,7 +137,7 @@ def _finding(
         measures[f"oscillation.{source.name}.peak_rms"] = float(rms)
 
     labels = (
-        [f"motor {_motor_number(s.name)}" for s in time_signals]
+        [f"motor {motor_number(s.name)}" for s in time_signals]
         if len(source.signals) > 1 else []
     )
     plot = PlotSpec(
@@ -155,11 +154,6 @@ def _finding(
     finding = Finding(fid, "tuning", level, title, detail, value, source.unit, None, None,
                       window, [*refs, psd_ref], fid)
     return finding, plot, measures, derived
-
-
-def _motor_number(ref: str) -> int:
-    """1-based motor number from "actuator_motors.control[i]"."""
-    return int(ref[ref.index("[") + 1 : ref.index("]")]) + 1
 
 
 def _sources(ctx: AnalysisContext) -> tuple[list[_Source], list[str]]:
@@ -194,13 +188,13 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     sources, reasons = _sources(ctx)
     if not sources:
         raise NotApplicable("; ".join(reasons))
-    spans = split_spans(air(ctx), ctx.log.dropouts)
+    in_air = air(ctx)
+    spans = split_spans(in_air, ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
-    hull = _hull(spans)
     out = AnalyzerOutput()
     for source in sources:
-        finding, plot, measures, derived = _finding(spans, source, hull)
+        finding, plot, measures, derived = _finding(spans, source, in_air)
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)

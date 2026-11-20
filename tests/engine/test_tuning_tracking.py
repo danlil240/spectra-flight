@@ -142,6 +142,45 @@ def test_the_worst_window_never_straddles_the_gap_between_two_flights():
     assert window[1] <= 50.0 or window[0] >= 70.0  # never straddles the gap
 
 
+def test_a_zero_length_dropout_gives_no_sliver_window():
+    # One huge error sample between two 0 ms dropouts: cut out as a sliver, its RMS beat
+    # every 10 s window and the finding pointed at a few milliseconds.
+    log = quad_hover_log()
+    sps = log.topics[("vehicle_rates_setpoint", 0)]
+    i = int(np.searchsorted(sps["timestamp"], 30.0))
+    t_i = float(sps["timestamp"][i])
+    roll = np.array(sps["roll"], dtype=np.float64)
+    roll[i] = 50.0
+    topics = dict(log.topics)
+    topics[("vehicle_rates_setpoint", 0)] = {**sps, "roll": roll}
+    log = dataclasses.replace(
+        log, topics=topics, dropouts=[(t_i - 0.001, 0.0), (t_i + 0.001, 0.0)]
+    )
+    window = _finding(_analyze(log), "roll").window
+    assert window[1] - window[0] == pytest.approx(tracking.WINDOW_S)
+    assert window[0] <= t_i <= window[1]
+
+
+def test_a_short_span_between_dropouts_never_takes_the_window():
+    t = np.arange(0.0, 30.0, 0.01)
+    sq = np.full(len(t), 0.01)
+    spans = [(0.0, 20.0), (20.105, 20.13)]
+    sq[(t > 20.1) & (t < 20.2)] = 100.0  # the sliver's few samples carry a huge error
+    window, _ = tracking._worst_window(t, sq, spans)
+    assert window[1] - window[0] == pytest.approx(tracking.WINDOW_S)
+    # Every span shorter than the window: the longest is the floor.
+    window, _ = tracking._worst_window(t, sq, [(0.0, 5.0), (20.105, 20.13)])
+    assert window == (0.0, 5.0)
+
+
+def test_the_worst_window_counts_a_sample_on_the_span_end():
+    t = np.array([0.0, 5.0, 10.0])
+    sq = np.array([np.nan, np.nan, 4.0])  # the only valid sample sits on the span's end
+    window, rms = tracking._worst_window(t, sq, [(0.0, 10.0)])
+    assert window == (0.0, 10.0)
+    assert rms == pytest.approx(2.0)
+
+
 # --- not applicable ----------------------------------------------------------------------------
 def test_missing_setpoint_topic_is_not_applicable():
     log = quad_hover_log()
@@ -388,13 +427,24 @@ FIFO_TRACKING = {
         ("rate", "yaw"): (0.7369, "warning"), ("attitude", "roll"): (0.0332, "info"),
     },
     "octo": {
-        ("rate", "roll"): (0.385, "warning"), ("rate", "pitch"): (0.3269, "warning"),
-        ("rate", "yaw"): (0.1087, "info"), ("attitude", "roll"): (0.0227, "info"),
+        # rate 0.385, 0.3269, 0.1087 until silent setpoint stretches were left out (final fix
+        # wave): the setpoint was interpolated across logging gaps of up to 0.5 s
+        ("rate", "roll"): (0.3882, "warning"), ("rate", "pitch"): (0.3300, "warning"),
+        ("rate", "yaw"): (0.1091, "info"), ("attitude", "roll"): (0.0227, "info"),
     },
     "octo_quiet": {
-        ("rate", "roll"): (0.2452, "warning"), ("rate", "pitch"): (0.2201, "warning"),
+        # rate roll and pitch 0.2452 and 0.2201 until silent setpoint stretches were left out
+        ("rate", "roll"): (0.2464, "warning"), ("rate", "pitch"): (0.2231, "warning"),
         ("rate", "yaw"): (0.0869, "info"), ("attitude", "roll"): (0.0098, "info"),
     },
+}
+# The shortest evidence window of a tracking finding with a number, per log. Before the final
+# fix wave, spans cut at 0 ms dropouts gave sliver windows: 0.5 ms on the unstable quad's rate
+# roll and yaw, 12 ms on the clean quad's rate yaw. Now a window is at least min(10 s, the
+# longest span) long unless only a shorter span holds the loop's setpoint (position down on the
+# vibrating and quiet octo logs).
+FIFO_MIN_WINDOW_S = {
+    "clean": 10.0, "vibrating": 1.8, "unstable": 6.5, "octo": 0.14, "octo_quiet": 0.06,
 }
 
 
@@ -414,3 +464,6 @@ def test_fifo_logs_loop_tracking(
             f = _tracking(out, loop, axis)
             assert f.value == pytest.approx(rms, rel=0.05), (name, loop, axis)
             assert f.level == level, (name, loop, axis)
+        for f in out.findings:
+            if f.id.endswith(".tracking") and f.value is not None:
+                assert f.window[1] - f.window[0] >= FIFO_MIN_WINDOW_S[name], (name, f.id)

@@ -13,7 +13,15 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import LOOPS, Loop, loop_signals, no_setpoint_in_flight, split_spans
+from .loops import (
+    LOOPS,
+    Loop,
+    evidence_spans,
+    hull,
+    loop_signals,
+    no_setpoint_in_flight,
+    split_spans,
+)
 
 # Loops whose tracking can warn: the RMS error above max(absolute, relative * setpoint RMS)
 # (task brief: 0.15 rad/s and 25 % for the rate loop). Loops not listed are info, no limit.
@@ -32,28 +40,39 @@ def _air_samples(t: np.ndarray, spans: list[Span]) -> np.ndarray:
 
 
 def _worst_window(t: np.ndarray, sq: np.ndarray, spans: list[Span]) -> tuple[Span, float]:
-    """The WINDOW_S window (stepped by WINDOW_STEP_S, inside one in-air span) with the largest
-    RMS of the error; `sq` is the squared error, NaN outside the air. A span shorter than the
-    window is taken whole."""
+    """The WINDOW_S window (stepped by WINDOW_STEP_S, the last one flush with the span's end,
+    inside one in-air span) with the largest RMS of the error; `sq` is the squared error, NaN
+    outside the air. Only spans of at least min(WINDOW_S, the longest span) are looked at
+    (loops.evidence_spans), and a span shorter than the window is taken whole. When none of
+    them holds a valid sample, every span is; the caller has checked that one does."""
     csum = np.concatenate([[0.0], np.cumsum(np.nan_to_num(sq))])
     cnt = np.concatenate([[0.0], np.cumsum(np.isfinite(sq))])
-    best: tuple[Span, float] | None = None
-    for t0, t1 in spans:
-        if t1 - t0 <= WINDOW_S:
-            starts = [t0]
-            length = t1 - t0
-        else:
-            starts = list(np.arange(t0, t1 - WINDOW_S + 1e-9, WINDOW_STEP_S))
-            length = WINDOW_S
-        for start in starts:
-            i0, i1 = np.searchsorted(t, [start, start + length], side="left")
-            n = cnt[i1] - cnt[i0]
-            if n == 0:
-                continue
-            rms = math.sqrt((csum[i1] - csum[i0]) / n)
-            if best is None or rms > best[1]:
-                best = ((float(start), float(start + length)), rms)
-    assert best is not None
+
+    def worst(candidates: list[Span]) -> tuple[Span, float] | None:
+        best: tuple[Span, float] | None = None
+        for t0, t1 in candidates:
+            if t1 - t0 <= WINDOW_S:
+                starts = [t0]
+                length = t1 - t0
+            else:
+                starts = [*np.arange(t0, t1 - WINDOW_S, WINDOW_STEP_S), t1 - WINDOW_S]
+                length = WINDOW_S
+            for start in starts:
+                # both ends inclusive, as the in-air labels are
+                i0 = int(np.searchsorted(t, start, side="left"))
+                i1 = int(np.searchsorted(t, start + length, side="right"))
+                n = cnt[i1] - cnt[i0]
+                if n == 0:
+                    continue
+                rms = math.sqrt((csum[i1] - csum[i0]) / n)
+                if best is None or rms > best[1]:
+                    best = ((float(start), float(start + length)), rms)
+        return best
+
+    best = worst(evidence_spans(spans, WINDOW_S)) or worst(spans)
+    if best is None:  # no valid sample at all: the longest span, without a number
+        t0, t1 = max(spans, key=lambda s: s[1] - s[0])
+        return (float(t0), float(t1)), math.nan
     return best
 
 
@@ -79,13 +98,12 @@ def _axis(
     title = f"{name} {loop.name} tracking"
     fid = f"tuning.{loop.name}.{axis}"
     if not valid.any():
-        hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
         why = no_setpoint_in_flight(loop, sp, spans) or (
             "the setpoint and the measurement never overlap in flight"
         )
         finding = Finding(
             f"{fid}.tracking", "tuning", "info", title, f"{title} not measured: {why}.",
-            None, unit, limit, limit_kind, hull, [sp.name, meas.name],
+            None, unit, limit, limit_kind, hull(spans), [sp.name, meas.name],
         )
         return finding, None, {}, None
     sq = error**2

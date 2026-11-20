@@ -15,11 +15,8 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import clean, split_spans
-from .spectrum import sample_rate
+from .loops import AXES, N_MOTORS, clean, hull, median_rate, motor_number, split_spans
 
-AXES = ("roll", "pitch", "yaw")
-N_MOTORS = 12
 LIMIT_PCT = 5.0  # more than this share of air time at a limit is a warning
 MOTOR_LOW = 0.01  # normalised motor command at or below this: at the bottom of its range
 MOTOR_HIGH = 0.99  # at or above this: at full
@@ -34,10 +31,6 @@ CANONICALS = (
     *(f"allocator.unallocated_torque{i}" for i in range(len(AXES))),
     *(f"rate_ctrl.{axis}_integ" for axis in AXES),
 )
-
-
-def _hull(spans: list[Span]) -> Span:
-    return float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans))
 
 
 def _pct(flag: np.ndarray, valid: np.ndarray) -> float | None:
@@ -86,11 +79,6 @@ def _plot(fid: str, title: str, ylabel: str, refs: list[str], names: list[str], 
     return PlotSpec(fid, "tuning", title, [PlotPanel(ylabel, refs, names)], window)
 
 
-def _motor_number(ref: str) -> int:
-    """1-based motor number from "actuator_motors.control[i]"."""
-    return int(ref[ref.index("[") + 1 : ref.index("]")]) + 1
-
-
 def _motors(motors: list[Signal], spans: list[Span], hull: Span):
     fid, title = "tuning.limits.motors", "Motors at their limits"
     refs = [m.name for m in motors]
@@ -102,7 +90,7 @@ def _motors(motors: list[Signal], spans: list[Span], hull: Span):
         pct = _pct(high | low, valid)
         if pct is not None:
             rows.append((pct, _pct(high, valid), _pct(low, valid), t, high | low, m))
-    fs = sample_rate(motors[0].t)
+    fs = median_rate(motors[0].t)
     rate = f"commands logged at {fs:.0f} Hz" if np.isfinite(fs) else "commands logged"
     if not rows:
         return _no_number(fid, title, f"no motor command in the air ({rate})", refs, hull), None, {}
@@ -112,10 +100,10 @@ def _motors(motors: list[Signal], spans: list[Span], hull: Span):
                   f"{rate}.")
         window = hull
     else:
-        listed = [f"motor {_motor_number(r[5].name)} {r[0]:.1f} %"
+        listed = [f"motor {motor_number(r[5].name)} {r[0]:.1f} %"
                   for r in rows if r[0] > MOTOR_LIST_PCT]
         detail = (
-            f"Motor {_motor_number(worst.name)} is at a limit for {pct:.1f} % of the air time "
+            f"Motor {motor_number(worst.name)} is at a limit for {pct:.1f} % of the air time "
             f"({at_full:.1f} % at full, {at_zero:.1f} % at zero); "
             + (f"above {MOTOR_LIST_PCT:.0f} %: {', '.join(listed)}" if listed
                else f"no motor above {MOTOR_LIST_PCT:.0f} %")
@@ -124,7 +112,7 @@ def _motors(motors: list[Signal], spans: list[Span], hull: Span):
         window = _busiest_window(t, flag, spans, hull)
     finding = Finding(fid, "tuning", _level(pct), title, detail, float(pct), "%", LIMIT_PCT,
                       "max", window, refs, fid)
-    names = [f"motor {_motor_number(r)}" for r in refs]
+    names = [f"motor {motor_number(r)}" for r in refs]
     plot = _plot(fid, title, "Motor command [normalised]", refs, names, window)
     return finding, plot, {"limits.motors.at_limit_fraction": float(pct) / 100.0}
 
@@ -221,10 +209,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     spans = split_spans(air(ctx), ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
-    hull = _hull(spans)
     out = AnalyzerOutput()
     for job in jobs:
-        finding, plot, measures = job(spans, hull)
+        finding, plot, measures = job(spans, hull(spans))
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)

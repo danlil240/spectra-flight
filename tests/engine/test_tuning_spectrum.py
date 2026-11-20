@@ -6,7 +6,7 @@ import pytest
 from spectra_flight.engine.analyzers._common import air
 from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.tuning import spectrum
-from spectra_flight.engine.analyzers.tuning.loops import split_spans
+from spectra_flight.engine.analyzers.tuning.loops import median_rate, split_spans
 from spectra_flight.engine.analyzers.tuning.spectrum import (
     find_peaks_db,
     strongest_window,
@@ -192,7 +192,7 @@ def _in_air_roll_spectrum(path):
     ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
     sig = log.signal("vehicle_angular_velocity.xyz[0]")
     f, psd = welch_in_air(sig, split_spans(air(ctx), log.dropouts))
-    return f, psd, spectrum.sample_rate(sig.t) / 2.0
+    return f, psd, median_rate(sig.t) / 2.0
 
 
 @pytest.mark.reallog
@@ -204,3 +204,15 @@ def test_peaks_on_the_unstable_and_the_clean_quad(fifo_unstable_path, fifo_clean
     assert peaks and peaks[0][0] == pytest.approx(42.0, abs=1.5)
     f, psd, nyquist = _in_air_roll_spectrum(fifo_clean_path)
     assert find_peaks_db(f, psd, nyquist) == []
+
+
+def test_strongest_window_never_lands_on_a_short_span():
+    fs = 1000.0
+    t = np.arange(0.0, 30.0, 1.0 / fs)
+    y = 0.01 * np.sin(2 * np.pi * 40.0 * t)
+    burst = (t >= 20.1) & (t <= 20.14)
+    y[burst] = 10.0 * np.sin(2 * np.pi * 40.0 * t[burst])
+    sig = Signal("x", t, y, "rad/s")
+    window = strongest_window(sig, [(0.0, 20.0), (20.1, 20.14)], (35.0, 45.0), 5.0)
+    assert window[1] - window[0] == pytest.approx(5.0)
+    assert window[1] <= 20.0

@@ -31,7 +31,16 @@ from scipy.optimize import least_squares
 
 from ...signals import Signal
 from .._common import Span
-from .loops import Loop, clean, pair_on_grid, split_spans
+from .loops import (
+    RATE_HINT,
+    Loop,
+    clean,
+    no_room,
+    pair_on_grid,
+    percent,
+    setpoint_silences,
+    split_spans,
+)
 
 HOP_FRACTION = 0.25  # window hop as a fraction of the window length
 REGULARISATION = 1e-3  # ridge, as a fraction of the mean diagonal of the normal equations
@@ -96,7 +105,6 @@ _FINE = 10  # rise time and overshoot are read off the model on a grid this much
 # also bounds the memory the normal equations take.
 _MIN_BLOCK = 4
 _MAX_BLOCKS = 200
-_HINT = "log at a higher rate (SDLOG_PROFILE bit 4, High rate, value 16)"
 
 
 @dataclass
@@ -120,7 +128,8 @@ class StepFit:
     rise_time_s: float  # 10 to 90 % of the gain
     overshoot: float  # (peak - gain) / gain, 0 when the response never exceeds its gain
     nrmse: float  # fit residual RMS over the range of the averaged curve
-    std: dict[str, float]  # bootstrap spread of delay_s, rise_time_s and overshoot (NaN: unknown)
+    # bootstrap spread of delay_s, rise_time_s, overshoot, zeta and wn (NaN: unknown)
+    std: dict[str, float]
     note: str = ""  # why the spread is unknown, when it is
 
 
@@ -153,30 +162,38 @@ def _length(spans: list[Span]) -> float:
 def _setpoint_gaps(
     sp: tuple[np.ndarray, np.ndarray], hold: bool, margin: float, spans: list[Span]
 ) -> list[tuple[float, float]]:
-    """(start, duration) of each time the setpoint is missing on the grid, for split_spans:
-    a run of non-finite samples, held (zero order), spoils the grid from its first sample to
-    the next finite one; interpolated, from the finite sample before it to the one after.
-    Each is widened by `margin` (a grid step) so float rounding never lets a spoilt point in;
-    unbounded ends are clipped just outside the spans."""
+    """(start, duration) of each time the setpoint is missing on the grid, for split_spans.
+    A run of non-finite samples, held (zero order), spoils the grid from its first sample to
+    the next finite one; interpolated, from the finite sample before it to the one after. A
+    setpoint not published (loops.setpoint_silences: before its first sample, after its last,
+    and in gaps of more than STALE_PERIODS sample periods) is missing too. Each is widened by
+    `margin` (a grid step) so float rounding never lets a spoilt point in; unbounded ends are
+    clipped just outside the spans."""
     st, sy = sp
-    bad = np.flatnonzero(~np.isfinite(sy))
-    if len(bad) == 0 or not spans:
+    if not spans or len(st) == 0:
         return []
     lo = min(t0 for t0, _ in spans) - 1.0
     hi = max(t1 for _, t1 in spans) + 1.0
+    gaps: list[tuple[float, float]] = []
+
+    def add(a: float, b: float) -> None:
+        a, b = max(a - margin, lo), min(b + margin, hi)
+        if b > a:
+            gaps.append((a, b - a))
+
+    for a, b in setpoint_silences(st, hold):
+        add(a, b)
+    bad = np.flatnonzero(~np.isfinite(sy))
+    if len(bad) == 0:
+        return gaps
     breaks = np.flatnonzero(np.diff(bad) > 1)
     firsts = bad[np.concatenate([[0], breaks + 1])]
     lasts = bad[np.concatenate([breaks, [len(bad) - 1]])]
-    gaps: list[tuple[float, float]] = []
     for i, j in zip(firsts, lasts, strict=True):
-        if i == 0:
-            a = lo  # held or interpolated, the grid before the first sample takes its value
-        else:
-            a = float(st[i] if hold else st[i - 1]) - margin
-        b = float(st[j + 1]) + margin if j + 1 < len(st) else hi
-        a, b = max(a, lo), min(b, hi)
-        if b > a:
-            gaps.append((a, b - a))
+        # held or interpolated, the grid before the first sample takes its value
+        a = -math.inf if i == 0 else float(st[i] if hold else st[i - 1])
+        b = float(st[j + 1]) if j + 1 < len(st) else math.inf
+        add(a, b)
     return gaps
 
 
@@ -239,10 +256,6 @@ def _level_skill(
     return _skill(model, baseline)
 
 
-def _longest(spans: list[Span]) -> float:
-    return max((t1 - t0 for t0, t1 in spans), default=0.0)
-
-
 def deconvolve(
     sp: Signal,
     meas: Signal,
@@ -265,28 +278,19 @@ def deconvolve(
     if n_resp < 2:
         return (
             f"the {loop.name} loop is logged too slowly ({fs:.0f} Hz) to follow a response; "
-            + _HINT
+            + RATE_HINT
         )
     sp_clean, meas_clean = clean(sp), clean(meas)
     # Windows are laid on the time the setpoint exists, so a finite run is never lost to the
     # hop grid; the in-air time without one is counted for the reason.
     gaps = _setpoint_gaps(sp_clean, loop.hold_setpoint, 1.0 / fs, spans)
-    covered = split_spans(spans, gaps)
+    covered = split_spans(spans, gaps, min_s=0.0)
     missing = _length(spans) - _length(covered)
     candidates = _windows(covered, loop.window_s, meas_clean[0])
     if not candidates and missing < loop.window_s:
         # No window was there to look at: the stick is not the cause. The dropouts are, when
         # the air time before they cut it held a window and after it holds none.
-        cut = (
-            in_air is not None
-            and _longest(in_air) >= loop.window_s
-            and _longest(spans) < loop.window_s
-        )
-        where = "in-air span between logging dropouts" if cut else "unbroken in-air span"
-        return (
-            f"no {where} holds one {loop.window_s:g} s window "
-            f"(the longest is {_longest(covered):.2g} s)"
-        )
+        return no_room(f"one {loop.window_s:g} s window", loop.window_s, spans, in_air, covered)
     block = max(_MIN_BLOCK, math.ceil(len(candidates) / _MAX_BLOCKS))
     n_blocks = math.ceil(len(candidates) / block)
     # Zeros are allocated lazily, so unused blocks cost nothing.
@@ -359,13 +363,14 @@ def deconvolve(
         if not vaf >= MIN_VAF:
             return (
                 f"the measured {loop.name} follows its setpoint too loosely to estimate a step "
-                f"response: the model explains {max(vaf, 0.0):.0%} of it, under {MIN_VAF:.0%}"
+                f"response: the model explains {percent(max(vaf, 0.0))} of it, under "
+                f"{percent(MIN_VAF)}"
             )
         skill = _skill(residual, identity_sse)
     if not skill >= MIN_SKILL:
         return (
             f"the measured {loop.name} follows its setpoint without measurable dynamics: a "
-            f"model with no response explains it as well (skill {skill:.0%})"
+            f"model with no response explains it as well (skill {percent(skill)})"
         )
     mean = np.cumsum(h)
     rng = np.random.default_rng(_SEED)
@@ -493,27 +498,28 @@ def fit_step(
     nrmse = float(np.sqrt(np.mean((_model(p, t) - mean) ** 2)) / span) if span > 0 else math.inf
     if not nrmse <= MAX_NRMSE:
         return (
-            f"the step response does not fit a second-order loop (residual {nrmse:.0%} of its "
-            f"range, over the {MAX_NRMSE:.0%} limit)"
+            f"the step response does not fit a second-order loop (residual {percent(nrmse)} of its "
+            f"range, over the {percent(MAX_NRMSE)} limit)"
         )
     rise, overshoot = _measures(p, t_end, fs)
     if rise < MIN_RISE_SAMPLES / fs:
         return (
             f"logged too slowly: the response rises in {rise * 1000:.0f} ms, under "
-            f"{MIN_RISE_SAMPLES} samples at {fs:.0f} Hz; " + _HINT
+            f"{MIN_RISE_SAMPLES} samples at {fs:.0f} Hz; " + RATE_HINT
         )
     if not math.isfinite(rise):
         return f"the step response does not reach 90 % of its gain within {len(t) / fs:g} s"
 
+    keys = ("delay_s", "rise_time_s", "overshoot", "zeta", "wn")
     samples = np.array([
-        (float(pb[3]), *_measures(pb, t_end, fs))
+        (float(pb[3]), *_measures(pb, t_end, fs), float(pb[2]), float(pb[1]))
         for pb in (_fit(row, t, [p], lo, hi) for row in curve.curves)
-    ]).reshape(-1, 3)
+    ]).reshape(-1, len(keys))
     good = np.isfinite(samples).all(axis=1)
     failed = len(samples) - int(good.sum())
     note = ""
     if int(good.sum()) < 2 or failed > len(samples) / 2:
-        spread = np.full(3, np.nan)
+        spread = np.full(len(keys), np.nan)
         note = (
             f"spread unknown: {failed} of {len(samples)} bootstrap refits never reached 90 % "
             "of their gain"
@@ -523,7 +529,6 @@ def fit_step(
     gain, wn, zeta, delay = (float(v) for v in p)
     return StepFit(
         gain, wn, zeta, delay, float(rise), float(overshoot), nrmse,
-        {"delay_s": float(spread[0]), "rise_time_s": float(spread[1]),
-         "overshoot": float(spread[2])},
+        {key: float(v) for key, v in zip(keys, spread, strict=True)},
         note,
     )

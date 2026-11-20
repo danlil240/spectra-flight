@@ -8,7 +8,10 @@ from spectra_flight.engine.analyzers._common import air
 from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.tuning.loops import (
     LOOPS,
+    STALE_PERIODS,
     median_rate,
+    percent,
+    setpoint_silences,
     split_spans,
     uniform_pair,
 )
@@ -23,6 +26,49 @@ from spectra_flight.engine.vehicle import detect_vehicle
 def test_split_spans_cuts_at_dropouts():
     assert split_spans([(0.0, 10.0)], [(4.0, 1.0)]) == [(0.0, 4.0), (5.0, 10.0)]
     assert split_spans([(0.0, 10.0)], [(20.0, 1.0)]) == [(0.0, 10.0)]
+
+
+def test_split_spans_ignores_dropouts_under_a_millisecond():
+    # ULog dropouts are whole milliseconds; a 0 ms one loses no sample of a loop signal and
+    # used to cut sub-millisecond slivers out of the air time.
+    assert split_spans([(0.0, 10.0)], [(4.0, 0.0), (4.0005, 0.0)]) == [(0.0, 10.0)]
+    assert split_spans([(0.0, 10.0)], [(4.0, 0.001)]) == [(0.0, 4.0), (4.001, 10.0)]
+    # callers cutting at their own gaps keep every cut
+    assert split_spans([(0.0, 10.0)], [(4.0, 0.0001)], min_s=0.0) == [
+        (0.0, 4.0), (4.0001, 10.0),
+    ]
+
+
+def test_split_spans_edge_cases():
+    assert split_spans([], [(1.0, 1.0)]) == []
+    assert split_spans([(0.0, 10.0)], []) == [(0.0, 10.0)]
+    assert split_spans([(0.0, 10.0)], [(-1.0, 2.0)]) == [(1.0, 10.0)]  # covers the start
+    assert split_spans([(0.0, 10.0)], [(9.0, 5.0)]) == [(0.0, 9.0)]  # covers the end
+    assert split_spans([(0.0, 10.0)], [(-1.0, 20.0)]) == []  # covers it all
+    assert split_spans([(0.0, 4.0), (6.0, 10.0)], [(3.0, 4.0)]) == [(0.0, 3.0), (7.0, 10.0)]
+
+
+def test_setpoint_silences_are_where_the_last_sample_is_stale():
+    def check(got, expected):
+        np.testing.assert_allclose(np.array(got), np.array(expected))
+
+    t = np.array([0.0, 0.1, 0.2, 5.0, 5.1])  # 10 Hz, silent from 0.2 to 5.0 s
+    hold = 0.1 * STALE_PERIODS
+    check(setpoint_silences(t, hold=True),
+          [(-math.inf, 0.0), (0.2 + hold, 5.0), (5.1 + hold, math.inf)])
+    # interpolated, the whole gap is unusable: from the sample before it
+    check(setpoint_silences(t, hold=False), [(-math.inf, 0.0), (0.2, 5.0), (5.1, math.inf)])
+    # a gap of a few periods (logging jitter) is not a silence
+    check(setpoint_silences(np.array([0.0, 0.1, 0.4, 0.5]), hold=True),
+          [(-math.inf, 0.0), (0.5 + hold, math.inf)])
+    assert setpoint_silences(np.array([1.0]), hold=True) == []
+
+
+def test_percent_reads_whole_percent_without_minus_zero():
+    assert percent(0.4) == "40 %"
+    assert percent(0.954) == "95 %"
+    assert percent(-0.003) == "0 %"
+    assert percent(-0.2) == "-20 %"
 
 
 def test_uniform_pair_holds_the_setpoint():

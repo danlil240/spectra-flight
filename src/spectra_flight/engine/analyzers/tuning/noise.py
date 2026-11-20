@@ -29,18 +29,17 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal, parse_ref
 from .._common import Span, air, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import split_spans
+from .loops import AXES, hull, longest, median_rate, no_room, split_spans
 from .spectrum import (
     MAX_PEAK_FRACTION,
     SEGMENT_S,
+    band_rms,
     find_peaks_db,
-    sample_rate,
     to_db,
     unbroken_runs,
     welch_in_air,
 )
 
-AXES = ("roll", "pitch", "yaw")
 NOISE_FROM_HZ = 20.0  # below this the gyro sees the flight itself, not noise
 MIN_RAW_RATE_HZ = 400.0  # sensor_gyro slower than this cannot show the noise the filters face
 # A raw series missing at least this share of its samples outside the logging dropouts is
@@ -57,6 +56,9 @@ FILTER_PARAMS = (
     ("IMU_GYRO_NF1_BW", "Hz"),
     ("IMU_GYRO_DNF_EN", ""),
 )
+# The dynamic notch's own settings, listed after IMU_GYRO_DNF_EN when the log has them (absent
+# ones are not named: older firmware has no dynamic notch). HMC is a count of harmonics.
+DNF_PARAMS = (("IMU_GYRO_DNF_HMC", ""), ("IMU_GYRO_DNF_BW", "Hz"), ("IMU_GYRO_DNF_MIN", "Hz"))
 _HINT = "log the raw gyro with SDLOG_PROFILE bit 8 (Raw FIFO high-rate IMU (Gyro), value 256)"
 
 CANONICALS = (
@@ -64,10 +66,6 @@ CANONICALS = (
     *(f"gyro.{c}" for c in "xyz"),
     *(f"rate.{axis}.measured" for axis in AXES),
 )
-
-
-def _hull(spans: list[Span]) -> Span:
-    return float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans))
 
 
 def _raw_gyro(ctx: AnalysisContext) -> tuple[str, np.ndarray, np.ndarray] | str:
@@ -84,7 +82,7 @@ def _raw_gyro(ctx: AnalysisContext) -> tuple[str, np.ndarray, np.ndarray] | str:
     if any(r is None for r in refs):
         return "no raw gyro: the log has neither sensor_gyro_fifo nor sensor_gyro; " + _HINT
     signals = [log.signal(r) for r in refs]
-    fs = sample_rate(signals[0].t)
+    fs = median_rate(signals[0].t)
     if not (math.isfinite(fs) and fs >= MIN_RAW_RATE_HZ):
         rate = f"{fs:.0f} Hz" if math.isfinite(fs) else "too few samples"
         return (
@@ -98,7 +96,7 @@ def _raw_gyro(ctx: AnalysisContext) -> tuple[str, np.ndarray, np.ndarray] | str:
 def _filters(params: dict[str, float]) -> str:
     present = [
         f"{name} {params[name]:g}" + (f" {unit}" if unit else "")
-        for name, unit in FILTER_PARAMS if name in params
+        for name, unit in (*FILTER_PARAMS, *DNF_PARAMS) if name in params
     ]
     absent = [name for name, _ in FILTER_PARAMS if name not in params]
     text = "filter parameters: " + (", ".join(present) if present else "none in the log")
@@ -115,11 +113,8 @@ class _Raw:
     source: str  # the topic it came from
     runs: list[Span]  # unbroken stretches inside the in-air spans (spectrum.unbroken_runs)
     missing: float  # share of the expected samples missing outside the logging dropouts
-
-
-def _band_rms(f: np.ndarray, psd: np.ndarray, lo: float, hi: float) -> float:
-    inside = (f >= lo) & (f <= hi + 1e-9)
-    return math.sqrt(float(np.sum(psd[inside])) * float(f[1] - f[0]))
+    spans: list[Span]  # the in-air spans cut at the logging dropouts
+    in_air: list[Span]  # the in-air spans before the cut
 
 
 def _share(rms: float, total_rms: float) -> str:
@@ -129,13 +124,25 @@ def _share(rms: float, total_rms: float) -> str:
 
 
 def _no_spectrum(raw: _Raw) -> str:
-    if raw.missing >= MIN_MISSING:
+    """Why no spectrum segment fits: the logging dropouts when no span between them holds
+    one (named only when they cut air time that did), else the holes in the raw series."""
+    segment = f"a {SEGMENT_S:g} s spectrum segment"
+    holes = raw.missing >= MIN_MISSING
+    if longest(raw.spans) < SEGMENT_S:
+        why = no_room(segment, SEGMENT_S, raw.spans, raw.in_air)
+        if holes:
+            why += (
+                f"; the raw gyro ({raw.source}) also misses {raw.missing * 100:.0f} % of its "
+                f"samples outside the dropouts"
+            )
+        return why
+    if holes:
         return (
             f"the raw gyro ({raw.source}) is not continuous: {raw.missing * 100:.0f} % of its "
             f"samples are missing outside the logging dropouts, and no unbroken stretch is long "
-            f"enough for a {SEGMENT_S:.0f} s spectrum segment"
+            f"enough for {segment}"
         )
-    return f"no in-air span is long enough for a {SEGMENT_S:.0f} s spectrum segment"
+    return no_room(segment, SEGMENT_S, raw.spans, raw.in_air)
 
 
 def _axis(
@@ -152,14 +159,14 @@ def _axis(
         return finding, None, {}, {}
 
     f, psd = raw_spec
-    fs_raw = sample_rate(raw.signal.t)
+    fs_raw = median_rate(raw.signal.t)
     raw_nyquist = fs_raw / 2.0
-    raw_rms = _band_rms(f, psd, NOISE_FROM_HZ, raw_nyquist)
+    raw_rms = band_rms(f, psd, NOISE_FROM_HZ, raw_nyquist, lo_tol=0.0)
     measures = {f"noise.{axis}.raw_rms": raw_rms}
     derived = {raw_ref[len("derived:"):]: Signal(raw_ref, f, to_db(psd), PSD_UNIT)}
 
     # Raw against filtered over the band both show, then the raw over its own full band.
-    fs_filt = sample_rate(filtered.t)
+    fs_filt = median_rate(filtered.t)
     filt_spec = (
         welch_in_air(filtered, raw.runs)  # the same stretches of flight as the raw
         if math.isfinite(fs_filt) and fs_filt / 2.0 > NOISE_FROM_HZ else None
@@ -171,8 +178,8 @@ def _axis(
     if filt_spec is not None:
         ff, fpsd = filt_spec
         common = min(raw_nyquist, fs_filt / 2.0)
-        filt_rms = _band_rms(ff, fpsd, NOISE_FROM_HZ, common)
-        raw_common = _band_rms(f, psd, NOISE_FROM_HZ, common)
+        filt_rms = band_rms(ff, fpsd, NOISE_FROM_HZ, common, lo_tol=0.0)
+        raw_common = band_rms(f, psd, NOISE_FROM_HZ, common, lo_tol=0.0)
         measures[f"noise.{axis}.raw_rms_common"] = raw_common
         measures[f"noise.{axis}.filtered_rms"] = filt_rms
         derived[filt_ref[len("derived:"):]] = Signal(filt_ref, ff, to_db(fpsd), PSD_UNIT)
@@ -246,10 +253,11 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             f"steps, with or without roll 180) are supported, so the raw gyro cannot be put "
             f"in the body frame"
         )
-    spans = split_spans(air(ctx), ctx.log.dropouts)
+    in_air = air(ctx)
+    spans = split_spans(in_air, ctx.log.dropouts)
     if not spans:
         raise NotApplicable("the log has no in-air time")
-    hull = _hull(spans)
+    whole = hull(spans)
     # One clock for the three axes, so the holes (FIFO messages the logger skipped, which are
     # not logging dropouts) are found once. No spectrum interpolates across one.
     runs, missing = unbroken_runs(Signal("derived:noise.raw", t, body[0], "rad/s"), spans)
@@ -260,8 +268,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             out.not_applicable.append(f"{axis}: the log has no rate.{axis}.measured")
             continue
         raw_axis = _Raw(Signal(f"derived:noise.{axis}.raw", t, body[i], "rad/s"), source, runs,
-                        missing)
-        finding, plot, measures, derived = _axis(ctx, axis, raw_axis, filtered, hull)
+                        missing, spans, in_air)
+        finding, plot, measures, derived = _axis(ctx, axis, raw_axis, filtered, whole)
         out.findings.append(finding)
         if plot is not None:
             out.plots.append(plot)

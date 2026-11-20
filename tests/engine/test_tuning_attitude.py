@@ -410,7 +410,7 @@ def test_quad_log_roll_attitude_is_gated_by_stick_input(quad_log_path):
 def test_vibrating_and_unstable_quad_attitude_steps(fifo_vibrating_path, fifo_unstable_path):
     # (rise s, overshoot fraction, delay s); 10 % / 3 points / 5 ms
     expected = {
-        fifo_vibrating_path: {"roll": (0.184, 0.060, 0.003), "pitch": (0.193, 0.143, 0.013)},
+        fifo_vibrating_path: {"pitch": (0.193, 0.143, 0.013)},
         fifo_unstable_path: {"pitch": (0.164, 0.300, 0.022)},
     }
     for path, axes in expected.items():
@@ -425,12 +425,23 @@ def test_vibrating_and_unstable_quad_attitude_steps(fifo_vibrating_path, fifo_un
             assert m[f"attitude.{axis}.step_skill"] >= 0.85
         yaw = _att_step(out, "yaw")
         assert yaw.value is None and yaw.level == "info"
+    # The vibrating quad's roll fits (rise 184 ± 8 ms, overshoot 6 ± 2 %) but its delay's spread
+    # exceeds the delay, so its numbers are withheld (controller ruling, final fix wave).
+    roll = _att_step(_real_step(fifo_vibrating_path), "roll")
+    assert roll.value is None and roll.level == "info"
+    assert roll.plot == "tuning.attitude.roll.step"  # the curve is still plotted
+    assert roll.detail.endswith(
+        "not measured: the response varies too much between windows to give a number "
+        "(delay 3 ± 3 ms)."
+    ), roll.detail
     # The unstable quad's roll fitted (68 % overshoot, 112 ms delay) until the inverse-response
-    # gate: its 42 Hz oscillation keeps the curve near -0.3 for 100 ms, -0.71 at its lowest.
+    # gate: its 42 Hz oscillation keeps the curve near -0.3 for 100 ms, -0.65 at its lowest
+    # (-0.71 until stretches without a setpoint sample were cut out, final fix wave: after each
+    # dropout the windows now start on the setpoint's first sample).
     # It flies ALTCTL, where the sticks drive the attitude setpoint: no mode cause is named.
     roll = _att_step(_real_step(fifo_unstable_path), "roll")
     assert roll.value is None
     assert (
-        "first moves the wrong way (to -0.71 of its final value): the setpoint reacts to the "
+        "first moves the wrong way (to -0.65 of its final value): the setpoint reacts to the "
         "measured motion, or an oscillation masks the response (closed loop)"
     ) in roll.detail

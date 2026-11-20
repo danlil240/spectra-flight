@@ -16,16 +16,33 @@ from ...results import Finding, PlotPanel, PlotSpec, Segment
 from ...signals import Signal
 from .._common import Span, air
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
-from .loops import LOOPS, Loop, loop_pair, median_rate, no_setpoint_in_flight, split_spans
+from .loops import (
+    LOOPS,
+    Loop,
+    hull,
+    loop_pair,
+    median_rate,
+    no_setpoint_in_flight,
+    split_spans,
+)
 from .step_response import StepCurve, StepFit, deconvolve, fit_step, fitted_step
 
 # Overshoot (%) above which a loop's step response is a warning. Loops not listed have no
 # limit and their findings are info (design: rate-loop overshoot above 30 % is a warning).
 OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
+# A fit whose numbers the kept windows disagree on is withheld (controller ruling): when the
+# bootstrap spread of the delay exceeds MAX_DELAY_SPREAD times the delay, or that of the rise
+# time MAX_RISE_SPREAD times the rise time. The curve is still plotted.
+MAX_DELAY_SPREAD = 1.0
+MAX_RISE_SPREAD = 0.5
 
 CANONICALS = tuple(
     dict.fromkeys(name for loop in LOOPS.values() for name in (*loop.setpoint, *loop.measured))
 )
+
+
+# StepFit.std keys whose measure is named after the fitted value's own measure
+_STD_NAMES = {"zeta": "damping", "wn": "natural_freq_rad_s"}
 
 
 def _pm(value: float, spread: float, unit: str) -> str:
@@ -50,6 +67,20 @@ def _reading(title: str, fit: StepFit, n_windows: int, skill: float) -> str:
         f"model explains {math.floor(skill * 100):.0f} % of what the setpoint alone does not)"
     )
     return text + (f"; {fit.note}." if fit.note else ".")
+
+
+def _too_spread(fit: StepFit) -> str | None:
+    """Why the fit's numbers are withheld when the windows disagree on them; None when they
+    agree well enough, or when the spread is unknown (the detail says why)."""
+    std = fit.std
+    wide = []
+    if std["rise_time_s"] > MAX_RISE_SPREAD * fit.rise_time_s:
+        wide.append(f"rise {_pm(fit.rise_time_s * 1000, std['rise_time_s'] * 1000, 'ms')}")
+    if std["delay_s"] > MAX_DELAY_SPREAD * fit.delay_s:
+        wide.append(f"delay {_pm(fit.delay_s * 1000, std['delay_s'] * 1000, 'ms')}")
+    if not wide:
+        return None
+    return f"the response varies too much between windows to give a number ({', '.join(wide)})"
 
 
 def _derived(
@@ -95,14 +126,15 @@ def _axis(
         sp, meas, spans, loop, fs, in_air
     )
     if isinstance(curve, str):
-        hull = (float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans)))
         finding = Finding(
             fid, "tuning", "info", title, f"{title} not measured: {curve}.", None, "%", limit,
-            limit_kind, hull, [sp_ref, meas_ref],
+            limit_kind, hull(spans), [sp_ref, meas_ref],
         )
         return finding, None, {}, {}
 
     fit = fit_step(curve, fs, loop.name, _mode(curve.windows, modes or []))
+    if isinstance(fit, StepFit):
+        fit = _too_spread(fit) or fit
     fitted = fit if isinstance(fit, StepFit) else None
     derived = _derived(loop, axis, curve, fitted)
     i = int(np.argmax(curve.inputs))  # the window with the most stick input
@@ -146,7 +178,7 @@ def _axis(
         measures[f"{base}.step_vaf"] = float(curve.vaf)  # fraction
     for key, spread in fitted.std.items():
         if math.isfinite(spread):  # unknown spreads are explained in the detail, not stored
-            measures[f"{base}.{key}_std"] = float(spread)
+            measures[f"{base}.{_STD_NAMES.get(key, key)}_std"] = float(spread)
     return finding, plot, measures, derived
 
 

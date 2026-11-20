@@ -2,6 +2,7 @@ import dataclasses
 import functools
 import json
 import math
+import re
 
 import numpy as np
 import pytest
@@ -239,7 +240,11 @@ def test_octo_fifo_logs_have_no_span_for_a_spectrum(fifo_octo_path, fifo_octo_qu
         for name in (*AXES, "motors"):
             f = _finding(out, name)
             assert f.value is None and f.level == "info"
-            assert "no in-air span is long enough for a 1 s spectrum segment" in f.detail
+            # the dropouts are named: the air time held a segment before they cut it
+            assert re.search(
+                r"no in-air span between logging dropouts holds a 1 s spectrum segment \(the "
+                r"longest is 0\.(15|096) s\)", f.detail
+            ), f.detail
 
 
 @pytest.mark.reallog

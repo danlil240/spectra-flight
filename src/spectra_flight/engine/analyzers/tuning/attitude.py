@@ -14,7 +14,6 @@ import numpy as np
 from ... import topic_map
 from ...signals import FlightLog, Signal
 
-AXES = ("roll", "pitch", "yaw")
 # A setpoint older than this is not held: PX4 publishes the attitude setpoint at tens of Hz in
 # every mode that controls attitude, so a longer gap means it was not controlled (Acro, say).
 HOLD_MAX_S = 0.5
@@ -138,7 +137,7 @@ def attitude_signals(
     def signals(kind: str, rows: np.ndarray) -> list[Signal]:
         return [
             Signal(f"derived:attitude.{axis}.{kind}", t_ref, rows[i], "rad")
-            for i, axis in enumerate(AXES)
+            for i, axis in enumerate(topic_map.AXES)
         ]
 
     return signals("setpoint", setpoint), signals("measured", measured), signals("error", error)

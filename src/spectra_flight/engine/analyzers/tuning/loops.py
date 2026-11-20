@@ -38,15 +38,17 @@ class Loop:
     hold_setpoint: bool = True
 
 
-_RATE_AXES = ("roll", "pitch", "yaw")
-_NED_AXES = ("north", "east", "down")  # local position x, y, z
+AXES = topic_map.AXES  # body axes: roll, pitch, yaw
+NED_AXES = ("north", "east", "down")  # local position x, y, z
+N_MOTORS = 12  # motors.output0 .. output11
+RATE_HINT = "log at a higher rate (SDLOG_PROFILE bit 4, High rate, value 16)"
 
 LOOPS: dict[str, Loop] = {
     "rate": Loop(
         "rate",
-        _RATE_AXES,
-        tuple(f"rate.{a}.setpoint" for a in _RATE_AXES),
-        tuple(f"rate.{a}.measured" for a in _RATE_AXES),
+        AXES,
+        tuple(f"rate.{a}.setpoint" for a in AXES),
+        tuple(f"rate.{a}.measured" for a in AXES),
         "rad/s",
         1.5,
         0.5,
@@ -54,7 +56,7 @@ LOOPS: dict[str, Loop] = {
     ),
     "attitude": Loop(
         "attitude",
-        _RATE_AXES,
+        AXES,
         tuple(f"attitude_setpoint.q{i}" for i in range(4)),
         tuple(f"attitude.q{i}" for i in range(4)),
         "rad",
@@ -66,7 +68,7 @@ LOOPS: dict[str, Loop] = {
     ),
     "velocity": Loop(
         "velocity",
-        _NED_AXES,
+        NED_AXES,
         tuple(f"velocity_setpoint.{c}" for c in "xyz"),
         tuple(f"velocity.{c}" for c in "xyz"),
         "m/s",
@@ -77,7 +79,7 @@ LOOPS: dict[str, Loop] = {
     # Positions are integrals with an arbitrary origin, like attitude angles: differenced.
     "position": Loop(
         "position",
-        _NED_AXES,
+        NED_AXES,
         tuple(f"position_setpoint.{c}" for c in "xyz"),
         tuple(f"position.{c}" for c in "xyz"),
         "m",
@@ -90,6 +92,46 @@ LOOPS: dict[str, Loop] = {
 }
 
 
+# A canonical setpoint whose last sample is older than this many of its median sample periods
+# is not being published: PX4 publishes vehicle_local_position_setpoint only while position
+# control runs (not in Stabilized or Acro), and the topic then stops rather than turning NaN.
+# Held or interpolated across the silence it would be compared with a flight it never
+# commanded. Five periods is 0.5 s at the 10 Hz the local position setpoint is logged at, the
+# attitude loop's HOLD_MAX_S, and far beyond logging jitter; at the rate setpoint's hundreds of
+# Hz it finds only lost messages, which are cut out as well.
+STALE_PERIODS = 5.0
+
+
+def setpoint_silences(t: np.ndarray, hold: bool) -> list[tuple[float, float]]:
+    """(start, end), in time order, of each stretch where a setpoint sampled at the sorted
+    unique times `t` is not published: before its first sample, after its last, and inside
+    every gap longer than STALE_PERIODS median periods. Held (zero order), a silence starts
+    STALE_PERIODS periods after the last sample; interpolated, at that sample, since any
+    point inside the gap mixes in a value from its far side. Empty for under two samples."""
+    t = np.asarray(t, dtype=np.float64)
+    if len(t) < 2:
+        return []
+    dt = np.diff(t)
+    limit = STALE_PERIODS * float(np.median(dt[dt > 0])) if (dt > 0).any() else math.inf
+    lag = limit if hold else 0.0
+    out = [(-math.inf, float(t[0]))]
+    out += [(float(t[i]) + lag, float(t[i + 1])) for i in np.flatnonzero(dt > limit)]
+    out.append((float(t[-1]) + lag, math.inf))
+    return out
+
+
+def silent(t: np.ndarray, silences: list[tuple[float, float]]) -> np.ndarray:
+    """True at the times strictly inside one of the (start, end) stretches (setpoint_silences)."""
+    t = np.asarray(t, dtype=np.float64)
+    if not silences:
+        return np.zeros(len(t), dtype=bool)
+    starts = np.array([a for a, _ in silences])
+    ends = np.array([b for _, b in silences])
+    k = np.searchsorted(starts, t, side="left") - 1  # the last stretch starting before t
+    kk = np.clip(k, 0, len(starts) - 1)
+    return (k >= 0) & (t < ends[kk])
+
+
 def loop_signals(
     ctx: AnalysisContext, loop: Loop, axis: str
 ) -> tuple[Signal, Signal, Signal] | str:
@@ -97,7 +139,8 @@ def loop_signals(
     samples) of one loop axis; a str says what the log lacks.
 
     Source "canonical": the logged signals, named by their references, and the setpoint
-    interpolated onto the measured times. Source "attitude": derived angles named
+    interpolated onto the measured times; the error is NaN where the setpoint is not published
+    (setpoint_silences). Source "attitude": derived angles named
     "derived:attitude.<axis>.setpoint" and ".measured", and the rotation error
     "derived:attitude.<axis>.error", all at the measured attitude's samples.
     """
@@ -119,6 +162,7 @@ def loop_signals(
     sp, meas = log.signal(sp_ref), log.signal(meas_ref)
     t = meas.t
     error = sp.at(t) - np.asarray(meas.y, dtype=np.float64)  # NaN outside the setpoint
+    error[silent(t, setpoint_silences(clean(sp)[0], hold=False))] = np.nan
     return sp, meas, Signal(f"derived:{loop.name}.{axis}.error", t, error, loop.unit)
 
 
@@ -140,10 +184,23 @@ def no_setpoint_in_flight(loop: Loop, sp: Signal, spans: list[Span]) -> str | No
     return f"no {loop.name} setpoint in flight (likely not controlled in the modes flown)"
 
 
-def split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[Span]:
-    """The spans cut at every dropout (start, duration), so no analysis straddles lost data."""
+# ULog records a dropout's duration in whole milliseconds. One of 0 ms lost under a millisecond
+# of log time: at most one sample of a loop signal logged at up to 1 kHz, which interpolation
+# bridges, and the raw gyro FIFO finds its own holes (spectrum.unbroken_runs). Cutting at it
+# only left sub-millisecond slivers of air time (the octo FIFO logs hold hundreds of them), so
+# dropouts shorter than this are ignored.
+MIN_DROPOUT_S = 1e-3
+
+
+def split_spans(
+    spans: list[Span], dropouts: list[tuple[float, float]], min_s: float = MIN_DROPOUT_S
+) -> list[Span]:
+    """The spans cut at every dropout (start, duration) of at least `min_s`, so no analysis
+    straddles lost data. Callers cutting at gaps of their own (a missing setpoint) pass 0."""
     out = list(spans)
     for d0, dur in sorted(dropouts):
+        if dur < min_s:
+            continue
         d1 = d0 + dur
         cut: list[Span] = []
         for t0, t1 in out:
@@ -156,6 +213,47 @@ def split_spans(spans: list[Span], dropouts: list[tuple[float, float]]) -> list[
                 cut.append((d1, t1))
         out = cut
     return out
+
+
+def longest(spans: list[Span]) -> float:
+    """Length of the longest span, 0 when there is none."""
+    return max((t1 - t0 for t0, t1 in spans), default=0.0)
+
+
+def hull(spans: list[Span]) -> Span:
+    """From the first span's start to the last one's end: the window of a finding that covers
+    all of the air time, or has no better place to point."""
+    return float(min(t0 for t0, _ in spans)), float(max(t1 for _, t1 in spans))
+
+
+def no_room(
+    what: str,
+    length_s: float,
+    spans: list[Span],
+    in_air: list[Span] | None,
+    shown: list[Span] | None = None,
+) -> str:
+    """Why no `what` (length_s long) fits in `spans`, the in-air spans cut at the logging
+    dropouts. The dropouts are named only when they are why: the air time before they cut it
+    (`in_air`) held one and `spans` hold none. Otherwise no unbroken span is long enough (a
+    short flight, say). The longest of `shown` (default `spans`) is given."""
+    cut = in_air is not None and longest(in_air) >= length_s and longest(spans) < length_s
+    where = "in-air span between logging dropouts" if cut else "unbroken in-air span"
+    most = longest(spans if shown is None else shown)
+    return f"no {where} holds {what} (the longest is {most:.2g} s)"
+
+
+def motor_number(ref: str) -> int:
+    """1-based motor number from "actuator_motors.control[i]"."""
+    return int(ref[ref.index("[") + 1 : ref.index("]")]) + 1
+
+
+def evidence_spans(spans: list[Span], window_s: float) -> list[Span]:
+    """The spans an evidence window of window_s may be laid in: those at least
+    min(window_s, the longest span) long. A sliver between two dropouts holds a few samples
+    whose mean can beat any real window; when no span holds a window, the longest stands in."""
+    floor = min(window_s, longest(spans)) - 1e-9
+    return [(t0, t1) for t0, t1 in spans if t1 - t0 >= floor]
 
 
 def clean(s: Signal) -> tuple[np.ndarray, np.ndarray]:
@@ -199,6 +297,12 @@ def uniform_pair(
     first sample) or, with hold=False, linearly interpolated, and the measurement linearly
     interpolated onto it."""
     return pair_on_grid(clean(sp), clean(meas), t0, t1, fs, hold)
+
+
+def percent(fraction: float) -> str:
+    """A fraction as whole percent, the way every tuning detail writes it: "40 %", never
+    "-0 %" (a value that rounds to zero is "0 %")."""
+    return f"{round(100.0 * fraction)} %"  # round() gives an int, which has no -0
 
 
 def median_rate(t: np.ndarray) -> float:

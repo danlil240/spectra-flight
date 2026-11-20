@@ -40,7 +40,9 @@ FITTED = (
     "rise_time_s", "overshoot", "delay_s", "damping", "natural_freq_rad_s", "step_vaf",
     "step_skill",
 )
-SPREAD = ("rise_time_s_std", "overshoot_std", "delay_s_std")
+SPREAD = (
+    "rise_time_s_std", "overshoot_std", "delay_s_std", "damping_std", "natural_freq_rad_s_std",
+)
 
 
 def _ctx(log, segments=None):
@@ -137,6 +139,49 @@ def test_an_unknown_spread_is_explained_in_the_detail():
         "(41 windows, model explains 99 % of what the setpoint alone does not); "
         "spread unknown: 20 of 30 bootstrap refits never reached 90 % of their gain."
     )
+
+
+def _spread_fit(delay, delay_std, rise, rise_std):
+    return step.StepFit(
+        1.0, 40.0, 0.6, delay, rise, 0.0, 0.01,
+        {"delay_s": delay_std, "rise_time_s": rise_std, "overshoot": 0.31},
+    )
+
+
+@pytest.mark.parametrize(("fit", "why"), [
+    # the 48 Hz quad's yaw rate step, which published "delay 52 ± 76 ms, overshoot 0 ± 31 %"
+    (_spread_fit(0.052, 0.076, 0.194, 0.047), "delay 52 ± 76 ms"),
+    (_spread_fit(0.020, 0.002, 0.100, 0.060), "rise 100 ± 60 ms"),
+    (_spread_fit(0.010, 0.020, 0.100, 0.060), "rise 100 ± 60 ms, delay 10 ± 20 ms"),
+])
+def test_a_spread_wider_than_the_value_withholds_the_numbers(fit, why):
+    assert step._too_spread(fit) == (
+        f"the response varies too much between windows to give a number ({why})"
+    )
+
+
+@pytest.mark.parametrize("fit", [
+    _spread_fit(0.020, 0.019, 0.100, 0.049),  # under both limits
+    _spread_fit(0.020, math.nan, 0.100, math.nan),  # unknown: the detail explains it
+])
+def test_a_spread_within_the_limits_keeps_the_numbers(fit):
+    assert step._too_spread(fit) is None
+
+
+def test_a_withheld_fit_still_plots_its_curve(monkeypatch):
+    fit = _spread_fit(0.052, 0.076, 0.194, 0.047)
+    monkeypatch.setattr(step, "fit_step", lambda *args, **kwargs: fit)
+    out = _analyze(quad_hover_log())
+    f = _finding(out, "roll")
+    assert f.value is None and f.level == "info"
+    assert f.detail == (
+        "Roll rate step response not measured: the response varies too much between windows "
+        "to give a number (delay 52 ± 76 ms)."
+    )
+    assert f.plot == "tuning.rate.roll.step"
+    lag = _plot(out, "roll").panels[0]
+    assert lag.labels == ["mean", "+1 std", "-1 std"]  # the curve, no fitted line
+    assert not any(k.startswith("rate.roll.") for k in out.measures)
 
 
 def test_overshoot_above_30_percent_warns():
@@ -278,9 +323,10 @@ def test_position_step_matches_the_generator():
 _OFF_GRID_RUNS = [19.25 + 12.5 * k for k in range(6)]
 
 
-def _north_velocity_runs(length_s):
+def _north_velocity_runs(length_s, published_only=False):
     """Signals and spans of the velocity_loop flight with its north velocity setpoint finite
-    only in _OFF_GRID_RUNS, each length_s long."""
+    only in _OFF_GRID_RUNS, each length_s long; with published_only, not NaN but not
+    published outside them (the topic stops, as in Stabilized)."""
     log = quad_hover_log(velocity_loop=True)
     topics = dict(log.topics)
     data = dict(topics[("vehicle_local_position_setpoint", 0)])
@@ -288,7 +334,10 @@ def _north_velocity_runs(length_s):
     finite = np.zeros(len(t), bool)
     for a in _OFF_GRID_RUNS:
         finite |= (t >= a) & (t <= a + length_s)
-    data["vx"] = np.where(finite, data["vx"], np.nan)
+    if published_only:
+        data = {k: v[finite] for k, v in data.items()}
+    else:
+        data["vx"] = np.where(finite, data["vx"], np.nan)
     topics[("vehicle_local_position_setpoint", 0)] = data
     log = dataclasses.replace(log, topics=topics)
     sp, meas = loop_pair(_ctx(log), LOOPS["velocity"], "north")
@@ -304,8 +353,10 @@ def test_windows_are_laid_on_the_finite_setpoint_runs():
         assert any(a <= w0 and w1 <= a + 11.0 for a in _OFF_GRID_RUNS), (w0, w1)
 
 
-def test_a_missing_setpoint_is_named_when_it_costs_every_window():
-    sp, meas, spans = _north_velocity_runs(8.0)  # every run shorter than a window
+@pytest.mark.parametrize("published_only", [False, True])
+def test_a_missing_setpoint_is_named_when_it_costs_every_window(published_only):
+    # every run shorter than a window; outside them NaN, or not published at all
+    sp, meas, spans = _north_velocity_runs(8.0, published_only)
     reason = deconvolve(sp, meas, spans, LOOPS["velocity"], median_rate(meas.t))
     assert isinstance(reason, str)
     missing = re.fullmatch(
@@ -317,6 +368,70 @@ def test_a_missing_setpoint_is_named_when_it_costs_every_window():
     assert missing, reason
     # 102 s in the air, about 6 x 8 s of it with a setpoint
     assert int(missing.group(1)) == pytest.approx(102 - 6 * 8, abs=2)
+
+
+_SILENT = (20.0, 60.0)
+
+
+@functools.cache
+def _silent_setpoint_log():
+    """The velocity_loop flight with the local position setpoint not published from 20 to
+    60 s, as PX4 does in Stabilized or Acro, while the vehicle drifts 5 m north and east."""
+    log = quad_hover_log(velocity_loop=True)
+    topics = dict(log.topics)
+    sp = topics[("vehicle_local_position_setpoint", 0)]
+    keep = ~((sp["timestamp"] > _SILENT[0]) & (sp["timestamp"] < _SILENT[1]))
+    topics[("vehicle_local_position_setpoint", 0)] = {k: v[keep] for k, v in sp.items()}
+    lp = dict(topics[("vehicle_local_position", 0)])
+    t = lp["timestamp"]
+    m = (t > _SILENT[0]) & (t < _SILENT[1])
+    phase = (t[m] - _SILENT[0]) / (_SILENT[1] - _SILENT[0]) * np.pi
+    for c in "xy":
+        lp[c] = np.array(lp[c], dtype=np.float64)
+        lp[c][m] += 5.0 * np.sin(phase)
+        lp[f"v{c}"] = np.array(lp[f"v{c}"], dtype=np.float64)
+        lp[f"v{c}"][m] += 5.0 * np.pi / (_SILENT[1] - _SILENT[0]) * np.cos(phase)
+    topics[("vehicle_local_position", 0)] = lp
+    return dataclasses.replace(log, topics=topics)
+
+
+def _local_out(log):
+    return _analyze(log, analyzer_list=[tracking.ANALYZER, step.ANALYZER])
+
+
+def test_a_silent_setpoint_is_left_out_of_tracking():
+    base = _local_out(quad_hover_log(velocity_loop=True))
+    out = _local_out(_silent_setpoint_log())
+    for loop in ("velocity", "position"):
+        for axis in ("north", "east"):
+            fid = f"tuning.{loop}.{axis}.tracking"
+            before = next(f for f in base.findings if f.id == fid)
+            after = next(f for f in out.findings if f.id == fid)
+            # neither held nor interpolated across the silence: the drift does not count
+            assert after.value == pytest.approx(before.value, rel=0.3), fid
+            err = out.derived[f"{loop}.{axis}.error"]
+            inside = (err.t > _SILENT[0] + 1.0) & (err.t < _SILENT[1])
+            assert np.isnan(err.y[inside]).all(), fid
+
+
+def test_a_silent_setpoint_is_named_when_the_step_is_refused():
+    out = _local_out(_silent_setpoint_log())
+    for loop in ("velocity", "position"):
+        for axis in NED_AXES:
+            f = _finding(out, axis, loop)
+            assert f.value is not None or "setpoint is missing for" in f.detail, f.detail
+            if f.value is not None:  # no kept window reaches into the silence
+                windows = [w for w in _step_windows(out, loop, axis)]
+                assert all(w1 <= _SILENT[0] + 1.0 or w0 >= _SILENT[1] for w0, w1 in windows)
+
+
+def _step_windows(out, loop, axis):
+    log = _silent_setpoint_log()
+    ctx = _ctx(log)
+    sp, meas = loop_pair(ctx, LOOPS[loop], axis)
+    curve = deconvolve(sp, meas, split_spans(air(ctx), log.dropouts), LOOPS[loop],
+                       median_rate(meas.t))
+    return curve.windows if isinstance(curve, StepCurve) else []
 
 
 def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
@@ -460,16 +575,17 @@ def _check_real(out, expected):
 # crossing), so both are refused; yaw explains 98 % but does not fit a second-order loop
 # (residual 15 %). The quad logs them at 48 Hz: roll and pitch follow
 # their setpoints too loosely (40 % and 32 % explained, under the 50 % gate); yaw (76 %) fits
-# with wide spreads.
+# with spreads so wide (delay 52 ± 76 ms) that its numbers are withheld.
 OCTO_EXPECTED = {
     "roll": "the step response first moves the wrong way (to -0.25 of its final value)",
     "pitch": "the step response first moves the wrong way (to -0.31 of its final value)",
     "yaw": "does not fit a second-order loop",
 }
 QUAD_EXPECTED = {
-    "roll": "the model explains 40%",
-    "pitch": "the model explains 32%",
-    "yaw": (0.194, 0.0, 0.0521, "info"),
+    "roll": "the model explains 40 %",
+    "pitch": "the model explains 32 %",
+    # fitted rise 194 ± 47 ms, overshoot 0 ± 31 %, delay 52 ± 76 ms: withheld (ruling)
+    "yaw": "the response varies too much between windows to give a number (delay 52 ± 76 ms)",
 }
 
 
@@ -544,7 +660,7 @@ def test_vibrating_and_unstable_quad_rate_steps_are_refused(
     out = _real(fifo_unstable_path)
     assert -10.0 <= _inverse(_finding(out, "pitch")) < -0.5
     assert "does not fit a second-order loop" in _finding(out, "roll").detail
-    assert "the model explains 33%" in _finding(out, "yaw").detail
+    assert "the model explains 33 %" in _finding(out, "yaw").detail
 
 
 @pytest.mark.reallog

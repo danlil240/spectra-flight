@@ -1,5 +1,6 @@
 import functools
 import math
+import re
 import warnings
 
 import numpy as np
@@ -69,8 +70,11 @@ def test_fit_recovers_the_generator_system(zeta, delay):
     assert fit.delay_s == pytest.approx(delay, abs=0.001)
     assert fit.overshoot * 100 == pytest.approx(true_overshoot * 100, abs=2.0)
     assert fit.rise_time_s == pytest.approx(true_rise, rel=0.10)
-    assert set(fit.std) == {"delay_s", "rise_time_s", "overshoot"}
+    assert set(fit.std) == {"delay_s", "rise_time_s", "overshoot", "zeta", "wn"}
     assert all(math.isfinite(v) and v > 0 for v in fit.std.values())
+    # the spread of the model's own parameters, small on the clean synthetic flight
+    assert fit.std["zeta"] < 0.1 * zeta
+    assert fit.std["wn"] < 0.1 * fit.wn
     assert fit.note == ""
 
 
@@ -110,6 +114,7 @@ def test_a_setpoint_that_is_the_measurement_gives_the_skill_reason():
         "the measured rate follows its setpoint without measurable dynamics: a model with no "
         "response explains it as well (skill "
     )
+    assert re.search(r"\(skill (0|-?[1-9]\d*) %\)$", out), out  # never "-0 %" or "15%"
 
 
 def test_a_response_unrelated_to_the_setpoint_gives_the_vaf_reason():
@@ -312,5 +317,7 @@ def test_clean_quad_roll_curve_dips_before_it_rises(fifo_clean_path):
     assert curve.mean[: int(0.025 * fs)].min() < -0.5
     fit = fit_step(curve, fs, "rate", "ALTCTL")  # the mode flown throughout
     assert isinstance(fit, str), fit
-    assert "first moves the wrong way (to -1.09 of its final value)" in fit
+    # -1.09 until stretches without a setpoint sample were cut out (final fix wave): after each
+    # dropout the windows now start on the setpoint's first sample, a few milliseconds later
+    assert "first moves the wrong way (to -1.08 of its final value)" in fit
     assert "fly in Acro or with sharp stick inputs" in fit

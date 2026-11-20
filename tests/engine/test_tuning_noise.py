@@ -96,6 +96,18 @@ def test_the_detail_names_rms_and_the_filter_parameters():
     assert "sensor_gyro_fifo" in detail
 
 
+def test_the_dynamic_notch_parameters_are_listed_when_present():
+    dnf = {"IMU_GYRO_DNF_EN": 3.0, "IMU_GYRO_DNF_HMC": 3.0, "IMU_GYRO_DNF_BW": 15.0,
+           "IMU_GYRO_DNF_MIN": 25.0}
+    text = noise._filters({"IMU_GYRO_CUTOFF": 30.0, **dnf})
+    assert ("IMU_GYRO_DNF_EN 3, IMU_GYRO_DNF_HMC 3, IMU_GYRO_DNF_BW 15 Hz, "
+            "IMU_GYRO_DNF_MIN 25 Hz") in text
+    # absent, the dynamic notch's details are not listed as missing; the switch still is
+    text = noise._filters({"IMU_GYRO_CUTOFF": 30.0})
+    assert "IMU_GYRO_DNF_EN" in text
+    assert not any(n in text for n in ("DNF_HMC", "DNF_BW", "DNF_MIN"))
+
+
 def test_findings_point_at_the_in_air_hull():
     out = _synth()
     for axis in AXES:
@@ -295,7 +307,8 @@ def test_no_air_time_long_enough_gives_value_none_findings():
         f = _finding(out, axis)
         assert f.value is None and f.level == "info"
         assert f.window == pytest.approx(HULL, abs=0.2)
-        assert "segment" in f.detail
+        # the dropouts cut the air time, which held a segment before: they are named
+        assert "no in-air span between logging dropouts holds a 1 s spectrum segment" in f.detail
     assert out.plots == []
 
 
@@ -347,8 +360,13 @@ def test_octo_fifo_with_large_dropouts_completes(fifo_octo_path):
     assert {f.id for f in out.findings} == {f"tuning.noise.{axis}" for axis in AXES}
     for f in out.findings:
         assert f.level == "info" and f.window is not None and f.value is None
-        # about 44 % of the 8.4 kHz samples are not logged, outside the logging dropouts
-        m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
+        # the binding cause is the logging dropouts (no span between them over 0.15 s); about
+        # 44 % of the 8.4 kHz samples are not logged outside them besides
+        assert (
+            "no in-air span between logging dropouts holds a 1 s spectrum segment (the longest "
+            "is 0.15 s)"
+        ) in f.detail, f.detail
+        m = re.search(r"also misses (\d+) % of its samples outside the dropouts", f.detail)
         assert m and 35 <= int(m.group(1)) <= 55
 
 
@@ -384,7 +402,8 @@ def test_octo_quiet_fifo_and_octo_log_give_no_noise(fifo_octo_quiet_path, octo_l
     for axis in AXES:
         f = _finding(out, axis)
         assert f.value is None and f.level == "info"
-        m = re.search(r"not continuous: (\d+) % of its samples are missing", f.detail)
+        assert "no in-air span between logging dropouts holds a 1 s spectrum segment" in f.detail
+        m = re.search(r"also misses (\d+) % of its samples outside the dropouts", f.detail)
         assert m and 35 <= int(m.group(1)) <= 55
     out, na = _real(octo_log_path)  # no FIFO, sensor_gyro at 1 Hz
     assert out.findings == []
