@@ -243,6 +243,25 @@ def test_velocity_step_matches_the_generator():
         assert f"velocity.{axis}.step_vaf" in out.measures  # not differenced
 
 
+def test_position_step_matches_the_generator():
+    # The 10 Hz position setpoint is a sampled trajectory: held, it would lag by half a sample
+    # (about 45 ms here); interpolated (Loop.hold_setpoint False) it does not.
+    assert LOOPS["position"].hold_setpoint is False
+    assert all(LOOPS[name].hold_setpoint for name in ("rate", "attitude", "velocity"))
+    out = _synth(velocity_loop=True)
+    overshoot = math.exp(-VELOCITY_ZETA * math.pi / math.sqrt(1 - VELOCITY_ZETA**2))
+    for axis in NED_AXES:
+        f = _finding(out, axis, "position")
+        assert f.value is not None, f.detail
+        assert f.title == f"{axis.capitalize()} position step response"
+        assert f.level == "info" and f.limit is None
+        assert out.measures[f"position.{axis}.delay_s"] == pytest.approx(
+            VELOCITY_DELAY_S, abs=0.05
+        )
+        assert out.measures[f"position.{axis}.overshoot"] == pytest.approx(overshoot, abs=0.03)
+        assert f"position.{axis}.step_vaf" not in out.measures  # differenced: skill alone
+
+
 def test_a_coarse_log_keeps_the_curve_and_gives_the_slow_reason():
     out = _synth(rate_hz=50.0)
     for axis in AXES:

@@ -31,6 +31,11 @@ class Loop:
     # Deconvolve the sample-to-sample changes (step_response.deconvolve): for loops whose
     # signals are integrals, with a red spectrum and an arbitrary level (attitude angles).
     differenced: bool = False
+    # How the step analysis puts the setpoint on its grid. True: held (zero order), for
+    # step-like setpoints (sticks, doublets). False: linearly interpolated, for a setpoint that
+    # samples a smooth trajectory (the 10 Hz position setpoint), which held would lag by half
+    # a sample period and bias the delay by as much.
+    hold_setpoint: bool = True
 
 
 _RATE_AXES = ("roll", "pitch", "yaw")
@@ -80,6 +85,7 @@ LOOPS: dict[str, Loop] = {
         5.0,
         0.3,
         differenced=True,
+        hold_setpoint=False,
     ),
 }
 
@@ -168,25 +174,31 @@ def pair_on_grid(
     t0: float,
     t1: float,
     fs: float,
+    hold: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """uniform_pair on signals already passed through `clean`, so a caller resampling many
     windows sorts each signal once. A setpoint sample within a millionth of a period after a
-    grid point counts as at it, so float rounding of the grid never delays the hold."""
+    grid point counts as at it, so float rounding of the grid never delays the hold. With
+    hold=False the setpoint is linearly interpolated instead (Loop.hold_setpoint); a NaN sample
+    then makes the grid points on either side of it NaN."""
     n = int(np.floor((t1 - t0) * fs + 1e-9)) + 1
     grid = t0 + np.arange(n) / fs
     st, sy = sp
     mt, my = meas
+    if not hold:
+        return grid, np.interp(grid, st, sy), np.interp(grid, mt, my)
     idx = np.searchsorted(st, grid + 1e-6 / fs, side="right") - 1
     idx = np.clip(idx, 0, len(st) - 1)
     return grid, sy[idx], np.interp(grid, mt, my)
 
 
 def uniform_pair(
-    sp: Signal, meas: Signal, t0: float, t1: float, fs: float
+    sp: Signal, meas: Signal, t0: float, t1: float, fs: float, hold: bool = True
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Grid t0 + k/fs over [t0, t1], the setpoint held (zero order; the first value before its
-    first sample) and the measurement linearly interpolated onto it."""
-    return pair_on_grid(clean(sp), clean(meas), t0, t1, fs)
+    first sample) or, with hold=False, linearly interpolated, and the measurement linearly
+    interpolated onto it."""
+    return pair_on_grid(clean(sp), clean(meas), t0, t1, fs, hold)
 
 
 def median_rate(t: np.ndarray) -> float:

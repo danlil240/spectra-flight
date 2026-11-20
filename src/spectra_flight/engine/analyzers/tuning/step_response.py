@@ -145,6 +145,7 @@ def _level_skill(
     sp: tuple[np.ndarray, np.ndarray],
     meas: tuple[np.ndarray, np.ndarray],
     fs: float,
+    hold: bool = True,
 ) -> float:
     """Skill of a differenced loop, judged on the signals themselves: the measurement predicted
     by convolving the setpoint with h against the setpoint passed straight through, each
@@ -154,7 +155,7 @@ def _level_skill(
     n = len(h)
     model, baseline = 0.0, 0.0
     for w0, w1 in windows:
-        x, y = pair_on_grid(sp, meas, w0, w1, fs)[1:]
+        x, y = pair_on_grid(sp, meas, w0, w1, fs, hold)[1:]
         y = y[n - 1:]
         model += _detrended_sse(y - np.convolve(x, h, mode="valid"))
         baseline += _detrended_sse(y - x[n - 1:])
@@ -191,7 +192,7 @@ def deconvolve(
     # totals; the model's residual follows from A and b (see below).
     yty, y_sum, rows, identity_sse = 0.0, 0.0, 0, 0.0
     for w0, w1 in candidates:
-        x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs)[1:]
+        x, y = pair_on_grid(sp_clean, meas_clean, w0, w1, fs, loop.hold_setpoint)[1:]
         if not (np.isfinite(x).all() and np.isfinite(y).all()):
             continue
         spread = float(np.std(x))
@@ -231,7 +232,7 @@ def deconvolve(
     h = _impulse(a_all, b_all)
     if loop.differenced:
         vaf = math.nan
-        skill = _level_skill(h, windows, sp_clean, meas_clean, fs)
+        skill = _level_skill(h, windows, sp_clean, meas_clean, fs, loop.hold_setpoint)
     else:
         # sum (y - X h)^2 = y'y - 2 h'b + h'A h, over every regression row of the kept windows
         residual = yty - 2.0 * float(h @ b_all) + float(h @ a_all @ h)
