@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from spectra_flight.engine.signals import Signal
+from spectra_flight.engine.signals import Signal, parse_ref
 
 SCHEMA_VERSION = 1
 LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
@@ -93,6 +93,24 @@ class Results:
             if level in present:
                 return level
         return "pass"
+
+
+def referenced_topics(results: Results) -> set[str]:
+    """Names of the log topics that the findings' signals and the plots' panels refer to.
+
+    Derived signals and malformed references are left out.
+    """
+    refs = [ref for f in results.findings for ref in f.signals]
+    refs += [ref for plot in results.plots for panel in plot.panels for ref in panel.signals]
+    topics = set()
+    for ref in refs:
+        try:
+            kind, topic, _multi_id, _field = parse_ref(ref)
+        except ValueError:
+            continue
+        if kind == "topic":
+            topics.add(topic)
+    return topics
 
 
 def _clean(obj: Any) -> Any:

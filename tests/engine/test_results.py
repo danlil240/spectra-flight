@@ -12,6 +12,7 @@ from spectra_flight.engine.results import (
     Segment,
     read_derived,
     read_results,
+    referenced_topics,
     write_results,
 )
 from spectra_flight.engine.signals import Signal
@@ -213,3 +214,8 @@ def test_a_file_that_is_not_an_object_raises_value_error(tmp_path):
     with pytest.raises(ValueError, match="r.json"):
         read_results(p)
 
+
+def test_referenced_topics_are_the_log_topics_of_findings_and_plots():
+    r = full_results()
+    r.findings[1].signals = ["battery_status#1.voltage_v", "bad ref"]
+    assert referenced_topics(r) == {"vehicle_angular_velocity", "a", "battery_status"}

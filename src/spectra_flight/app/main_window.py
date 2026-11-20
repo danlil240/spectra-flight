@@ -36,11 +36,25 @@ from spectra_flight.engine.results import (
     Results,
     read_derived,
     read_results,
+    referenced_topics,
 )
 from spectra_flight.engine.signals import FlightLog, Signal, parse_ref
 
 _LOADING = "Loading signals..."
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
+
+
+def _topics_for(json_path: Path) -> set[str]:
+    """The topics the results' findings and plots draw, loaded with the log in one pass.
+
+    Clicking a finding then draws at once instead of parsing the log again (2 to 3 s on a large
+    log). The signal browser still loads other topics on demand. An unreadable results file
+    preloads nothing; load_results reports it.
+    """
+    try:
+        return referenced_topics(read_results(json_path))
+    except (OSError, ValueError):
+        return set()
 
 
 class MainWindow(QMainWindow):
@@ -243,7 +257,7 @@ class MainWindow(QMainWindow):
             return
         self.statusBar().showMessage("Loading the log...")
         self._run_task(
-            lambda: load_ulog(log_path, topics=()),  # metadata only; topics load on demand
+            lambda: load_ulog(log_path, topics=_topics_for(json_path)),
             lambda log: self._on_log_loaded(generation, json_path, log),
             lambda text: self._on_failed(generation, text),
         )

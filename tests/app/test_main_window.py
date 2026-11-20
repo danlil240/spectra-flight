@@ -13,7 +13,7 @@ from spectra_flight.app import main_window as main_window_module
 from spectra_flight.app import worker as worker_module
 from spectra_flight.app.main_window import MainWindow
 from spectra_flight.engine.pipeline import analyze_log
-from spectra_flight.engine.results import write_results
+from spectra_flight.engine.results import read_results, referenced_topics, write_results
 from tests.synth import quad_hover_log
 
 pytestmark = pytest.mark.gui
@@ -276,7 +276,9 @@ def test_open_log_uses_the_cache_and_loads_the_log_in_the_background(
     monkeypatch.setattr(main_window_module, "load_ulog", fake_load)
     with qtbot.waitSignal(window.results_loaded, timeout=10000):
         window.open_log(ulg)
-    assert calls == [(ulg, set())]  # metadata only: no topic data
+    # one pass loads exactly the topics the findings and plots need, so a click draws at once
+    assert calls == [(ulg, referenced_topics(read_results(results_file)))]
+    assert calls[0][1]  # the synthetic flight's findings do reference topics
     assert window.log is log
     assert window.windowTitle().startswith("quad.ulg")
 
