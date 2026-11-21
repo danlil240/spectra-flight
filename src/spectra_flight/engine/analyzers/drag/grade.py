@@ -1,8 +1,8 @@
 """How far a drag fit can be trusted: A, B, C or none, the worst of its parts.
 
-The parts, in order: the airspeed flown, how the wind was handled, the width of the intervals,
-the residual, the density source and the accelerometer source. The finding names the first part
-that has the worst letter.
+The parts, in order: the airspeed flown (along the worse body axis), how the wind was handled,
+the width of the intervals, the residual, the density source and the accelerometer source. The
+finding names the first part that has the worst letter.
 """
 
 from __future__ import annotations
@@ -11,11 +11,11 @@ import math
 from dataclasses import dataclass
 
 from .fit import DragFit
-from .limits import body_resolved
+from .limits import FLOWN_MS, body_resolved
 from .samples import RHO_DEFAULT, DragSamples
 
 LETTERS = ("none", "C", "B", "A")  # by score
-SPEED_MS = (8.0, 5.0, 3.0)  # max airspeed_p95 for A, B, C
+SPEED_MS = (8.0, 5.0, FLOWN_MS)  # airspeed_p95 along each body axis for A, B, C
 INTERVAL_REL = (0.15, 0.30, 0.60)  # relative half-width for A, B, C (mcoef and resolved k)
 R2 = (0.8, 0.6, 0.3)  # r2 for A, B, C
 
@@ -68,11 +68,18 @@ def explained(fit: DragFit) -> str:
 
 
 def _part_speed(fit: DragFit, s: DragSamples) -> tuple[str, str]:
-    v = float(max(fit.airspeed_p95))
+    """The worse body axis: each axis's drag is read only from the air that moved along it."""
+    p95 = [float(v) for v in fit.airspeed_p95]
+    i = min((0, 1), key=lambda j: p95[j])
+    axis, v = "xy"[i], p95[i]
     letter = _at_least(v, SPEED_MS)
     if letter == "A":
-        return letter, f"airspeed reached {v:.1f} m/s"
-    return letter, f"airspeed reached only {v:.1f} m/s"
+        return letter, (f"airspeed reached {p95[0]:.1f} m/s along body x and {p95[1]:.1f} m/s "
+                        "along body y")
+    if letter == "none":
+        return letter, (f"body {axis} was not flown: the airspeed along it reached only "
+                        f"{v:.1f} m/s")
+    return letter, f"airspeed along body {axis} reached only {v:.1f} m/s"
 
 
 def _part_wind(fit: DragFit, s: DragSamples) -> tuple[str, str]:

@@ -22,12 +22,14 @@ from ...signals import Signal
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
 from .fit import RHO_REF, DragFit, fit_drag
 from .grade import Grade, explained, grade
-from .limits import EKF2_LIMITS, beyond_ekf2, body_resolved
+from .limits import EKF2_LIMITS, FLOWN_MS, beyond_ekf2, body_resolved
+from .limits import flown as was_flown
 from .samples import DragSamples, prepare_samples
 from .tilt import TILT_WARN_PCT, TiltCheck, steady_seconds, tilt_check
 
 WHAT_TO_FLY = ("To measure drag, fly straight legs at several speeds, out and back on two "
-               "perpendicular lines, nose first, on a calm day, above 10 m.")
+               "perpendicular lines, at several headings (or with sideways legs too), so the "
+               "air moves along both body axes, on a calm day, above 10 m.")
 BIAS_BOARD_MS2 = 0.1  # m/s^2, about 0.6 deg of board tilt: a bias above it names SENS_BOARD_*
 CURVE_BIN_MS = 0.5  # m/s, the airspeed bins of the drag curves
 CURVE_MIN_SAMPLES = 20  # a bin with fewer samples is left out
@@ -116,9 +118,20 @@ def _beyond(fit: DragFit, axis: str) -> str:
             f"{_param(EKF2_LIMITS[name][1])} kg/m², the largest {name})")
 
 
+def _not_flown(fit: DragFit, axis: str) -> str:
+    """For a body axis that was not flown: "body y was not flown (airspeed along it up to
+    0.4 m/s, 95th percentile)"."""
+    v = float(fit.airspeed_p95["xy".index(axis)])
+    return (f"body {axis} was not flown (airspeed along it up to {v:.1f} m/s, 95th percentile, "
+            f"under {FLOWN_MS:g} m/s)")
+
+
 def _unresolved(fit: DragFit, axis: str) -> str:
     """Why the body drag along `axis` counts as not resolved, one sentence without its period."""
     name = f"BCOEF_{axis.upper()}"
+    if not was_flown(fit, axis):
+        return (f"{name} not measured: {_not_flown(fit, axis)}, so its drag cannot be read; fly "
+                f"legs with the air along body {axis} too (sideways, or at several headings)")
     if beyond_ekf2(fit, axis):
         return (f"{name} not resolved for EKF2{_beyond(fit, axis)}: the drag along body {axis} "
                 f"that grows with the square of the airspeed is below what EKF2_{name} can "
@@ -280,7 +293,9 @@ def _proposals(fit: DragFit) -> tuple[dict[str, float], list[str]]:
             proposals[name] = clamped(name, float(f"{bcoef:.3g}"), bcoef, "kg/m²")
         else:
             proposals[name] = EKF2_LIMITS[name][1]
-            if beyond_ekf2(fit, axis):
+            if not was_flown(fit, axis):
+                why = f"was not measured: {_not_flown(fit, axis)}"
+            elif beyond_ekf2(fit, axis):
                 why = f"is below what it can represent{_beyond(fit, axis)}"
             else:
                 why = f"was not resolved at the speeds flown{_above(fit, axis)[1]}"
@@ -314,12 +329,13 @@ def _mismatches(fit: DragFit, proposals: dict[str, float], flown: dict[str, floa
     """The flown parameters more than MISMATCH_FACTOR from the proposal. A flown BCOEF of 0
     claims no body drag, so it matches an unresolved one; any other is compared with the
     bound the flight shows it above (capped at the upper limit, which is the proposal), and
-    is off only when under half of it: it claims more body drag than the flight shows."""
+    is off only when under half of it: it claims more body drag than the flight shows. A body
+    axis that was not flown shows nothing, so its BCOEF is not compared."""
     found: list[str] = []
     resolved = body_resolved(fit)
     for axis in _AXES:
         name = f"EKF2_BCOEF_{axis.upper()}"
-        if name not in flown:
+        if name not in flown or not was_flown(fit, axis):
             continue
         value = flown[name]
         if resolved[f"k_{axis}"]:

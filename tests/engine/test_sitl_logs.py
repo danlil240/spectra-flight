@@ -275,12 +275,13 @@ def test_sih_grade_is_a_or_b_with_a_proposal(drag_run, run):
 
 def test_the_gate_flight_gives_a_drag_result_or_not_measured(gate):
     """stock-2 (the gate's flight: a hover, a mission at 8 m/s, a slow offboard square, with
-    SIH_KDV 1.0) is analysed without an error and not measured: its BCOEF_X comes out
-    statistically resolved with a ±99 % interval (16 to 309 kg/m²), which reaches into EKF2's
-    range, so it counts and grades none."""
+    SIH_KDV 1.0) is analysed without an error and not measured: the mission flies nose first,
+    so body y was not flown (its airspeed p95 is 1.3 m/s, under grade C's 3 m/s). Before the
+    speed was graded per body axis it graded none on a ±99 % BCOEF_X interval instead."""
     code, results, _ = gate("stock-2")
     assert code == 0
     found = {f["id"]: f for f in results["findings"] if f["job"] == "drag"}
     assert set(found) == {"drag.not_measured"}
-    assert "the widest 95 % interval (BCOEF_X) is ±99%" in found["drag.not_measured"]["detail"]
+    detail = found["drag.not_measured"]["detail"]
+    assert "body y was not flown: the airspeed along it reached only 1.3 m/s" in detail
     assert results["measures"]["drag.grade"] == 0

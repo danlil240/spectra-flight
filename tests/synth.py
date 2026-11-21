@@ -716,7 +716,10 @@ DRAG_KNOBS: dict[str, object] = {
     "yaws_deg": (0, 90, 180, 270),
     "noise": 0.15,  # m/s^2, white, on each axis of the 100 Hz specific force
     "params": {},  # merged into FlightLog.params last
-    "autopilot_wind": None,  # "airspeed" | "drag": a wind topic and the matching EKF2 parameter
+    # "airspeed" | "drag": a wind topic and the matching EKF2 parameter ("airspeed" also logs
+    # airspeed_validated, the sensor's true airspeed)
+    "autopilot_wind": None,
+    "nose_first": False,  # True: at each yaw, only the line along the heading (air along body x)
     "seed": 1,
 }
 
@@ -730,9 +733,9 @@ def _block_s(speed: float) -> float:
     return 3 * _ramp_s(speed) + 2 * _DRAG_STEADY_S
 
 
-def _drag_timeline(speeds, yaws_deg) -> tuple[dict[str, float], list[tuple]]:
+def _drag_timeline(speeds, yaws_deg, nose_first=False) -> tuple[dict[str, float], list[tuple]]:
     """The flight's events and its blocks: ("legs", t0, yaw_deg, direction (n, e), speed) and
-    ("slew", t0, yaw_from_deg, yaw_to_deg)."""
+    ("slew", t0, yaw_from_deg, yaw_to_deg). Nose first: only the line along each heading."""
     takeoff = 5.0
     t = takeoff + _DRAG_CLIMB_S + _DRAG_HOVER_S
     blocks: list[tuple] = []
@@ -740,7 +743,10 @@ def _drag_timeline(speeds, yaws_deg) -> tuple[dict[str, float], list[tuple]]:
         if j:
             blocks.append(("slew", t, float(yaws_deg[j - 1]), float(yaw)))
             t += _DRAG_SLEW_S
-        for direction in ((1.0, 0.0), (0.0, 1.0)):
+        lines = ((1.0, 0.0), (0.0, 1.0))
+        if nose_first:
+            lines = ((math.cos(math.radians(yaw)), math.sin(math.radians(yaw))),)
+        for direction in lines:
             for speed in speeds:
                 blocks.append(("legs", t, float(yaw), direction, float(speed)))
                 t += _block_s(float(speed))
@@ -899,7 +905,7 @@ def drag_flight_log(**overrides) -> FlightLog:
     rng = np.random.default_rng(int(o["seed"]))
     rho, mu = float(o["rho"]), float(o["mcoef"])
     k = 1.0 / np.asarray(o["bcoef"], dtype=np.float64)
-    events, blocks = _drag_timeline(o["speeds"], o["yaws_deg"])
+    events, blocks = _drag_timeline(o["speeds"], o["yaws_deg"], bool(o["nose_first"]))
     takeoff, land, end = events["takeoff"], events["land"], events["end"]
 
     # --- trajectory (100 Hz) -------------------------------------------------------------

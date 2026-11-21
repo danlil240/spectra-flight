@@ -191,6 +191,9 @@ The grade is **A, B or C**, or **none**. It is the worst of its parts, and the f
 the part that set it:
 
 - airspeed range flown, per body axis;
+  - *2026-11-22 (R-24):* the worse of the two axes sets the part. An axis under C's speed
+    was not flown: its drag cannot be read, so it gets no number and no mismatch check, and
+    the flight grades none (a nose-first flight puts all the air on body x).
 - yaw spread, which decides whether the wind can be solved;
 - how the wind was handled: from the autopilot (airspeed fusion), solved and steady, solved
   and changing, or not separated from sensor bias;
@@ -202,7 +205,9 @@ the part that set it:
 Rules for each grade:
 
 - **None:** no numbers, only a note on what to fly. The note reads: straight legs at several
-  speeds, out and back on two perpendicular lines, nose first, on a calm day, above 10 m.
+  speeds, out and back on two perpendicular lines, at several headings (or with sideways legs
+  too), so the air moves along both body axes, on a calm day, above 10 m. (*2026-11-22,
+  R-24:* it said "nose first", which leaves body y unflown.)
 - **Low yaw spread:** the wind is not separated from sensor bias. The grade is at most C, and
   the finding says so.
 - **Proposal:** `EKF2_*` values are proposed only at A or B.

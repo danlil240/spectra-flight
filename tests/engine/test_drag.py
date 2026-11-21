@@ -203,7 +203,8 @@ def test_slow_flight_says_what_to_fly():
     (f,) = out.findings
     assert (f.id, f.level, f.value) == ("drag.not_measured", "info", None)
     assert "airspeed" in f.detail
-    assert "nose first" in f.detail and "two perpendicular lines" in f.detail
+    assert "two perpendicular lines" in f.detail and "both body axes" in f.detail
+    assert "nose first" not in f.detail
     # no drag numbers: the grade (0 = none) is the only measure
     assert out.measures["drag.grade"] == 0
     assert _drag_measures(out) == {"drag.grade"}
@@ -436,3 +437,45 @@ def test_tilt_check_needs_enough_steady_samples(default_log):
     assert check is not None and check.samples >= tilt.MIN_SAMPLES
     short = replace(s, t=s.t[:40], v_ned=s.v_ned[:40], r_bn=s.r_bn[:40], tilt=s.tilt[:40])
     assert tilt.tilt_check(short, replace(fit, predicted=fit.predicted[:40])) is None
+
+
+# --- the body axes flown ----------------------------------------------------------------------
+@pytest.mark.parametrize("wind_ne", [(0.0, 0.0), (0.3, -0.2)])  # calm, and 0.36 m/s
+def test_a_nose_first_flight_is_not_graded(wind_ne):
+    """Yaw following the track puts the air on body x only: body y was not flown, so its drag
+    cannot be read, however a small side wind seems to resolve it. No grade, no proposal, and
+    no mismatch warning on the BCOEF_Y the log flew with."""
+    flown = {"EKF2_DRAG_CTRL": 1, "EKF2_BCOEF_X": 40, "EKF2_BCOEF_Y": 50, "EKF2_MCOEF": 0.15}
+    out, na = _run(drag_flight_log(nose_first=True, wind_ne=wind_ne, params=flown))
+    assert na == []
+    assert out.measures["drag.grade"] < 2
+    assert out.proposals == {} and out.proposal_notes == []
+    assert {f.level for f in out.findings} == {"info"}
+    (f,) = out.findings
+    assert f.id == "drag.not_measured"
+    assert "body y was not flown" in f.detail and "both body axes" in f.detail
+
+
+def test_an_axis_not_flown_is_not_read(default_log):
+    """The rule behind it, on the default fit with body y's airspeed made 0.4 m/s: not
+    resolved, no BCOEF_Y read from it, its proposal says why, and no mismatch on it."""
+    from spectra_flight.engine.analyzers.drag.fit import fit_drag
+    from spectra_flight.engine.analyzers.drag.limits import body_resolved, flown
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    s, _ = prepare_samples(ctx)
+    fit = fit_drag(s, bootstrap=20)
+    assert body_resolved(fit) == {"k_x": True, "k_y": True}
+    nose = replace(fit, airspeed_p95=np.array([fit.airspeed_p95[0], 0.4]))
+    assert flown(nose, "x") and not flown(nose, "y")
+    assert body_resolved(nose) == {"k_x": True, "k_y": False}
+    text = drag._unresolved(nose, "y")
+    assert text.startswith("BCOEF_Y not measured: body y was not flown")
+    proposals, notes = drag._proposals(nose)
+    assert proposals["EKF2_BCOEF_Y"] == 200.0
+    assert any("EKF2_BCOEF_Y" in note and "not flown" in note for note in notes)
+    assert drag._mismatches(nose, proposals, {"EKF2_BCOEF_Y": 50.0, "EKF2_DRAG_CTRL": 1.0}) == []
+    # flown, the same BCOEF_Y 50 is compared (and matches the fit's 50)
+    assert drag._mismatches(fit, drag._proposals(fit)[0], {"EKF2_BCOEF_Y": 50.0}) == []
+    assert drag._mismatches(fit, drag._proposals(fit)[0], {"EKF2_BCOEF_Y": 10.0}) != []
