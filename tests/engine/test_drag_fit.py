@@ -185,10 +185,24 @@ def test_without_bootstrap(default_samples):
     g = grade(fit, default_samples)
     assert g.parts["interval"] == "none"
     assert (g.letter, g.limiting) == ("none", "interval")
+    # an interval with nothing to read says so, never "±inf%"
+    assert g.reason == g.reasons["interval"] == "MCOEF could not be bounded at the speeds flown"
+    assert list(g.reasons) == list(g.parts)
     one_yaw = samples_of(yaws_deg=(0,))
     fit = fit_drag(one_yaw, bootstrap=0)
     assert fit.wind_mode == "not_separated"
     assert math.isnan(fit.interval["offset_x"][0])
+    assert fit.air_xy.shape == (len(one_yaw.t), 2)
+
+
+def test_air_velocity_is_the_models():
+    # noiseless: the fit's air velocity is R^T (v - wind) with the true wind
+    s = samples_of(noise=0.0)
+    fit = fit_drag(s, bootstrap=0)
+    u = np.einsum("nji,nj->ni", s.r_bn, s.v_ned - np.array([3.0, -2.0, 0.0]))[:, :2]
+    assert fit.air_xy.shape == (len(s.t), 2)
+    assert np.abs(fit.air_xy - u).max() < 0.05
+    assert fit.airspeed_p95 == pytest.approx(np.percentile(np.abs(fit.air_xy), 95.0, axis=0))
 
 
 def test_fixed_seed_is_deterministic(default_samples, default_fit):

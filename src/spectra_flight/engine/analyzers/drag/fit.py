@@ -76,6 +76,9 @@ class DragFit:
     yaw_spread: float  # 1 - |mean(exp(i yaw))| over samples with airspeed > 2 m/s, the airspeed
     # taken with the solved wind (the autopilot's in autopilot mode)
     airspeed_p95: np.ndarray  # (2,) m/s, 95th percentile of |u_x|, |u_y| with the fit's wind
+    # (n, 2) m/s, body x, y air velocity u of each sample with the wind the fit used: the solved
+    # one, the autopilot's per sample, or, when not separated, the one solved but not reported
+    air_xy: np.ndarray
     wind_windows: list[tuple[float, float, float, float]]  # (t0, t1, w_n, w_e), when solved
     wind_changing: bool
 
@@ -356,6 +359,7 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
         r2=1.0 - ss_res / ss_tot if ss_tot > 0.0 else 0.0,
         yaw_spread=spread,
         airspeed_p95=np.percentile(np.abs(u), 95.0, axis=1),
+        air_xy=u.T.copy(),
         wind_windows=windows,
         wind_changing=changing,
     )

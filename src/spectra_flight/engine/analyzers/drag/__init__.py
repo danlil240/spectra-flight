@@ -18,8 +18,8 @@ from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
-from .fit import RHO_REF, DragFit, _outer_solve, _Problem, fit_drag
-from .grade import _PARTS, Grade, grade
+from .fit import RHO_REF, DragFit, fit_drag
+from .grade import Grade, grade
 from .samples import DragSamples, prepare_samples
 
 WHAT_TO_FLY = ("To measure drag, fly straight legs at several speeds, out and back on two "
@@ -72,33 +72,21 @@ def _hull(s: DragSamples) -> tuple[float, float]:
 
 
 def _not_measured(reason: str, window: tuple[float, float] | None) -> AnalyzerOutput:
+    """The one finding at grade none, and the grade (0) as the only measure: no drag numbers."""
     detail = f"Drag not measured: {reason}. {WHAT_TO_FLY}"
     return AnalyzerOutput(findings=[Finding(
         "drag.not_measured", "drag", "info", "Drag not measured", detail, None, "", None, None,
         window, measures={"drag.grade": 1.0},
-    )])
+    )], measures={"drag.grade": 0.0})
 
 
-def _ruled_out(fit: DragFit, s: DragSamples, g: Grade) -> str | None:
+def _ruled_out(g: Grade) -> str | None:
     """The reason of the first part other than the interval that grades none; None when only
     the interval (which the quick fit does not compute) could."""
     for name, letter in g.parts.items():
         if name != "interval" and letter == "none":
-            return _PARTS[name](fit, s)[1]
+            return g.reasons[name]
     return None
-
-
-def _air(fit: DragFit, s: DragSamples) -> np.ndarray:
-    """The body x, y air velocity (n, 2) with the fit's wind. Without separation the fit still
-    solved a wind for the speed-squared term but does not report it: it is solved again."""
-    p = _Problem(s)
-    if fit.wind_mode == "autopilot":
-        wind = np.asarray(s.autopilot_wind, dtype=np.float64)
-    elif fit.wind_ne is not None:
-        wind = fit.wind_ne
-    else:
-        wind = _outer_solve(p)
-    return p.air(wind).T
 
 
 def _constant(fit: DragFit) -> np.ndarray:
@@ -212,7 +200,7 @@ def _momentum(fit: DragFit, s: DragSamples) -> str:
 def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> AnalyzerOutput:
     out = AnalyzerOutput()
     window = _hull(s)
-    u = _air(fit, s)
+    u = fit.air_xy
     c = _constant(fit)
     derived = {"drag.airspeed": Signal("derived:drag.airspeed", s.t, np.hypot(u[:, 0], u[:, 1]),
                                        "m/s")}
@@ -281,7 +269,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     if s is None:
         return _not_measured(why, None)
     quick = fit_drag(s, bootstrap=0)
-    reason = _ruled_out(quick, s, grade(quick, s))
+    reason = _ruled_out(grade(quick, s))
     if reason is not None:
         return _not_measured(reason, _hull(s))
     fit = fit_drag(s)
@@ -308,7 +296,7 @@ MEASURES = (
             "Highest airspeed along a body axis in the drag fit (95th percentile)"),
     _flight("drag.fit_rms_ms2", "m/s^2", "RMS residual of the drag fit, per body axis"),
     _flight("drag.grade", "",
-            "Grade of the drag fit: 3 = A, 2 = B, 1 = C; absent when there is no grade"),
+            "Grade of the drag fit: 3 = A, 2 = B, 1 = C, 0 = none"),
 )
 
 ANALYZER = Analyzer("drag_fit", "drag", ("multicopter",), CANONICALS, run, MEASURES)

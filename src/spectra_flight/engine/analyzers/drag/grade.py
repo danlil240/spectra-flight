@@ -26,6 +26,7 @@ class Grade:
     limiting: str  # the part that set it
     parts: dict[str, str]  # part -> letter, in table order
     reason: str  # one plain sentence for the finding
+    reasons: dict[str, str]  # part -> its own sentence, in table order; reason is limiting's
 
 
 def _at_least(value: float, thresholds: tuple[float, float, float]) -> str:
@@ -85,6 +86,8 @@ def _part_interval(fit: DragFit, s: DragSamples) -> tuple[str, str]:
     key = max(widths, key=widths.__getitem__)
     rel = widths[key]
     name = {"mcoef": "MCOEF", "k_x": "BCOEF_X", "k_y": "BCOEF_Y"}[key]
+    if not math.isfinite(rel):  # a zero value or an interval with no width to read
+        return "none", f"{name} could not be bounded at the speeds flown"
     return _at_most(rel, INTERVAL_REL), f"the widest 95 % interval ({name}) is ±{rel:.0%}"
 
 
@@ -122,4 +125,5 @@ def grade(fit: DragFit, s: DragSamples) -> Grade:
     score = min(LETTERS.index(letter) for letter in parts.values())
     limiting = next(name for name, letter in parts.items() if LETTERS.index(letter) == score)
     return Grade(letter=LETTERS[score], score=score, limiting=limiting, parts=parts,
-                 reason=found[limiting][1])
+                 reason=found[limiting][1],
+                 reasons={name: text for name, (_, text) in found.items()})

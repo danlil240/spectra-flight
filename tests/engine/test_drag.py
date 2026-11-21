@@ -141,7 +141,9 @@ def test_slow_flight_says_what_to_fly():
     assert (f.id, f.level, f.value) == ("drag.not_measured", "info", None)
     assert "airspeed" in f.detail
     assert "nose first" in f.detail and "two perpendicular lines" in f.detail
-    assert _drag_measures(out) == set()
+    # no drag numbers: the grade (0 = none) is the only measure
+    assert out.measures["drag.grade"] == 0
+    assert _drag_measures(out) == {"drag.grade"}
 
 
 def test_plots(default_out):
@@ -190,4 +192,6 @@ def test_public_logs_are_not_measured(
         out, _ = run_analyzers(ctx, [drag.ANALYZER])
         found = [(f.id, f.level) for f in out.findings if f.id.startswith("drag.")]
         assert found == [("drag.not_measured", "info")], path.name
-        assert _drag_measures(out) == set(), path.name
+        assert "inf" not in out.findings[0].detail, path.name  # an unbounded interval says so
+        assert out.measures["drag.grade"] == 0, path.name
+        assert _drag_measures(out) == {"drag.grade"}, path.name
