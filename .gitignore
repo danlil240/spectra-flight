@@ -17,3 +17,5 @@ spike/*.png
 # Engine output written next to a log
 *.results.json
 *.derived.npz
+
+graphify-out/
