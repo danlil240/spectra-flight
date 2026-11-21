@@ -17,7 +17,7 @@ from collections import Counter
 import numpy as np
 
 from ...results import Finding
-from .._common import sig
+from .._common import in_selection, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from ._shared import around
 
@@ -65,13 +65,15 @@ def command_name(command: int) -> str:
 
 def _events(ctx: AnalysisContext, id_name: str, other: str | None) -> list[tuple[float, int, int]]:
     """(time, command id, other field) of an event topic, inside the log's own time: a message
-    stamped before the log started was published earlier and only replayed into it."""
+    stamped before the log started was published earlier and only replayed into it. While the
+    analyzers rerun for a check's `when`, only the events in the selection."""
     ids = sig(ctx, id_name)
     if ids is None:
         return []
     extra = sig(ctx, other) if other is not None else None
     values = np.zeros(len(ids.t)) if extra is None else np.asarray(extra.y, dtype=np.float64)
     keep = (ids.t >= 0.0) & (ids.t <= ctx.log.duration_s) & np.isfinite(values)
+    keep &= in_selection(ctx, ids.t)
     return sorted(
         (float(t), int(c), int(v))
         for t, c, v in zip(ids.t[keep], ids.y[keep], values[keep], strict=True)

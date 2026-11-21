@@ -61,8 +61,9 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 ## What does not work yet
 
 Drag analysis, the identified vehicle model, crash investigation, fixed-wing and VTOL
-analyzers, and the HTML report. Check files have no `when` clause yet: a
-check is held against the whole flight. Logs from fixed-wing and VTOL vehicles
+analyzers, and the HTML report. A check's `when` selects by flight mode and in-air state
+only: conditions on samples (`speed_setpoint`, `speed`, `height_m`, `climb_setpoint`) are
+accepted but report "not measured" for now. Logs from fixed-wing and VTOL vehicles
 get the flight summary only; the tuning analyzers report themselves as not applicable.
 
 ## Logging for tuning
@@ -117,7 +118,8 @@ checks:
     required: true        # a flight that did not give the measure breaks the check
 ```
 
-- `spectra-flight measures` lists every measure with its unit. `spectra-flight measures LOG`
+- `spectra-flight measures` lists every measure with its unit and what its `when` may select
+  (below). `spectra-flight measures LOG`
   adds its value on that log, or "not measured".
 - A check on a measure the built-in file also checks replaces the built-in one, so a limit is
   relaxed by restating it. The built-in checks are in
@@ -135,6 +137,56 @@ checks:
 - The limits on speed, tilt, climb and descent are ratios: the largest value in the air over
   the parameter that limits it, allowed up to 1.1. The finding shows the value in its own
   unit and the limit as 1.1 times the parameter.
+
+### Holding a check over part of the flight: `when`
+
+```yaml
+checks:
+  - name: Roll overshoot while hovering in Position mode
+    measure: rate.roll.overshoot
+    max: 0.15
+    when: mode == POSITION
+    min_duration_s: 20    # less selected time than this: not measured
+  - name: Commands sent on the ground
+    measure: commands.sent_count
+    max: 4
+    when: in_air == false
+```
+
+`when` is one or more conditions joined by `and` (no `or`, `not` or parentheses):
+
+| Name | Kind | Meaning |
+|---|---|---|
+| `mode` | span | the flight mode flown: `==`, `!=` or `in [MISSION, HOLD]` |
+| `in_air` | span | `== true` or `== false`; `false` only for the event measures |
+| `speed_setpoint` | sample | horizontal velocity setpoint, m/s |
+| `speed` | sample | horizontal ground speed, m/s |
+| `height_m` | sample | height above the takeoff point, m |
+| `climb_setpoint` | sample | vertical velocity setpoint, m/s, up positive |
+
+Sample names compare with `== != < <= > >=` and a number. Modes are PX4's `nav_state` names
+(`POSCTL`, `ALTCTL`, `AUTO_MISSION`, `OFFBOARD`, ...) or `POSITION`, `ALTITUDE`, `STABILIZED`,
+`MISSION`, `HOLD`, `LOITER`, `RTL`, `LAND`, `TAKEOFF`.
+
+What a measure takes is its selection kind, the `selection` column of
+`spectra-flight measures`:
+
+- `flight`: no `when` (the `summary.*` numbers).
+- `mode`: span conditions within the air time (the tuning measures, mode mismatch, offboard,
+  limits).
+- `sample`: span and sample conditions (the setpoint-response measures
+  `commands.position.*`, `commands.altitude_*`, `commands.velocity.*`).
+- `event`: span conditions over the whole log, `in_air == false` included, so commands on the
+  ground count (`commands.sent_count` and the other command counts).
+
+A check with `when` is evaluated by running the analyzers again on the selected time only. It
+gets a finding of its own, named after the check, with the value over the selection and the
+selected seconds; the whole-flight finding of the same measure, and the checks on it, are not
+changed, and a built-in check on the measure still runs. A selection that matches nothing,
+holds less than `min_duration_s` (default 0), or gives the analyzer too little to measure is
+"not measured" with the reason, never a pass; with `required: true` it takes the check's
+level. The report lists each such check with `over <when> (<seconds> s)`, and its row in the
+results file's `checks.results` has `when` and `selected_s`.
 
 [`examples/pipeline`](examples/pipeline) gates a simulation run on a log with a check file.
 

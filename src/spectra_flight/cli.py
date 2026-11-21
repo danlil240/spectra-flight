@@ -69,9 +69,18 @@ def format_results(results: Results, json_path: Path) -> list[str]:
     return lines
 
 
+def _selection(row: dict) -> str:
+    """`over <when> (<selected> s)` for a check with a `when`, else nothing."""
+    if not row.get("when"):
+        return ""
+    seconds = row.get("selected_s")
+    return f"over {row['when']}" + ("" if seconds is None else f" ({seconds:.0f} s)")
+
+
 def _check_lines(results: Results) -> list[str]:
-    """The checks that no finding in the table carries (a measure the flight did not give),
-    then the count of every outcome."""
+    """The checks that no finding in the table carries (a measure the flight did not give) and
+    the checks with a `when` (with the selection and its seconds), then the count of every
+    outcome."""
     block = results.checks
     if not block or not block.get("results"):
         return []
@@ -79,9 +88,9 @@ def _check_lines(results: Results) -> list[str]:
     source = block.get("file", "")
     vehicle = f", vehicle {block['vehicle']}" if block.get("vehicle") else ""
     lines.append(f"Checks ({source}{vehicle})")
-    loose = [r for r in block["results"] if r.get("finding") is None]
-    if loose:
-        rows = [(r["outcome"], r["name"], r["measure"]) for r in loose]
+    listed = [r for r in block["results"] if r.get("finding") is None or r.get("when")]
+    if listed:
+        rows = [(r["outcome"], r["name"], r["measure"], _selection(r)) for r in listed]
         lines += ["  " + line for line in _table(rows)]
     counts = count_outcomes(block)
     lines.append(
@@ -136,13 +145,14 @@ def _measures(args: argparse.Namespace) -> int:
         except Exception as exc:
             _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
             return EXIT_INTERNAL
-    rows = [("measure", "unit", "job", *(["value"] if values is not None else []), "description")]
+    rows = [("measure", "unit", "job", *(["value"] if values is not None else []), "selection",
+             "description")]
     for name, (info, job) in catalogue().items():
         row = [name, info.unit, job]
         if values is not None:
             value = values.get(name)
             row.append(format_number(value) or NOT_MEASURED)
-        rows.append((*row, info.description))
+        rows.append((*row, info.selection, info.description))
     for line in _table(rows):
         _write(line)
     return EXIT_OK

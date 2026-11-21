@@ -268,7 +268,10 @@ def apply_checks(
     limit and `check`; of several checks on one finding the worst outcome decides, and when all
     hold the first one's limit shows. A check on a measure no finding shows gets a finding of
     its own (appended to `findings`), unless the measure is missing and not required. A finding
-    with measures and no check on any of them keeps the level its analyzer gave.
+    with measures and no check on any of them keeps the level its analyzer gave. A check with
+    a `when` touches no finding here: its row (the only kind with `when` and `selected_s`;
+    a whole-flight row has neither) stays "not measured" until run_analyzers evaluates it on
+    the selected spans (`selected_check`).
 
     Returns the `checks` block of the results file.
     """
@@ -282,10 +285,11 @@ def apply_checks(
     rows: list[dict] = []
     for check in checks.checks:
         if check.when:
-            # Selection is evaluated in Task 2; until then a selected check is not measured and
-            # never sets the level of a whole-flight finding.
+            # A selected check never sets the level of a whole-flight finding; run_analyzers
+            # evaluates it on the selected spans and fills its row in.
             rows.append({"name": check.name, "measure": check.measure, "value": None,
-                         "outcome": NOT_MEASURED, "finding": None})
+                         "outcome": NOT_MEASURED, "finding": None,
+                         "when": check.when_text, "selected_s": None})
             continue
         value = _value(measures, check.measure)
         outcome = _outcome(check, value)
@@ -321,6 +325,45 @@ def apply_checks(
         if outcome != NOT_MEASURED:
             finding.level = outcome
     return {"file": checks.source, "vehicle": checks.vehicle, "results": rows}
+
+
+def selected_check(
+    check: Check,
+    spans: list[tuple[float, float]] | None,
+    value: float | None,
+    reason: str | None,
+    carrier: Finding | None,
+) -> tuple[Finding, dict]:
+    """The finding of a check with a `when` and the fields of its row in the `checks` block.
+
+    `spans` is what the `when` selected (None when it could not be evaluated), `value` the
+    measure over it (None with the `reason`). `carrier` is the whole-flight finding that shows
+    the measure, if any: the selected finding takes its display factor, unit, signals and
+    plot, and leaves it unchanged."""
+    info, job = _catalogue()[check.measure]
+    scale = carrier.measures[check.measure] if carrier is not None else 1.0
+    selected_s = None if spans is None else float(sum(t1 - t0 for t0, t1 in spans))
+    outcome = _outcome(check, value)
+    bound, kind = check.bound(value)
+    if value is not None:
+        detail = f"{info.description} over {check.when_text}: {selected_s:.0f} s selected."
+    else:
+        detail = f"Not measured over {check.when_text}: {reason}."
+    finding = Finding(
+        f"check.{_slug(check.name)}", job, "info" if outcome == NOT_MEASURED else outcome,
+        check.name, detail,
+        None if value is None else value * scale,
+        carrier.unit if carrier is not None else info.unit,
+        None if bound is None else bound * scale, kind,
+        (spans[0][0], spans[-1][1]) if spans else None,
+        list(carrier.signals) if carrier is not None else [],
+        carrier.plot if carrier is not None else None,
+        measures={check.measure: scale},
+        check=check.name,
+    )
+    row = {"value": value, "outcome": outcome, "finding": finding.id,
+           "when": check.when_text, "selected_s": selected_s}
+    return finding, row
 
 
 def count_outcomes(block: dict | None) -> dict[str, int]:

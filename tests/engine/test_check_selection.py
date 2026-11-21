@@ -1,13 +1,16 @@
-"""The `when` clause: its parser, the selection kind of every measure, and how a check file
-with `when` and `min_duration_s` is read and refused."""
+"""The `when` clause: its parser, the selection kind of every measure, how a check file with
+`when` and `min_duration_s` is read and refused, and how a selected check is evaluated by
+rerunning the analyzers on the selected spans."""
 
 from __future__ import annotations
 
 import pytest
+import yaml
 
-from spectra_flight.engine.analyzers import catalogue
-from spectra_flight.engine.analyzers.base import SELECTIONS
-from spectra_flight.engine.check_selection import Clause, parse_when
+from spectra_flight.engine import check_selection
+from spectra_flight.engine.analyzers import ALL, base, catalogue
+from spectra_flight.engine.analyzers.base import SELECTIONS, AnalysisContext
+from spectra_flight.engine.check_selection import Clause, parse_when, selection_spans
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     CheckFileError,
@@ -16,7 +19,11 @@ from spectra_flight.engine.checks import (
     load_checks,
     parse_checks,
 )
+from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.results import Finding
+from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import detect_vehicle
+from tests.synth import quad_hover_log
 
 BASE = {"name": "x", "measure": "rate.roll.overshoot", "max": 1}
 
@@ -123,3 +130,171 @@ def test_a_selected_check_cannot_reuse_a_kept_built_in_name(tmp_path):
                     encoding="utf-8")
     with pytest.raises(CheckFileError, match="Roll rate overshoot"):
         load_checks(path)
+
+
+# --- evaluation: the analyzers rerun on the selected spans ------------------------------------
+def _run(log, items: list[dict]):
+    checks, _ = parse_checks(yaml.safe_dump({"checks": items}), "test")
+    return analyze_log(log, ALL, checks)[0]
+
+
+def _finding(results, fid: str) -> Finding:
+    return next(f for f in results.findings if f.id == fid)
+
+
+def _row(results, name: str) -> dict:
+    return next(r for r in results.checks["results"] if r["name"] == name)
+
+
+def _context(log) -> AnalysisContext:
+    return AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+
+
+def test_selection_spans():
+    ctx = _context(quad_hover_log(commands=True))        # OFFBOARD 80-100 s
+    assert ctx.selection is None
+
+    def spans(text, kind="mode"):
+        return [(round(a, 1), round(b, 1)) for a, b in selection_spans(parse_when(text), ctx, kind)]
+
+    assert spans("mode == POSCTL") == [(8.0, 60.0)]
+    assert spans("mode in [MISSION, OFFBOARD]") == [(60.0, 110.0)]
+    assert spans("mode != POSCTL") == [(60.0, 110.0)]
+    assert spans("in_air == true") == [(8.0, 110.0)]
+    assert spans("in_air == false", "event")[0] == (0.0, 8.0)
+    # an event measure's modes cover the whole log: the synthetic nav_state is POSCTL from 0 s
+    assert spans("in_air != true and mode == POSCTL", "event") == [(0.0, 8.0)]
+    assert spans("mode == OFFBOARD and in_air == true", "event") == [(80.0, 100.0)]
+    with pytest.raises(NotImplementedError):
+        selection_spans(parse_when("speed < 1"), ctx, "sample")
+
+
+def test_mode_selection_finds_the_oscillation_where_it_is():
+    log = quad_hover_log(rate_osc_hz=12.0)               # burst 30-40 s, inside POSCTL (8-60 s)
+    results = _run(log, [
+        {"name": "Osc pos", "measure": "oscillation.roll.peak_rms", "max": 1e9,
+         "when": "mode == POSCTL"},
+        {"name": "Osc mis", "measure": "oscillation.roll.peak_rms", "max": 1e9,
+         "when": "mode == MISSION"},
+    ])
+    pos, mis = _finding(results, "check.osc_pos"), _finding(results, "check.osc_mis")
+    assert pos.value > 3 * (mis.value or 0.0)
+    assert abs(_row(results, "Osc pos")["selected_s"] - 52.0) < 0.5
+    assert (pos.job, pos.level, pos.check, pos.title) == ("tuning", "pass", "Osc pos", "Osc pos")
+    assert pos.measures == {"oscillation.roll.peak_rms": 1.0}
+    assert pos.window == pytest.approx((8.0, 60.0), abs=0.2)
+    description = catalogue()["oscillation.roll.peak_rms"][0].description
+    assert pos.detail == f"{description} over mode == POSCTL: 52 s selected."
+    whole = _finding(results, "tuning.oscillation.roll")
+    assert pos.plot == whole.plot and pos.signals == whole.signals
+    row = _row(results, "Osc pos")
+    assert (row["outcome"], row["finding"], row["when"]) == (
+        "pass", "check.osc_pos", "mode == POSCTL")
+    assert row["value"] == pytest.approx(pos.value)
+
+
+def test_selected_check_leaves_the_whole_flight_finding_alone():
+    log = quad_hover_log(rate_osc_hz=12.0)
+    whole = {"name": "Osc whole", "measure": "oscillation.roll.peak_rms", "max": 1e9}
+    alone = _finding(_run(log, [whole]), "tuning.oscillation.roll")
+    results = _run(log, [whole, {"name": "Osc pos", "measure": "oscillation.roll.peak_rms",
+                                 "max": 1e-12, "when": "mode == POSCTL"}])
+    shared = _finding(results, "tuning.oscillation.roll")
+    assert (shared.value, shared.level, shared.check, shared.limit) == (
+        alone.value, "pass", "Osc whole", alone.limit)
+    selected = _finding(results, "check.osc_pos")
+    assert selected.level == "fail" and selected.value != shared.value
+    assert results.measures["oscillation.roll.peak_rms"] == shared.value
+    assert {"when", "selected_s"}.isdisjoint(_row(results, "Osc whole"))  # a whole-flight row
+
+
+def test_unmatched_selection():
+    log = quad_hover_log()                               # no commands knob: never in OFFBOARD
+    item = {"name": "Off", "measure": "rate.roll.overshoot", "max": 1, "when": "mode == OFFBOARD"}
+    results = _run(log, [item])
+    finding = _finding(results, "check.off")
+    assert (finding.level, finding.value, finding.window) == ("info", None, None)
+    assert finding.detail == "Not measured over mode == OFFBOARD: the flight never matched."
+    assert (_row(results, "Off")["outcome"], _row(results, "Off")["selected_s"]) == (
+        NOT_MEASURED, 0.0)
+    assert results.worst_level() != "fail"
+
+    required = _run(log, [{**item, "required": True}])
+    assert _finding(required, "check.off").level == "fail"
+    assert _row(required, "Off")["outcome"] == "fail"
+    assert required.worst_level() == "fail"              # the exit rule gives 1
+
+
+def test_min_duration_not_met():
+    results = _run(quad_hover_log(), [{"name": "Long hover", "measure": "rate.roll.overshoot",
+                                       "max": 1, "when": "mode == POSCTL",
+                                       "min_duration_s": 100}])
+    finding = _finding(results, "check.long_hover")
+    assert (finding.level, finding.value) == ("info", None)
+    assert finding.detail == "Not measured over mode == POSCTL: 52.0 s selected, 100 s needed."
+    assert _row(results, "Long hover")["outcome"] == NOT_MEASURED
+
+
+def test_short_selection_is_not_measured_with_the_reason(monkeypatch):
+    monkeypatch.setattr(check_selection, "selection_spans", lambda *args: [(30.0, 33.0)])
+    results = _run(quad_hover_log(), [{"name": "Short", "measure": "rate.roll.overshoot",
+                                       "max": 1, "when": "mode == POSCTL"}])
+    finding = _finding(results, "check.short")
+    assert (finding.level, finding.value) == ("info", None)
+    assert finding.detail.startswith("Not measured over mode == POSCTL: ")
+    # the step analyzer's own reason: 3 s holds too few step windows
+    assert "Roll rate step response not measured: only 3 windows" in finding.detail
+    assert _row(results, "Short")["selected_s"] == pytest.approx(3.0)
+    assert not [f for f in results.findings if f.id.startswith("engine.")]
+
+
+def test_a_sample_clause_is_not_measured_yet():
+    results = _run(quad_hover_log(), [{"name": "Slow", "measure":
+                                       "commands.position.horizontal_error_rms_m", "max": 1,
+                                       "when": "mode == POSCTL and speed < 1"}])
+    finding = _finding(results, "check.slow")
+    assert finding.detail == (
+        "Not measured over mode == POSCTL and speed < 1: conditions on samples arrive in Task 3.")
+    assert _row(results, "Slow")["outcome"] == NOT_MEASURED
+
+
+def test_event_selection_counts_ground_commands():
+    results = _run(quad_hover_log(commands=True), [
+        {"name": "Ground", "measure": "commands.sent_count", "max": 99, "when": "in_air == false"},
+        {"name": "In pos", "measure": "commands.sent_count", "max": 99,
+         "when": "in_air == true and mode == POSCTL"},
+        {"name": "Pos", "measure": "commands.sent_count", "max": 99, "when": "mode == POSCTL"},
+    ])
+    assert _finding(results, "check.ground").value == 2   # arm 4.5 s, takeoff 7.0 s
+    assert _finding(results, "check.in_pos").value == 1   # mission start 59.8 s
+    # an event measure's modes cover the whole log, and the synthetic nav_state is POSCTL from
+    # the log's start, so the ground commands count too
+    assert _finding(results, "check.pos").value == 3
+    assert results.measures["commands.sent_count"] == 3
+
+
+def test_offboard_measures_follow_the_selection():
+    results = _run(quad_hover_log(commands=True), [
+        {"name": "Off time", "measure": "commands.offboard.time_s", "max": 99,
+         "when": "mode == OFFBOARD"},
+        {"name": "Off in pos", "measure": "commands.offboard.time_s", "max": 99,
+         "when": "in_air == true and mode == POSCTL"},
+    ])
+    assert _finding(results, "check.off_time").value == pytest.approx(20.0, abs=0.5)
+    missing = _finding(results, "check.off_in_pos")
+    assert (missing.value, missing.level) == (None, "info")
+    assert "never in Offboard mode" in missing.detail
+
+
+def test_checks_without_when_are_unchanged(monkeypatch):
+    log = quad_hover_log(commands=True)
+    results = analyze_log(log, ALL)[0]
+
+    def rerun_disabled(*args, **kwargs):
+        raise AssertionError("no check has a when, so nothing is rerun")
+
+    monkeypatch.setattr(base, "_evaluate_selected", rerun_disabled)
+    again = analyze_log(log, ALL)[0]
+    assert again.findings == results.findings and again.measures == results.measures
+    assert again.checks == results.checks
+    assert all({"when", "selected_s"}.isdisjoint(r) for r in results.checks["results"])

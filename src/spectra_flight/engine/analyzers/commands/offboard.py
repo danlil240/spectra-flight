@@ -12,7 +12,7 @@ import numpy as np
 
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
-from .._common import sig
+from .._common import selected, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from ._shared import around, inside
 
@@ -24,9 +24,10 @@ CANONICALS = (
 
 
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
-    spans = [(m.t0, m.t1) for m in ctx.segments.in_mode(MODE)]
+    spans = selected(ctx, [(m.t0, m.t1) for m in ctx.segments.in_mode(MODE)])
     if not spans:
-        raise NotApplicable("the vehicle was never in Offboard mode")
+        where = "" if ctx.selection is None else " in the selected time"
+        raise NotApplicable(f"the vehicle was never in Offboard mode{where}")
     stream = sig(ctx, "offboard.heartbeat") or sig(ctx, "trajectory_setpoint.x")
     position = [sig(ctx, f"trajectory_setpoint.{a}") for a in "xyz"]
     if stream is None:

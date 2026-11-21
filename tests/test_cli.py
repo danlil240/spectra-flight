@@ -191,6 +191,26 @@ def test_a_check_no_finding_carries_is_listed_when_its_measure_is_missing(
     )
 
 
+def test_report_shows_the_selection(log_file, tmp_path, capsys):
+    checks = _checks(tmp_path, "checks:\n  - name: Hover overshoot\n"
+                               "    measure: rate.roll.overshoot\n    max: 0.05\n"
+                               "    when: mode == POSITION\n"
+                               "  - name: Offboard overshoot\n"
+                               "    measure: rate.roll.overshoot\n    max: 1\n"
+                               "    when: mode == OFFBOARD\n")
+    assert cli.main(["analyze", str(log_file), "--checks", str(checks)]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    hover = next(line for line in lines if "Hover overshoot" in line and " over " in line)
+    assert hover.split()[0] == "fail"
+    assert "rate.roll.overshoot" in hover
+    assert hover.rstrip().endswith("over mode == POSITION (52 s)")
+    offboard = next(line for line in lines if "Offboard overshoot" in line and " over " in line)
+    assert offboard.split()[:2] == ["not", "measured"]
+    assert offboard.rstrip().endswith("over mode == OFFBOARD (0 s)")
+    table = next(line for line in lines if line.split()[1:3] == ["Hover", "overshoot"])
+    assert table.split()[0] == "fail" and "<= 5 %" in table
+
+
 @pytest.mark.parametrize("text", [
     "checks:\n  - name: A\n    measure: rate.roll.overshot\n    max: 1\n",
     "checks: [\n",
@@ -211,10 +231,24 @@ def test_a_missing_check_file_exits_2(log_file, tmp_path, capsys):
 def test_measures_lists_the_catalogue(capsys):
     assert cli.main(["measures"]) == 0
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0].split() == ["measure", "unit", "job", "description"]
+    assert lines[0].split() == ["measure", "unit", "job", "selection", "description"]
     row = next(line for line in lines if line.startswith("rate.roll.overshoot "))
     assert row.split()[1:3] == ["fraction", "tuning"]
     assert len(lines) == 1 + len(cli.catalogue())
+
+
+def test_measures_lists_the_selection_kind(log_file, capsys):
+    assert cli.main(["measures"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()}
+    assert rows["rate.roll.overshoot"][3] == "mode"
+    assert rows["commands.sent_count"][3] == "event"
+    assert rows["summary.flight_time_s"][3] == "flight"
+    assert rows["commands.position.horizontal_error_rms_m"][3] == "sample"
+    assert cli.main(["measures", str(log_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split()[:5] == ["measure", "unit", "job", "value", "selection"]
+    row = next(line for line in lines if line.startswith("rate.roll.overshoot "))
+    assert row.split()[4] == "mode"
 
 
 def test_measures_on_a_log_adds_the_values(log_file, capsys):
