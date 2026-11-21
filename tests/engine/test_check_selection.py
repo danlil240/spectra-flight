@@ -13,8 +13,10 @@ from spectra_flight.engine.checks import (
     CheckFileError,
     CheckSet,
     apply_checks,
+    load_checks,
     parse_checks,
 )
+from spectra_flight.engine.results import Finding
 
 BASE = {"name": "x", "measure": "rate.roll.overshoot", "max": 1}
 
@@ -96,7 +98,28 @@ def test_rejects(item, words):
 
 def test_a_check_with_when_is_not_measured_until_it_is_evaluated():
     checks, _ = parse_checks(_text({"when": "mode == POSITION", "required": True}), "f")
-    block = apply_checks(checks, [], {"rate.roll.overshoot": 0.5})
+    finding = Finding("rate.roll", "tuning", "info", "Roll", "", 0.5,
+                      measures={"rate.roll.overshoot": 1.0})
+    block = apply_checks(checks, [finding], {"rate.roll.overshoot": 0.5})
     (row,) = block["results"]
     assert (row["outcome"], row["value"], row["finding"]) == (NOT_MEASURED, None, None)
+    assert (finding.level, finding.check, finding.limit) == ("info", None, None)
     assert isinstance(checks, CheckSet)
+
+
+def test_a_selected_check_keeps_the_built_in_whole_flight_check(tmp_path):
+    path = tmp_path / "checks.yaml"
+    path.write_text(_text({"name": "Hover overshoot", "when": "mode == POSITION"}),
+                    encoding="utf-8")
+    checks = load_checks(path)
+    on_measure = [c for c in checks.checks if c.measure == "rate.roll.overshoot"]
+    assert sorted(bool(c.when) for c in on_measure) == [False, True]
+    assert "Roll rate overshoot" in {c.name for c in on_measure}
+
+
+def test_a_selected_check_cannot_reuse_a_kept_built_in_name(tmp_path):
+    path = tmp_path / "checks.yaml"
+    path.write_text(_text({"name": "Roll rate overshoot", "when": "mode == POSITION"}),
+                    encoding="utf-8")
+    with pytest.raises(CheckFileError, match="Roll rate overshoot"):
+        load_checks(path)

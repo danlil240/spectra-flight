@@ -231,7 +231,8 @@ def load_checks(path: str | Path) -> CheckSet:
     own, mode = parse_checks(text, str(path))
     if mode == "replace":
         return own
-    restated = {c.measure for c in own.checks}
+    # a selected check is another number from the whole-flight one, so it restates nothing
+    restated = {c.measure for c in own.checks if not c.when}
     kept = [c for c in default_checks().checks if c.measure not in restated]
     clash = {c.name for c in kept} & {c.name for c in own.checks}
     if clash:
