@@ -20,6 +20,7 @@ checks:
 
 from __future__ import annotations
 
+import difflib
 import functools
 import math
 import re
@@ -112,8 +113,8 @@ def _parse_check(item: Any, where: str, known: dict) -> Check:
     if not isinstance(measure, str):
         raise CheckFileError(f"{where}: a check needs a measure")
     if measure not in known:
-        near = sorted(n for n in known if n.rsplit(".", 1)[-1] == measure.rsplit(".", 1)[-1])
-        hint = f"; did you mean {', '.join(near[:4])}?" if near else ""
+        near = difflib.get_close_matches(measure, list(known), n=3, cutoff=0.6)
+        hint = f"; did you mean {', '.join(near)}?" if near else ""
         raise CheckFileError(
             f"{where}: {measure!r} is not a measure{hint} "
             "(`spectra-flight measures` lists them)"
