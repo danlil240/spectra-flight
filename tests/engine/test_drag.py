@@ -402,10 +402,13 @@ def test_public_logs_are_not_measured(
 
 # --- the tilt cross-check ---------------------------------------------------------------------
 def test_tilt_check_agrees(default_out):
+    # the fit's drag projected on the attitude's, -g R[2, :2]: the synthetic flight's drag is
+    # exactly the model, so they agree to a fraction of a percent
     f = _finding(default_out, "drag.tilt_check")
     assert f.level == "info" and f.unit == "%"
-    assert abs(f.value) < 10.0
+    assert abs(f.value) < 1.0
     assert "steady level flight" in f.detail and "95 %" in f.detail
+    assert "g·sin(tilt)" in f.detail and "tan" not in f.detail
 
 
 def test_tilt_check_flags_a_scaled_accelerometer():
@@ -437,6 +440,25 @@ def test_tilt_check_needs_enough_steady_samples(default_log):
     assert check is not None and check.samples >= tilt.MIN_SAMPLES
     short = replace(s, t=s.t[:40], v_ned=s.v_ned[:40], r_bn=s.r_bn[:40], tilt=s.tilt[:40])
     assert tilt.tilt_check(short, replace(fit, predicted=fit.predicted[:40])) is None
+
+
+def test_tilt_check_warns_only_beyond_20_percent_with_an_interval_off_0(default_log):
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+    from spectra_flight.engine.analyzers.drag.tilt import TiltCheck
+
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    s, _ = prepare_samples(ctx)
+    for agreement, interval, level in (
+        (25.0, (-5.0, 50.0), "info"),  # beyond 20 %, but the interval includes 0
+        (-30.0, (-60.0, 2.0), "info"),
+        (10.0, (5.0, 15.0), "info"),  # the interval excludes 0, but within 20 %
+        (-15.0, (-19.0, -11.0), "info"),
+        (25.0, (12.0, 38.0), "warning"),  # both
+        (-25.0, (-40.0, -10.0), "warning"),
+    ):
+        f = drag._tilt_finding(TiltCheck(agreement, interval, 1000), s)
+        assert f.level == level, (agreement, interval)
+        assert ("They should agree" in f.detail) == (level == "warning")
 
 
 # --- the body axes flown ----------------------------------------------------------------------

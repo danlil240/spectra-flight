@@ -1,11 +1,13 @@
 """The tilt cross-check: the drag the attitude shows against the drag the fit found.
 
-In steady level flight the thrust is along body z and balances weight and drag, so the horizontal
-drag per unit mass is g tan(tilt), from the attitude alone. It does not use the accelerometer, so
-it catches an accelerometer scale error or a biased fit. The fit's drag is its prediction less
-the constant (bias or offset), so a bias is not read as disagreement. The two are compared as
-magnitudes, per steady sample; the agreement is the median of fit / tilt, less 1. Its interval is
-a block bootstrap over the steady samples, with the fit's own block resampling.
+In steady flight the acceleration is 0, so the specific force is -g along down, and in body
+axes -g R_bn[2, :]. Thrust is along body z, so the body x, y specific force is all drag:
+e = -g (R_bn[2, 0], R_bn[2, 1]), g sin(tilt) in size, from the attitude alone. It does not use
+the accelerometer, so it catches an accelerometer scale error or a biased fit. The fit's drag is
+its prediction less the constant (bias or offset), so a bias is not read as disagreement. Per
+steady sample the fit's drag d is projected on e, signed: d.e / |e|^2, 1 when they agree in size
+and direction, negative when they point apart. The agreement is the median of that, less 1. Its
+interval is a block bootstrap over the steady samples, with the fit's own block resampling.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from .samples import FIT_RATE_HZ, DragSamples
 G = 9.80665  # m/s^2
 MAX_ACCEL_MS2 = 0.3  # steady: the kinematic acceleration is below this
 MAX_CLIMB_MS = 0.3  # level: the climb rate is below this
-MIN_DRAG_MS2 = 0.2  # a sample whose drag by tilt is below this has too little to compare
+MIN_DRAG_MS2 = 0.2  # a sample whose drag by the attitude is below this has too little to compare
 MIN_SAMPLES = 600  # 60 s: six bootstrap blocks of BLOCK_S; less is too little to put an interval on
 TILT_WARN_PCT = 20.0  # a warning needs the agreement further than this, in %
 RESAMPLES = 200
@@ -30,7 +32,7 @@ _CONTIGUOUS_S = 1.5 / FIT_RATE_HZ  # neighbours further apart than this are not 
 
 @dataclass(frozen=True)
 class TiltCheck:
-    agreement_pct: float  # median(fit drag / tilt drag) - 1, in %
+    agreement_pct: float  # median(fit drag projected on the attitude's, over its size^2) - 1, %
     interval_pct: tuple[float, float]  # 95 %
     samples: int  # the steady level samples compared
 
@@ -61,20 +63,21 @@ def _weighted_median(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
 
 
 def tilt_check(s: DragSamples, fit: DragFit) -> TiltCheck | None:
-    """The agreement of the fit's horizontal drag with g tan(tilt) on the steady level samples
-    (|a| < MAX_ACCEL_MS2, |climb| < MAX_CLIMB_MS, drag by tilt of MIN_DRAG_MS2 or more; the
-    rotation rate is below MAX_RATE_RAD_S in every sample already); None with fewer than
-    MIN_SAMPLES of them."""
+    """The agreement of the fit's body x, y drag with the attitude's, -g R_bn[2, :2], on the
+    steady level samples (|a| < MAX_ACCEL_MS2, |climb| < MAX_CLIMB_MS, drag by the attitude of
+    MIN_DRAG_MS2 or more; the rotation rate is below MAX_RATE_RAD_S in every sample already);
+    None with fewer than MIN_SAMPLES of them."""
     constant = fit.bias if fit.bias is not None else fit.offset
-    by_tilt = G * np.tan(s.tilt)
+    by_attitude = -G * s.r_bn[:, 2, :2]  # (n, 2), g sin(tilt) in size
+    size2 = (by_attitude * by_attitude).sum(axis=1)
     with np.errstate(invalid="ignore"):
         steady = ((_kinematic_acceleration(s) < MAX_ACCEL_MS2)
-                  & (np.abs(s.v_ned[:, 2]) < MAX_CLIMB_MS) & (by_tilt >= MIN_DRAG_MS2))
+                  & (np.abs(s.v_ned[:, 2]) < MAX_CLIMB_MS) & (size2 >= MIN_DRAG_MS2 ** 2))
     idx = np.nonzero(steady)[0]
     if len(idx) < MIN_SAMPLES:
         return None
-    by_fit = np.linalg.norm(fit.predicted[idx] - constant, axis=1)
-    ratio = by_fit / by_tilt[idx]
+    by_fit = fit.predicted[idx] - constant
+    ratio = (by_fit * by_attitude[idx]).sum(axis=1) / size2[idx]
     agreement = float(np.median(ratio)) - 1.0
     weights = block_weights(s, idx, RESAMPLES, np.random.default_rng(SEED))
     lo, hi = np.percentile(_weighted_median(ratio, weights) - 1.0, [2.5, 97.5])

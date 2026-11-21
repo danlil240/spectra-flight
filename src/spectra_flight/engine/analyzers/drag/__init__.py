@@ -408,13 +408,13 @@ def _ekf2(
 
 
 def _tilt_finding(check: TiltCheck, s: DragSamples) -> Finding:
-    """drag.tilt_check: the fit's drag against g·tan(tilt); a warning when they disagree by more
-    than TILT_WARN_PCT with an interval that excludes 0."""
+    """drag.tilt_check: the fit's drag against the attitude's; a warning when they disagree by
+    more than TILT_WARN_PCT with an interval that excludes 0."""
     lo, hi = check.interval_pct
     off = (lo > 0.0 or hi < 0.0) and abs(check.agreement_pct) > TILT_WARN_PCT
-    detail = (f"The fitted drag is {check.agreement_pct:+.1f} % from the drag the tilt shows, "
-              f"g·tan(tilt) (95 %: {lo:+.1f} to {hi:+.1f} %), over {steady_seconds(check):.0f} s "
-              "of steady level flight.")
+    detail = (f"The fitted drag is {check.agreement_pct:+.1f} % from the drag the attitude "
+              f"shows, gravity's body x, y component, g·sin(tilt) in size (95 %: {lo:+.1f} to "
+              f"{hi:+.1f} %), over {steady_seconds(check):.0f} s of steady level flight.")
     if off:
         detail += (" They should agree: the accelerometer scale or the fit is off, and the tilt "
                    "does not use the accelerometer.")

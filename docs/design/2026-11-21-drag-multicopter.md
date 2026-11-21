@@ -226,7 +226,7 @@ comes in Part 2.
 | `drag.body.x`, `drag.body.y` | BCOEF, kg/m² | With mass: CdA in m², and drag in N at 5 and 10 m/s. With areas: Cd. Plot over airspeed: binned measured specific force and the fitted curve |
 | `drag.momentum` | MCOEF, 1/s | Interval, and the density correction applied |
 | `drag.ekf2` | — | Proposed values next to the log's. Printed as pasteable `param set` lines in the CLI report |
-| `drag.tilt_check` | agreement, % | From steady level stretches: drag per unit mass is g·tan(tilt). This is compared with the fit at the same airspeed. It is independent of accelerometer bias |
+| `drag.tilt_check` | agreement, % | From steady level stretches: the body x, y drag per unit mass is gravity's body x, y component, −g·R_bn[2, 0:2] (g·sin(tilt) in size). The fit's drag at the same samples is projected on it, signed. It is independent of accelerometer bias. *2026-11-22 (R-27):* this said g·tan(tilt), which is the horizontal force in the world frame, not the body x, y specific force the fit predicts, and compared magnitudes only |
 | `drag.not_measured` | — | The grade is none: why, and what to fly |
 
 Levels:
