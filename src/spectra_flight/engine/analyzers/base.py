@@ -42,6 +42,9 @@ class AnalyzerOutput:
     # Autopilot parameter values the analyzer proposes, name -> value (the `proposals` of the
     # results file; the CLI prints them as `param set` lines).
     proposals: dict[str, float] = field(default_factory=dict)
+    # Plain sentences about the proposals (where they come from, and each value that is not
+    # simply the measured one); the CLI prints them as comment lines above the `param set` ones.
+    proposal_notes: list[str] = field(default_factory=list)
     # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
     checks: dict | None = None
 
@@ -104,6 +107,7 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     into.events.extend(part.events)
     into.derived.update(part.derived)
     into.proposals.update(part.proposals)
+    into.proposal_notes.extend(part.proposal_notes)
 
 
 def run_analyzers(

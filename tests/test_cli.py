@@ -330,12 +330,67 @@ def test_report_prints_param_set_lines(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ALL", drag.ANALYZERS)
     assert cli.main(["analyze", str(src)]) == 0
     lines = capsys.readouterr().out.splitlines()
-    block = lines[lines.index("Proposed parameters") + 1:][:4]
-    assert block == ["param set EKF2_BCOEF_X 40", "param set EKF2_BCOEF_Y 50.1",
-                     "param set EKF2_MCOEF 0.15", "param set EKF2_DRAG_CTRL 1"]
-    proposals = read_results(tmp_path / "flight.results.json").proposals
-    assert proposals == {"EKF2_BCOEF_X": 40.0, "EKF2_BCOEF_Y": 50.1, "EKF2_MCOEF": 0.15,
-                         "EKF2_DRAG_CTRL": 1}
+    # the grade and each note as a comment line, then the lines to paste as they are
+    block = lines[lines.index("Proposed parameters") + 1:][:5]
+    assert block == ["# From the drag fit, grade A.", "param set EKF2_BCOEF_X 40",
+                     "param set EKF2_BCOEF_Y 50.1", "param set EKF2_MCOEF 0.15",
+                     "param set EKF2_DRAG_CTRL 1"]
+    results = read_results(tmp_path / "flight.results.json")
+    assert results.proposals == {"EKF2_BCOEF_X": 40.0, "EKF2_BCOEF_Y": 50.1,
+                                 "EKF2_MCOEF": 0.15, "EKF2_DRAG_CTRL": 1}
+    assert results.proposal_notes == ["From the drag fit, grade A."]
+    # no drag number without its grade: the fit's row shows the grade, every other value is
+    # followed by it; the measures stay numbers
+    table = lines[lines.index("Drag findings") + 2:]
+    table = table[:table.index("")]
+    fit_row = next(row for row in table if "Drag fit" in row)
+    assert fit_row.split()[1:5] == ["Drag", "fit", "grade", "A"]
+    assert all("(grade A)" in row for row in table
+               if "kg/m²" in row or "1/s" in row or "%" in row)
+    assert results.measures["drag.grade"] == 3
+
+
+def test_proposal_notes_print_as_comments(tmp_path, monkeypatch, capsys):
+    """An unresolved body drag is proposed at its upper limit: the note says so above the
+    `param set` lines."""
+    from spectra_flight.engine.analyzers import drag
+    from tests.synth import drag_flight_log
+
+    src = tmp_path / "flight.ulg"
+    src.write_bytes(b"")
+    log = drag_flight_log(bcoef=(1e9, 1e9))
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: replace(log, path=Path(p)))
+    monkeypatch.setattr(cli, "ALL", drag.ANALYZERS)
+    assert cli.main(["analyze", str(src)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    block = lines[lines.index("Proposed parameters") + 1:]
+    comments = [line for line in block[:3] if line.startswith("# ")]
+    assert comments[0].startswith("# From the drag fit, grade ")
+    assert comments[1].startswith("# EKF2_BCOEF_X is its upper limit, 200: the body x drag was "
+                                  "not resolved")
+    assert comments[2].startswith("# EKF2_BCOEF_Y is its upper limit, 200")
+    assert block[3:5] == ["param set EKF2_BCOEF_X 200", "param set EKF2_BCOEF_Y 200"]
+
+
+def test_a_results_file_without_proposal_notes_reads(tmp_path, monkeypatch):
+    from spectra_flight.engine.analyzers import drag
+    from tests.synth import drag_flight_log
+
+    src = tmp_path / "flight.ulg"
+    src.write_bytes(b"")
+    monkeypatch.setattr(
+        pipeline, "load_ulog", lambda p, topics=None: replace(drag_flight_log(), path=Path(p))
+    )
+    monkeypatch.setattr(cli, "ALL", drag.ANALYZERS)
+    assert cli.main(["analyze", str(src), "--quiet"]) == 0
+    path = tmp_path / "flight.results.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["proposal_notes"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    results = read_results(path)
+    assert results.proposal_notes is None
+    lines = cli.format_results(results, path)
+    assert lines[lines.index("Proposed parameters") + 1] == "param set EKF2_BCOEF_X 40"
 
 
 def test_no_proposals_no_block(log_file, tmp_path, capsys):

@@ -501,3 +501,13 @@ def test_an_axis_not_flown_is_not_read(default_log):
     # flown, the same BCOEF_Y 50 is compared (and matches the fit's 50)
     assert drag._mismatches(fit, drag._proposals(fit)[0], {"EKF2_BCOEF_Y": 50.0}) == []
     assert drag._mismatches(fit, drag._proposals(fit)[0], {"EKF2_BCOEF_Y": 10.0}) != []
+
+
+def test_proposal_notes(default_out, linear_log):
+    assert default_out.proposal_notes == ["From the drag fit, grade A."]
+    out, _ = _run(linear_log)
+    first, *rest = out.proposal_notes
+    assert first.startswith("From the drag fit, grade ")
+    assert [note.split(" ", 1)[0] for note in rest] == ["EKF2_BCOEF_X", "EKF2_BCOEF_Y"]
+    assert all("upper limit" in note and note in _finding(out, "drag.ekf2").detail
+               for note in rest)

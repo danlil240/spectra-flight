@@ -4,8 +4,9 @@ One analyzer, drag_fit, for multicopters. With a grade of A, B or C it gives the
 with the wind, airspeed, residual and biases), the body x and y ballistic coefficients (with
 CdA and drag in N when the mass is known, and Cd with a reference area) and the momentum drag
 coefficient, each with its 95 % interval, and drag.ekf2: the EKF2 drag parameters it proposes
-(at A or B only) next to the ones the log flew with, a warning when drag fusion was on with
-values more than a factor of 2 off. With no grade it gives one finding, drag.not_measured:
+(at A or B only, with the grade and a note for each value that is not simply the fit's)
+next to the ones the log flew with, a warning when drag fusion was on with values more than a
+factor of 2 off. With no grade it gives one finding, drag.not_measured:
 why, and what to fly. The fit is first run without its bootstrap: when the speed or the residual
 already rules a grade out, the intervals are not worth computing.
 """
@@ -386,6 +387,7 @@ def _ekf2(
     else:
         proposals, notes = _proposals(fit)
         out.proposals.update(proposals)
+        out.proposal_notes.extend([f"From the drag fit, grade {g.letter}.", *notes])
         parts = ["Proposed " + _listed([f"{name} {_param(v)}" for name, v in proposals.items()])
                  + ".", *notes, *log_parts]
         off = _mismatches(fit, proposals, flown)

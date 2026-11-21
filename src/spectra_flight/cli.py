@@ -15,6 +15,7 @@ from spectra_flight.engine import pipeline as pipeline_module
 from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
+from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     CheckFileError,
@@ -58,9 +59,30 @@ def _param_value(value: float) -> str:
     return np.format_float_positional(float(value), trim="-")
 
 
+def _drag_grade(results: Results) -> str | None:
+    """The drag fit's grade letter (A, B, C or none), or None without a drag grade."""
+    score = results.measures.get("drag.grade")
+    if score is None or not 0 <= score < len(DRAG_LETTERS):
+        return None
+    return DRAG_LETTERS[int(score)]
+
+
+def _value_cell(f: Finding, drag_grade: str | None) -> str:
+    """The value column. A drag number never goes without its grade: the finding that carries
+    the grade shows it ("grade B"), and every other drag value is followed by it."""
+    text = value_text(f)
+    if f.job != "drag" or drag_grade is None:
+        return text
+    if "drag.grade" in f.measures:
+        return f"grade {drag_grade}"
+    return f"{text} (grade {drag_grade})" if text else ""
+
+
 def format_results(results: Results, json_path: Path) -> list[str]:
     """The plain-text report: summary block, findings grouped by job, then the proposed
-    parameters as `param set` lines to paste into the autopilot's console."""
+    parameters as `param set` lines to paste into the autopilot's console, after a `#` comment
+    line for each note on them (where they come from, and each value that is not simply the
+    measured one)."""
     lines = [f"Results: {json_path}", ""]
     if results.summary:
         lines.append("Summary")
@@ -73,11 +95,14 @@ def format_results(results: Results, json_path: Path) -> list[str]:
             continue
         lines.append(f"{job.capitalize()} findings")
         rows = [("level", "finding", "value", "limit", "window")]
-        rows += [(f.level, f.title, value_text(f), limit_text(f), _window(f)) for f in found]
+        drag_grade = _drag_grade(results)
+        rows += [(f.level, f.title, _value_cell(f, drag_grade), limit_text(f), _window(f))
+                 for f in found]
         lines += ["  " + line for line in _table(rows)]
         lines.append("")
     if results.proposals:
         lines.append("Proposed parameters")
+        lines += [f"# {note}" for note in results.proposal_notes or []]
         lines += [f"param set {name} {_param_value(value)}"
                   for name, value in results.proposals.items()]
         lines.append("")

@@ -78,7 +78,7 @@ class Results:
     into one event at the first occurrence that also carries `count` (int, at least 2) and
     `t_last` (float, time of the last occurrence); a single message has neither key. These
     two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks`, `vehicle_file`,
-    `proposals` and a finding's `measures` and `check`.
+    `proposals`, `proposal_notes` and a finding's `measures` and `check`.
 
     NaN and infinity are written as null, so any float field can read back as None.
     """
@@ -101,6 +101,9 @@ class Results:
     # Proposed autopilot parameters, name -> value ({} when none); None in a file written before
     # proposals existed.
     proposals: dict[str, float] | None = None
+    # Sentences about the proposals, in order ([] when none); None in a file written before
+    # they existed.
+    proposal_notes: list[str] | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""
