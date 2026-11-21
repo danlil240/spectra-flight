@@ -115,3 +115,54 @@ def test_hover_selection_on_a_filtered_load(sitl_log):
     selected = sum(b - a for a, b in selection_spans(when, ctx, "sample"))
     whole = sum(b - a for a, b in selection_spans(parse_when("mode == POSITION"), ctx, "sample"))
     assert selected >= 15 and selected == pytest.approx(whole, abs=0.5)
+
+
+# --- run_sitl.sh's read-back of the parameters ------------------------------------------------
+CHECK_PARAMS = REPO_ROOT / "examples" / "sitl-gate" / "check_params.py"
+PARAMS = REPO_ROOT / "examples" / "sitl-gate" / "params"
+
+
+def _check_params(params, log):
+    import subprocess
+    import sys
+
+    done = subprocess.run([sys.executable, str(CHECK_PARAMS), str(params), str(log)],
+                          capture_output=True, text=True, check=False)
+    return done.returncode, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(("run", "params"), [
+    ("stock-1", "stock"), ("stock-2", "stock"), ("stock-3", "stock"),
+    ("bad_rate_gain", "bad_rate_gain"), ("weak_position_gain", "weak_position_gain"),
+])
+def test_the_log_holds_the_parameters_it_was_flown_with(sitl_log, run, params):
+    code, out = _check_params(PARAMS / f"{params}.params", sitl_log(run))
+    assert code == 0, out
+
+
+def test_a_log_flown_with_other_parameters_is_refused(sitl_log):
+    code, out = _check_params(PARAMS / "weak_position_gain.params", sitl_log("stock-1"))
+    assert code == 2
+    assert "MPC_XY_P" in out and "0.32" in out and "0.95" in out
+
+
+def test_a_parameter_the_log_does_not_have_is_refused(sitl_log, tmp_path):
+    params = tmp_path / "typo.params"
+    params.write_bytes(b"# a typo\r\nMPC_XY_PP 0.95\r\nMC_ROLLRATE_P 0.15\r\n")
+    code, out = _check_params(params, sitl_log("stock-1"))
+    assert code == 2 and "MPC_XY_PP" in out
+
+
+def test_a_parameter_file_with_crlf_lines_still_matches(sitl_log, tmp_path):
+    params = tmp_path / "crlf.params"
+    params.write_bytes((PARAMS / "stock.params").read_bytes().replace(b"\r\n", b"\n")
+                       .replace(b"\n", b"\r\n"))
+    code, out = _check_params(params, sitl_log("stock-1"))
+    assert code == 0, out
+
+
+def test_a_value_that_is_not_a_number_is_refused(sitl_log, tmp_path):
+    params = tmp_path / "bad.params"
+    params.write_text("MPC_XY_P 0.95x\n", encoding="utf-8")
+    code, out = _check_params(params, sitl_log("stock-1"))
+    assert code == 2 and "0.95x" in out

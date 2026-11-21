@@ -16,9 +16,14 @@ Files here:
 - `run_sitl.sh [PARAM_FILE] [OUT_DIR]`: starts the PX4 development container, builds `px4_sitl`
   once into a named Docker volume, starts `make px4_sitl sihsim_quadx` headless with
   `SDLOG_PROFILE` 17 and the parameter file applied, runs `fly.py`, copies the log to
-  `OUT_DIR/flight.ulg` (with `fly.log` and `px4.log`) and runs the analysis. Needs Docker and
-  `spectra-flight` on the PATH (or `SPECTRA_FLIGHT` set to the command); POSIX `sh`, so it runs
-  on Linux, in WSL and in Git Bash on Windows.
+  `OUT_DIR/flight.ulg` (with `fly.log` and `px4.log`), checks that the log holds the
+  parameter file's values (`check_params.py`) and runs the analysis. Needs Docker,
+  `spectra-flight` on the PATH (or `SPECTRA_FLIGHT` set to the command) and the Python it is
+  installed in as `python3` or `python` (or `PYTHON` set to it, for pyulog); POSIX `sh`, so it
+  runs on Linux, in WSL and in Git Bash on Windows.
+- `check_params.py PARAM_FILE LOG`: exit 0 when the log starts with every `NAME VALUE` of the
+  file, 2 naming each parameter it does not (a name PX4 does not know, a value it did not
+  take).
 - `fly.py`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`: arm, take off to 10 m, 30 s in
   Position mode with centred sticks (manual control input at 20 Hz, then
   `start_position_control`), a four-waypoint mission (an 80 m square) at 8 m/s, 20 s of
@@ -39,7 +44,7 @@ Files here:
 |---|---|
 | 0 | No check of level `fail` is broken |
 | 1 | At least one check of level `fail` does not hold; the table printed names it |
-| 2 | The log, the check file or the parameter file cannot be used |
+| 2 | The log, the check file or the parameter file cannot be used, or the log does not hold the parameter file's values |
 | 3 | An internal error in spectra-flight |
 | 4 | The simulation or the flight failed: there is no log to check (see `fly.log`, `px4.log`) |
 
@@ -60,7 +65,12 @@ four minutes, of which the flight is about three.
 How the parameters get in: PX4's SITL startup script sources the first `px4-rc.params` on the
 `PATH` after the airframe defaults and before any module or the logger starts.
 `run_sitl.sh` writes one with `param set` lines and puts it first on the `PATH`. Each run
-starts from a fresh parameter file and an empty log folder.
+starts from a fresh parameter file and an empty log folder. Each value must be a number, and a
+CR at a line's end (a CRLF checkout) is dropped. PX4 reports a parameter it does not know on
+its console and boots on, so after the flight `check_params.py` reads the parameters back
+from the log and the gate exits 2 on any difference, before the analysis: a file that did not
+apply never passes as a stock flight. The repository's `.gitattributes` keeps `*.sh` and
+`*.params` LF in every checkout.
 
 ## The limits
 

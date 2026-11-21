@@ -10,12 +10,14 @@
 #             (default sitl-logs/<parameter file name>).
 #
 # Exit code: spectra-flight's: 0 no check of level fail broken; 1 at least one is; 2 the log,
-# the check file or the parameter file cannot be used; 3 an internal error in spectra-flight.
+# the check file or the parameter file cannot be used (also: the log does not hold the
+# file's parameters, so PX4 did not take one); 3 an internal error in spectra-flight.
 # 4: the simulation or the flight failed, so there is no log to check.
 #
 # The first run clones PX4 and builds px4_sitl into the Docker volume $PX4_VOLUME (about
 # 10 to 30 minutes); later runs reuse it. Needs docker and spectra-flight on the PATH, or
-# SPECTRA_FLIGHT set to the command. Works from Linux, WSL and Git Bash on Windows.
+# SPECTRA_FLIGHT set to the command, and a Python with pyulog (spectra-flight's) as python3 or
+# python on the PATH, or PYTHON set to it. Works from Linux, WSL and Git Bash on Windows.
 set -u
 
 here=$(dirname "$0")
@@ -38,11 +40,25 @@ if [ ! -f "$params" ]; then
     say "no parameter file: $params"
     exit 2
 fi
+# The Python that reads the log's parameters back after the flight (check_params.py).
+if [ -z "${PYTHON:-}" ]; then
+    for p in python3 python; do
+        if "$p" -c "import pyulog" >/dev/null 2>&1; then PYTHON=$p; break; fi
+    done
+fi
+if [ -z "${PYTHON:-}" ] || ! "$PYTHON" -c "import pyulog" >/dev/null 2>&1; then
+    say "no Python with pyulog: set PYTHON to the one spectra-flight is installed in"
+    exit 2
+fi
 # "NAME VALUE" lines to PX4 shell commands, applied at boot before the modules and the logger
-# start (rcS sources the first px4-rc.params on the PATH).
+# start (rcS sources the first px4-rc.params on the PATH). A CR (a CRLF checkout) is dropped,
+# and the value must be a number: PX4 would take "0.32<CR>" or a typo without stopping.
 rc_params=$(sed 's/#.*//' "$params" | awk '
+    { sub(/\r$/, "") }
     NF == 0 { next }
-    NF != 2 || $1 !~ /^[A-Z][A-Z0-9_]*$/ { print "bad line: " $0 > "/dev/stderr"; bad = 1; next }
+    NF != 2 || $1 !~ /^[A-Z][A-Z0-9_]*$/ ||
+    $2 !~ /^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$/ {
+        print "bad line: " $0 > "/dev/stderr"; bad = 1; next }
     { print "param set " $1 " " $2 }
     END { exit bad }') || { say "cannot use $params"; exit 2; }
 mkdir -p "$out" || exit 2
@@ -105,6 +121,13 @@ fi
 dk exec "$cid" cat "$ulg" > "$out/flight.ulg" || exit 4
 say "log $ulg -> $out/flight.ulg"
 dk rm -f "$cid" >/dev/null 2>&1
+
+# PX4 reports a parameter it does not know on its console and boots on, so a file that did not
+# apply would fly (and pass) stock parameters: the log must hold every value of the file.
+if ! "$PYTHON" "$here/check_params.py" "$params" "$out/flight.ulg"; then
+    say "the log does not hold the parameters of $params; see $out/px4.log"
+    exit 2
+fi
 
 $SPECTRA_FLIGHT analyze "$out/flight.ulg" --checks "$here/checks.yaml" --out "$out"
 rc=$?

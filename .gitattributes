@@ -1,0 +1,4 @@
+# Shell scripts and PX4 parameter files are read by sh and awk in Linux containers and in Git
+# Bash: a CR would end up in a command or a parameter value.
+*.sh text eol=lf
+*.params text eol=lf
