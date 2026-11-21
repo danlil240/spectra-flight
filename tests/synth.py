@@ -703,6 +703,7 @@ DRAG_KNOBS: dict[str, object] = {
     "wind_turn_deg": 0.0,  # the wind direction turns linearly by this much, takeoff to landing
     "bias_xy": (0.0, 0.0),  # m/s^2, added to the measured body x, y specific force
     "board_tilt_deg": 0.0,  # the accelerometer is rotated about body y by this much
+    "accel_scale": 1.0,  # the measured specific force (all three axes) is this times the true one
     "rho": 1.18,  # kg/m^3
     "log_rho": True,  # False: no vehicle_air_data topic
     "accel_topic": "vehicle_acceleration",  # or "sensor_combined"
@@ -866,7 +867,7 @@ def drag_flight_log(**overrides) -> FlightLog:
     The 100 Hz attitude is solved per sample from force balance (Newton: the drag depends on
     the attitude), so the body x/y specific force is the drag model to 1e-10 m/s^2 while
     airborne; RuntimeError if it cannot be solved. The measured specific force is that, rotated
-    about body y by board_tilt_deg, plus bias_xy and white noise.
+    about body y by board_tilt_deg and scaled by accel_scale, plus bias_xy and white noise.
     """
     unknown = set(overrides) - set(DRAG_KNOBS)
     if unknown:
@@ -922,6 +923,7 @@ def drag_flight_log(**overrides) -> FlightLog:
     tilt = math.radians(float(o["board_tilt_deg"]))
     c, s = math.cos(tilt), math.sin(tilt)
     measured = specific @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]).T
+    measured *= float(o["accel_scale"])  # a scale error: before the bias and the noise
     measured[:, :2] += np.asarray(o["bias_xy"], dtype=np.float64)
     measured += rng.normal(0.0, float(o["noise"]), measured.shape)
     w_skew = np.einsum("nji,njk->nik", r, np.gradient(r, t, axis=0))  # R^T dR/dt

@@ -76,7 +76,8 @@ def test_the_job_is_registered_and_its_measures_declared():
 def test_default_flight(default_out):
     out = default_out
     ids = {f.id for f in out.findings}
-    assert ids == {"drag.fit", "drag.body.x", "drag.body.y", "drag.momentum", "drag.ekf2"}
+    assert ids == {"drag.fit", "drag.body.x", "drag.body.y", "drag.momentum", "drag.ekf2",
+                   "drag.tilt_check"}
     fit = _finding(out, "drag.fit")
     assert fit.value == 3 and fit.unit == ""
     # the default wind is (3, -2) m/s north, east: 3.6 m/s blowing toward 326 deg, so it comes
@@ -337,3 +338,42 @@ def test_public_logs_are_not_measured(
         assert "inf" not in out.findings[0].detail, path.name  # an unbounded interval says so
         assert out.measures["drag.grade"] == 0, path.name
         assert _drag_measures(out) == {"drag.grade"}, path.name
+
+
+# --- the tilt cross-check ---------------------------------------------------------------------
+def test_tilt_check_agrees(default_out):
+    f = _finding(default_out, "drag.tilt_check")
+    assert f.level == "info" and f.unit == "%"
+    assert abs(f.value) < 10.0
+    assert "steady level flight" in f.detail and "95 %" in f.detail
+
+
+def test_tilt_check_flags_a_scaled_accelerometer():
+    # the tilt sees the true drag, the fit sees 1.5 times it
+    out, _ = _run(drag_flight_log(accel_scale=1.5))
+    f = _finding(out, "drag.tilt_check")
+    assert f.level == "warning"
+    assert 35.0 < f.value < 60.0
+
+
+def test_tilt_check_absent_without_steady_level_flight(monkeypatch):
+    import tests.synth as synth
+
+    monkeypatch.setattr(synth, "_DRAG_STEADY_S", 2.0)
+    out, na = _run(drag_flight_log(speeds=(3,)))
+    assert na == []
+    assert all(f.id != "drag.tilt_check" for f in out.findings)
+
+
+def test_tilt_check_needs_enough_steady_samples(default_log):
+    from spectra_flight.engine.analyzers.drag import tilt
+    from spectra_flight.engine.analyzers.drag.fit import fit_drag
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    s, _ = prepare_samples(ctx)
+    fit = fit_drag(s, bootstrap=0)
+    check = tilt.tilt_check(s, fit)
+    assert check is not None and check.samples >= tilt.MIN_SAMPLES
+    short = replace(s, t=s.t[:40], v_ned=s.v_ned[:40], r_bn=s.r_bn[:40], tilt=s.tilt[:40])
+    assert tilt.tilt_check(short, replace(fit, predicted=fit.predicted[:40])) is None

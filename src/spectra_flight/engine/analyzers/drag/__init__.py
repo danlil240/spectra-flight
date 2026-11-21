@@ -23,6 +23,7 @@ from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
 from .fit import RHO_REF, DragFit, fit_drag
 from .grade import Grade, grade
 from .samples import DragSamples, prepare_samples
+from .tilt import TILT_WARN_PCT, TiltCheck, steady_seconds, tilt_check
 
 WHAT_TO_FLY = ("To measure drag, fly straight legs at several speeds, out and back on two "
                "perpendicular lines, nose first, on a calm day, above 10 m.")
@@ -374,6 +375,21 @@ def _ekf2(
                    "", None, None, _hull(s), [])
 
 
+def _tilt_finding(check: TiltCheck, s: DragSamples) -> Finding:
+    """drag.tilt_check: the fit's drag against g·tan(tilt); a warning when they disagree by more
+    than TILT_WARN_PCT with an interval that excludes 0."""
+    lo, hi = check.interval_pct
+    off = (lo > 0.0 or hi < 0.0) and abs(check.agreement_pct) > TILT_WARN_PCT
+    detail = (f"The fitted drag is {check.agreement_pct:+.1f} % from the drag the tilt shows, "
+              f"g·tan(tilt) (95 %: {lo:+.1f} to {hi:+.1f} %), over {steady_seconds(check):.0f} s "
+              "of steady level flight.")
+    if off:
+        detail += (" They should agree: the accelerometer scale or the fit is off, and the tilt "
+                   "does not use the accelerometer.")
+    return Finding("drag.tilt_check", "drag", "warning" if off else "info", "Tilt cross-check",
+                   detail, check.agreement_pct, "%", None, None, _hull(s), [])
+
+
 def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> AnalyzerOutput:
     out = AnalyzerOutput()
     window = _hull(s)
@@ -432,6 +448,11 @@ def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> A
 
     # drag.ekf2 (no measures: no check sets its level)
     out.findings.append(_ekf2(ctx, s, fit, g, out))
+
+    # drag.tilt_check: absent without enough steady level flight
+    check = tilt_check(s, fit)
+    if check is not None:
+        out.findings.append(_tilt_finding(check, s))
 
     if fit.wind_ne is not None:
         out.measures["drag.wind_speed_ms"] = float(math.hypot(*fit.wind_ne))

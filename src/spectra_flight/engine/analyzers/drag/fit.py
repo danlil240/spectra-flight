@@ -226,6 +226,14 @@ def _resample_weights(groups: list[np.ndarray], n: int, block: int, count: int,
     return w
 
 
+def block_weights(s: DragSamples, idx: np.ndarray, count: int, rng: np.random.Generator
+                  ) -> np.ndarray:
+    """(count, len(idx)) sample counts of moving-block resamples of the samples `idx` (sorted
+    indices into s), blocks of BLOCK_S drawn within each stretch: the fit's own resampling, for
+    other statistics of the same samples."""
+    return _resample_weights(_groups(s, idx), len(idx), _block_length(s.t[idx]), count, rng)
+
+
 def _percentiles(values: np.ndarray) -> list[tuple[float, float]]:
     """2.5 / 97.5 % per column of (count, k), or (nan, nan) without resamples."""
     if len(values) == 0:
