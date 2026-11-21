@@ -82,6 +82,23 @@ DEFAULTS: dict[str, float | int | bool] = {
     "acro": False,
     # > 0: closed loop only; no stick doublet starts after this time (s)
     "stick_end_s": 0.0,
+    # True: what the commands job reads. vehicle_status.nav_state_user_intention (equal to
+    # nav_state); OFFBOARD from OFFBOARD_S[0] to OFFBOARD_S[1] with a 10 Hz
+    # offboard_control_mode and a 5 Hz trajectory_setpoint around it; vehicle_command and
+    # vehicle_command_ack (COMMANDS, each accepted 10 ms later); vehicle_local_position.ax/ay
+    # (the derivative of the velocity); the MPC_* limits (MPC_LIMITS) in the parameters.
+    "commands": False,
+}
+
+OFFBOARD_S = (80.0, 100.0)
+NAV_OFFBOARD = 14
+# (seconds before the event, event, MAVLink command id): arm, takeoff, mission start
+COMMANDS = ((0.5, "arm", 400), (1.0, "takeoff", 22), (0.2, "mission", 300))
+# PX4 defaults, except the descent limit: the flight comes down at 3.5 m/s before it lands
+# (with velocity_loop), past the default 1.5 m/s.
+MPC_LIMITS = {
+    "MPC_XY_VEL_MAX": 12.0, "MPC_TILTMAX_AIR": 45.0, "MPC_MAN_TILT_MAX": 35.0,
+    "MPC_Z_VEL_MAX_UP": 3.0, "MPC_Z_VEL_MAX_DN": 4.0, "MPC_ACC_HOR_MAX": 5.0,
 }
 
 TILT_SCALE = math.radians(35)  # rad of roll/pitch per unit stick
@@ -467,6 +484,8 @@ def quad_hover_log(
         nav_state = np.where(t10 >= mission, NAV_AUTO_MISSION, NAV_POSCTL).astype(np.uint8)
     if opts["mode_flicker"]:
         nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
+    if opts["commands"]:
+        nav_state[(t10 >= OFFBOARD_S[0]) & (t10 < OFFBOARD_S[1])] = NAV_OFFBOARD
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
     n10 = len(t10)
     clip_s = float(opts["accel_clip_s"])
@@ -545,6 +564,25 @@ def quad_hover_log(
             _grid(duration_s, STICK_HZ), roll=stick[0], pitch=stick[1], yaw=stick[2])
     if opts["gyro_fifo"]:
         topics.update(_gyro_fifo(duration_s, t, measured))
+    if opts["commands"]:
+        status = topics[("vehicle_status", 0)]
+        status["nav_state_user_intention"] = status["nav_state"].copy()
+        position = topics[("vehicle_local_position", 0)]
+        position["ax"] = np.gradient(position["vx"], t_pos)
+        position["ay"] = np.gradient(position["vy"], t_pos)
+        sent = np.array([EVENTS[event] - before for before, event, _ in COMMANDS])
+        ids = np.array([command for _, _, command in COMMANDS], np.uint32)
+        topics[("vehicle_command", 0)] = _topic(
+            sent, command=ids, from_external=np.ones(len(ids), np.uint8))
+        topics[("vehicle_command_ack", 0)] = _topic(
+            sent + 0.01, command=ids, result=zeros(len(ids), np.uint8))
+        t_ob = np.arange(OFFBOARD_S[0] - 2.0, OFFBOARD_S[1] + 2.0, 0.1)
+        topics[("offboard_control_mode", 0)] = _topic(
+            t_ob, position=np.ones(len(t_ob), np.int8))
+        t_sp = np.arange(OFFBOARD_S[0] - 2.0, OFFBOARD_S[1] + 2.0, 0.2)
+        topics[("trajectory_setpoint", 0)] = _topic(
+            t_sp, **{"position[0]": 0.5 * (t_sp - t_sp[0]), "position[1]": zeros(len(t_sp), float),
+                     "position[2]": np.full(len(t_sp), -5.0)})
     if opts["integrator_windup"]:
         roll_integ = np.where((t_pos >= 30.0) & (t_pos < 40.0), 0.95 * _INT_LIM, 0.0)
         topics[("rate_ctrl_status", 0)] = _topic(
@@ -562,6 +600,8 @@ def quad_hover_log(
     }
     if opts["gyro_fifo"]:
         params.update({"IMU_GYRO_CUTOFF": 30.0, "IMU_DGYRO_CUTOFF": 20.0, "SENS_BOARD_ROT": 0.0})
+    if opts["commands"]:
+        params.update(MPC_LIMITS)
     if closed_loop or acro:
         params.update({"MC_ROLL_P": 6.5, "MC_PITCH_P": 6.5, "MC_YAW_P": 2.8, "MC_YAW_WEIGHT": 0.4})
     for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):

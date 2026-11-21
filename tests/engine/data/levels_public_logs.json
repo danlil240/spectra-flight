@@ -1,5 +1,12 @@
 {
  "0e913883": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "warning",
@@ -49,6 +56,17 @@
   "tuning.velocity.north.tracking": "info"
  },
  "34d336ff": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.acceleration": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.speed": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
+  "commands.position.horizontal": "info",
+  "commands.velocity.horizontal": "info",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -95,6 +113,17 @@
   "tuning.velocity.north.tracking": "info"
  },
  "47d788e6": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.acceleration": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.speed": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "warning",
+  "commands.position.horizontal": "info",
+  "commands.velocity.horizontal": "info",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "warning",
@@ -140,6 +169,13 @@
   "tuning.velocity.north.tracking": "info"
  },
  "5bb11f24": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -186,6 +222,13 @@
   "tuning.velocity.north.tracking": "info"
  },
  "bf15f2d3": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -235,6 +278,9 @@
   "tuning.velocity.north.tracking": "info"
  },
  "e8a25ffb": {
+  "commands.acks": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
   "summary.accel_clipping": "warning",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -281,6 +327,13 @@
   "tuning.velocity.north.tracking": "info"
  },
  "fe53b4ce": {
+  "commands.acks": "pass",
+  "commands.altitude": "info",
+  "commands.limits.climb": "pass",
+  "commands.limits.descent": "pass",
+  "commands.limits.tilt": "pass",
+  "commands.mode": "pass",
+  "commands.velocity.vertical": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",

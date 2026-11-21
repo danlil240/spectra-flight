@@ -103,3 +103,46 @@ checks:
     measure: limits.integrator.yaw.near_limit_fraction
     max: 0.05
     level: warning
+
+  # A command that changes what the vehicle does (arm, takeoff, land, set mode, ...) was
+  # refused. Requests for information are not counted.
+  - name: Flight commands accepted
+    measure: commands.rejected_count
+    max: 0
+    level: warning
+
+  # The vehicle left the mode that was asked for: a failsafe took over, or a mode change was
+  # refused.
+  - name: Requested mode flown
+    measure: commands.mode_mismatch_s
+    max: 0
+    level: warning
+
+  # PX4 needs offboard setpoints at more than 2 Hz (PX4 user guide, Offboard mode).
+  - name: Offboard setpoint stream
+    measure: commands.offboard.max_gap_s
+    max: 0.5
+    level: warning
+
+  # The vehicle's own limits: the largest value in the air over the parameter that limits it
+  # (MPC_XY_VEL_MAX, MPC_TILTMAX_AIR or MPC_MAN_TILT_MAX, MPC_Z_VEL_MAX_UP, MPC_Z_VEL_MAX_DN).
+  # The controller limits what it asks for, not what the vehicle does, so 10 % over is allowed
+  # for tracking error; that margin is this project's choice, not a PX4 number. On the seven
+  # public test logs the largest ratio is 0.99. Horizontal acceleration has no check: gusts
+  # take it past MPC_ACC_HOR_MAX on a flight that is fine (1.44 on the public octorotor log).
+  - name: Speed within its limit
+    measure: commands.limits.speed_ratio
+    max: 1.1
+    level: warning
+  - name: Tilt within its limit
+    measure: commands.limits.tilt_ratio
+    max: 1.1
+    level: warning
+  - name: Climb rate within its limit
+    measure: commands.limits.climb_ratio
+    max: 1.1
+    level: warning
+  - name: Descent rate within its limit
+    measure: commands.limits.descent_ratio
+    max: 1.1
+    level: warning

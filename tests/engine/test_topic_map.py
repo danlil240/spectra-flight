@@ -42,9 +42,11 @@ def test_minimum_canonical_set_is_declared():
 
 
 def test_every_canonical_name_resolves_on_the_synthetic_log():
-    # rate_ctrl_status, the position setpoint, the raw gyro and the stick only with these knobs
+    # rate_ctrl_status, the position setpoint, the raw gyro, the stick and what the commands
+    # job reads only with these knobs
     log = quad_hover_log(
-        integrator_windup=True, velocity_loop=True, gyro_fifo=True, closed_loop=True
+        integrator_windup=True, velocity_loop=True, gyro_fifo=True, closed_loop=True,
+        commands=True,
     )
     unresolved = [name for name in CANONICAL if resolve(log, name) is None]
     assert unresolved == []

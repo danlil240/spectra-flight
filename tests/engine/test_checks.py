@@ -152,7 +152,7 @@ def test_a_name_shared_with_a_built_in_check_on_another_measure_is_refused(tmp_p
 
 def test_the_built_in_file_is_valid_and_every_name_is_unique():
     checks = default_checks().checks
-    assert len(checks) == 20 and len({c.name for c in checks}) == 20
+    assert len(checks) == 27 and len({c.name for c in checks}) == 27
     assert default_checks().source == "default"
     assert parse_checks("checks: []\n", "x")[1] == "extend"
 
@@ -273,6 +273,7 @@ def test_outcomes_are_counted():
 # --- the catalogue ----------------------------------------------------------------------------
 SYNTH = {
     "plain": {},
+    "commands": {"commands": True, "velocity_loop": True},
     "fifo": {"gyro_fifo": True},
     "closed_loop": {"closed_loop": True, "rate_disturbance": 0.3},
     "velocity": {"velocity_loop": True},
@@ -296,7 +297,8 @@ def test_every_measure_an_analyzer_publishes_is_in_the_catalogue(synth_results):
 def test_the_catalogue_has_one_entry_per_name_with_a_description():
     known = catalogue()
     assert sum(len(a.measures) for a in ALL) == len(known)
-    assert all(info.description and job in ("summary", "tuning") for info, job in known.values())
+    jobs = ("summary", "tuning", "commands")
+    assert all(info.description and job in jobs for info, job in known.values())
     assert known["rate.roll.overshoot"][0].unit == "fraction"
     assert known["summary.vibration_max_m_s2"][1] == "summary"
 
