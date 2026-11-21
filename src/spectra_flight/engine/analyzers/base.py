@@ -180,15 +180,8 @@ def _evaluate_selected(
     owner = {info.name: a.name for a in analyzers for info in a.measures}
 
     for (when, kind), group in groups.items():
-        if any(clause.name in check_selection.SAMPLE_NAMES for clause in when):
-            for check in group:  # until Task 3
-                finding, row = selected_check(
-                    check, None, None, "conditions on samples arrive in Task 3",
-                    carrier.get(check.measure))
-                merged.findings.append(finding)
-                rows[check.name].update(row)
-            continue
-        spans = check_selection.selection_spans(when, ctx, kind)
+        missing = check_selection.missing_signal(when, ctx)
+        spans = [] if missing else check_selection.selection_spans(when, ctx, kind)
         selected_s = sum(t1 - t0 for t0, t1 in spans)
         counted = [c for c in group if spans and selected_s >= c.min_duration_s]
         rerun, not_applicable = AnalyzerOutput(), []
@@ -201,7 +194,7 @@ def _evaluate_selected(
         for check in group:
             value = None
             if not spans:
-                reason = "the flight never matched"
+                reason = missing or "the flight never matched"
             elif selected_s < check.min_duration_s:
                 reason = f"{selected_s:.1f} s selected, {check.min_duration_s:g} s needed"
             else:

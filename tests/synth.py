@@ -88,6 +88,14 @@ DEFAULTS: dict[str, float | int | bool] = {
     # vehicle_command_ack (COMMANDS, each accepted 10 ms later); vehicle_local_position.ax/ay
     # (the derivative of the velocity); the MPC_* limits (MPC_LIMITS) in the parameters.
     "commands": False,
+    # m, > 0: commands only; a position hold to check. POSCTL becomes a hover: the cruise in x/y
+    # starts at the mission switch (60 s) instead of 16 s (the climb, descent and mission legs
+    # are unchanged); a 10 Hz vehicle_local_position_setpoint holds the flight's profile
+    # (velocity) and its integral (position), unless velocity_loop already publishes one; the
+    # measured north position, which follows that setpoint otherwise, is moved north by this
+    # offset wherever nav_state is POSCTL and the horizontal velocity setpoint is zero (8-60 s in
+    # the air). The measured velocity is unchanged. 0: no change at all.
+    "hold_offset_m": 0.0,
 }
 
 OFFBOARD_S = (80.0, 100.0)
@@ -260,20 +268,23 @@ def _closed_attitude_loop(
     return omega_sp, omega, theta, theta_sp
 
 
-def _velocity_profile(t: np.ndarray, end_in_air: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """NED velocity: climb 8..16 s, cruise in x/y, descend 102..110 s."""
+def _velocity_profile(
+    t: np.ndarray, end_in_air: bool, cruise_s: float = 16.0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """NED velocity: climb 8..16 s, cruise in x/y from `cruise_s` to 100 s, descend 102..110 s."""
     vz = np.interp(t, [8.0, 9.0, 15.0, 16.0], [0.0, -1.5, -1.5, 0.0], left=0.0, right=0.0)
     if not end_in_air:
         vz = vz + np.interp(t, [102.0, 103.0, 109.0, 110.0], [0.0, 1.5, 1.5, 0.0],
                             left=0.0, right=0.0)
-    envelope = np.interp(t, [16.0, 18.0, 98.0, 100.0], [0.0, 1.0, 1.0, 0.0], left=0.0, right=0.0)
+    envelope = np.interp(t, [cruise_s, cruise_s + 2.0, 98.0, 100.0], [0.0, 1.0, 1.0, 0.0],
+                         left=0.0, right=0.0)
     vx = 3.0 * np.sin(2 * np.pi * (t - 16.0) / 40.0) * envelope
     vy = 2.0 * np.sin(2 * np.pi * (t - 16.0) / 25.0) * envelope
     return vx, vy, vz
 
 
 def _velocity_loop(
-    duration_s: float, last_step_s: float, end_in_air: bool
+    duration_s: float, last_step_s: float, end_in_air: bool, cruise_s: float = 16.0
 ) -> tuple[tuple[np.ndarray, ...], dict[str, np.ndarray]]:
     """The measured NED velocity at 50 Hz and the 10 Hz vehicle_local_position_setpoint topic.
 
@@ -285,7 +296,7 @@ def _velocity_loop(
     position integrates the measured velocity, so the position loop has the same response.
     """
     t10 = _grid(duration_s, 10.0)
-    sp = np.stack(_velocity_profile(t10, end_in_air))
+    sp = np.stack(_velocity_profile(t10, end_in_air, cruise_s))
     n_steps = int((last_step_s - 12.0) // _VELOCITY_STEP_S)
     for k in range(n_steps):
         axis = k % 3
@@ -382,6 +393,9 @@ def quad_hover_log(
         raise ValueError("closed_loop and acro are exclusive")
     if float(opts["pilot_feedback"]) and not closed_loop:
         raise ValueError("pilot_feedback needs closed_loop")
+    hold_offset = float(opts["hold_offset_m"])
+    if hold_offset and not opts["commands"]:
+        raise ValueError("hold_offset_m needs commands")
     t = _grid(duration_s, rate_hz)
     dt = 1.0 / rate_hz
     last_doublet_s = duration_s - 3.0 if end_in_air else land - 12.0
@@ -463,11 +477,15 @@ def quad_hover_log(
 
     # --- local position (50 Hz) ----------------------------------------------------------
     t_pos = _grid(duration_s, 50.0)
-    vx, vy, vz = _velocity_profile(t_pos, end_in_air)
+    cruise_s = mission if hold_offset else 16.0
+    vx, vy, vz = _velocity_profile(t_pos, end_in_air, cruise_s)
     position_setpoint = None
     if opts["velocity_loop"]:
         last_step_s = duration_s - 3.0 if end_in_air else land - 2.0
-        (vx, vy, vz), position_setpoint = _velocity_loop(duration_s, last_step_s, end_in_air)
+        (vx, vy, vz), position_setpoint = _velocity_loop(
+            duration_s, last_step_s, end_in_air, cruise_s)
+    elif hold_offset:  # the profile as the setpoint, held at 10 Hz (no steps, no response)
+        position_setpoint = _velocity_loop(duration_s, 0.0, end_in_air, cruise_s)[1]
     x, y, z = (np.cumsum(v) / 50.0 for v in (vx, vy, vz))
     n_pos = len(t_pos)
 
@@ -486,6 +504,10 @@ def quad_hover_log(
         nav_state[int(round(MODE_FLICKER_S * 10.0))] = NAV_AUTO_LOITER
     if opts["commands"]:
         nav_state[(t10 >= OFFBOARD_S[0]) & (t10 < OFFBOARD_S[1])] = NAV_OFFBOARD
+    if hold_offset:  # the 10 Hz nav_state and setpoint, held onto the 50 Hz position
+        at10 = np.minimum(np.arange(n_pos) // 5, len(t10) - 1)
+        still = np.hypot(position_setpoint["vx"], position_setpoint["vy"]) == 0.0
+        x = x + hold_offset * ((nav_state == NAV_POSCTL) & still)[at10]
     arming_state = np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8)
     n10 = len(t10)
     clip_s = float(opts["accel_clip_s"])

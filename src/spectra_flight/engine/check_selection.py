@@ -14,6 +14,7 @@ A clause is `name op value`, clauses are joined by `and`:
 
 from __future__ import annotations
 
+import operator
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -44,6 +45,15 @@ MODE_ALIASES: dict[str, str] = {
     "TAKEOFF": "AUTO_TAKEOFF",
 }
 _MODES = frozenset(NAV_STATES.values())
+# The signals a sample name is computed from (canonical names).
+SAMPLE_SIGNALS: dict[str, tuple[str, ...]] = {
+    "speed_setpoint": ("velocity_setpoint.x", "velocity_setpoint.y"),
+    "speed": ("velocity.x", "velocity.y"),
+    "height_m": ("position.z",),
+    "climb_setpoint": ("velocity_setpoint.z",),
+}
+_COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
+            ">": operator.gt, ">=": operator.ge}
 _CLAUSE = re.compile(r"^(\w+)\s*(==|!=|<=|>=|<|>|\bin\b)\s*(.*)$", re.DOTALL)
 
 
@@ -139,6 +149,62 @@ def _subtract(spans: list[Span], cut: list[Span]) -> list[Span]:
     return out
 
 
+def missing_signal(clauses: tuple[Clause, ...], ctx: AnalysisContext) -> str | None:
+    """Why the sample clauses cannot be evaluated ("the log has no <canonical>"), or None."""
+    from .analyzers._common import sig
+
+    for clause in clauses:
+        for canonical in SAMPLE_SIGNALS.get(clause.name, ()):
+            if sig(ctx, canonical) is None:
+                return f"the log has no {canonical}"
+    return None
+
+
+def _sample_values(name: str, ctx: AnalysisContext) -> tuple[np.ndarray, np.ndarray] | None:
+    """The times and values of a sample name on its signal's own samples; None when a signal
+    is missing or the flight never took off (`height_m`)."""
+    from .analyzers._common import sig
+
+    found = [sig(ctx, canonical) for canonical in SAMPLE_SIGNALS[name]]
+    if any(s is None for s in found):
+        return None
+    t = np.asarray(found[0].t, dtype=np.float64)
+    ys = [np.asarray(s.y, dtype=np.float64) for s in found]
+    if len(ys) == 2:   # x and y of one topic share the timestamps
+        return t, np.hypot(ys[0], ys[1])
+    if name == "climb_setpoint":
+        return t, -ys[0]
+    takeoff = ctx.segments.takeoff_t   # height_m: up from the takeoff point
+    if takeoff is None:
+        return None
+    finite = np.isfinite(ys[0])
+    return t, -(ys[0] - np.interp(takeoff, t[finite], ys[0][finite]))
+
+
+def _sample_runs(t: np.ndarray, keep: np.ndarray) -> list[Span]:
+    """Runs of kept samples as spans from a run's first sample to its last plus one median
+    sample period; a gap longer than 1.5 periods ends a run."""
+    idx = np.flatnonzero(keep)
+    if len(t) < 2 or not len(idx):
+        return []
+    period = float(np.median(np.diff(t)))
+    breaks = (np.diff(idx) > 1) | (np.diff(t[idx]) > 1.5 * period)
+    starts = np.concatenate([idx[:1], idx[1:][breaks]])
+    ends = np.concatenate([idx[:-1][breaks], idx[-1:]])
+    return _union([(float(t[a]), float(t[b]) + period) for a, b in zip(starts, ends, strict=True)])
+
+
+def _sample_spans(clause: Clause, ctx: AnalysisContext) -> list[Span]:
+    """Where a sample clause holds, on its signal's own samples; NaN is never selected."""
+    found = _sample_values(clause.name, ctx)
+    if found is None:
+        return []
+    t, values = found
+    with np.errstate(invalid="ignore"):
+        keep = np.isfinite(values) & _COMPARE[clause.op](values, float(clause.value))
+    return _sample_runs(t, keep)
+
+
 def selection_spans(
     clauses: tuple[Clause, ...], ctx: AnalysisContext, kind: str
 ) -> list[Span]:
@@ -148,11 +214,11 @@ def selection_spans(
     the flight's mode segments within the in-air spans. For an event measure it covers the
     whole log, so a command on the ground counts: the modes come from `status.nav_state` over
     the whole log, `in_air == true` keeps the in-air spans and `in_air == false` removes them.
-    Spans shorter than one `nav_state` sample period are dropped. Sample clauses are not
-    evaluated yet (NotImplementedError).
+    A sample clause keeps the runs of its signal's samples where the condition holds (see
+    `_sample_runs`; NaN is not selected), and selects nothing when a signal is missing
+    (`missing_signal` gives the reason). Spans shorter than one `nav_state` sample period are
+    dropped.
     """
-    if any(clause.name in SAMPLE_NAMES for clause in clauses):
-        raise NotImplementedError("conditions on samples are not evaluated yet")
     end = float(ctx.log.duration_s)
     air = [(s.t0, s.t1) for s in ctx.segments.in_air]
     nav = topic_map.get(ctx.log, "status.nav_state")
@@ -169,7 +235,9 @@ def selection_spans(
             names = clause.value if clause.op == "in" else (clause.value,)
             keep = [(t0, t1) for name, t0, t1 in modes if (name in names) != (clause.op == "!=")]
             spans = _intersect(spans, _union(keep))
-        else:  # in_air
+        elif clause.name == "in_air":
             flying = clause.value if clause.op == "==" else not clause.value
             spans = _intersect(spans, air) if flying else _subtract(spans, air)
+        else:
+            spans = _intersect(spans, _sample_spans(clause, ctx))
     return [(t0, t1) for t0, t1 in spans if t1 - t0 >= period]

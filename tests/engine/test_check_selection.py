@@ -4,6 +4,7 @@ rerunning the analyzers on the selected spans."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import yaml
 
@@ -23,7 +24,7 @@ from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.results import Finding
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import quad_hover_log
+from tests.synth import _velocity_profile, quad_hover_log
 
 BASE = {"name": "x", "measure": "rate.roll.overshoot", "max": 1}
 
@@ -165,8 +166,9 @@ def test_selection_spans():
     # an event measure's modes cover the whole log: the synthetic nav_state is POSCTL from 0 s
     assert spans("in_air != true and mode == POSCTL", "event") == [(0.0, 8.0)]
     assert spans("mode == OFFBOARD and in_air == true", "event") == [(80.0, 100.0)]
-    with pytest.raises(NotImplementedError):
-        selection_spans(parse_when("speed < 1"), ctx, "sample")
+    # a sample clause intersects with the span clauses; the synth climbs straight up 8-16 s
+    assert spans("mode == POSCTL and speed < 0.2", "sample")[0][0] == 8.0
+    assert spans("mode == MISSION and speed < 0.2", "sample")[0][0] >= 98.0
 
 
 def test_mode_selection_finds_the_oscillation_where_it_is():
@@ -248,14 +250,94 @@ def test_short_selection_is_not_measured_with_the_reason(monkeypatch):
     assert not [f for f in results.findings if f.id.startswith("engine.")]
 
 
-def test_a_sample_clause_is_not_measured_yet():
-    results = _run(quad_hover_log(), [{"name": "Slow", "measure":
-                                       "commands.position.horizontal_error_rms_m", "max": 1,
-                                       "when": "mode == POSCTL and speed < 1"}])
+def test_a_sample_clause_on_a_missing_signal_is_not_measured():
+    log = quad_hover_log()                    # no velocity_loop: no velocity setpoint
+    results = _run(log, [{"name": "Slow", "measure": "commands.position.horizontal_error_rms_m",
+                          "max": 1, "when": "mode == POSCTL and speed_setpoint < 1"}])
     finding = _finding(results, "check.slow")
-    assert finding.detail == (
-        "Not measured over mode == POSCTL and speed < 1: conditions on samples arrive in Task 3.")
+    assert (finding.level, finding.value) == ("info", None)
+    assert finding.detail == ("Not measured over mode == POSCTL and speed_setpoint < 1: "
+                              "the log has no velocity_setpoint.x.")
+    assert (_row(results, "Slow")["outcome"], _row(results, "Slow")["selected_s"]) == (
+        NOT_MEASURED, 0.0)
+    assert check_selection.selection_spans(
+        parse_when("speed_setpoint < 1"), _context(log), "sample") == []
+
+
+def test_hold_offset_is_the_rms_while_hovering():
+    results = _run(quad_hover_log(commands=True, hold_offset_m=0.5), [{
+        "name": "Hover hold", "measure": "commands.position.horizontal_error_rms_m",
+        "max": 1.0, "when": "mode == POSITION and speed_setpoint < 0.2", "min_duration_s": 10}])
+    assert abs(_finding(results, "check.hover_hold").value - 0.5) < 0.02
+
+
+def test_hold_offset_needs_commands():
+    with pytest.raises(ValueError, match="hold_offset_m needs commands"):
+        quad_hover_log(hold_offset_m=0.5)
+
+
+def _speed_setpoint(log):
+    sp = log.topics[("vehicle_local_position_setpoint", 0)]
+    return sp["timestamp"], np.hypot(sp["vx"], sp["vy"])
+
+
+def test_sample_condition_selects_slow_setpoints_only():
+    log = quad_hover_log(velocity_loop=True)
+    measure = "commands.position.horizontal_error_rms_m"
+    results = _run(log, [
+        {"name": "Slow", "measure": measure, "max": 99,
+         "when": "mode == POSCTL and speed_setpoint < 0.2"},
+        {"name": "Pos", "measure": measure, "max": 99, "when": "mode == POSCTL"},
+    ])
+    slow, pos = _row(results, "Slow"), _row(results, "Pos")
+    assert 0.0 < slow["selected_s"] < pos["selected_s"]
+    assert slow["value"] is not None and slow["outcome"] == "pass"
+    spans = selection_spans(parse_when("mode == POSCTL and speed_setpoint < 0.2"),
+                            _context(log), "sample")
+    assert sum(t1 - t0 for t0, t1 in spans) == pytest.approx(slow["selected_s"])
+    t, speed = _speed_setpoint(log)
+    for t0, t1 in spans:      # a span runs from its first sample to its last plus one period
+        inside = (t >= t0) & (t < t1 - 1e-6)
+        assert inside.any() and (speed[inside] < 0.2).all()
+
+
+def test_nan_setpoint_is_not_selected():
+    log = quad_hover_log(velocity_loop=True)
+    sp = log.topics[("vehicle_local_position_setpoint", 0)]
+    t, speed = _speed_setpoint(log)
+    ctx = _context(log)
+    sp["vx"] = np.where((t >= 9.0) & (t < 10.0), np.nan, sp["vx"])   # one second of NaN
+    nan_t = t[np.isnan(sp["vx"])]
+    assert speed[(t >= 8.0) & (t < 12.0)].max() == 0.0                # hovering there otherwise
+    for text in ("speed_setpoint < 0.2", "speed_setpoint != 99"):    # NaN != 99 is True in numpy
+        spans = selection_spans(parse_when(text), ctx, "sample")
+        assert spans
+        assert not any(t0 <= x < t1 - 1e-6 for x in nan_t for t0, t1 in spans)
+
+    sp["vx"] = np.full(len(t), np.nan)                                # NaN throughout
+    sp["vy"] = np.full(len(t), np.nan)
+    results = _run(log, [{"name": "Slow", "measure": "commands.position.horizontal_error_rms_m",
+                          "max": 1, "when": "speed_setpoint < 0.2"}])
+    finding = _finding(results, "check.slow")
+    assert (finding.level, finding.value) == ("info", None)
+    assert finding.detail.startswith("Not measured over speed_setpoint < 0.2: ")
     assert _row(results, "Slow")["outcome"] == NOT_MEASURED
+    assert not [f for f in results.findings if f.id.startswith("engine.")]
+
+
+def test_height_condition():
+    log = quad_hover_log()
+    t = np.arange(0.0, 120.0, 0.001)
+    height = -np.cumsum(_velocity_profile(t, False)[2]) * 0.001
+    above = t[height > 1.0]
+    spans = selection_spans(parse_when("height_m > 1"), _context(log), "sample")
+    assert len(spans) == 1
+    assert spans[0] == pytest.approx((above[0], above[-1]), abs=0.5)
+    assert 8.0 < spans[0][0] and spans[0][1] < 110.0     # inside the air time, minus the climb
+    assert selection_spans(parse_when("height_m > 20"), _context(log), "sample") == []
+    climb = selection_spans(parse_when("climb_setpoint > 1"),
+                            _context(quad_hover_log(velocity_loop=True)), "sample")
+    assert climb and all(8.0 <= t0 and t1 <= 110.0 for t0, t1 in climb)
 
 
 def test_event_selection_counts_ground_commands():
