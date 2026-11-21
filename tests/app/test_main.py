@@ -24,6 +24,13 @@ def test_main_opens_the_given_log_and_runs_the_loop(qtbot, monkeypatch, tmp_path
 
     opened = []
     monkeypatch.setattr(main_window.MainWindow, "open_log", lambda self, p: opened.append(p))
-    monkeypatch.setattr(entry.QApplication, "exec", lambda self=None: 0)
+
+    def loop_until_the_window_closes(self=None) -> int:
+        # The real loop returns once the window is closed. Returning with it still shown
+        # leaves an unreferenced window that the collector can delete during its own paint.
+        entry.QApplication.closeAllWindows()
+        return 0
+
+    monkeypatch.setattr(entry.QApplication, "exec", loop_until_the_window_closes)
     assert entry.main([str(tmp_path / "a.ulg")]) == 0
     assert opened == [str(tmp_path / "a.ulg")]
