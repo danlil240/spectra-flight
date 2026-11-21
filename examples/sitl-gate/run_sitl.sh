@@ -9,6 +9,10 @@
 # OUT_DIR     where flight.ulg, its results, px4.log and fly.log go
 #             (default sitl-logs/<parameter file name>).
 #
+# Environment: FLY_ARGS, arguments for fly.py (FLY_ARGS="--pattern drag" flies the drag
+# pattern); FLY_TIMEOUT, the flight's time limit in s (default 900, 1800 when FLY_ARGS names
+# the drag pattern); VEHICLE, a vehicle data file the analysis gets as --vehicle.
+#
 # Exit code: spectra-flight's: 0 no check of level fail broken; 1 at least one is; 2 the log,
 # the check file or the parameter file cannot be used (also: the log does not hold the
 # file's parameters, so PX4 did not take one); 3 an internal error in spectra-flight.
@@ -29,6 +33,12 @@ PX4_TAG=${PX4_TAG:-v1.15.4}
 PX4_IMAGE=${PX4_IMAGE:-px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427aaf174a7cb6a89950c69083653e7f67543f49b9ce20928}
 PX4_VOLUME=${PX4_VOLUME:-spectra-flight-px4-$PX4_TAG}
 SPECTRA_FLIGHT=${SPECTRA_FLIGHT:-spectra-flight}
+FLY_ARGS=${FLY_ARGS:-}
+case "$FLY_ARGS" in
+    *drag*) FLY_TIMEOUT=${FLY_TIMEOUT:-1800} ;;  # about 14.5 minutes of flight
+    *) FLY_TIMEOUT=${FLY_TIMEOUT:-900} ;;
+esac
+VEHICLE=${VEHICLE:-}
 PX4=/work/PX4-Autopilot
 ROOTFS=$PX4/build/px4_sitl_default/rootfs
 
@@ -38,6 +48,10 @@ say() { echo "[run_sitl] $*"; }
 
 if [ ! -f "$params" ]; then
     say "no parameter file: $params"
+    exit 2
+fi
+if [ -n "$VEHICLE" ] && [ ! -f "$VEHICLE" ]; then
+    say "no vehicle file: $VEHICLE"
     exit 2
 fi
 # The Python that reads the log's parameters back after the flight (check_params.py).
@@ -101,9 +115,12 @@ dk exec -d -e HEADLESS=1 -w "$PX4" "$cid" sh -c \
     'tail -f /dev/null | PATH=/tmp/sitl/path:$PATH make px4_sitl sihsim_quadx \
         > /tmp/sitl/px4.out 2>&1' || exit 4
 
-say "flying"
+say "flying${FLY_ARGS:+ ($FLY_ARGS)}"
+# FLY_ARGS is split into words on purpose.
+# shellcheck disable=SC2086
 dk exec -e PYTHONPATH=/work/python "$cid" \
-    timeout 900 python3 -u -W ignore::FutureWarning /tmp/sitl/fly.py > "$out/fly.log" 2>&1
+    timeout "$FLY_TIMEOUT" python3 -u -W ignore::FutureWarning /tmp/sitl/fly.py $FLY_ARGS \
+    > "$out/fly.log" 2>&1
 fly_rc=$?
 cat "$out/fly.log"
 sleep 3  # the logger closes the file at disarm
@@ -129,7 +146,12 @@ if ! "$PYTHON" "$here/check_params.py" "$params" "$out/flight.ulg"; then
     exit 2
 fi
 
-$SPECTRA_FLIGHT analyze "$out/flight.ulg" --checks "$here/checks.yaml" --out "$out"
+if [ -n "$VEHICLE" ]; then
+    $SPECTRA_FLIGHT analyze "$out/flight.ulg" --checks "$here/checks.yaml" --out "$out" \
+        --vehicle "$VEHICLE"
+else
+    $SPECTRA_FLIGHT analyze "$out/flight.ulg" --checks "$here/checks.yaml" --out "$out"
+fi
 rc=$?
 say "spectra-flight exit $rc"
 exit $rc

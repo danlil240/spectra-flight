@@ -1,0 +1,4 @@
+# The drag pattern on SIH (fly.py --pattern drag): SIH v1.15.4 drag is -SIH_KDV * v on the
+# inertial velocity, so the fit's MCOEF should be SIH_KDV / SIH_MASS, density-corrected.
+SIH_KDV 0.15
+SIH_MASS 1.0

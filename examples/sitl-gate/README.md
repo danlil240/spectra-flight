@@ -20,21 +20,27 @@ Files here:
   parameter file's values (`check_params.py`) and runs the analysis. Needs Docker,
   `spectra-flight` on the PATH (or `SPECTRA_FLIGHT` set to the command) and the Python it is
   installed in as `python3` or `python` (or `PYTHON` set to it, for pyulog); POSIX `sh`, so it
-  runs on Linux, in WSL and in Git Bash on Windows.
+  runs on Linux, in WSL and in Git Bash on Windows. `FLY_ARGS` is passed to `fly.py`
+  (`FLY_ARGS="--pattern drag"` flies the drag pattern), `FLY_TIMEOUT` limits the flight
+  (900 s, 1800 s for the drag pattern) and `VEHICLE` gives the analysis a vehicle data file
+  (`--vehicle`).
 - `check_params.py PARAM_FILE LOG`: exit 0 when the log starts with every `NAME VALUE` of the
   file, 2 naming each parameter it does not (a name PX4 does not know, a value it did not
   take).
-- `fly.py`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`: arm, take off to 10 m, 30 s in
+- `fly.py [--pattern gate|drag]`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`. The
+  default, `gate`: arm, take off to 10 m, 30 s in
   Position mode with centred sticks (manual control input at 20 Hz, then
   `start_position_control`), a four-waypoint mission (an 80 m square) at 8 m/s, 20 s of
   offboard velocity setpoints (a 2 m/s square), return and land. The centred sticks go on until
   the landing, so that no mode sees manual control lost. Exits 1 on any MAVSDK error or a step
-  that does not finish in time.
+  that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern).
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
 - `checks.yaml`: the checks, with limits set from the runs below.
 - `params/*.params`: one `NAME VALUE` per line. `stock.params` states the PX4 defaults of the
   parameters the bad files change; `bad_rate_gain.params` triples `MC_ROLLRATE_P` and
-  `MC_PITCHRATE_P`; `weak_position_gain.params` puts `MPC_XY_P` at a third.
+  `MC_PITCHRATE_P`; `weak_position_gain.params` puts `MPC_XY_P` at a third;
+  `drag_kdv015.params` and `drag_kdv030.params` set SIH's drag (`SIH_KDV` 0.15 and 0.30,
+  `SIH_MASS` 1.0) for the drag pattern.
 - `github-workflow.yml`: the same as a GitHub Actions workflow, for a vehicle repository's
   `.github/workflows/`.
 
@@ -115,3 +121,60 @@ for n in 1 2 3; do ./run_sitl.sh params/stock.params ../../spike/sitl-logs/stock
 Two flights with the same parameters are not identical (SIH's sensor noise, timing); the
 stock values above moved by up to 0.05 m between runs, and Mission mode is sometimes refused
 for a moment after the upload (`fly.py` tries again).
+
+## The drag pattern
+
+`fly.py --pattern drag` flies the flight the drag fit (`drag_fit`, job `drag`) needs, so that
+the fit can be checked against SIH's own drag:
+
+```
+FLY_ARGS="--pattern drag" ./run_sitl.sh params/drag_kdv015.params ../../spike/sitl-logs/drag-kdv015
+FLY_ARGS="--pattern drag" ./run_sitl.sh params/drag_kdv030.params ../../spike/sitl-logs/drag-kdv030
+```
+
+- Take off to 15 m, then Offboard velocity setpoints (`VelocityNedYaw`, 10 Hz): legs at 2, 4,
+  6, 8 and 10 m/s, out and back on the north-south line, then on the east-west line. Each leg
+  holds its speed for 6 s, counted from when the velocity along the leg reaches 90 % of it, and
+  a 2 s hold at zero velocity follows. The set is flown at yaw 0, 90, 180 and 270°, with 5 s
+  at zero velocity after each turn, so that every leg is flown along both body axes in both
+  directions and the wind can be told from the accelerometer biases. The down setpoint holds
+  15 m (0.5 /s, at most 1 m/s). Then return and land.
+- About 14.5 minutes of flight (13 of them legs) and about 18 minutes for the whole run;
+  `run_sitl.sh` allows 1800 s for it. The 10 m/s legs stay under `MPC_XY_VEL_MAX` (12 m/s);
+  the velocity steps tilt the vehicle to 48° for a moment (`MPC_TILTMAX_AIR` is 45°, the
+  attitude overshoots it). No leg was refused or failed to reach its speed.
+- SIH v1.15.4's drag is `−SIH_KDV · v` on the inertial velocity, divided by `SIH_MASS`: linear,
+  with no speed-squared term and no wind. The fit's MCOEF is referred to sea level
+  (`a = −MCOEF·√(ρ/1.225)·u`), so it should come out as
+  `SIH_KDV / SIH_MASS / √(ρ̄/1.225)`, with ρ̄ the mean logged `vehicle_air_data.rho` (1.219
+  here, so 0.1503 and 0.3007), and BCOEF should be "not resolved".
+- The checks of `checks.yaml` are run too and fail Hover hold and Mission tracking (this flight
+  has neither mode), so the run exits 1; the drag findings are what it is for.
+
+| Run | MCOEF fitted (95 %) | Expected | Wind | Bias x, y | BCOEF | Grade | Proposed |
+|---|---|---|---|---|---|---|---|
+| `drag-kdv015` | 0.145 (0.140 to 0.147) | 0.150 (−3.7 %) | 0.36 m/s | −0.00, −0.04 m/s² | not resolved (above 1333, 818 kg/m²) | B (R² 0.62) | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.14 |
+| `drag-kdv030` | 0.291 (0.282 to 0.294) | 0.301 (−3.1 %) | 0.23 m/s | +0.03, +0.05 m/s² | not resolved (above 557, 544 kg/m²) | A | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.29 |
+| `drag-kdv015-first` | 0.144 (0.132 to 0.147) | 0.150 (−4.1 %) | 0.35 m/s | −0.01, −0.02 m/s² | BCOEF_Y "resolved" (320 to 4800 kg/m², ±132 %) | none | nothing |
+
+- **The MCOEF comes out 3 to 4 % low**, and its interval misses the truth. The fit uses the
+  estimator's velocity; with SIH's ground-truth velocity (`vehicle_local_position_groundtruth`)
+  in its place the same samples give 0.149 and 0.300 (−1 % and −0.4 %).
+- **The residual is mostly sensor noise.** SIH adds accelerometer noise of 0.5, 1.7 and
+  1.4 m/s² (x, y, z) per sample, and `vehicle_acceleration` is logged at 20 Hz after its
+  30 Hz filter, so a 10 Hz bin holds about 0.6 m/s² of noise on body y. With `SIH_KDV` 0.15
+  the drag reaches only 1.5 m/s², so the fit explains 62 % of the signal (grade B by the
+  residual); with 0.30, 84 % (A).
+- **The wind (0.2 to 0.4 m/s) and the biases (up to 0.05 m/s²)** come from the estimator's
+  accelerometer bias correction: the same fit on `sensor_combined`'s raw accelerometer gives a
+  wind under 0.04 m/s and biases under 0.004 m/s².
+- **The first flight with `drag_kdv015.params` was not measured.** Its body y speed-squared
+  term came out "resolved", the interval just clear of 0 (BCOEF 320 to 4800 kg/m², all beyond
+  PX4's largest, 200), and ±132 % wide, which grades none. With ground-truth velocity it is not
+  resolved and the grade is B, so the term is the velocity estimate's error, not drag. The
+  second flight with the same file is the one the tests accept; the first is kept as
+  `drag-kdv015-first` and its own test pins this.
+- **The tilt cross-check reads −10 %** on both accepted runs (the fit's drag below
+  `g·tan(tilt)`), inside its 20 % warning margin. It is not explained yet.
+
+The tests marked `sitllog` read `drag-kdv015`, `drag-kdv030` and `drag-kdv015-first` as well.
