@@ -1,9 +1,9 @@
 import dataclasses
 import functools
-import hashlib
 import math
 import re
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -99,13 +99,16 @@ def test_curve_spread_is_reported(default_curve):
 
 
 def test_deconvolve_is_unchanged_by_the_shared_pooling(default_curve):
-    """Pins the roll curve of the synthetic hover bit for bit, taken before the pooling was
-    factored out of deconvolve."""
+    """Pins the roll curve of the synthetic hover against stored values, to a tolerance.
+
+    It was a sha1 of the bytes, which holds only on the machine that took it: the same code
+    gives values 2e-14 apart with one BLAS thread or several. The stored values are from Linux
+    with numpy 2.5 and scipy-openblas, where the code before the pooling was factored out of
+    deconvolve, the refactor and today's code agree bit for bit."""
     c = default_curve
-    digest = hashlib.sha1(
-        np.concatenate([c.mean, c.std, c.curves.ravel(), [c.vaf, c.skill]]).tobytes()
-    ).hexdigest()
-    assert digest == "fb56f1db3de4663ce18f9fdb5066e49dae21b6ac"
+    values = np.concatenate([c.mean, c.std, c.curves.ravel(), [c.vaf, c.skill]])
+    reference = np.load(Path(__file__).parent / "data" / "roll_curve_reference.npy")
+    np.testing.assert_allclose(values, reference, rtol=1e-7, atol=1e-9)
 
 
 def test_curve_spread_shrinks_with_more_windows(default_curve):
