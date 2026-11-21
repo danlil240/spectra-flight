@@ -626,4 +626,21 @@ Checks (examples\sitl-gate\checks.yaml, vehicle px4_sih_quadx)
 ```
 </details>
 
+### Final review fixes (2026-11-21)
+
+- Ruling F-2: a selected check's finding id is `check.<slug>` unless taken (two names with one
+  slug, or a whole-flight check's `check.<slug of the measure>`); then `_2`, `_3`, ... in
+  `finding.id` and the row's `finding`.
+- Ruling F-1: `speed_setpoint` and `climb_setpoint` read the demand,
+  `trajectory_setpoint.velocity` (canonicals `trajectory_setpoint.v{x,y,z}`, also declared by
+  the setpoint-response analyzer so a filtered load keeps them), not
+  `vehicle_local_position_setpoint`, whose velocity includes `MPC_XY_P` times the position
+  error. No per-sample fallback; NaN is never selected, and a `when` that selects nothing
+  because the demand's velocity is NaN there says "trajectory_setpoint velocity is not set
+  there (position-only setpoints)". The synthetic log publishes its demand as
+  `trajectory_setpoint` (the offboard stream's samples are positions only). The example's
+  Hover hold is back to the brief's `speed_setpoint < 0.2`; it selects what `< 1.0` did on the
+  old source, so the `sitllog` values are unchanged (stock-2 0.409 m over 29.5 s,
+  weak_position_gain 0.835 m over 30.7 s).
+
 ## Deferred

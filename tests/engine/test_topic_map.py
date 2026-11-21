@@ -52,6 +52,7 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"
     assert resolve(log, "position_setpoint.x") == "vehicle_local_position_setpoint.x"
+    assert resolve(log, "trajectory_setpoint.vz") == "trajectory_setpoint.velocity[2]"
 
 
 def test_resolve_returns_first_present_candidate(log):

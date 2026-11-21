@@ -119,8 +119,8 @@ checks:
 - `spectra-flight measures` lists every measure with its unit and what its `when` may select
   (below). `spectra-flight measures LOG`
   adds its value on that log, or "not measured".
-- A check on a measure the built-in file also checks replaces the built-in one, so a limit is
-  relaxed by restating it. The built-in checks are in
+- A check (without `when`) on a measure the built-in file also checks replaces the built-in
+  one, so a limit is relaxed by restating it. The built-in checks are in
   [`engine/checks_default.yaml`](src/spectra_flight/engine/checks_default.yaml), each with the
   source of its limit.
 - A check sets the level and the limit of the finding that shows its measure. A check on a
@@ -156,11 +156,19 @@ checks:
 | Name | Kind | Meaning |
 |---|---|---|
 | `mode` | span | the flight mode flown: `==`, `!=` or `in [MISSION, HOLD]` |
-| `in_air` | span | `== true` or `== false`; `false` only for the event measures |
-| `speed_setpoint` | sample | horizontal velocity setpoint, m/s |
+| `in_air` | span | `==` or `!=` with `true` or `false`; not in the air only for the event measures |
+| `speed_setpoint` | sample | horizontal speed asked for (`trajectory_setpoint` velocity), m/s |
 | `speed` | sample | horizontal ground speed, m/s |
 | `height_m` | sample | height above the takeoff point, m |
-| `climb_setpoint` | sample | vertical velocity setpoint, m/s, up positive |
+| `climb_setpoint` | sample | vertical speed asked for (`trajectory_setpoint` velocity), m/s, up positive |
+
+`speed_setpoint` and `climb_setpoint` are the demand: what the sticks, the mission or the
+offboard stream ask of the position controller. They are not the controller's own velocity
+setpoint (`vehicle_local_position_setpoint`), which adds its correction of the position error,
+so a condition on them does not cut off the error a hover check measures. PX4 leaves the
+demand's velocity unset where it asks for a position only, in Hold and in a position-only
+offboard stream; that time is never selected by these names (the check is "not measured",
+with that reason), so select Hold and position-only offboard with `mode ==` alone.
 
 Sample names compare with `== != < <= > >=` and a number. Modes are PX4's `nav_state` names
 (`POSCTL`, `ALTCTL`, `AUTO_MISSION`, `OFFBOARD`, ...) or `POSITION`, `ALTITUDE`, `STABILIZED`,

@@ -257,7 +257,7 @@ def test_a_sample_clause_on_a_missing_signal_is_not_measured():
     finding = _finding(results, "check.slow")
     assert (finding.level, finding.value) == ("info", None)
     assert finding.detail == ("Not measured over mode == POSCTL and speed_setpoint < 1: "
-                              "the log has no velocity_setpoint.x.")
+                              "the log has no trajectory_setpoint.vx.")
     assert (_row(results, "Slow")["outcome"], _row(results, "Slow")["selected_s"]) == (
         NOT_MEASURED, 0.0)
     assert check_selection.selection_spans(
@@ -277,8 +277,30 @@ def test_hold_offset_needs_commands():
 
 
 def _speed_setpoint(log):
-    sp = log.topics[("vehicle_local_position_setpoint", 0)]
-    return sp["timestamp"], np.hypot(sp["vx"], sp["vy"])
+    sp = log.topics[("trajectory_setpoint", 0)]
+    return sp["timestamp"], np.hypot(sp["velocity[0]"], sp["velocity[1]"])
+
+
+def test_setpoint_names_read_the_demand_not_the_controller_output():
+    """speed_setpoint and climb_setpoint are trajectory_setpoint.velocity, what the flight
+    asks for; vehicle_local_position_setpoint's velocity adds the position controller's
+    correction of the very error a hover check measures."""
+    log = quad_hover_log(velocity_loop=True)
+    ctx = _context(log)
+    want = {text: selection_spans(parse_when(text), ctx, "sample")
+            for text in ("speed_setpoint < 0.2", "climb_setpoint > 1")}
+    assert all(want.values())
+    controller = log.topics[("vehicle_local_position_setpoint", 0)]
+    for axis in ("vx", "vy", "vz"):                       # a large correction on every axis
+        controller[axis] = controller[axis] + 5.0
+    for text, spans in want.items():
+        assert selection_spans(parse_when(text), _context(log), "sample") == spans
+    demand = log.topics[("trajectory_setpoint", 0)]
+    t = demand["timestamp"]
+    up = -demand["velocity[2]"]                            # NED down, so up is its negative
+    for t0, t1 in want["climb_setpoint > 1"]:
+        inside = (t >= t0) & (t < t1 - 1e-6)
+        assert inside.any() and (up[inside] > 1).all()
 
 
 def test_sample_condition_selects_slow_setpoints_only():
@@ -303,26 +325,66 @@ def test_sample_condition_selects_slow_setpoints_only():
 
 def test_nan_setpoint_is_not_selected():
     log = quad_hover_log(velocity_loop=True)
-    sp = log.topics[("vehicle_local_position_setpoint", 0)]
+    sp = log.topics[("trajectory_setpoint", 0)]
     t, speed = _speed_setpoint(log)
     ctx = _context(log)
-    sp["vx"] = np.where((t >= 9.0) & (t < 10.0), np.nan, sp["vx"])   # one second of NaN
-    nan_t = t[np.isnan(sp["vx"])]
+    vx = np.where((t >= 9.0) & (t < 10.0), np.nan, sp["velocity[0]"])  # one second of NaN
+    sp["velocity[0]"] = vx
+    nan_t = t[np.isnan(vx)]
     assert speed[(t >= 8.0) & (t < 12.0)].max() == 0.0                # hovering there otherwise
     for text in ("speed_setpoint < 0.2", "speed_setpoint != 99"):    # NaN != 99 is True in numpy
         spans = selection_spans(parse_when(text), ctx, "sample")
         assert spans
         assert not any(t0 <= x < t1 - 1e-6 for x in nan_t for t0, t1 in spans)
 
-    sp["vx"] = np.full(len(t), np.nan)                                # NaN throughout
-    sp["vy"] = np.full(len(t), np.nan)
+    sp["velocity[0]"] = np.full(len(t), np.nan)                       # NaN throughout
+    sp["velocity[1]"] = np.full(len(t), np.nan)
     results = _run(log, [{"name": "Slow", "measure": "commands.position.horizontal_error_rms_m",
                           "max": 1, "when": "speed_setpoint < 0.2"}])
     finding = _finding(results, "check.slow")
     assert (finding.level, finding.value) == ("info", None)
-    assert finding.detail.startswith("Not measured over speed_setpoint < 0.2: ")
+    assert finding.detail == (
+        "Not measured over speed_setpoint < 0.2: trajectory_setpoint velocity is not set "
+        "there (position-only setpoints).")
     assert _row(results, "Slow")["outcome"] == NOT_MEASURED
     assert not [f for f in results.findings if f.id.startswith("engine.")]
+
+
+def test_position_only_setpoints_are_not_measured_with_the_reason():
+    """The synthetic offboard stream sends positions only (velocity NaN), as a position-only
+    offboard does and as PX4's Hold does: speed_setpoint selects none of it, and says why."""
+    log = quad_hover_log(commands=True, velocity_loop=True)        # OFFBOARD 80-100 s
+    measure = "commands.position.horizontal_error_rms_m"
+    results = _run(log, [
+        {"name": "Off slow", "measure": measure, "max": 99,
+         "when": "mode == OFFBOARD and speed_setpoint < 0.2"},
+        {"name": "Off climb", "measure": measure, "max": 99,
+         "when": "mode == OFFBOARD and climb_setpoint < 1"},
+        {"name": "Off", "measure": measure, "max": 99, "when": "mode == OFFBOARD"},
+        {"name": "Pos slow", "measure": measure, "max": 99,
+         "when": "mode == POSCTL and speed_setpoint < 0.2"},
+    ])
+    why = "trajectory_setpoint velocity is not set there (position-only setpoints)."
+    for name in ("Off slow", "Off climb"):
+        row = _row(results, name)
+        assert (row["outcome"], row["selected_s"]) == (NOT_MEASURED, 0.0)
+        assert _finding(results, row["finding"]).detail.endswith(": " + why)
+    assert _row(results, "Off")["value"] is not None             # mode == alone selects it
+    assert _row(results, "Pos slow")["value"] is not None        # the demand is set in POSCTL
+
+
+def test_sample_signals_are_loaded_with_the_analyzers_that_take_sample_clauses():
+    """A filtered load (required_topics) keeps every topic a sample clause reads whenever an
+    analyzer with a sample measure runs."""
+    from spectra_flight.engine import topic_map
+    from spectra_flight.engine.analyzers import required_topics
+
+    wanted = topic_map.topics_for(
+        name for names in check_selection.SAMPLE_SIGNALS.values() for name in names)
+    assert "trajectory_setpoint" in wanted
+    for analyzer in ALL:
+        if any(info.selection == "sample" for info in analyzer.measures):
+            assert wanted <= required_topics([analyzer]), analyzer.name
 
 
 def test_height_condition():

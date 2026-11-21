@@ -9,6 +9,16 @@ A clause is `name op value`, clauses are joined by `and`:
 `mode` and `in_air` select stretches of the flight (span names); `speed_setpoint`, `speed`,
 `height_m` and `climb_setpoint` select the samples where a condition on the signal holds.
 
+`speed_setpoint` (horizontal) and `climb_setpoint` (up positive) are the demand:
+`trajectory_setpoint.velocity`, what the sticks, the mission or the offboard stream ask of the
+position controller. They are not `vehicle_local_position_setpoint`'s velocity, which adds
+the controller's correction of the position error (`MPC_XY_P` times it, `MPC_Z_P` up and
+down): a condition on that one would keep only the samples with a small error and cut off the
+very error a hover check measures. PX4 leaves the demand's velocity NaN where the setpoint is
+a position only (Hold, a position-only offboard stream). NaN is never selected, so such
+stretches are not measured by a setpoint condition (`missing_signal` and `unset_signal` say
+why); select them with `mode ==` alone.
+
 `selection_spans` turns a `when` into the time spans the analyzers rerun on.
 """
 
@@ -47,10 +57,15 @@ MODE_ALIASES: dict[str, str] = {
 _MODES = frozenset(NAV_STATES.values())
 # The signals a sample name is computed from (canonical names).
 SAMPLE_SIGNALS: dict[str, tuple[str, ...]] = {
-    "speed_setpoint": ("velocity_setpoint.x", "velocity_setpoint.y"),
+    "speed_setpoint": ("trajectory_setpoint.vx", "trajectory_setpoint.vy"),
     "speed": ("velocity.x", "velocity.y"),
     "height_m": ("position.z",),
-    "climb_setpoint": ("velocity_setpoint.z",),
+    "climb_setpoint": ("trajectory_setpoint.vz",),
+}
+# Why a sample name has no value where its signal is logged but NaN.
+_UNSET = {
+    name: "trajectory_setpoint velocity is not set there (position-only setpoints)"
+    for name in ("speed_setpoint", "climb_setpoint")
 }
 _COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
             ">": operator.gt, ">=": operator.ge}
@@ -150,13 +165,35 @@ def _subtract(spans: list[Span], cut: list[Span]) -> list[Span]:
 
 
 def missing_signal(clauses: tuple[Clause, ...], ctx: AnalysisContext) -> str | None:
-    """Why the sample clauses cannot be evaluated ("the log has no <canonical>"), or None."""
+    """Why the sample clauses cannot be evaluated ("the log has no <canonical>", or for a
+    setpoint logged NaN throughout, that it is not set), or None."""
     from .analyzers._common import sig
 
     for clause in clauses:
         for canonical in SAMPLE_SIGNALS.get(clause.name, ()):
             if sig(ctx, canonical) is None:
+                if clause.name in _UNSET and topic_map.get(ctx.log, canonical) is not None:
+                    return _UNSET[clause.name]
                 return f"the log has no {canonical}"
+    return None
+
+
+def unset_signal(clauses: tuple[Clause, ...], ctx: AnalysisContext, kind: str) -> str | None:
+    """Why a `when` selected nothing when a sample clause's signal has no finite value in the
+    time its span clauses select (a setpoint condition over Hold, say), or None."""
+    where = selection_spans(tuple(c for c in clauses if c.name in SPAN_NAMES), ctx, kind)
+    if not where:
+        return None
+    for clause in clauses:
+        found = _sample_values(clause.name, ctx) if clause.name in SAMPLE_NAMES else None
+        if found is None:
+            continue
+        t, values = found
+        inside = np.zeros(len(t), dtype=bool)
+        for t0, t1 in where:
+            inside |= (t >= t0) & (t < t1)
+        if not np.isfinite(values[inside]).any():
+            return _UNSET.get(clause.name, f"{clause.name} has no value there")
     return None
 
 

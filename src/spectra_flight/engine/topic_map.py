@@ -84,10 +84,14 @@ def _build() -> dict[str, list[str]]:
     table["command_ack.id"] = ["vehicle_command_ack.command"]
     table["command_ack.result"] = ["vehicle_command_ack.result"]
     # The offboard stream: offboard_control_mode arrives with every external setpoint;
-    # trajectory_setpoint holds the position, velocity and acceleration asked for (NED).
+    # trajectory_setpoint holds the position, velocity and acceleration asked for (NED). It is
+    # the demand in every mode (the flight task's, or the offboard stream's), before the
+    # position controller adds its correction of the position error; NaN on what is not set
+    # (the velocity of a position-only setpoint, as in Hold).
     table["offboard.heartbeat"] = ["offboard_control_mode.position"]
     for i, axis in enumerate("xyz"):
         table[f"trajectory_setpoint.{axis}"] = [f"trajectory_setpoint.position[{i}]"]
+        table[f"trajectory_setpoint.v{axis}"] = [f"trajectory_setpoint.velocity[{i}]"]
     table["acceleration.x"] = ["vehicle_local_position.ax"]
     table["acceleration.y"] = ["vehicle_local_position.ay"]
 

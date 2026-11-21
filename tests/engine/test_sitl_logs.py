@@ -93,3 +93,25 @@ def test_hover_hold_mission_tracking_and_offboard_rate(gate, run):
     assert round(rows["Mission tracking"]["value"], 2) == mission
     # fly.py streams its setpoints through MAVSDK; the log holds them at 10 Hz
     assert round(results["measures"]["commands.offboard.rate_hz"], 2) == 10.0
+
+
+def test_hover_selection_on_a_filtered_load(sitl_log):
+    """speed_setpoint reads trajectory_setpoint.velocity, which the filtered load of the
+    setpoint-response analyzer alone keeps: the stock hover is selected whole (0.2 m/s, as the
+    check file says), not cut to the samples with a small position error."""
+    from spectra_flight.engine import segments, vehicle
+    from spectra_flight.engine.analyzers import required_topics
+    from spectra_flight.engine.analyzers.base import AnalysisContext
+    from spectra_flight.engine.analyzers.commands import response
+    from spectra_flight.engine.check_selection import parse_when, selection_spans
+    from spectra_flight.engine.reader import load_ulog
+
+    topics = (required_topics([response.ANALYZER]) | vehicle.REQUIRED_TOPICS
+              | segments.REQUIRED_TOPICS)
+    log = load_ulog(sitl_log("stock-2"), topics)
+    assert ("trajectory_setpoint", 0) in log.topics
+    ctx = AnalysisContext(log, vehicle.detect_vehicle(log), segments.segment_flight(log))
+    when = parse_when("mode == POSITION and speed_setpoint < 0.2")
+    selected = sum(b - a for a, b in selection_spans(when, ctx, "sample"))
+    whole = sum(b - a for a, b in selection_spans(parse_when("mode == POSITION"), ctx, "sample"))
+    assert selected >= 15 and selected == pytest.approx(whole, abs=0.5)

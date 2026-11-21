@@ -76,12 +76,13 @@ the stock maximum and below the bad value.
 | Roll, pitch rate oscillation, rad/s | 0 | 0 | 0 | 0.05 |
 | Unanswered commands | 0, 0, 0 | 0 | 0 | 0, required |
 
-- **Hover hold** uses `speed_setpoint < 1.0`, not `< 0.2`. In Position mode the velocity
-  setpoint PX4 logs (`vehicle_local_position_setpoint`) is the position controller's output,
-  which includes its correction of the position error: with stock gains it stays below
-  0.85 m/s through the whole hover, but is above 0.2 m/s for more than half of it, so
-  `< 0.2` keeps only the samples with less than about 0.2 m of error (13 s of the 30, under
-  `min_duration_s: 15`).
+- **Hover hold** is `mode == POSITION and speed_setpoint < 0.2`. `speed_setpoint` is the
+  demand (`trajectory_setpoint` velocity), at most 0.08 m/s through the centred-stick hover,
+  so the whole hover is selected (29.5 to 31.3 s). It is not the position controller's own
+  velocity setpoint (`vehicle_local_position_setpoint`), which adds `MPC_XY_P` times the
+  position error: `< 0.2` on that one kept only the samples with less than about 0.2 m of
+  error (13 s of the 30). In Hold the demand's velocity is unset (position only), so a hover
+  in Hold is selected with `mode == HOLD` alone.
 - **Roll rate overshoot** is measured in one stock run of three: in the others the analyzer
   reports that the response first moves the wrong way (the rate setpoint follows the attitude
   in these modes). It is not `required`; pitch is.

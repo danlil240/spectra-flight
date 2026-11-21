@@ -56,7 +56,10 @@ DEFAULTS: dict[str, float | int | bool] = {
     # True: a 10 Hz vehicle_local_position_setpoint whose velocity is the flight's profile plus
     # +-2 m/s steps every 8 s on one axis at a time; the measured velocity is that setpoint
     # through a second-order response (VELOCITY_WN, VELOCITY_ZETA) delayed by VELOCITY_DELAY_S;
-    # positions, measured and setpoint, are the integrals of the velocities
+    # positions, measured and setpoint, are the integrals of the velocities. The same setpoint
+    # is the demand: a 10 Hz trajectory_setpoint with that velocity and position (see
+    # commands for the offboard stream in it). The synthetic controller adds no correction of
+    # the position error, so the two topics agree; PX4's does not.
     "velocity_loop": False,
     # True: a 2 kHz sensor_gyro_fifo, 4 samples per message with the last message of each
     # second (every 500th) holding 2, junk past `samples`, no gap between messages, counts =
@@ -84,14 +87,16 @@ DEFAULTS: dict[str, float | int | bool] = {
     "stick_end_s": 0.0,
     # True: what the commands job reads. vehicle_status.nav_state_user_intention (equal to
     # nav_state); OFFBOARD from OFFBOARD_S[0] to OFFBOARD_S[1] with a 10 Hz
-    # offboard_control_mode and a 5 Hz trajectory_setpoint around it; vehicle_command and
+    # offboard_control_mode and a 5 Hz trajectory_setpoint of positions only (velocity NaN)
+    # around it, which replaces the demand's samples there; vehicle_command and
     # vehicle_command_ack (COMMANDS, each accepted 10 ms later); vehicle_local_position.ax/ay
     # (the derivative of the velocity); the MPC_* limits (MPC_LIMITS) in the parameters.
     "commands": False,
     # m, > 0: commands only; a position hold to check. POSCTL becomes a hover: the cruise in x/y
     # starts at the mission switch (60 s) instead of 16 s (the climb, descent and mission legs
-    # are unchanged); a 10 Hz vehicle_local_position_setpoint holds the flight's profile
-    # (velocity) and its integral (position), unless velocity_loop already publishes one; the
+    # are unchanged); a 10 Hz vehicle_local_position_setpoint and trajectory_setpoint hold the
+    # flight's profile (velocity) and its integral (position), unless velocity_loop already
+    # publishes them; the
     # measured north position, which follows that setpoint otherwise, is moved north by this
     # offset wherever nav_state is POSCTL and the horizontal velocity setpoint is zero (8-60 s in
     # the air). The measured velocity is unchanged. 0: no change at all.
@@ -581,6 +586,10 @@ def quad_hover_log(
         t_pos, **{f"unallocated_torque[{i}]": zeros(n_pos, np.float32) for i in range(3)})
     if position_setpoint is not None:
         topics[("vehicle_local_position_setpoint", 0)] = position_setpoint
+        topics[("trajectory_setpoint", 0)] = _topic(
+            position_setpoint["timestamp"],
+            **{f"position[{i}]": position_setpoint[a].copy() for i, a in enumerate("xyz")},
+            **{f"velocity[{i}]": position_setpoint[f"v{a}"].copy() for i, a in enumerate("xyz")})
     if stick is not None:
         topics[("manual_control_setpoint", 0)] = _topic(
             _grid(duration_s, STICK_HZ), roll=stick[0], pitch=stick[1], yaw=stick[2])
@@ -602,9 +611,17 @@ def quad_hover_log(
         topics[("offboard_control_mode", 0)] = _topic(
             t_ob, position=np.ones(len(t_ob), np.int8))
         t_sp = np.arange(OFFBOARD_S[0] - 2.0, OFFBOARD_S[1] + 2.0, 0.2)
-        topics[("trajectory_setpoint", 0)] = _topic(
+        nan = np.full(len(t_sp), np.nan)
+        stream = _topic(
             t_sp, **{"position[0]": 0.5 * (t_sp - t_sp[0]), "position[1]": zeros(len(t_sp), float),
-                     "position[2]": np.full(len(t_sp), -5.0)})
+                     "position[2]": np.full(len(t_sp), -5.0)},
+            **{f"velocity[{i}]": nan for i in range(3)})
+        demand = topics.get(("trajectory_setpoint", 0))
+        if demand is not None:  # the flight's demand outside the stream's time
+            away = (demand["timestamp"] < t_sp[0]) | (demand["timestamp"] > t_sp[-1])
+            order = np.argsort(np.concatenate([demand["timestamp"][away], t_sp]), kind="stable")
+            stream = {k: np.concatenate([demand[k][away], stream[k]])[order] for k in stream}
+        topics[("trajectory_setpoint", 0)] = stream
     if opts["integrator_windup"]:
         roll_integ = np.where((t_pos >= 30.0) & (t_pos < 40.0), 0.95 * _INT_LIM, 0.0)
         topics[("rate_ctrl_status", 0)] = _topic(

@@ -183,6 +183,8 @@ def _evaluate_selected(
     for (when, kind), group in groups.items():
         missing = check_selection.missing_signal(when, ctx)
         spans = [] if missing else check_selection.selection_spans(when, ctx, kind)
+        if not spans and not missing:
+            missing = check_selection.unset_signal(when, ctx, kind)
         selected_s = sum(t1 - t0 for t0, t1 in spans)
         counted = [c for c in group if spans and selected_s >= c.min_duration_s]
         rerun, not_applicable = AnalyzerOutput(), []

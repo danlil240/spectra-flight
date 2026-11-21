@@ -28,6 +28,10 @@ CANONICALS = (
     *(f"velocity.{a}" for a in "xyz"),
     *(f"position_setpoint.{a}" for a in "xyz"),
     *(f"velocity_setpoint.{a}" for a in "xyz"),
+    # Not read here: the demand that the `when` names speed_setpoint and climb_setpoint read
+    # (check_selection.SAMPLE_SIGNALS), so a filtered load keeps it for this analyzer's
+    # sample measures.
+    *(f"trajectory_setpoint.v{a}" for a in "xyz"),
 )
 
 # key, title, unit, measured canonicals, setpoint canonicals, what the detail calls it

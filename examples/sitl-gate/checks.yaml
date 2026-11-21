@@ -6,15 +6,14 @@
 vehicle: px4_sih_quadx
 defaults: extend
 checks:
-  # 30 s in Position mode with centred sticks. speed_setpoint is the velocity setpoint the
-  # position controller logs (vehicle_local_position_setpoint), which includes its correction
-  # of the position error; below 1 m/s it holds the whole hover, where 0.2 m/s would keep only
-  # the samples with less than about 0.2 m of error (13 s of the 30).
+  # 30 s in Position mode with centred sticks. speed_setpoint is the demand
+  # (trajectory_setpoint.velocity), which stays below 0.1 m/s through the hover, so the whole
+  # hover is selected; the position error itself is not part of it.
   # Stock 0.41 m at most; MPC_XY_P at a third: 0.84 m.
   - name: Hover hold
     measure: commands.position.horizontal_error_rms_m
     max: 0.6
-    when: mode == POSITION and speed_setpoint < 1.0
+    when: mode == POSITION and speed_setpoint < 0.2
     min_duration_s: 15
     required: true
 
