@@ -1,0 +1,125 @@
+"""How far a drag fit can be trusted: A, B, C or none, the worst of its parts.
+
+The parts, in order: the airspeed flown, how the wind was handled, the width of the intervals,
+the residual, the density source and the accelerometer source. The finding names the first part
+that has the worst letter.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from .fit import DragFit
+from .samples import RHO_DEFAULT, DragSamples
+
+LETTERS = ("none", "C", "B", "A")  # by score
+SPEED_MS = (8.0, 5.0, 3.0)  # max airspeed_p95 for A, B, C
+INTERVAL_REL = (0.15, 0.30, 0.60)  # relative half-width for A, B, C (mcoef and resolved k)
+R2 = (0.8, 0.6, 0.3)  # r2 for A, B, C
+
+
+@dataclass(frozen=True)
+class Grade:
+    letter: str  # "A" | "B" | "C" | "none"
+    score: int  # 3 / 2 / 1 / 0
+    limiting: str  # the part that set it
+    parts: dict[str, str]  # part -> letter, in table order
+    reason: str  # one plain sentence for the finding
+
+
+def _at_least(value: float, thresholds: tuple[float, float, float]) -> str:
+    """A, B or C for value >= the first, second or third threshold; none below."""
+    for letter, threshold in zip(("A", "B", "C"), thresholds, strict=True):
+        if value >= threshold:
+            return letter
+    return "none"
+
+
+def _at_most(value: float, thresholds: tuple[float, float, float]) -> str:
+    for letter, threshold in zip(("A", "B", "C"), thresholds, strict=True):
+        if value <= threshold:
+            return letter
+    return "none"
+
+
+def _relative_half_widths(fit: DragFit) -> dict[str, float]:
+    """Half the 95 % interval over the value, for mcoef and the resolved k; an unresolved term
+    does not count."""
+    values = {"mcoef": fit.mcoef, "k_x": float(fit.k[0]), "k_y": float(fit.k[1])}
+    out = {}
+    for key, value in values.items():
+        if key != "mcoef" and not fit.resolved[key]:
+            continue
+        lo, hi = fit.interval[key]
+        out[key] = (hi - lo) / 2.0 / abs(value) if value != 0.0 else math.inf
+        if math.isnan(out[key]):
+            out[key] = math.inf
+    return out
+
+
+def _part_speed(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    v = float(max(fit.airspeed_p95))
+    letter = _at_least(v, SPEED_MS)
+    if letter == "A":
+        return letter, f"airspeed reached {v:.1f} m/s"
+    return letter, f"airspeed reached only {v:.1f} m/s"
+
+
+def _part_wind(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    if fit.wind_mode == "not_separated":
+        return "C", (f"yaw spread was only {fit.yaw_spread:.2f}, so the wind is not separated "
+                     "from sensor bias")
+    speed = float(math.hypot(*fit.wind_ne))
+    if fit.wind_mode == "autopilot":
+        return "A", f"the wind ({speed:.1f} m/s) came from the autopilot's airspeed fusion"
+    if fit.wind_changing:
+        off = max(math.hypot(w_n - fit.wind_ne[0], w_e - fit.wind_ne[1])
+                  for _, _, w_n, w_e in fit.wind_windows)
+        return "B", f"the wind was changing: a stretch differed by {off:.1f} m/s from its mean"
+    return "A", f"the wind was solved at {speed:.1f} m/s and steady"
+
+
+def _part_interval(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    widths = _relative_half_widths(fit)
+    key = max(widths, key=widths.__getitem__)
+    rel = widths[key]
+    name = {"mcoef": "MCOEF", "k_x": "BCOEF_X", "k_y": "BCOEF_Y"}[key]
+    return _at_most(rel, INTERVAL_REL), f"the widest 95 % interval ({name}) is ±{rel:.0%}"
+
+
+def _part_residual(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    return _at_least(fit.r2, R2), (f"the fit explains {fit.r2:.0%} of the drag signal "
+                                   f"(residual {fit.residual_rms:.2f} m/s²)")
+
+
+def _part_density(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    if s.rho_source == "logged":
+        return "A", "the air density was logged"
+    return "B", f"the air density was not logged, so {RHO_DEFAULT:g} kg/m³ was assumed"
+
+
+def _part_accel(fit: DragFit, s: DragSamples) -> tuple[str, str]:
+    if s.accel_source == "vehicle_acceleration":
+        return "A", "the specific force is the bias-corrected vehicle_acceleration"
+    return "B", f"the specific force came from {s.accel_source}, without bias correction"
+
+
+_PARTS = {
+    "speed": _part_speed,
+    "wind": _part_wind,
+    "interval": _part_interval,
+    "residual": _part_residual,
+    "density": _part_density,
+    "accel": _part_accel,
+}
+
+
+def grade(fit: DragFit, s: DragSamples) -> Grade:
+    """The worst of the parts; the first part (in table order) with that letter is named."""
+    found = {name: part(fit, s) for name, part in _PARTS.items()}
+    parts = {name: letter for name, (letter, _) in found.items()}
+    score = min(LETTERS.index(letter) for letter in parts.values())
+    limiting = next(name for name, letter in parts.items() if LETTERS.index(letter) == score)
+    return Grade(letter=LETTERS[score], score=score, limiting=limiting, parts=parts,
+                 reason=found[limiting][1])
