@@ -39,14 +39,29 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   get its plots at the right time window, a timeline of modes, flights and messages, and a
   signal browser for adding any logged signal to the plot.
 
+- Commands, for every vehicle: flight commands against their acknowledgements (accepted,
+  refused, unanswered, how long the answer took), and the time in the air the vehicle was not
+  in the mode that was asked for, which is what a failsafe looks like. For multicopters also:
+  the distance from the position, altitude and velocity setpoints (RMS, worst moment, RMS per
+  mode); the offboard setpoint stream (longest gap, rate, largest setpoint step); and speed,
+  tilt, climb rate, descent rate and horizontal acceleration against the limits in the
+  vehicle's own parameters. What to expect:
+  - The logger does not keep every command and acknowledgement. Refusals are counted from the
+    acknowledgements; a command with no answer in the log is reported but is not a warning.
+  - Requests for information that a ground station repeats are counted apart from flight
+    commands: a denied one is normal.
+  - The offboard rate is the rate in the log, a lower bound on the rate sent. No public test
+    log flies Offboard, so that analyzer is checked on synthetic flights only.
+  - Acro and Offboard are left out of the limits: no MPC parameter bounds an attitude or rate
+    commanded directly.
 - Check files: the limits behind every warning and failure are checks in a YAML file, not
   constants in the code. A built-in set runs by default; a file of your own tightens, relaxes
   or adds limits and gates a pipeline through the exit code. See "Check files" below.
 
 ## What does not work yet
 
-The commands job, drag analysis, the identified vehicle model, crash investigation,
-fixed-wing and VTOL analyzers, and the HTML report. Check files have no `when` clause yet: a
+Drag analysis, the identified vehicle model, crash investigation, fixed-wing and VTOL
+analyzers, and the HTML report. Check files have no `when` clause yet: a
 check is held against the whole flight. Logs from fixed-wing and VTOL vehicles
 get the flight summary only; the tuning analyzers report themselves as not applicable.
 
@@ -117,6 +132,9 @@ checks:
   (exit code 2) with the file, the check and the reason.
 - Only a check of level `fail` changes the exit code. All the built-in checks are warnings
   except vibration above 60 m/s².
+- The limits on speed, tilt, climb and descent are ratios: the largest value in the air over
+  the parameter that limits it, allowed up to 1.1. The finding shows the value in its own
+  unit and the limit as 1.1 times the parameter.
 
 [`examples/pipeline`](examples/pipeline) gates a simulation run on a log with a check file.
 
