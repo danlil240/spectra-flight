@@ -13,6 +13,7 @@ from . import segments as segments_module
 from . import vehicle as vehicle_module
 from .analyzers import ALL, required_topics
 from .analyzers.base import AnalysisContext, Analyzer, run_analyzers
+from .checks import CheckSet
 from .reader import load_ulog
 from .results import JOBS, LEVELS, Finding, Results, write_results
 from .segments import segment_flight
@@ -57,12 +58,15 @@ def _unknown_vehicle_finding() -> Finding:
 
 
 def analyze_log(
-    log: FlightLog, analyzers: Sequence[Analyzer] = ALL
+    log: FlightLog, analyzers: Sequence[Analyzer] = ALL, checks: CheckSet | None = None
 ) -> tuple[Results, dict[str, Signal]]:
-    """Run the whole engine on a loaded log; returns the results and the derived signals."""
+    """Run the whole engine on a loaded log; returns the results and the derived signals.
+    `checks` set the findings' levels; None runs the built-in ones."""
     vehicle = detect_vehicle(log)
     flight = segment_flight(log)
-    output, not_applicable = run_analyzers(AnalysisContext(log, vehicle, flight), analyzers)
+    output, not_applicable = run_analyzers(
+        AnalysisContext(log, vehicle, flight), analyzers, checks
+    )
 
     findings = list(output.findings)
     extra = _firmware_finding(vehicle.firmware)
@@ -86,6 +90,7 @@ def analyze_log(
         summary=output.summary,
         not_applicable=not_applicable,
         events=sorted(output.events, key=lambda e: e["t"]),
+        checks=output.checks,
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects
@@ -96,8 +101,10 @@ def analyze(
     out_dir: Path | None = None,
     analyzers: Sequence[Analyzer] = ALL,
     progress: Callable[[str, float], None] | None = None,
+    checks: CheckSet | None = None,
 ) -> Path:
-    """Analyze a ULog file and write `<stem>.results.json` (+ derived file); returns its path."""
+    """Analyze a ULog file and write `<stem>.results.json` (+ derived file); returns its path.
+    `checks` set the findings' levels; None runs the built-in ones."""
     path = Path(path)
 
     def report(stage: str, fraction: float) -> None:
@@ -124,7 +131,7 @@ def analyze(
     except ValueError as exc:
         raise InputError(str(exc)) from exc
     report("segment", _LOAD_END)
-    results, derived = analyze_log(log, [tracked(a) for a in analyzers])
+    results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks)
     results.log["path"] = path.as_posix()
 
     report("write", _ANALYZE_END)

@@ -15,7 +15,7 @@ import numpy as np
 from ...results import Finding, PlotPanel, PlotSpec, Segment
 from ...signals import Signal
 from .._common import Span, air
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .loops import (
     LOOPS,
     Loop,
@@ -28,9 +28,6 @@ from .loops import (
 )
 from .step_response import StepCurve, StepFit, deconvolve, estimate, fit_step, fitted_step
 
-# Overshoot (%) above which a loop's step response is a warning. Loops not listed have no
-# limit and their findings are info (design: rate-loop overshoot above 30 % is a warning).
-OVERSHOOT_LIMIT_PCT: dict[str, float] = {"rate": 30.0}
 # A fit whose numbers the kept windows disagree on is withheld (controller ruling): when the
 # bootstrap spread of the delay exceeds MAX_DELAY_SPREAD times the delay (or one sample period
 # of the measured signal, when that is longer: a delay of a few ms cannot be told from none),
@@ -153,8 +150,8 @@ def _axis(
     name = axis.capitalize()
     title = f"{name} {loop.name} step response"
     fid = f"tuning.{loop.name}.{axis}.step"
-    limit = OVERSHOOT_LIMIT_PCT.get(loop.name)
-    limit_kind = "max" if limit is not None else None
+    base = f"{loop.name}.{axis}"
+    shown = {f"{base}.overshoot": 100.0}  # the finding shows the overshoot in %
 
     curve = no_setpoint_in_flight(loop, sp, spans) or (
         estimate(sp, meas, stick, spans, loop, fs, modes or [], in_air)
@@ -163,8 +160,8 @@ def _axis(
     )
     if isinstance(curve, str):
         finding = Finding(
-            fid, "tuning", "info", title, f"{title} not measured: {curve}.", None, "%", limit,
-            limit_kind, hull(spans), [sp_ref, meas_ref],
+            fid, "tuning", "info", title, f"{title} not measured: {curve}.", None, "%", None,
+            None, hull(spans), [sp_ref, meas_ref], measures=shown,
         )
         return finding, None, {}, {}
 
@@ -191,13 +188,12 @@ def _axis(
     signals = [sp_ref, meas_ref, lag_refs[0]]
     if fitted is None:
         finding = Finding(
-            fid, "tuning", "info", title, f"{title} not measured: {fit}.", None, "%", limit,
-            limit_kind, window, signals, fid,
+            fid, "tuning", "info", title, f"{title} not measured: {fit}.", None, "%", None,
+            None, window, signals, fid, measures=shown,
         )
         return finding, plot, {}, derived
 
     overshoot_pct = float(fitted.overshoot * 100.0)
-    level = "warning" if limit is not None and overshoot_pct > limit else "info"
     if curve.path == "stick":
         how = f"separated through the stick in {mode}" if mode else "separated through the stick"
     elif curve.path == "acro":
@@ -208,10 +204,9 @@ def _axis(
         title, fitted, len(curve.windows), curve.skill, how, loop.name in UNIT_GAIN_LOOPS
     )
     finding = Finding(
-        fid, "tuning", level, title, detail, overshoot_pct, "%", limit, limit_kind, window,
-        signals, fid,
+        fid, "tuning", "info", title, detail, overshoot_pct, "%", None, None, window,
+        signals, fid, measures=shown,
     )
-    base = f"{loop.name}.{axis}"
     measures = {
         f"{base}.rise_time_s": float(fitted.rise_time_s),
         f"{base}.overshoot": float(fitted.overshoot),  # fraction of the gain
@@ -266,4 +261,40 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("step_response", "tuning", ("multicopter",), CANONICALS, run)
+_STEP_MEASURES = (
+    ("rise_time_s", "s", "Rise time of the {axis} {loop} step response"),
+    ("overshoot", "fraction",
+     "Overshoot of the {axis} {loop} step response, as a share of its gain"),
+    ("delay_s", "s", "Delay of the {axis} {loop} step response"),
+    ("damping", "", "Damping ratio of the model fitted to the {axis} {loop} step response"),
+    ("natural_freq_rad_s", "rad/s",
+     "Natural frequency of the model fitted to the {axis} {loop} step response"),
+    ("step_gain", "", "Level the {axis} {loop} step response settles at, per unit setpoint"),
+)
+MEASURES = tuple(
+    info
+    for loop in LOOPS.values()
+    for axis in loop.axes
+    for info in (
+        *(
+            entry
+            for name, unit, text in _STEP_MEASURES
+            for entry in (
+                MeasureInfo(f"{loop.name}.{axis}.{name}", unit,
+                            text.format(axis=axis, loop=loop.name)),
+                MeasureInfo(f"{loop.name}.{axis}.{name}_std", unit,
+                            "Spread between windows of: "
+                            + text.format(axis=axis, loop=loop.name)),
+            )
+        ),
+        MeasureInfo(f"{loop.name}.{axis}.step_skill", "fraction",
+                    f"How much better the {axis} {loop.name} step model predicts the response "
+                    "than the setpoint alone"),
+        MeasureInfo(f"{loop.name}.{axis}.step_vaf", "fraction",
+                    f"Share of the {axis} {loop.name} response's variance the step model explains"),
+        MeasureInfo(f"{loop.name}.{axis}.step_instrument", "fraction",
+                    f"Share of the {axis} {loop.name} setpoint the stick explains"),
+    )
+)
+
+ANALYZER = Analyzer("step_response", "tuning", ("multicopter",), CANONICALS, run, MEASURES)

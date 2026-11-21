@@ -16,7 +16,7 @@ import numpy as np
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, sig
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .loops import (
     AXES,
     N_MOTORS,
@@ -82,12 +82,15 @@ def _finding(
     title = f"{source.title} oscillation"
     refs = [s.name for s in source.signals]
     psd_ref = f"derived:oscillation.{source.name}.psd"
+    # A peak is a warning by detection, not by a limit. A check on the peak's amplitude, when a
+    # file has one, decides the level instead.
+    shown = {f"oscillation.{source.name}.peak_rms": 1.0}
     fs = median_rate(source.signals[0].t)
     whole = hull(spans)
 
     def no_number(why: str) -> Finding:
         return Finding(fid, "tuning", "info", title, f"{title}: {why}.", None, source.unit,
-                       None, None, whole, refs)
+                       None, None, whole, refs, measures=shown)
 
     if not math.isfinite(fs) or fs / 2.0 < MIN_NYQUIST_HZ:
         rate = f"{fs:.0f} Hz" if math.isfinite(fs) else "too few samples"
@@ -152,7 +155,7 @@ def _finding(
         window,
     )
     finding = Finding(fid, "tuning", level, title, detail, value, source.unit, None, None,
-                      window, [*refs, psd_ref], fid)
+                      window, [*refs, psd_ref], fid, measures=shown)
     return finding, plot, measures, derived
 
 
@@ -204,4 +207,19 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("oscillation", "tuning", ("multicopter",), CANONICALS, run)
+MEASURES = tuple(
+    info
+    for name, what, unit in (
+        *((axis, f"{axis} rate", "rad/s") for axis in AXES),
+        ("motors", "motor commands", ""),
+    )
+    for info in (
+        MeasureInfo(f"oscillation.{name}.peak_rms", unit,
+                    f"RMS amplitude of the strongest oscillation peak in the {what} "
+                    "(0 when there is none)"),
+        MeasureInfo(f"oscillation.{name}.peak_hz", "Hz",
+                    f"Frequency of the strongest oscillation peak in the {what}"),
+    )
+)
+
+ANALYZER = Analyzer("oscillation", "tuning", ("multicopter",), CANONICALS, run, MEASURES)

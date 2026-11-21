@@ -85,7 +85,7 @@ def test_rate_step_findings_on_the_synthetic_flight():
         f = _finding(out, axis)
         assert f.job == "tuning"
         assert f.title == f"{axis.capitalize()} rate step response"
-        assert f.level == "info"  # zeta 0.6 overshoots by 9.5 %
+        assert f.level == "pass"  # zeta 0.6 overshoots by 9.5 %
         assert f.unit == "%"
         assert f.limit == 30.0 and f.limit_kind == "max"
         assert f.value == pytest.approx(100 * out.measures[f"rate.{axis}.overshoot"])
@@ -749,7 +749,7 @@ def _check_stick(out, expected):
     tolerances, the gain within 0.05, the strength within 0.05 and the reading's spread within
     0.03."""
     _check_real(out, {
-        axis: want if isinstance(want, str) else (*want[:3], "info")
+        axis: want if isinstance(want, str) else (*want[:3], "pass")
         for axis, want in expected.items()
     })
     for axis, want in expected.items():

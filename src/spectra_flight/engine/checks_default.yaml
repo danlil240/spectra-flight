@@ -1,0 +1,105 @@
+# The built-in checks. They run when no check file is given, and beside a file's own checks
+# unless it says `defaults: replace`. A file relaxes one by restating a check on its measure.
+# Format: engine/checks.py. Measures: `spectra-flight measures`.
+#
+# Where two checks share a measure, the first is the one whose limit shows while both hold.
+
+checks:
+  # vehicle_imu_status.accel_vibration_metric (real logs: 0.1 to 9 on a quad, up to 32 on an
+  # octo). PX4's log-analysis guidance: under 30 is acceptable, 30 to 60 is worth a look, above
+  # 60 harms the estimator.
+  - name: Vibration
+    measure: summary.vibration_max_m_s2
+    max: 30
+    level: warning
+  - name: Vibration harms the estimator
+    measure: summary.vibration_max_m_s2
+    max: 60
+
+  # Any accelerometer clip in the air is reported.
+  - name: Accelerometer clipping
+    measure: summary.accel_clip_count
+    max: 0
+    level: warning
+
+  # PX4 EKF2 defaults for accepting a GPS fix: EKF2_REQ_FIX 3 (3D fix), EKF2_REQ_NSATS 6,
+  # EKF2_REQ_EPH 3.0 m. A flight below them flew on a fix the estimator would refuse.
+  - name: GPS fix type
+    measure: summary.gps_min_fix_type
+    min: 3
+    level: warning
+  - name: GPS satellites
+    measure: summary.gps_min_satellites
+    min: 6
+    level: warning
+  - name: GPS horizontal accuracy
+    measure: summary.gps_max_eph_m
+    max: 3.0
+    level: warning
+
+  # Any loss of the RC link or of the ground station in the air is reported.
+  - name: RC link loss
+    measure: summary.rc_lost_s
+    max: 0
+    level: warning
+  - name: Data-link loss
+    measure: summary.data_link_lost_s
+    max: 0
+    level: warning
+
+  # More than half a second lost in total makes the rate analysis unreliable.
+  - name: Dropped log samples
+    measure: summary.dropout_total_s
+    max: 0.5
+    level: warning
+
+  # Rate tracking: the RMS error over the allowed error, which is the larger of 0.15 rad/s and
+  # 25 % of the setpoint's RMS, so a flight that commands more is allowed more.
+  - name: Roll rate tracking
+    measure: rate.roll.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Pitch rate tracking
+    measure: rate.pitch.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Yaw rate tracking
+    measure: rate.yaw.tracking_error_ratio
+    max: 1
+    level: warning
+
+  # Rate-loop step response: overshoot above 30 % of the gain (tuning design).
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.30
+    level: warning
+  - name: Pitch rate overshoot
+    measure: rate.pitch.overshoot
+    max: 0.30
+    level: warning
+  - name: Yaw rate overshoot
+    measure: rate.yaw.overshoot
+    max: 0.30
+    level: warning
+
+  # More than 5 % of the air time at a limit (tuning design).
+  - name: Motors at their limits
+    measure: limits.motors.at_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Unallocated torque
+    measure: limits.torque.unallocated_fraction
+    max: 0.05
+    level: warning
+  - name: Roll rate integrator
+    measure: limits.integrator.roll.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Pitch rate integrator
+    measure: limits.integrator.pitch.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Yaw rate integrator
+    measure: limits.integrator.yaw.near_limit_fraction
+    max: 0.05
+    level: warning

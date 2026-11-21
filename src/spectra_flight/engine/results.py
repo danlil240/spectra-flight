@@ -33,6 +33,11 @@ class Finding:
     window: tuple[float, float] | None = None
     signals: list[str] = field(default_factory=list)  # signal references
     plot: str | None = None  # id of a PlotSpec
+    # Catalogue measures this finding shows -> the factor from the measure's unit to `unit`
+    # (100 for a fraction shown in %). A check on one of them sets `level`, `limit` and
+    # `limit_kind`; `check` is then the name of the check that decided.
+    measures: dict[str, float] = field(default_factory=dict)
+    check: str | None = None
 
 
 @dataclass
@@ -71,7 +76,8 @@ class Results:
     of the same message (same text and level, occurrences less than 60 s apart) is collapsed
     into one event at the first occurrence that also carries `count` (int, at least 2) and
     `t_last` (float, time of the last occurrence); a single message has neither key. These
-    two keys are optional additions, so SCHEMA_VERSION stays 1.
+    two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks` and a finding's
+    `measures` and `check`.
 
     NaN and infinity are written as null, so any float field can read back as None.
     """
@@ -85,6 +91,9 @@ class Results:
     summary: dict[str, dict]  # key -> {"label","value","unit"}; value is number or string
     not_applicable: list[dict]  # {"analyzer","reason"}
     events: list[dict] = field(default_factory=list)  # timeline entries, see the class docstring
+    # {"file", "vehicle", "results": [{"name","measure","value","outcome","finding"}]}, see
+    # engine/checks.py; None in a file written before checks existed.
+    checks: dict | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""

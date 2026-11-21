@@ -12,7 +12,7 @@ import numpy as np
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .loops import (
     LOOPS,
     Loop,
@@ -23,9 +23,11 @@ from .loops import (
     split_spans,
 )
 
-# Loops whose tracking can warn: the RMS error above max(absolute, relative * setpoint RMS)
-# (task brief: 0.15 rad/s and 25 % for the rate loop). Loops not listed are info, no limit.
-WARN_LIMITS: dict[str, tuple[float, float]] = {"rate": (0.15, 0.25)}
+# Loops with an allowed tracking error: max(absolute, relative * setpoint RMS), so a flight
+# that commands more is allowed more (task brief: 0.15 rad/s and 25 % for the rate loop). The
+# RMS error over it is the measure `<loop>.<axis>.tracking_error_ratio`; the built-in check
+# holds it at 1 or below. Other loops publish the RMS error alone.
+ALLOWED_ERROR: dict[str, tuple[float, float]] = {"rate": (0.15, 0.25)}
 WINDOW_S = 10.0  # evidence window: the 10 s span with the largest RMS error
 WINDOW_STEP_S = 1.0
 _DECIMALS = {"rad": 3}  # in the detail; other units take 2
@@ -97,10 +99,13 @@ def _axis(
     sp_y = np.asarray(sp.y, dtype=np.float64)[_air_samples(sp.t, spans)]
     sp_y = sp_y[np.isfinite(sp_y)]
     sp_rms = float(np.sqrt(np.mean(sp_y**2))) if len(sp_y) else 0.0
-    warn = WARN_LIMITS.get(loop.name)
-    limit = max(warn[0], warn[1] * sp_rms) if warn is not None else None
-    limit_kind = None if limit is None else "max"
-    limit = None if limit is None else float(limit)
+    base = f"{loop.name}.{axis}"
+    allow = ALLOWED_ERROR.get(loop.name)
+    allowed = None if allow is None else float(max(allow[0], allow[1] * sp_rms))
+    # The finding shows the RMS error; a check on the ratio shows as the allowed error.
+    shown = {f"{base}.tracking_error_rms": 1.0}
+    if allowed is not None:
+        shown = {f"{base}.tracking_error_ratio": allowed, **shown}
     name = axis.capitalize()
     unit = loop.unit
     title = f"{name} {loop.name} tracking"
@@ -111,7 +116,7 @@ def _axis(
         )
         finding = Finding(
             f"{fid}.tracking", "tuning", "info", title, f"{title} not measured: {why}.",
-            None, unit, limit, limit_kind, hull(spans), [sp.name, meas.name],
+            None, unit, None, None, hull(spans), [sp.name, meas.name], measures=shown,
         )
         return finding, None, {}, None
     sq = error**2
@@ -122,10 +127,9 @@ def _axis(
         f"{name} {loop.name} follows its setpoint with "
         f"{rms:.{_DECIMALS.get(unit, 2)}f} {unit} RMS error."
     )
-    level = "warning" if limit is not None and rms > limit else "info"
     finding = Finding(
-        f"{fid}.tracking", "tuning", level, title, detail, rms, unit, limit, limit_kind, window,
-        [sp.name, meas.name, err.name], fid,
+        f"{fid}.tracking", "tuning", "info", title, detail, rms, unit, None, None, window,
+        [sp.name, meas.name, err.name], fid, measures=shown,
     )
     plot = PlotSpec(
         fid, "tuning", title,
@@ -136,7 +140,9 @@ def _axis(
         ],
         window,
     )
-    measures = {f"{loop.name}.{axis}.tracking_error_rms": rms}
+    measures = {f"{base}.tracking_error_rms": rms}
+    if allowed is not None:
+        measures[f"{base}.tracking_error_ratio"] = rms / allowed
     return finding, plot, measures, Signal(err.name, t, error, unit)
 
 
@@ -178,4 +184,21 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("loop_tracking", "tuning", ("multicopter",), CANONICALS, run)
+MEASURES = tuple(
+    info
+    for loop in LOOPS.values()
+    for axis in loop.axes
+    for info in (
+        MeasureInfo(f"{loop.name}.{axis}.tracking_error_rms", loop.unit,
+                    f"RMS error of the {axis} {loop.name} against its setpoint, in the air"),
+        *(
+            [MeasureInfo(f"{loop.name}.{axis}.tracking_error_ratio", "",
+                         f"RMS {axis} {loop.name} error over the allowed error (the larger of "
+                         f"{ALLOWED_ERROR[loop.name][0]:g} {loop.unit} and "
+                         f"{ALLOWED_ERROR[loop.name][1] * 100:g} % of the setpoint's RMS)")]
+            if loop.name in ALLOWED_ERROR else []
+        ),
+    )
+)
+
+ANALYZER = Analyzer("loop_tracking", "tuning", ("multicopter",), CANONICALS, run, MEASURES)

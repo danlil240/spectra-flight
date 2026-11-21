@@ -3,22 +3,15 @@
 from __future__ import annotations
 
 from .._common import air as _air
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
 from .events import MESSAGE_MERGE_GAP_S, _events
 from .flight import BATTERY_MIN_VALID_V, _entry, _overview, _summary_entries
 from .health import (
     _CHECKS,
     _CLIP_AXES,
     _RESET_COUNTERS,
-    DROPOUT_WARN_S,
-    GPS_MAX_EPH_M,
-    GPS_MIN_FIX_TYPE,
-    GPS_MIN_SATELLITES,
-    LINK_LOSS_LIMIT_S,
     MAX_LISTED_PARAMS,
     RESET_ROUTINE_S,
-    VIBRATION_FAIL_M_S2,
-    VIBRATION_WARN_M_S2,
     WINDOW_HALF_S,
     _abnormal_end,
     _changed_params,
@@ -28,16 +21,9 @@ __all__ = [
     "ANALYZER",
     "BATTERY_MIN_VALID_V",
     "CANONICALS",
-    "DROPOUT_WARN_S",
-    "GPS_MAX_EPH_M",
-    "GPS_MIN_FIX_TYPE",
-    "GPS_MIN_SATELLITES",
-    "LINK_LOSS_LIMIT_S",
     "MAX_LISTED_PARAMS",
     "MESSAGE_MERGE_GAP_S",
     "RESET_ROUTINE_S",
-    "VIBRATION_FAIL_M_S2",
-    "VIBRATION_WARN_M_S2",
     "WINDOW_HALF_S",
     "run",
 ]
@@ -87,4 +73,21 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("summary", "summary", ("*",), CANONICALS, run)
+MEASURES = (
+    MeasureInfo("summary.flight_time_s", "s", "Time in the air"),
+    MeasureInfo("summary.distance_m", "m", "Horizontal distance flown"),
+    MeasureInfo("summary.max_speed_m_s", "m/s", "Highest horizontal speed in the air"),
+    MeasureInfo("summary.max_altitude_m", "m", "Highest altitude above takeoff"),
+    MeasureInfo("summary.max_tilt_deg", "deg", "Largest tilt in the air"),
+    MeasureInfo("summary.battery_min_v", "V", "Lowest battery voltage"),
+    MeasureInfo("summary.vibration_max_m_s2", "m/s^2", "Peak accelerometer vibration in the air"),
+    MeasureInfo("summary.accel_clip_count", "count", "Accelerometer clips in the air"),
+    MeasureInfo("summary.gps_min_fix_type", "", "Lowest GPS fix type in the air"),
+    MeasureInfo("summary.gps_min_satellites", "satellites", "Fewest GPS satellites in the air"),
+    MeasureInfo("summary.gps_max_eph_m", "m", "Worst GPS horizontal accuracy in the air"),
+    MeasureInfo("summary.rc_lost_s", "s", "Time without the RC link in the air"),
+    MeasureInfo("summary.data_link_lost_s", "s", "Time without the ground station link in the air"),
+    MeasureInfo("summary.dropout_total_s", "s", "Time lost to logging dropouts"),
+)
+
+ANALYZER = Analyzer("summary", "summary", ("*",), CANONICALS, run, MEASURES)
