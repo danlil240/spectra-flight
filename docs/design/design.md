@@ -244,8 +244,8 @@ vehicle: quad_x500
 checks:
   - name: Roll rate overshoot
     job: tuning
-    measure: rate.roll.step_overshoot_pct
-    max: 20
+    measure: rate.roll.overshoot
+    max: 0.20
 
   - name: Hover position hold
     job: commands
@@ -266,6 +266,10 @@ checks:
     max: 0
 ```
 
+- The mechanism is built ([design](2026-11-21-check-files.md)): the file format, the measure
+  catalogue, the default set and the exit code. Not yet: the `when` clause, `min_duration_s`
+  and the commands measures in the example above. The `job` key was dropped; a check's job is
+  the job of the analyzer that publishes its measure.
 - Measures come from a fixed catalogue that the analyzers publish. The first version has no free-form expressions over raw signals; a new measure means a new analyzer function.
 - The `when` clause selects flight segments by mode and a few simple conditions.
 - A built-in default set runs when no check file is given, so the app is useful on the first log.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -450,3 +451,59 @@ def test_reanalyse_bypasses_the_cache_for_the_open_log(window, tmp_path, monkeyp
     assert window.reanalyse_action.shortcut().toString() == "F5"
     window.reanalyse_action.trigger()
     assert calls == [(ulg, True), (ulg, False)]
+
+
+def test_a_check_file_is_remembered_and_the_open_log_is_analysed_with_it(
+    window, qtbot, tmp_path, monkeypatch
+):
+    started = []
+    real_init = main_window_module.AnalysisWorker.__init__
+
+    def init(self, *args, **kwargs):
+        started.append(kwargs.get("checks"))
+        real_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(main_window_module.AnalysisWorker, "__init__", init)
+    monkeypatch.setattr(
+        main_window_module.AnalysisWorker, "start", lambda self, path, use_cache=True: None
+    )
+    assert window.checks_file is None and not window.default_checks_action.isEnabled()
+    checks = tmp_path / "quad.yaml"
+    window.set_checks_file(checks)
+    assert started == []  # no log open: nothing to analyse yet
+    ulg = tmp_path / "quad.ulg"
+    ulg.write_bytes(b"x")
+    window.open_log(ulg)
+    assert started == [checks] and window.default_checks_action.isEnabled()
+
+    again = MainWindow(cache_root=tmp_path / "cache")  # the choice outlives the window
+    qtbot.addWidget(again)
+    assert again.checks_file == checks
+
+    window.default_checks_action.trigger()
+    assert window.checks_file is None and started == [checks, None]
+    assert not window.default_checks_action.isEnabled()
+    fresh = MainWindow(cache_root=tmp_path / "cache")
+    qtbot.addWidget(fresh)
+    assert fresh.checks_file is None
+
+
+def test_the_checks_dialog_sets_the_file(window, tmp_path, monkeypatch):
+    chosen = tmp_path / "quad.yaml"
+    monkeypatch.setattr(
+        main_window_module.QFileDialog, "getOpenFileName",
+        staticmethod(lambda *args, **kwargs: (str(chosen), "")),
+    )
+    window.checks_action.trigger()
+    assert window.checks_file == chosen
+
+
+def test_the_status_bar_names_a_check_file_in_use(window, make_results_file, log, tmp_path):
+    path = make_results_file({})
+    window.load_results(path, log)
+    assert "checks" not in window.statusBar().currentMessage()
+    data = json.loads(path.read_text())
+    data["checks"]["file"] = str(tmp_path / "quad.yaml")
+    path.write_text(json.dumps(data))
+    window.load_results(path, log)
+    assert window.statusBar().currentMessage().endswith("checks: quad.yaml")

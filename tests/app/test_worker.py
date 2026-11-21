@@ -13,6 +13,7 @@ from spectra_flight.app.worker import (
     BackgroundTask,
     cache_dir_for,
     cached_results,
+    cli_command,
 )
 from spectra_flight.engine.results import SCHEMA_VERSION, read_results
 
@@ -313,3 +314,36 @@ def test_reopening_right_after_cancel_does_not_collide_with_the_dying_run(qtbot,
     # once the killed process has ended, nothing but the cache folder is left
     results = tmp_path / "c" / "results"
     qtbot.waitUntil(lambda: len(list(results.iterdir())) == 1, timeout=10000)
+
+
+def test_cache_dir_changes_with_the_check_file(tmp_path):
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    checks = tmp_path / "checks.yaml"
+    checks.write_text("checks: []\n")
+    plain = cache_dir_for(log, tmp_path / "c")
+    with_checks = cache_dir_for(log, tmp_path / "c", checks)
+    assert with_checks != plain and with_checks.name.startswith(plain.name + "-c")
+    assert cache_dir_for(log, tmp_path / "c", checks) == with_checks
+    checks.write_text("checks: []\n# edited\n")
+    assert cache_dir_for(log, tmp_path / "c", checks) != with_checks
+    # a check file that is not there still gets a folder: the analysis runs and says so
+    assert cache_dir_for(log, tmp_path / "c", tmp_path / "no.yaml") != plain
+
+
+def test_the_cli_command_carries_the_check_file(tmp_path):
+    program, args = cli_command(tmp_path / "a.ulg", tmp_path / "out", tmp_path / "checks.yaml")
+    assert args[args.index("--checks") + 1] == str(tmp_path / "checks.yaml")
+    assert "--checks" not in cli_command(tmp_path / "a.ulg", tmp_path / "out")[1]
+
+
+def test_a_worker_with_a_check_file_caches_apart_from_one_without(qtbot, tmp_path, log):
+    checks = tmp_path / "checks.yaml"
+    checks.write_text("checks: []\n")
+    body = "emit({'done': str(write())})"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body), checks=checks)
+    events = collect(w)
+    run(qtbot, w, log, w.finished)
+    (path,) = events["finished"]
+    assert path.parent == cache_dir_for(log, tmp_path / "c", checks)
+    assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is None

@@ -34,9 +34,14 @@ _active_tasks: set[BackgroundTask] = set()  # running tasks, kept alive independ
 Command = Callable[[Path, Path], tuple[str, list[str]]]
 
 
-def cli_command(log_path: Path, out_dir: Path) -> tuple[str, list[str]]:
-    """The real analysis command: the spectra-flight CLI in this interpreter."""
+def cli_command(
+    log_path: Path, out_dir: Path, checks: Path | None = None
+) -> tuple[str, list[str]]:
+    """The real analysis command: the spectra-flight CLI in this interpreter, with the check
+    file when one is given (the built-in checks otherwise)."""
     args = ["-m", "spectra_flight.cli", "analyze", str(log_path)]
+    if checks is not None:
+        args += ["--checks", str(checks)]
     return sys.executable, [*args, "--out", str(out_dir), "--progress-json"]
 
 
@@ -52,12 +57,14 @@ def engine_fingerprint() -> str:
 
     A development version number never changes, so a fix to the engine would otherwise keep
     serving results from before it. The fingerprint hashes the relative path, size and mtime of
-    every `*.py` under `spectra_flight/engine` and of `cli.py`; computed once per process.
+    every `*.py` and `*.yaml` (the built-in checks) under `spectra_flight/engine` and of
+    `cli.py`; computed once per process.
     """
     if "dev" not in __version__:
         return ""
     root = Path(__file__).resolve().parents[1]
-    sources = sorted([*(root / "engine").rglob("*.py"), root / "cli.py"])
+    engine = root / "engine"
+    sources = sorted([*engine.rglob("*.py"), *engine.rglob("*.yaml"), root / "cli.py"])
     digest = hashlib.sha256()
     for path in sources:
         try:
@@ -69,15 +76,27 @@ def engine_fingerprint() -> str:
     return digest.hexdigest()[:12]
 
 
-def cache_dir_for(log_path: Path, cache_root: Path) -> Path:
-    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>]/`.
+def cache_dir_for(log_path: Path, cache_root: Path, checks: Path | None = None) -> Path:
+    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c<checks>]/`.
 
-    Changes when the log file changes, and (development versions only) when the engine does.
+    Changes when the log file changes, (development versions only) when the engine does, and
+    with the check file: its path, size and mtime. A check file that cannot be read still
+    gets a folder of its own, so the analysis runs and reports the problem.
     """
     stat = log_path.stat()
     name = f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
     fingerprint = engine_fingerprint()
-    return Path(cache_root) / "results" / (f"{name}-{fingerprint}" if fingerprint else name)
+    if fingerprint:
+        name += f"-{fingerprint}"
+    if checks is not None:
+        try:
+            checks_stat = checks.stat()
+            state = f"{checks_stat.st_size}:{checks_stat.st_mtime_ns}"
+        except OSError:
+            state = "unreadable"
+        digest = hashlib.sha256(f"{checks.resolve()}:{state}".encode()).hexdigest()[:12]
+        name += f"-c{digest}"
+    return Path(cache_root) / "results" / name
 
 
 def cached_results(directory: Path, stem: str) -> Path | None:
@@ -113,10 +132,13 @@ class AnalysisWorker(QObject):
         cache_root: Path | None = None,
         parent: QObject | None = None,
         command: Command | None = None,
+        checks: Path | None = None,
     ) -> None:
-        """`command(log, out_dir)` gives (program, arguments); default runs the real CLI."""
+        """`command(log, out_dir)` gives (program, arguments); default runs the real CLI,
+        with `checks` as its check file (None: the built-in checks)."""
         super().__init__(parent)
-        self._command = command or cli_command
+        self._checks = Path(checks) if checks is not None else None
+        self._command = command or (lambda log, out: cli_command(log, out, self._checks))
         self._directory: Path | None = None
         self._tmp: Path | None = None
         self._cache_root = Path(cache_root) if cache_root is not None else default_cache_root()
@@ -136,7 +158,7 @@ class AnalysisWorker(QObject):
         self._done_path = None
         self._out = self._err = b""
         try:
-            directory = cache_dir_for(log_path, self._cache_root)
+            directory = cache_dir_for(log_path, self._cache_root, self._checks)
         except OSError as exc:
             self._fail(f"cannot read the log file {log_path}: {exc}")
             return

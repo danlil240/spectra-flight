@@ -39,10 +39,15 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   get its plots at the right time window, a timeline of modes, flights and messages, and a
   signal browser for adding any logged signal to the plot.
 
+- Check files: the limits behind every warning and failure are checks in a YAML file, not
+  constants in the code. A built-in set runs by default; a file of your own tightens, relaxes
+  or adds limits and gates a pipeline through the exit code. See "Check files" below.
+
 ## What does not work yet
 
-Checks as files (YAML), drag analysis, the identified vehicle model, crash investigation,
-fixed-wing and VTOL analyzers, and the HTML report. Logs from fixed-wing and VTOL vehicles
+The commands job, drag analysis, the identified vehicle model, crash investigation,
+fixed-wing and VTOL analyzers, and the HTML report. Check files have no `when` clause yet: a
+check is held against the whole flight. Logs from fixed-wing and VTOL vehicles
 get the flight summary only; the tuning analyzers report themselves as not applicable.
 
 ## Logging for tuning
@@ -59,7 +64,8 @@ the logger can drop data hundreds of times a flight, and the analyses need unbro
 ## Command line
 
 ```
-spectra-flight analyze LOG [--out DIR] [--quiet | --progress-json]
+spectra-flight analyze LOG [--checks FILE] [--out DIR] [--quiet | --progress-json]
+spectra-flight measures [LOG]
 ```
 
 Reads the ULog `LOG`, runs the analyzers and prints a table of the summary and the findings.
@@ -72,9 +78,47 @@ the app uses this. Nothing is sent over the network.
 Exit codes:
 
 - 0: the analysis finished and no finding failed.
-- 1: the analysis finished and at least one finding has level `fail`.
-- 2: usage or input error, such as a missing or unreadable log.
+- 1: the analysis finished and at least one finding has level `fail`: a check of level `fail`
+  does not hold.
+- 2: usage or input error, such as a missing or unreadable log, or a check file that is not
+  valid.
 - 3: internal error.
+
+## Check files
+
+A check names a measure, a limit and the level a finding takes when the limit does not hold.
+Keep the file beside the vehicle's parameters and pass it with `--checks`:
+
+```yaml
+vehicle: quad_x500        # optional, shown with the results
+defaults: extend          # extend (default): the built-in checks run too; replace: only these
+checks:
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.20             # in the measure's unit; `min` works the same way
+    level: fail           # fail (default) or warning
+  - name: Roll step response was measured
+    measure: rate.roll.overshoot
+    required: true        # a flight that did not give the measure breaks the check
+```
+
+- `spectra-flight measures` lists every measure with its unit. `spectra-flight measures LOG`
+  adds its value on that log, or "not measured".
+- A check on a measure the built-in file also checks replaces the built-in one, so a limit is
+  relaxed by restating it. The built-in checks are in
+  [`engine/checks_default.yaml`](src/spectra_flight/engine/checks_default.yaml), each with the
+  source of its limit.
+- A check sets the level and the limit of the finding that shows its measure. A check on a
+  measure no finding shows gets a row of its own. A finding that is compared with nothing is
+  `info`.
+- A measure the flight did not give is "not measured" and breaks no check, unless the check
+  says `required: true`.
+- A file with an unknown key, an unknown measure or a limit that is not a number is refused
+  (exit code 2) with the file, the check and the reason.
+- Only a check of level `fail` changes the exit code. All the built-in checks are warnings
+  except vibration above 60 m/s².
+
+[`examples/pipeline`](examples/pipeline) gates a simulation run on a log with a check file.
 
 ## App
 
@@ -85,6 +129,9 @@ spectra-flight-app [LOG]
 Opens the window, and `LOG` when one is given. A log can also be opened with File > Open
 (Ctrl+O) or by dropping a `.ulg` file on the window. The analysis runs in a separate process;
 the app only displays what the results file holds.
+
+File > Checks file... chooses a check file; the app remembers it and analyses every log with
+it until File > Use default checks. Results are cached per check file.
 
 The app needs Spectra's Python package and embed library. Until a wheel with the embed
 library is published, point `SPECTRA_ROOT` at a Spectra source checkout that has been built

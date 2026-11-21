@@ -13,10 +13,10 @@ measure, a limit and a level. It lives in the vehicle's own repository beside it
 and it reruns on every log, so a regression shows up without anyone looking for it. The same
 file gates a simulation run through the command line's exit code.
 
-Today the judgment is in the code: 19 findings compare a value with a constant inside an
-analyzer, and nothing a user writes can change a limit or add one. The command line already
-returns 1 on a failing finding, but only vibration above 60 m/s² can fail, so in practice it
-never gates anything.
+Before this milestone the judgment was in the code: 19 findings compared a value with a limit
+inside an analyzer, and nothing a user wrote could change a limit or add one. The command line
+already returned 1 on a failing finding, but only vibration above 60 m/s² could fail, so in
+practice it never gated anything.
 
 The user is Daniel, on his own vehicles and simulation runs.
 
@@ -86,6 +86,22 @@ relax or drop any limit, and the app needs no change to show the result.
 Chosen: checks are the only source of limits. Claude's call, on Daniel's "go ahead"; it is the
 only one of the three that gives the main design's "keep the judgment in saved checks".
 
+Two limits did not fit a plain `max` and were settled the same way (Claude's picks, Daniel:
+"just go"):
+
+- Rate tracking error. Its limit is the larger of 0.15 rad/s and 25 % of the setpoint's RMS, so
+  it differs per flight. The analyzer publishes the error over that allowed error as
+  `rate.<axis>.tracking_error_ratio`, and the built-in check holds it at 1 or below. The
+  verdicts are exactly as before. The finding still shows rad/s, and the limit shows as the
+  allowed error. A check on `rate.<axis>.tracking_error_rms`, in rad/s, lands on the same
+  finding. Rejected: a plain 0.15 rad/s (aggressive flights that passed would warn) and leaving
+  the limit in the analyzer (two verdicts on one number).
+- Oscillation peaks. The four findings warn when a peak is found; there is no amplitude limit.
+  That is a detection, like an estimator reset away from a takeoff, so the warning stays in the
+  analyzer. The finding names `oscillation.<x>.peak_rms`, so a check on the amplitude, when a
+  file has one, decides its level instead. Rejected: a built-in `max: 0` (an odd limit and no
+  useful knob) and a real amplitude limit (no sourced number for it).
+
 ## The design
 
 ### The check file
@@ -145,21 +161,24 @@ corrected.
 
 ### How a check reaches a finding
 
-`Finding` gains an optional `measure`: the catalogue name of the number in its `value`. An
-analyzer sets it and no longer sets `limit`, `limit_kind` or a level of warning or fail from a
-comparison. It still writes the title, the detail, the window, the signals and the plot.
+`Finding` gains an optional `measures`: the catalogue names the finding shows, each with the
+factor from the measure's unit to the finding's (100 for a fraction shown in %, the allowed
+error for the tracking ratio). An analyzer sets it and no longer sets `limit`, `limit_kind` or
+a level of warning or fail from a comparison with a limit. It still writes the title, the
+detail, the window, the signals and the plot.
 
 After the analyzers run, the checks are evaluated against the measures:
 
 - A check whose measure is shown by a finding sets that finding's `level`, `limit` and
-  `limit_kind`, converted to the finding's display unit where that differs from the measure's
-  (overshoot is a fraction as a measure and a percentage on the finding). The finding records
-  the check's name in a new optional `check` field.
+  `limit_kind`, converted to the finding's display unit by the factor above. The finding
+  records the check's name in a new optional `check` field.
 - A check whose measure no finding shows produces a finding of its own, in the measure's job,
   titled with the check's name, with the value and the limit and no plot.
-- Several checks on one measure (the vibration warning at 30 and failure at 60): the finding
-  takes the worst outcome, and shows the limit of the check that set it.
-- A finding with a measure and no check on it has level `info`.
+- Several checks on one finding (the vibration warning at 30 and failure at 60): the finding
+  takes the worst outcome and shows the limit of the check that set it; while all hold, the
+  first check's limit.
+- A finding with measures and no check on any of them keeps the level its analyzer gave:
+  `info`, or the warning of a detected oscillation peak.
 - A finding without a measure keeps the level its analyzer gave it. These are the ones that are
   not a comparison: parameters changed, estimator resets judged by where they happen, an
   abnormal end, an analyzer that raised.
@@ -168,13 +187,14 @@ Levels: a check that holds gives `pass`; one that does not gives its `level`.
 
 The results file also gains an optional `checks` block: the path of the file used or
 "default", the `vehicle` text, and one entry per check with its name, measure, value, outcome
-(`pass`, `warning`, `fail`, `not measured`) and the id of the finding that carries it.
+(`pass`, `warning`, `fail`, `not measured`) and the id of the finding that carries it (none
+for a measure that is missing and not required).
 
 ### A measure that is missing
 
 A flight may not give a measure: no stick input for a step response, a refused fit, a topic
 not logged. The check then has outcome `not measured`. Its finding, if an analyzer made one,
-keeps the analyzer's level and its reason. With `required: true` the outcome is the check's
+keeps the analyzer's level and its reason, and still shows the limit. With `required: true` the outcome is the check's
 level instead, with the detail "not measured" and the analyzer's reason when there is one. A
 simulation gate wants this: a test flight that was supposed to exercise the roll axis and did
 not must not pass.
@@ -185,15 +205,18 @@ not must not pass.
   Claude's call: a number that was compared with a limit and met it has passed.
 - Five findings compare a value that is not a measure yet (GPS horizontal accuracy, fix type and
   satellite count, RC loss, data-link loss). Each gets a measure.
-- The dropouts finding shows one number against its limit and the catalogue holds
-  `summary.dropout_total_s`; the builder checks they are the same quantity and adds a measure
-  if not.
+- The dropouts finding and `summary.dropout_total_s` are the same quantity; no new measure.
+- Rate tracking gains the ratio measure described under Approaches.
+- Details no longer quote a limit ("warning above 30, fail above 60"): the limit is in the
+  check, and shows in the limit column.
 - The vibration finding shows the limit it crossed; that stays true through the two checks.
 - Levels that come from a refusal or a reason (a step response that was withheld) are unchanged.
 
-Everything else about the default file must give the levels the constants give today. A test
-pins this on the public logs: the levels of all findings before the change, recorded once, and
-after.
+Everything else about the default file gives the levels the constants gave. Measured on the
+seven public logs and six synthetic flights before and after the change: every finding's
+level, limit and value is the same, apart from 84 tuning findings under their limit that went
+from `info` to `pass`. Two tests pin the levels from then on
+(`tests/engine/data/levels_public_logs.json`, `levels_synth.json`).
 
 ### Command line
 
@@ -209,7 +232,8 @@ finding in the table, and a last line with the counts: passed, warnings, failed,
 The app runs the engine through `--progress-json` and needs no change to show levels and
 limits. It gets one addition: a "Checks file..." entry in the File menu that remembers a path
 in its settings and passes it as `--checks`, with a "Use default checks" entry to clear it. An
-invalid file shows the error text in the place an unreadable log's error shows today.
+invalid file shows the error text in the place an unreadable log's error shows today. Results
+are cached per check file (its path, size and modification time are part of the cache key).
 
 ### Pipeline example
 
@@ -234,6 +258,29 @@ limits (exit 0) and one that does not (exit 1), plus a broken check file (exit 2
 - `engine/pipeline.py`: `analyze` and `analyze_log` take the checks and apply them after the
   analyzers.
 - `cli.py`: `--checks`, `measures`, the check lines in the report.
+
+## As built
+
+Built on 2026-11-21, straight from this document without a separate plan (Daniel: "just go").
+What the "Left to the builder" list below became:
+
+- Migration: catalogue, check evaluation and the move of every constant in one step, checked
+  against levels recorded on the public logs and the synthetic flights beforehand.
+- The pipeline test goes through the seam the command-line tests already use (the loader is
+  replaced by a synthetic flight): a flight that meets the example's limits (exit 0), an
+  underdamped one (exit 1), one with no steps on the required axes (exit 1), and broken check
+  files (exit 2). The shell script itself is not executed by a test.
+- Display unit: `Finding.measures` holds the factor per measure.
+- `measures` without a log lists every measure, with no filter by vehicle class.
+- An unknown measure name gets a "did you mean" with the closest names.
+
+Not done, and open:
+
+- The `when` clause and `min_duration_s`, as planned.
+- A check file is validated when an analysis starts. The app has no way to validate one
+  without opening a log.
+- The limits in the built-in file are the earlier milestones' numbers, moved. None was
+  re-derived.
 
 ## Left to the builder
 

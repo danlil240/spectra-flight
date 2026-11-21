@@ -248,7 +248,7 @@ def test_the_example_stops_a_flight_that_overshoots(tmp_path, monkeypatch, capsy
     assert row.split()[0] == "fail" and "<= 20 %" in row
 
 
-def test_the_example_stops_a_flight_with_no_steps_on_the_checked_axes(tmp_path, monkeypatch, capsys):
+def test_the_example_stops_a_flight_with_no_steps_on_a_checked_axis(tmp_path, monkeypatch):
     """`required: true`: a step response that was not measured must not pass."""
     log = _log_file(tmp_path, monkeypatch, flat_setpoint=True)
     assert cli.main(["analyze", str(log), "--checks", str(EXAMPLE / "checks.yaml")]) == 1
