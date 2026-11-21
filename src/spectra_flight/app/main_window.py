@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
 from PySide6.QtWidgets import (
@@ -34,6 +34,7 @@ from spectra_flight.engine.results import (
 )
 from spectra_flight.engine.signals import FlightLog, Signal, parse_ref
 
+_CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the built-in checks
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
@@ -56,6 +57,8 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self._derived: dict[str, Signal] = {}
         self._worker: AnalysisWorker | None = None
         self._log_path: Path | None = None
+        stored = QSettings().value(_CHECKS_KEY, "", str)
+        self._checks_path: Path | None = Path(stored) if stored else None
         self._tasks: dict[int, tuple] = {}  # tag -> (task, on_done, on_failed, on_finish)
         self._task_counter = 0
         self._open_generation = 0
@@ -108,6 +111,14 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self.reanalyse_action.triggered.connect(self.reanalyse)
         file_menu.addAction(self.reanalyse_action)
         file_menu.addSeparator()
+        self.checks_action = QAction("&Checks file...", self)
+        self.checks_action.triggered.connect(self._choose_checks)
+        file_menu.addAction(self.checks_action)
+        self.default_checks_action = QAction("Use &default checks", self)
+        self.default_checks_action.setEnabled(self._checks_path is not None)
+        self.default_checks_action.triggered.connect(lambda: self.set_checks_file(None))
+        file_menu.addAction(self.default_checks_action)
+        file_menu.addSeparator()
         quit_action = QAction("&Quit", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self.close)
@@ -129,6 +140,28 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         if name:
             self.open_log(name)
 
+    def _choose_checks(self) -> None:
+        start = str(self._checks_path.parent) if self._checks_path is not None else ""
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Choose a checks file", start, "Check files (*.yaml *.yml);;All files (*)"
+        )
+        if name:
+            self.set_checks_file(name)
+
+    @property
+    def checks_file(self) -> Path | None:
+        """The check file the analysis runs with; None for the built-in checks."""
+        return self._checks_path
+
+    def set_checks_file(self, path: str | Path | None) -> None:
+        """Use a check file (None: the built-in checks) from now on, remember it, and analyse
+        the open log with it. Results are cached per check file, so going back is quick."""
+        self._checks_path = Path(path) if path is not None else None
+        QSettings().setValue(_CHECKS_KEY, str(self._checks_path or ""))
+        self.default_checks_action.setEnabled(self._checks_path is not None)
+        if self._log_path is not None:
+            self.open_log(self._log_path)
+
     def reanalyse(self) -> None:
         """Analyse the open log again, ignoring its cached results."""
         if self._log_path is not None:
@@ -148,7 +181,7 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self._progress.setValue(0)
         self._progress.show()
 
-        worker = AnalysisWorker(self._cache_root, self)
+        worker = AnalysisWorker(self._cache_root, self, checks=self._checks_path)
         self._worker = worker
         worker.progress.connect(self._on_progress)
         worker.finished.connect(lambda found, g=generation: self._on_analysed(g, path, found))
@@ -193,7 +226,9 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         name = Path(results.log.get("path") or "").name
         if name:
             self.setWindowTitle(f"{name} - spectra-flight")
-        self.statusBar().showMessage(f"{len(results.findings)} findings")
+        checks = (results.checks or {}).get("file", "")
+        with_checks = f", checks: {Path(checks).name}" if checks not in ("", "default") else ""
+        self.statusBar().showMessage(f"{len(results.findings)} findings{with_checks}")
         self._show_message("Select a finding to see its plots.")
         self.results_loaded.emit(results)
         first = self.findings_panel.first_needing_attention()

@@ -37,6 +37,8 @@ def full_results() -> Results:
                 window=(2.0, 9.0),
                 signals=["vehicle_angular_velocity.xyz[0]", "derived:roll_err"],
                 plot="rate.roll",
+                measures={"rate.roll.tracking_error_ratio": 0.15},
+                check="Roll rate tracking",
             ),
             Finding(id="summary.fw", job="summary", level="info", title="Firmware"),
             Finding(id="crash.a", job="crash", level="fail", title="Crash"),
@@ -56,6 +58,14 @@ def full_results() -> Results:
         measures={"rate.roll.tracking_error_rms": 0.12},
         summary={"duration": {"label": "Duration", "value": 12.5, "unit": "s"}},
         not_applicable=[{"analyzer": "drag", "reason": "no airspeed"}],
+        checks={
+            "file": "default",
+            "vehicle": "",
+            "results": [{
+                "name": "Roll rate tracking", "measure": "rate.roll.tracking_error_ratio",
+                "value": 1.2, "outcome": "warning", "finding": "tuning.rate.roll.tracking",
+            }],
+        },
         events=[
             {"t": 1.0, "kind": "event", "text": "Armed"},
             {"t": 3.0, "kind": "message", "text": "NTRIP: timeout", "level": "warning",
@@ -292,3 +302,17 @@ def test_invalid_panel_x_rejected(tmp_path):
     edit_json(p, lambda d: d["plots"][0]["panels"][0].update(x="bogus"))
     with pytest.raises(ValueError, match="bogus"):
         read_results(p)
+
+
+def test_a_file_from_before_checks_reads_with_the_new_fields_empty(tmp_path):
+    r = full_results()
+    p = tmp_path / "x.results.json"
+    write_results(r, p)
+    data = json.loads(p.read_text())
+    del data["checks"]
+    for f in data["findings"]:
+        del f["measures"], f["check"]
+    p.write_text(json.dumps(data))
+    back = read_results(p)
+    assert back.checks is None
+    assert all(f.measures == {} and f.check is None for f in back.findings)

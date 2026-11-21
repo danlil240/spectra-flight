@@ -1,0 +1,30 @@
+# Checks for a quadrotor's simulated test flight. They run beside the built-in checks
+# (`defaults: extend`); a check here on a measure the built-in file also checks replaces it.
+# List the measures with `spectra-flight measures`, and their values on a log with
+# `spectra-flight measures flight.ulg`.
+
+vehicle: quad_x500
+checks:
+  # The test flight moves the roll and pitch sticks, so both step responses must be there:
+  # a flight that did not exercise an axis must not pass.
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.20
+    required: true
+  - name: Pitch rate overshoot
+    measure: rate.pitch.overshoot
+    max: 0.20
+    required: true
+
+  - name: Roll rate delay
+    measure: rate.roll.delay_s
+    max: 0.040
+
+  # Tighter than the built-in 5 %, and a failure here.
+  - name: Motors at their limits
+    measure: limits.motors.at_limit_fraction
+    max: 0.02
+
+  - name: Vibration
+    measure: summary.vibration_max_m_s2
+    max: 30

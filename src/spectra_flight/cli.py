@@ -9,12 +9,22 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from spectra_flight import __version__
-from spectra_flight.engine.analyzers import ALL
-from spectra_flight.engine.formatting import entry_text, limit_text, value_text
-from spectra_flight.engine.pipeline import InputError, analyze
+from spectra_flight.engine import pipeline as pipeline_module
+from spectra_flight.engine import segments as segments_module
+from spectra_flight.engine import vehicle as vehicle_module
+from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
+from spectra_flight.engine.checks import (
+    NOT_MEASURED,
+    CheckFileError,
+    count_outcomes,
+    load_checks,
+)
+from spectra_flight.engine.formatting import entry_text, format_number, limit_text, value_text
+from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_INTERNAL = 0, 1, 2, 3
+_ALWAYS_TOPICS = vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
 
 
 def _write(text: str, stream=None) -> None:
@@ -55,6 +65,29 @@ def format_results(results: Results, json_path: Path) -> list[str]:
         lines.append("")
     for item in results.not_applicable:
         lines.append(f"Not applicable: {item['analyzer']} ({item['reason']})")
+    lines += _check_lines(results)
+    return lines
+
+
+def _check_lines(results: Results) -> list[str]:
+    """The checks that no finding in the table carries (a measure the flight did not give),
+    then the count of every outcome."""
+    block = results.checks
+    if not block or not block.get("results"):
+        return []
+    lines = [""] if results.not_applicable else []
+    source = block.get("file", "")
+    vehicle = f", vehicle {block['vehicle']}" if block.get("vehicle") else ""
+    lines.append(f"Checks ({source}{vehicle})")
+    loose = [r for r in block["results"] if r.get("finding") is None]
+    if loose:
+        rows = [(r["outcome"], r["name"], r["measure"]) for r in loose]
+        lines += ["  " + line for line in _table(rows)]
+    counts = count_outcomes(block)
+    lines.append(
+        f"  {counts['pass']} passed, {counts['warning']} warnings, {counts['fail']} failed, "
+        f"{counts[NOT_MEASURED]} not measured"
+    )
     return lines
 
 
@@ -62,14 +95,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
         description="PX4 flight log analysis",
-        epilog="exit codes: 0 no failing finding; 1 at least one finding of level fail; "
-        "2 usage or input error (missing or unreadable log); 3 internal error",
+        epilog="exit codes: 0 no failing finding; 1 at least one finding of level fail "
+        "(a check of level fail that does not hold); 2 usage or input error (missing or "
+        "unreadable log, invalid check file); 3 internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("analyze", help="analyze a ULog file and write its results file")
     run.add_argument("log", type=Path, help="path to the .ulg file")
     run.add_argument("--out", type=Path, help="output folder (default: the log's folder)")
+    run.add_argument(
+        "--checks",
+        type=Path,
+        help="check file (YAML) that sets the limits; default: the built-in checks",
+    )
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--quiet", action="store_true", help="print only the results path")
     mode.add_argument(
@@ -77,7 +116,36 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print one JSON object per line: progress, then {'done': path}",
     )
+    listing = sub.add_parser(
+        "measures", help="list the measures a check can name, with their values on a log"
+    )
+    listing.add_argument("log", type=Path, nargs="?", help="a .ulg file to take the values from")
     return parser
+
+
+def _measures(args: argparse.Namespace) -> int:
+    values: dict[str, float] | None = None
+    if args.log is not None:
+        try:
+            log = pipeline_module.load_ulog(args.log, required_topics(ALL) | _ALWAYS_TOPICS)
+        except (OSError, ValueError) as exc:
+            _write(f"spectra-flight: error: {exc}", sys.stderr)
+            return EXIT_USAGE
+        try:
+            values = analyze_log(log, ALL)[0].measures
+        except Exception as exc:
+            _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+            return EXIT_INTERNAL
+    rows = [("measure", "unit", "job", *(["value"] if values is not None else []), "description")]
+    for name, (info, job) in catalogue().items():
+        row = [name, info.unit, job]
+        if values is not None:
+            value = values.get(name)
+            row.append(format_number(value) or NOT_MEASURED)
+        rows.append((*row, info.description))
+    for line in _table(rows):
+        _write(line)
+    return EXIT_OK
 
 
 def _analyze(args: argparse.Namespace) -> int:
@@ -86,12 +154,13 @@ def _analyze(args: argparse.Namespace) -> int:
             _write(json.dumps({"stage": stage, "fraction": round(fraction, 4)}))
 
     try:
+        checks = None if args.checks is None else load_checks(args.checks)
         out_dir = args.out
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
-        json_path = analyze(args.log, out_dir, analyzers=ALL, progress=progress)
+        json_path = analyze(args.log, out_dir, analyzers=ALL, progress=progress, checks=checks)
         results = read_results(json_path)
-    except (OSError, InputError) as exc:
+    except (OSError, InputError, CheckFileError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
     except Exception as exc:  # anything else is a bug; keep it apart from "a finding failed"
@@ -110,7 +179,7 @@ def _analyze(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    return _analyze(args)
+    return _measures(args) if args.command == "measures" else _analyze(args)
 
 
 if __name__ == "__main__":

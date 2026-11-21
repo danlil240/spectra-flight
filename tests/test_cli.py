@@ -128,3 +128,133 @@ def test_no_arguments_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main([])
     assert exc.value.code == 2
+
+
+# --- check files ------------------------------------------------------------------------------
+EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "pipeline"
+
+
+def _log_file(tmp_path, monkeypatch, **overrides):
+    src = tmp_path / "flight.ulg"
+    src.write_bytes(b"")
+    monkeypatch.setattr(
+        pipeline,
+        "load_ulog",
+        lambda p, topics=None: replace(quad_hover_log(**overrides), path=Path(p)),
+    )
+    return src
+
+
+def _checks(tmp_path, text):
+    path = tmp_path / "checks.yaml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_a_broken_check_of_level_fail_exits_1(log_file, tmp_path, capsys):
+    checks = _checks(tmp_path, "checks:\n  - name: Tight overshoot\n"
+                               "    measure: rate.roll.overshoot\n    max: 0.05\n")
+    assert cli.main(["analyze", str(log_file), "--checks", str(checks)]) == 1
+    text = capsys.readouterr().out
+    row = next(line for line in text.splitlines() if "Roll rate step response" in line)
+    assert row.split()[0] == "fail" and "<= 5 %" in row
+    assert f"Checks ({checks})" in text and "1 failed" in text
+
+
+def test_a_broken_check_of_level_warning_exits_0(log_file, tmp_path, capsys):
+    checks = _checks(tmp_path, "checks:\n  - name: Tight overshoot\n"
+                               "    measure: rate.roll.overshoot\n    max: 0.05\n"
+                               "    level: warning\n")
+    assert cli.main(["analyze", str(log_file), "--checks", str(checks)]) == 0
+    assert "1 warnings, 0 failed" in capsys.readouterr().out
+
+
+def test_without_a_check_file_the_built_in_checks_run(log_file, tmp_path, capsys):
+    assert cli.main(["analyze", str(log_file)]) == 0
+    text = capsys.readouterr().out
+    assert "Checks (default)" in text and "0 failed" in text
+    results = json.loads((tmp_path / "flight.results.json").read_text())
+    assert results["checks"]["file"] == "default"
+    assert len(results["checks"]["results"]) == 20
+
+
+def test_a_check_no_finding_carries_is_listed_when_its_measure_is_missing(
+    log_file, tmp_path, capsys
+):
+    checks = _checks(tmp_path, "vehicle: quad_x500\nchecks:\n  - name: North step\n"
+                               "    measure: position.north.overshoot\n    max: 0.1\n")
+    assert cli.main(["analyze", str(log_file), "--checks", str(checks)]) == 0
+    text = capsys.readouterr().out
+    assert "vehicle quad_x500" in text
+    assert any(
+        line.split()[:3] == ["not", "measured", "North"] for line in text.splitlines()
+    )
+
+
+@pytest.mark.parametrize("text", [
+    "checks:\n  - name: A\n    measure: rate.roll.overshot\n    max: 1\n",
+    "checks: [\n",
+])
+def test_an_invalid_check_file_exits_2_before_any_analysis(log_file, tmp_path, capsys, text):
+    checks = _checks(tmp_path, text)
+    assert cli.main(["analyze", str(log_file), "--checks", str(checks)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and str(checks) in captured.err
+    assert not (tmp_path / "flight.results.json").exists()
+
+
+def test_a_missing_check_file_exits_2(log_file, tmp_path, capsys):
+    assert cli.main(["analyze", str(log_file), "--checks", str(tmp_path / "no.yaml")]) == 2
+    assert "cannot read the check file" in capsys.readouterr().err
+
+
+def test_measures_lists_the_catalogue(capsys):
+    assert cli.main(["measures"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].split() == ["measure", "unit", "job", "description"]
+    row = next(line for line in lines if line.startswith("rate.roll.overshoot "))
+    assert row.split()[1:3] == ["fraction", "tuning"]
+    assert len(lines) == 1 + len(cli.catalogue())
+
+
+def test_measures_on_a_log_adds_the_values(log_file, capsys):
+    assert cli.main(["measures", str(log_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "value" in lines[0].split()
+    row = next(line for line in lines if line.startswith("rate.roll.overshoot "))
+    assert float(row.split()[3]) == pytest.approx(0.094, abs=0.01)
+    missing = next(line for line in lines if line.startswith("position.north.overshoot "))
+    assert "not measured" in missing
+
+
+def test_measures_on_a_missing_log_exits_2(tmp_path, capsys):
+    assert cli.main(["measures", str(tmp_path / "nope.ulg")]) == 2
+    assert "nope.ulg" in capsys.readouterr().err
+
+
+# --- the pipeline example ---------------------------------------------------------------------
+def test_the_example_passes_a_flight_that_meets_its_limits(tmp_path, monkeypatch, capsys):
+    log = _log_file(tmp_path, monkeypatch)
+    assert cli.main(["analyze", str(log), "--checks", str(EXAMPLE / "checks.yaml")]) == 0
+    assert "0 failed" in capsys.readouterr().out
+
+
+def test_the_example_stops_a_flight_that_overshoots(tmp_path, monkeypatch, capsys):
+    log = _log_file(tmp_path, monkeypatch, damping=0.2)
+    assert cli.main(["analyze", str(log), "--checks", str(EXAMPLE / "checks.yaml")]) == 1
+    text = capsys.readouterr().out
+    assert "2 failed" in text
+    row = next(line for line in text.splitlines() if "Roll rate step response" in line)
+    assert row.split()[0] == "fail" and "<= 20 %" in row
+
+
+def test_the_example_stops_a_flight_with_no_steps_on_a_checked_axis(tmp_path, monkeypatch):
+    """`required: true`: a step response that was not measured must not pass."""
+    log = _log_file(tmp_path, monkeypatch, flat_setpoint=True)
+    assert cli.main(["analyze", str(log), "--checks", str(EXAMPLE / "checks.yaml")]) == 1
+
+
+def test_the_example_script_passes_the_commands_exit_code_on():
+    script = (EXAMPLE / "check_log.sh").read_text()
+    assert script.rstrip().endswith('--checks "$here/checks.yaml" --out "$out"')
+    assert "exit 0" not in script and "|| true" not in script

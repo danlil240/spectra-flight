@@ -29,3 +29,14 @@ def _require_spectra_for_gui(request):
     """Skip tests marked `gui` when Spectra cannot be loaded."""
     if request.node.get_closest_marker("gui"):
         request.getfixturevalue("spectra_backend")
+
+
+@pytest.fixture(autouse=True)
+def _own_settings(tmp_path_factory, monkeypatch):
+    """Every test gets empty application settings in a folder of its own, so a check file a
+    developer chose in the real app never reaches a test, and no test leaves one behind."""
+    from PySide6.QtCore import QSettings
+
+    folder = tmp_path_factory.mktemp("settings")
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope, str(folder))

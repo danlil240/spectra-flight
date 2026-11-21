@@ -90,7 +90,7 @@ def test_five_seconds_at_full_is_measured_as_a_fraction_of_air_time():
     f = _finding(out, "motors")
     assert f.value == pytest.approx(5.0 / AIR_S * 100.0, abs=1.0)
     assert f.unit == "%" and f.limit == 5.0 and f.limit_kind == "max"
-    assert f.level == "info"  # 4.9 % is not above the 5 % limit
+    assert f.level == "pass"  # 4.9 % is not above the 5 % limit
     assert "motor 1" in f.detail.lower()
     assert "250 Hz" in f.detail
     w0, w1 = f.window
@@ -107,15 +107,15 @@ def test_ten_seconds_at_full_is_a_warning():
     assert 30.0 <= w0 and w1 <= 40.0 + 1e-9
 
 
-def test_the_clean_flight_is_info():
+def test_the_clean_flight_passes():
     out, na = _synth()
     f = _finding(out, "motors")
-    assert f.level == "info"
+    assert f.level == "pass"
     assert f.value == 0.0
     assert f.window == HULL
     assert "no motor" in f.detail.lower()
     torque = _finding(out, "torque")
-    assert torque.level == "info" and torque.value == 0.0 and torque.window == HULL
+    assert torque.level == "pass" and torque.value == 0.0 and torque.window == HULL
     assert len(na) == 3 and all("integ" in r["reason"] for r in na)  # no rate_ctrl_status
 
 
@@ -139,7 +139,7 @@ def test_a_wound_up_roll_integrator_is_a_warning():
     assert f.signals == ["rate_ctrl_status.rollspeed_integ"]
     for axis in ("pitch", "yaw"):
         g = _finding(out, f"integrator.{axis}")
-        assert g.level == "info" and g.value == 0.0 and g.window == HULL
+        assert g.level == "pass" and g.value == 0.0 and g.window == HULL
     assert not any("integ" in r["reason"] for r in na)
 
 
@@ -248,7 +248,7 @@ def test_clean_quad_stays_inside_its_limits(fifo_clean_path):
     out = _real(fifo_clean_path)
     for name in ("motors", "torque", *(f"integrator.{a}" for a in AXES)):
         f = _finding(out, name)
-        assert f.level == "info" and f.value < 5.0, f.detail
+        assert f.level == "pass" and f.value < 5.0, f.detail
 
 
 @pytest.mark.reallog
@@ -258,8 +258,8 @@ def test_vibrating_quad_winds_up_its_roll_integrator(fifo_vibrating_path):
     assert roll.level == "warning" and roll.value == pytest.approx(12.7, abs=2.0)
     assert "MC_RR_INT_LIM 0.30" in roll.detail
     pitch = _finding(out, "integrator.pitch")
-    assert pitch.level == "info" and pitch.value == pytest.approx(2.8, abs=1.0)
-    assert _finding(out, "motors").level == "info"
+    assert pitch.level == "pass" and pitch.value == pytest.approx(2.8, abs=1.0)
+    assert _finding(out, "motors").level == "pass"
     assert _finding(out, "motors").value == pytest.approx(1.3, abs=0.5)
     assert _finding(out, "torque").value == 0.0
 
@@ -278,7 +278,7 @@ def test_octo_fifo_motors_at_zero_through_the_landing(fifo_octo_path):
     )
     assert motors.window[0] >= 30.0
     torque = _finding(out, "torque")
-    assert torque.level == "info" and torque.value == pytest.approx(1.8, abs=0.5)
+    assert torque.level == "pass" and torque.value == pytest.approx(1.8, abs=0.5)
 
 
 @pytest.mark.reallog
@@ -286,7 +286,7 @@ def test_octo_fifo_quiet_and_octo_logs_stay_inside_their_limits(
     fifo_octo_quiet_path, octo_log_path
 ):
     out = _real(fifo_octo_quiet_path)
-    assert _finding(out, "motors").level == "info"
+    assert _finding(out, "motors").level == "pass"
     assert _finding(out, "motors").value == pytest.approx(0.9, abs=0.5)
     assert _finding(out, "torque").value == 0.0
     out = _real(octo_log_path)
@@ -301,6 +301,6 @@ def test_octo_fifo_quiet_and_octo_logs_stay_inside_their_limits(
 def test_quad_log_motors_at_10_hz_are_counted_with_their_rate(quad_log_path):
     out = _real(quad_log_path)
     motors = _finding(out, "motors")
-    assert motors.level == "info" and motors.value == pytest.approx(0.16, abs=0.1)
+    assert motors.level == "pass" and motors.value == pytest.approx(0.16, abs=0.1)
     assert "commands logged at 10 Hz" in motors.detail
     assert _finding(out, "torque").value == 0.0

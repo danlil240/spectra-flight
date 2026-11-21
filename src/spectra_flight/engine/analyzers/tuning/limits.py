@@ -14,10 +14,9 @@ import numpy as np
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, labels, sig
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .loops import AXES, N_MOTORS, clean, hull, median_rate, motor_number, split_spans
 
-LIMIT_PCT = 5.0  # more than this share of air time at a limit is a warning
 MOTOR_LOW = 0.01  # normalised motor command at or below this: at the bottom of its range
 MOTOR_HIGH = 0.99  # at or above this: at full
 MOTOR_LIST_PCT = 1.0  # motors at a limit for longer than this are named in the detail
@@ -66,13 +65,11 @@ def _busiest_window(t: np.ndarray, flag: np.ndarray, spans: list[Span], hull: Sp
     return hull if best is None or best[1] == 0 else best[0]
 
 
-def _level(pct: float) -> str:
-    return "warning" if pct > LIMIT_PCT else "info"
-
-
-def _no_number(fid: str, title: str, why: str, refs: list[str], hull: Span) -> Finding:
-    return Finding(fid, "tuning", "info", title, f"{title}: {why}.", None, "%", LIMIT_PCT, "max",
-                   hull, refs)
+def _no_number(
+    fid: str, title: str, why: str, refs: list[str], hull: Span, measure: str
+) -> Finding:
+    return Finding(fid, "tuning", "info", title, f"{title}: {why}.", None, "%", None, None,
+                   hull, refs, measures={measure: 100.0})
 
 
 def _plot(fid: str, title: str, ylabel: str, refs: list[str], names: list[str], window: Span):
@@ -81,6 +78,7 @@ def _plot(fid: str, title: str, ylabel: str, refs: list[str], names: list[str], 
 
 def _motors(motors: list[Signal], spans: list[Span], hull: Span):
     fid, title = "tuning.limits.motors", "Motors at their limits"
+    measure = "limits.motors.at_limit_fraction"
     refs = [m.name for m in motors]
     rows = []  # (pct, pct at full, pct at zero, t, flag, signal)
     for m in motors:
@@ -93,7 +91,8 @@ def _motors(motors: list[Signal], spans: list[Span], hull: Span):
     fs = median_rate(motors[0].t)
     rate = f"commands logged at {fs:.0f} Hz" if np.isfinite(fs) else "commands logged"
     if not rows:
-        return _no_number(fid, title, f"no motor command in the air ({rate})", refs, hull), None, {}
+        why = f"no motor command in the air ({rate})"
+        return _no_number(fid, title, why, refs, hull, measure), None, {}
     pct, at_full, at_zero, t, flag, worst = max(rows, key=lambda r: r[0])
     if pct == 0.0:
         detail = (f"No motor reaches a limit (≤ {MOTOR_LOW} or ≥ {MOTOR_HIGH}) in the air; "
@@ -110,15 +109,16 @@ def _motors(motors: list[Signal], spans: list[Span], hull: Span):
             + f"; {rate}."
         )
         window = _busiest_window(t, flag, spans, hull)
-    finding = Finding(fid, "tuning", _level(pct), title, detail, float(pct), "%", LIMIT_PCT,
-                      "max", window, refs, fid)
+    finding = Finding(fid, "tuning", "info", title, detail, float(pct), "%", None, None,
+                      window, refs, fid, measures={measure: 100.0})
     names = [f"motor {motor_number(r)}" for r in refs]
     plot = _plot(fid, title, "Motor command [normalised]", refs, names, window)
-    return finding, plot, {"limits.motors.at_limit_fraction": float(pct) / 100.0}
+    return finding, plot, {measure: float(pct) / 100.0}
 
 
 def _torque(axes: list[tuple[str, Signal]], spans: list[Span], hull: Span):
     fid, title = "tuning.limits.torque", "Unallocated torque"
+    measure = "limits.torque.unallocated_fraction"
     refs = [s.name for _, s in axes]
     t, _ = clean(axes[0][1])
     valid = labels(t, spans) >= 0
@@ -130,40 +130,43 @@ def _torque(axes: list[tuple[str, Signal]], spans: list[Span], hull: Span):
     any_flag = np.logical_or.reduce(flags)
     pct = _pct(any_flag, valid)
     if pct is None:
-        return _no_number(fid, title, "no allocator status in the air", refs, hull), None, {}
+        why = "no allocator status in the air"
+        return _no_number(fid, title, why, refs, hull, measure), None, {}
     per_axis = ", ".join(f"{axis} {_pct(flag, valid):.1f} %"
                          for (axis, _), flag in zip(axes, flags, strict=True))
     detail = (f"Torque left unallocated (|torque| > {TORQUE_LIMIT}) for {pct:.1f} % of the air "
               f"time: {per_axis}.")
     window = _busiest_window(t, any_flag & valid, spans, hull)
-    finding = Finding(fid, "tuning", _level(pct), title, detail, float(pct), "%", LIMIT_PCT,
-                      "max", window, refs, fid)
+    finding = Finding(fid, "tuning", "info", title, detail, float(pct), "%", None, None,
+                      window, refs, fid, measures={measure: 100.0})
     plot = _plot(fid, title, "Unallocated torque [normalised]", refs, [a for a, _ in axes],
                  window)
-    return finding, plot, {"limits.torque.unallocated_fraction": float(pct) / 100.0}
+    return finding, plot, {measure: float(pct) / 100.0}
 
 
 def _integrator(axis: str, integ: Signal, param: str, limit: float, spans: list[Span],
                 hull: Span):
     fid = f"tuning.limits.integrator.{axis}"
     title = f"{axis.capitalize()} rate integrator"
+    measure = f"limits.integrator.{axis}.near_limit_fraction"
     refs = [integ.name]
     if not limit > 0:
         why = f"its limit {param} is {limit:g}, so there is no limit to reach"
-        return _no_number(fid, title, why, refs, hull), None, {}
+        return _no_number(fid, title, why, refs, hull, measure), None, {}
     t, y = clean(integ)
     valid = (labels(t, spans) >= 0) & np.isfinite(y)
     flag = valid & (np.abs(y) >= INTEG_FRACTION * limit)
     pct = _pct(flag, valid)
     if pct is None:
-        return _no_number(fid, title, "no integrator sample in the air", refs, hull), None, {}
+        why = "no integrator sample in the air"
+        return _no_number(fid, title, why, refs, hull, measure), None, {}
     detail = (f"{title} is at or above {INTEG_FRACTION * 100:.0f} % of its limit "
               f"({param} {limit:.2f}) for {pct:.1f} % of the air time.")
     window = _busiest_window(t, flag, spans, hull)
-    finding = Finding(fid, "tuning", _level(pct), title, detail, float(pct), "%", LIMIT_PCT,
-                      "max", window, refs, fid)
+    finding = Finding(fid, "tuning", "info", title, detail, float(pct), "%", None, None,
+                      window, refs, fid, measures={measure: 100.0})
     plot = _plot(fid, title, f"{title} [normalised]", refs, [axis], window)
-    return finding, plot, {f"limits.integrator.{axis}.near_limit_fraction": float(pct) / 100.0}
+    return finding, plot, {measure: float(pct) / 100.0}
 
 
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
@@ -220,4 +223,16 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("limits", "tuning", ("multicopter",), CANONICALS, run)
+MEASURES = (
+    MeasureInfo("limits.motors.at_limit_fraction", "fraction",
+                "Share of the air time the busiest motor spends at zero or full command"),
+    MeasureInfo("limits.torque.unallocated_fraction", "fraction",
+                "Share of the air time with torque the allocator could not deliver"),
+    *(
+        MeasureInfo(f"limits.integrator.{axis}.near_limit_fraction", "fraction",
+                    f"Share of the air time the {axis} rate integrator is near its limit")
+        for axis in AXES
+    ),
+)
+
+ANALYZER = Analyzer("limits", "tuning", ("multicopter",), CANONICALS, run, MEASURES)

@@ -18,21 +18,8 @@ from ..base import AnalysisContext
 from .flight import _hull, _min_voltage, _within
 
 # --- thresholds ------------------------------------------------------------------------------
-# vehicle_imu_status.accel_vibration_metric is in m/s^2 (real logs: 0.1-9 on a quad, up to 32 on
-# an octo). Limits are PX4's log-analysis guidance for this metric: under 30 is acceptable,
-# 30-60 is worth a look, above 60 harms the estimator.
-VIBRATION_WARN_M_S2 = 30.0
-VIBRATION_FAIL_M_S2 = 60.0
-# Logging dropouts: more than half a second lost in total makes rate analysis unreliable
-# (task brief).
-DROPOUT_WARN_S = 0.5
-# GPS: PX4 EKF2 defaults for accepting a GPS fix (EKF2_REQ_FIX = 3 (3D fix), EKF2_REQ_NSATS = 6,
-# EKF2_REQ_EPH = 3.0 m). A flight below them was flying on a fix the estimator would refuse.
-GPS_MIN_FIX_TYPE = 3
-GPS_MIN_SATELLITES = 6
-GPS_MAX_EPH_M = 3.0
-# Loss of RC or of the ground station in the air: any loss is reported (limit 0 s; task brief).
-LINK_LOSS_LIMIT_S = 0.0
+# The limits on vibration, clipping, GPS quality, link loss and dropouts are checks
+# (engine/checks_default.yaml), not constants here: this module measures and describes.
 WINDOW_HALF_S = 5.0  # evidence window: this far either side of the moment a finding is about
 MAX_LISTED_PARAMS = 20  # task brief
 # Estimator resets are routine near a takeoff or a landing (EKF2 yaw alignment, height-source
@@ -67,12 +54,6 @@ def _plot(fid: str, title: str, ylabel: str, signals: list[str], window: _Span) 
     return PlotSpec(f"{fid}.plot", "summary", title, [PlotPanel(ylabel, signals)], window)
 
 
-def _level(value: float, warn: float, fail: float | None = None) -> str:
-    if fail is not None and value > fail:
-        return "fail"
-    return "warning" if value > warn else "pass"
-
-
 def _first_hit(sig: Signal, hit: np.ndarray) -> float | None:
     """Time of the sample ending the first interval where `hit` holds."""
     return float(sig.t[1:][hit][0]) if hit.any() else None
@@ -94,16 +75,14 @@ def _vibration(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
     if best is None:
         return None
     value, t = best
-    level = _level(value, VIBRATION_WARN_M_S2, VIBRATION_FAIL_M_S2)
-    limit = VIBRATION_FAIL_M_S2 if level == "fail" else VIBRATION_WARN_M_S2
     window = _around(ctx, t)
     fid = "summary.vibration"
     return _Check(
         [Finding(
-            fid, "summary", level, "Vibration level",
-            f"Peak accelerometer vibration was {value:.1f} m/s^2 at {t:.1f} s "
-            f"(warning above {VIBRATION_WARN_M_S2:g}, fail above {VIBRATION_FAIL_M_S2:g}).",
-            value, "m/s^2", limit, "max", window, refs, f"{fid}.plot",
+            fid, "summary", "info", "Vibration level",
+            f"Peak accelerometer vibration was {value:.1f} m/s^2 at {t:.1f} s.",
+            value, "m/s^2", None, None, window, refs, f"{fid}.plot",
+            measures={"summary.vibration_max_m_s2": 1.0},
         )],
         [_plot(fid, "Accelerometer vibration", "Vibration [m/s^2]", refs, window)],
         {"summary.vibration_max_m_s2": value},
@@ -136,8 +115,9 @@ def _clipping(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
     )
     return _Check(
         [Finding(
-            fid, "summary", "warning" if count > 0 else "pass", "Accelerometer clipping", detail,
-            float(count), "count", 0.0, "max", window, refs, f"{fid}.plot",
+            fid, "summary", "info", "Accelerometer clipping", detail,
+            float(count), "count", None, None, window, refs, f"{fid}.plot",
+            measures={"summary.accel_clip_count": 1.0},
         )],
         [_plot(fid, "Accelerometer clipping counter", "Clip count", refs, window)],
         {"summary.accel_clip_count": float(count)},
@@ -190,10 +170,12 @@ def _resets(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
 def _gps(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
     findings: list[Finding] = []
     plots: list[PlotSpec] = []
-    for canonical, key, title, unit, worst_is_min, limit in (
-        ("gps.fix_type", "fix_type", "GPS fix type", "", True, GPS_MIN_FIX_TYPE),
-        ("gps.satellites", "satellites", "GPS satellites", "satellites", True, GPS_MIN_SATELLITES),
-        ("gps.eph", "eph", "GPS horizontal accuracy", "m", False, GPS_MAX_EPH_M),
+    measures: dict[str, float] = {}
+    for canonical, key, title, unit, worst_is_min, measure in (
+        ("gps.fix_type", "fix_type", "GPS fix type", "", True, "summary.gps_min_fix_type"),
+        ("gps.satellites", "satellites", "GPS satellites", "satellites", True,
+         "summary.gps_min_satellites"),
+        ("gps.eph", "eph", "GPS horizontal accuracy", "m", False, "summary.gps_max_eph_m"),
     ):
         sig = _sig(ctx, canonical)
         if sig is None:
@@ -206,22 +188,23 @@ def _gps(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
             continue
         i = np.flatnonzero(ok)[np.argmin(y[ok]) if worst_is_min else np.argmax(y[ok])]
         value, t = float(y[i]), float(sig.t[i])
-        bad = value < limit if worst_is_min else value > limit
         fid = f"summary.gps.{key}"
         window = _around(ctx, t)
         findings.append(Finding(
-            fid, "summary", "warning" if bad else "pass", title,
+            fid, "summary", "info", title,
             f"The {'lowest' if worst_is_min else 'highest'} value in flight was "
-            f"{value:g}{' ' + unit if unit else ''} at {t:.1f} s (limit {limit:g}).",
-            value, unit, float(limit), "min" if worst_is_min else "max", window, [sig.name],
-            f"{fid}.plot",
+            f"{value:g}{' ' + unit if unit else ''} at {t:.1f} s.",
+            value, unit, None, None, window, [sig.name], f"{fid}.plot",
+            measures={measure: 1.0},
         ))
+        measures[measure] = value
         plots.append(_plot(fid, title, f"{title} [{unit}]" if unit else title, [sig.name], window))
-    return _Check(findings, plots) if findings else None
+    return _Check(findings, plots, measures) if findings else None
 
 
 def _lost_check(
-    ctx: AnalysisContext, air: list[_Span], canonical: str, fid: str, title: str, what: str
+    ctx: AnalysisContext, air: list[_Span], canonical: str, fid: str, title: str, what: str,
+    measure: str,
 ) -> _Check | None:
     sig = _sig(ctx, canonical)
     if sig is None:
@@ -232,23 +215,28 @@ def _lost_check(
     window = _around(ctx, first) if first is not None else _hull(ctx)
     return _Check(
         [Finding(
-            fid, "summary", "warning" if lost > LINK_LOSS_LIMIT_S else "pass", title,
+            fid, "summary", "info", title,
             f"{what} was lost for {lost:.1f} s in flight, first at {first:.1f} s."
             if first is not None else f"{what} was never lost in flight.",
-            lost, "s", LINK_LOSS_LIMIT_S, "max", window, [sig.name], f"{fid}.plot",
+            lost, "s", None, None, window, [sig.name], f"{fid}.plot",
+            measures={measure: 1.0},
         )],
         [_plot(fid, title, f"{title} (1 = lost)", [sig.name], window)],
+        {measure: lost},
     )
 
 
 def _rc_loss(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
-    return _lost_check(ctx, air, "rc.signal_lost", "summary.rc_loss", "RC link loss", "The RC link")
+    return _lost_check(
+        ctx, air, "rc.signal_lost", "summary.rc_loss", "RC link loss", "The RC link",
+        "summary.rc_lost_s",
+    )
 
 
 def _data_link_loss(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
     return _lost_check(
         ctx, air, "link.gcs_lost", "summary.data_link_loss", "Data-link loss",
-        "The ground station link",
+        "The ground station link", "summary.data_link_lost_s",
     )
 
 
@@ -258,11 +246,11 @@ def _dropouts(ctx: AnalysisContext, air: list[_Span]) -> _Check:
     window = _around(ctx, float(drops[0][0])) if drops else _hull(ctx)
     return _Check(
         [Finding(
-            "summary.dropouts", "summary", "warning" if total > DROPOUT_WARN_S else "pass",
-            "Dropped log samples",
+            "summary.dropouts", "summary", "info", "Dropped log samples",
             f"{len(drops)} logging dropouts lost {total:.2f} s in total." if drops
             else "The log has no dropped samples.",
-            total, "s", DROPOUT_WARN_S, "max", window,
+            total, "s", None, None, window,
+            measures={"summary.dropout_total_s": 1.0},
         )],
         measures={"summary.dropout_total_s": total},
     )

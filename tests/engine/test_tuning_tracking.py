@@ -80,7 +80,7 @@ def test_finding_fields_on_the_clean_flight(synth_out):
     finding = _finding(synth_out, "roll")
     assert finding.job == "tuning"
     assert finding.title == "Roll rate tracking"
-    assert finding.level == "info"
+    assert finding.level == "pass"
     assert finding.unit == "rad/s"
     assert finding.plot == "tuning.rate.roll"
     assert finding.signals == [
@@ -112,7 +112,7 @@ def test_oscillation_puts_the_worst_window_on_it_and_warns():
     assert roll.window[0] == pytest.approx(30.0, abs=1.5)
     assert roll.limit_kind == "max"
     assert roll.value > roll.limit >= 0.15
-    assert _finding(out, "pitch").level == "info"
+    assert _finding(out, "pitch").level == "pass"
 
 
 def test_values_are_plain_python():
@@ -396,14 +396,14 @@ def _check_real(out, expected):
 
 # Values measured when the analyzer was written (see the task 5 report of the first cut).
 QUAD_EXPECTED = {
-    "roll": (0.0434, "info", 1236.0),
-    "pitch": (0.0382, "info", 7.0),
-    "yaw": (0.0388, "info", 1115.0),
+    "roll": (0.0434, "pass", 1236.0),
+    "pitch": (0.0382, "pass", 7.0),
+    "yaw": (0.0388, "pass", 1115.0),
 }
 OCTO_EXPECTED = {
-    "roll": (0.0459, "info", 1522.4),
-    "pitch": (0.0641, "info", 1522.4),
-    "yaw": (0.0868, "info", 679.1),
+    "roll": (0.0459, "pass", 1522.4),
+    "pitch": (0.0641, "pass", 1522.4),
+    "yaw": (0.0868, "pass", 679.1),
 }
 
 
@@ -424,7 +424,7 @@ def _tracking(out, loop, axis):
 # The five FIFO logs: (loop, axis) -> (RMS error, level), 5 %. Rate warns above 0.15 rad/s.
 FIFO_TRACKING = {
     "clean": {
-        ("rate", "roll"): (0.1156, "info"), ("rate", "pitch"): (0.236, "warning"),
+        ("rate", "roll"): (0.1156, "pass"), ("rate", "pitch"): (0.236, "warning"),
         ("rate", "yaw"): (0.1691, "warning"), ("attitude", "roll"): (0.0171, "info"),
         ("attitude", "pitch"): (0.0392, "info"), ("velocity", "down"): (0.2109, "info"),
     },
@@ -441,12 +441,12 @@ FIFO_TRACKING = {
         # rate 0.385, 0.3269, 0.1087 until silent setpoint stretches were left out (final fix
         # wave): the setpoint was interpolated across logging gaps of up to 0.5 s
         ("rate", "roll"): (0.3882, "warning"), ("rate", "pitch"): (0.3300, "warning"),
-        ("rate", "yaw"): (0.1091, "info"), ("attitude", "roll"): (0.0227, "info"),
+        ("rate", "yaw"): (0.1091, "pass"), ("attitude", "roll"): (0.0227, "info"),
     },
     "octo_quiet": {
         # rate roll and pitch 0.2452 and 0.2201 until silent setpoint stretches were left out
         ("rate", "roll"): (0.2464, "warning"), ("rate", "pitch"): (0.2231, "warning"),
-        ("rate", "yaw"): (0.0869, "info"), ("attitude", "roll"): (0.0098, "info"),
+        ("rate", "yaw"): (0.0869, "pass"), ("attitude", "roll"): (0.0098, "info"),
     },
 }
 # The shortest evidence window of a tracking finding with a number, per log. Before the final

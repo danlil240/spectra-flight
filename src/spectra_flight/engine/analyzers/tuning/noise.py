@@ -28,7 +28,7 @@ from ...fifo import board_to_body, unroll_fifo
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal, parse_ref
 from .._common import Span, air, sig
-from ..base import AnalysisContext, Analyzer, AnalyzerOutput, NotApplicable
+from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .loops import AXES, hull, longest, median_rate, no_room, split_spans
 from .spectrum import (
     MAX_PEAK_FRACTION,
@@ -155,7 +155,8 @@ def _axis(
     raw_spec = welch_in_air(raw.signal, raw.runs)
     if raw_spec is None:
         finding = Finding(fid, "tuning", "info", title, f"{title}: {_no_spectrum(raw)}.", None,
-                          "rad/s", None, None, hull, [filtered.name])
+                          "rad/s", None, None, hull, [filtered.name],
+                          measures={f"noise.{axis}.raw_rms": 1.0})
         return finding, None, {}, {}
 
     f, psd = raw_spec
@@ -234,7 +235,7 @@ def _axis(
         hull,
     )
     finding = Finding(fid, "tuning", "info", title, detail, raw_rms, "rad/s", None, None, hull,
-                      [filtered.name, *psd_refs], fid)
+                      [filtered.name, *psd_refs], fid, measures={f"noise.{axis}.raw_rms": 1.0})
     return finding, plot, measures, derived
 
 
@@ -278,4 +279,17 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
-ANALYZER = Analyzer("noise", "tuning", ("multicopter",), CANONICALS, run)
+MEASURES = tuple(
+    MeasureInfo(f"noise.{axis}.{name}", unit, text.format(axis=axis))
+    for axis in AXES
+    for name, unit, text in (
+        ("raw_rms", "rad/s", "RMS of the raw {axis} gyro above 20 Hz, up to its Nyquist rate"),
+        ("raw_rms_common", "rad/s",
+         "RMS of the raw {axis} gyro above 20 Hz, over the band the filtered gyro also shows"),
+        ("filtered_rms", "rad/s", "RMS of the filtered {axis} gyro above 20 Hz"),
+        ("peak_hz", "Hz", "Frequency of the strongest narrow peak in the raw {axis} gyro"),
+        ("peak_rms", "rad/s", "RMS amplitude of the strongest narrow peak in the raw {axis} gyro"),
+    )
+)
+
+ANALYZER = Analyzer("noise", "tuning", ("multicopter",), CANONICALS, run, MEASURES)

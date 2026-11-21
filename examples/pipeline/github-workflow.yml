@@ -1,0 +1,45 @@
+# An example GitHub Actions workflow: copy it to .github/workflows/ in the vehicle's repository.
+# The `simulate` job stands for whatever flies the vehicle in simulation and leaves a ULog;
+# the `check` job fails the run when a check of level fail does not hold.
+name: Flight checks
+
+on:
+  pull_request:
+    paths:
+      - "params/**"
+      - "checks.yaml"
+
+jobs:
+  simulate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Replace this step with the simulated flight. PX4 SITL writes its log under
+      # build/px4_sitl_default/rootfs/log/<date>/<time>.ulg.
+      - name: Fly the test mission in simulation
+        run: ./tools/fly_test_mission.sh flight.ulg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flight-log
+          path: flight.ulg
+
+  check:
+    needs: simulate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: flight-log
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install spectra-flight
+      - name: Check the flight
+        run: spectra-flight analyze flight.ulg --checks checks.yaml --out results
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-results
+          path: results

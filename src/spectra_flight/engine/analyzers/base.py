@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from ..results import Finding, PlotSpec
 from ..segments import FlightSegments
 from ..signals import FlightLog, Signal
 from ..vehicle import VehicleInfo
+
+if TYPE_CHECKING:
+    from ..checks import CheckSet
 
 
 @dataclass
@@ -28,6 +32,18 @@ class AnalyzerOutput:
     derived: dict[str, Signal] = field(default_factory=dict)  # key is the name after "derived:"
     # Reasons a part of the analyzer could not run (one axis, say) while the rest did.
     not_applicable: list[str] = field(default_factory=list)
+    # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
+    checks: dict | None = None
+
+
+@dataclass(frozen=True)
+class MeasureInfo:
+    """One entry of the measure catalogue: a number an analyzer may publish and a check may
+    name. `unit` is the unit of the stored value ("fraction" for a share of 1)."""
+
+    name: str
+    unit: str
+    description: str
 
 
 class NotApplicable(Exception):
@@ -41,6 +57,7 @@ class Analyzer:
     vehicle_classes: tuple[str, ...]  # ("*",) for all
     canonicals: tuple[str, ...]  # canonical signals it may read (drives filtered loading)
     run: Callable[[AnalysisContext], AnalyzerOutput]
+    measures: tuple[MeasureInfo, ...] = ()  # every measure `run` may publish (the catalogue)
 
 
 def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
@@ -67,9 +84,10 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
 
 
 def run_analyzers(
-    ctx: AnalysisContext, analyzers: Sequence[Analyzer]
+    ctx: AnalysisContext, analyzers: Sequence[Analyzer], checks: CheckSet | None = None
 ) -> tuple[AnalyzerOutput, list[dict]]:
-    """Run every analyzer that applies to the vehicle class and merge what they produce.
+    """Run every analyzer that applies to the vehicle class, merge what they produce and apply
+    the checks (the built-in ones when `checks` is None), which set the findings' levels.
 
     Returns the merged output and the not-applicable list ({"analyzer", "reason"}), which also
     holds the reasons in each output's `not_applicable` (parts that could not run). An analyzer
@@ -102,4 +120,9 @@ def run_analyzers(
             )])
         _merge(merged, part)
         not_applicable.extend({"analyzer": analyzer.name, "reason": r} for r in part.not_applicable)
+    from ..checks import apply_checks, default_checks  # checks reads the analyzers' catalogue
+
+    merged.checks = apply_checks(
+        default_checks() if checks is None else checks, merged.findings, merged.measures
+    )
     return merged, not_applicable
