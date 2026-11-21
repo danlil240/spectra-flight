@@ -94,6 +94,9 @@ class Results:
     # {"file", "vehicle", "results": [{"name","measure","value","outcome","finding"}]}, see
     # engine/checks.py; None in a file written before checks existed.
     checks: dict | None = None
+    # {"file", "vehicle", "mass_kg", "mass_source", "values"}, see vehicle_file.py;
+    # None when no vehicle file or mass was given (and in a file written before it existed).
+    vehicle_file: dict | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""

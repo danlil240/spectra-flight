@@ -12,7 +12,7 @@ import pytest
 from spectra_flight import __version__, cli
 from spectra_flight.engine import pipeline
 from spectra_flight.engine.analyzers.base import Analyzer, AnalyzerOutput
-from spectra_flight.engine.results import Finding
+from spectra_flight.engine.results import Finding, read_results
 from tests.synth import quad_hover_log
 
 
@@ -292,3 +292,26 @@ def test_the_example_script_passes_the_commands_exit_code_on():
     script = (EXAMPLE / "check_log.sh").read_text()
     assert script.rstrip().endswith('--checks "$here/checks.yaml" --out "$out"')
     assert "exit 0" not in script and "|| true" not in script
+
+
+# --- vehicle data file ------------------------------------------------------------------------
+def test_vehicle_file_errors_exit_2(log_file, tmp_path, capsys):
+    bad = tmp_path / "vehicle.yaml"
+    bad.write_text("mas_kg: 2\n", encoding="utf-8")
+    assert cli.main(["analyze", str(log_file), "--vehicle", str(bad)]) == 2
+    assert "mas_kg" in capsys.readouterr().err
+
+
+def test_vehicle_block_in_results(log_file, tmp_path):
+    vehicle = tmp_path / "vehicle.yaml"
+    vehicle.write_text("vehicle: x\nmass_kg: 2.1\n", encoding="utf-8")
+    assert cli.main(["analyze", str(log_file), "--quiet", "--vehicle", str(vehicle),
+                     "--mass-kg", "1.7"]) == 0
+    block = read_results(tmp_path / "flight.results.json").vehicle_file
+    assert block["mass_kg"] == 1.7 and block["mass_source"] == "override"
+
+
+def test_mass_alone_makes_a_vehicle_block(log_file, tmp_path):
+    assert cli.main(["analyze", str(log_file), "--quiet", "--mass-kg", "1.2"]) == 0
+    block = read_results(tmp_path / "flight.results.json").vehicle_file
+    assert block["mass_kg"] == 1.2 and block["vehicle"] == ""

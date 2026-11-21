@@ -14,6 +14,7 @@ from ..vehicle import VehicleInfo
 
 if TYPE_CHECKING:
     from ..checks import Check, CheckSet
+    from ..vehicle_file import VehicleData
 
 
 @dataclass
@@ -24,6 +25,8 @@ class AnalysisContext:
     # The spans a check's `when` selected, while the analyzers rerun for it; None otherwise.
     # `_common.air` returns them, and analyzers that pick their own spans keep to them.
     selection: list[tuple[float, float]] | None = None
+    # What the vehicle data file (and --mass-kg) gave; None when neither was given.
+    vehicle_data: VehicleData | None = None
 
 
 @dataclass

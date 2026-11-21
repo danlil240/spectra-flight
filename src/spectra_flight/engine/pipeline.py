@@ -19,6 +19,7 @@ from .results import JOBS, LEVELS, Finding, Results, write_results
 from .segments import segment_flight
 from .signals import FlightLog, Signal
 from .vehicle import detect_vehicle
+from .vehicle_file import VehicleData, as_results_block
 
 MIN_FIRMWARE = (1, 14)  # PX4 1.14 and later (global constraints)
 _VERSION = re.compile(r"v?(\d+)\.(\d+)")
@@ -57,18 +58,51 @@ def _unknown_vehicle_finding() -> Finding:
     )
 
 
+def _vehicle_file_findings(
+    data: VehicleData, vehicle: vehicle_module.VehicleInfo, checks: CheckSet | None
+) -> list[Finding]:
+    """Warnings for a vehicle file that does not fit the log or the check set."""
+    found = []
+    known = vehicle.vehicle_class
+    if data.type and data.type != "unknown" and known != "unknown" and data.type != known:
+        found.append(Finding(
+            id="summary.vehicle_file.type",
+            job="summary",
+            level="warning",
+            title="Vehicle file does not match the log",
+            detail=f"The vehicle file says {data.type}, the log says {known}; "
+            "its mass and areas may belong to another vehicle.",
+        ))
+    if checks is not None and checks.vehicle and data.vehicle and checks.vehicle != data.vehicle:
+        found.append(Finding(
+            id="summary.vehicle_file.name",
+            job="summary",
+            level="warning",
+            title="Vehicle file and check file name different vehicles",
+            detail=f"The check file is for {checks.vehicle!r}, the vehicle file for "
+            f"{data.vehicle!r}.",
+        ))
+    return found
+
+
 def analyze_log(
-    log: FlightLog, analyzers: Sequence[Analyzer] = ALL, checks: CheckSet | None = None
+    log: FlightLog,
+    analyzers: Sequence[Analyzer] = ALL,
+    checks: CheckSet | None = None,
+    vehicle_data: VehicleData | None = None,
 ) -> tuple[Results, dict[str, Signal]]:
     """Run the whole engine on a loaded log; returns the results and the derived signals.
-    `checks` set the findings' levels; None runs the built-in ones."""
+    `checks` set the findings' levels; None runs the built-in ones. `vehicle_data` is what the
+    vehicle file gave, for the analyzers that need mass or areas."""
     vehicle = detect_vehicle(log)
     flight = segment_flight(log)
     output, not_applicable = run_analyzers(
-        AnalysisContext(log, vehicle, flight), analyzers, checks
+        AnalysisContext(log, vehicle, flight, vehicle_data=vehicle_data), analyzers, checks
     )
 
     findings = list(output.findings)
+    if vehicle_data is not None:
+        findings.extend(_vehicle_file_findings(vehicle_data, vehicle, checks))
     extra = _firmware_finding(vehicle.firmware)
     if extra is not None:
         findings.append(extra)
@@ -91,6 +125,7 @@ def analyze_log(
         not_applicable=not_applicable,
         events=sorted(output.events, key=lambda e: e["t"]),
         checks=output.checks,
+        vehicle_file=None if vehicle_data is None else as_results_block(vehicle_data),
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects
@@ -102,9 +137,11 @@ def analyze(
     analyzers: Sequence[Analyzer] = ALL,
     progress: Callable[[str, float], None] | None = None,
     checks: CheckSet | None = None,
+    vehicle_data: VehicleData | None = None,
 ) -> Path:
     """Analyze a ULog file and write `<stem>.results.json` (+ derived file); returns its path.
-    `checks` set the findings' levels; None runs the built-in ones."""
+    `checks` set the findings' levels; None runs the built-in ones; `vehicle_data` is the
+    vehicle file's content."""
     path = Path(path)
 
     def report(stage: str, fraction: float) -> None:
@@ -131,7 +168,7 @@ def analyze(
     except ValueError as exc:
         raise InputError(str(exc)) from exc
     report("segment", _LOAD_END)
-    results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks)
+    results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks, vehicle_data)
     results.log["path"] = path.as_posix()
 
     report("write", _ANALYZE_END)
