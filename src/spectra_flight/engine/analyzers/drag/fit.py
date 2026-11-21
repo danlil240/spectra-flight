@@ -218,7 +218,7 @@ def _resample_weights(groups: list[np.ndarray], n: int, block: int, count: int,
         m = len(g)
         b = min(block, m)
         starts = rng.integers(0, m - b + 1, size=(count, math.ceil(m / b)))
-        pos = (starts[:, :, None] + np.arange(b)).reshape(count, -1)[:, :m]
+        pos = (starts[:, :, None] + np.arange(b)).reshape(count, starts.shape[1] * b)[:, :m]
         np.add.at(w, (np.repeat(np.arange(count), m), g[pos].ravel()), 1.0)
     return w
 

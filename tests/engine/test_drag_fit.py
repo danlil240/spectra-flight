@@ -172,3 +172,30 @@ def test_bounded_solve_matches_lsq_linear():
         g, h, ff = _normal_equations(q, lin, f_case, np.ones(n))
         x, _ = _bounded_solve(g, h, ff)
         assert x == pytest.approx(ref, abs=1e-8)
+
+
+def test_without_bootstrap(default_samples):
+    # bootstrap=0 is the quick path: the same fit, no intervals, so nothing is resolved and
+    # the interval part grades none
+    fit = fit_drag(default_samples, bootstrap=0)
+    assert 1.0 / fit.k == pytest.approx([40.0, 50.0], rel=0.10)
+    assert fit.wind_mode == "solved"
+    assert all(math.isnan(lo) and math.isnan(hi) for lo, hi in fit.interval.values())
+    assert fit.resolved == {"k_x": False, "k_y": False}
+    g = grade(fit, default_samples)
+    assert g.parts["interval"] == "none"
+    assert (g.letter, g.limiting) == ("none", "interval")
+    one_yaw = samples_of(yaws_deg=(0,))
+    fit = fit_drag(one_yaw, bootstrap=0)
+    assert fit.wind_mode == "not_separated"
+    assert math.isnan(fit.interval["offset_x"][0])
+
+
+def test_fixed_seed_is_deterministic(default_samples, default_fit):
+    again = fit_drag(default_samples, seed=0)
+    first = default_fit[0]
+    assert again.interval == first.interval
+    assert np.array_equal(again.k, first.k) and again.mcoef == first.mcoef
+    assert again.wind_windows == first.wind_windows
+    other = fit_drag(default_samples, bootstrap=20, seed=1)
+    assert other.interval != first.interval  # the seed drives the resamples
