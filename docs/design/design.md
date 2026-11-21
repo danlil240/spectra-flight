@@ -267,8 +267,9 @@ checks:
 ```
 
 - The mechanism is built ([design](2026-11-21-check-files.md)): the file format, the measure
-  catalogue, the default set and the exit code. Not yet: the `when` clause, `min_duration_s`
-  and the commands measures in the example above. The `job` key was dropped; a check's job is
+  catalogue, the default set and the exit code. So is the commands job
+  ([record](2026-11-21-commands-job.md)), under other measure names than the example above
+  uses. Not yet: the `when` clause and `min_duration_s`. The `job` key was dropped; a check's job is
   the job of the analyzer that publishes its measure.
 - Measures come from a fixed catalogue that the analyzers publish. The first version has no free-form expressions over raw signals; a new measure means a new analyzer function.
 - The `when` clause selects flight segments by mode and a few simple conditions.

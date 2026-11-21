@@ -74,6 +74,23 @@ def _build() -> dict[str, list[str]]:
     table["status.failure_detector"] = ["vehicle_status.failure_detector_status"]
     table["land.landed"] = ["vehicle_land_detected.landed"]
 
+    # The mode the user or the mission asked for; nav_state is the mode actually flown, which
+    # differs while a failsafe holds the vehicle. PX4 1.14+.
+    table["status.nav_state_user_intention"] = ["vehicle_status.nav_state_user_intention"]
+    # Commands (MAVLink command ids) and the answers to them. Both are event topics: one
+    # sample per message, and the logger does not keep every one.
+    table["command.id"] = ["vehicle_command.command"]
+    table["command.from_external"] = ["vehicle_command.from_external"]
+    table["command_ack.id"] = ["vehicle_command_ack.command"]
+    table["command_ack.result"] = ["vehicle_command_ack.result"]
+    # The offboard stream: offboard_control_mode arrives with every external setpoint;
+    # trajectory_setpoint holds the position, velocity and acceleration asked for (NED).
+    table["offboard.heartbeat"] = ["offboard_control_mode.position"]
+    for i, axis in enumerate("xyz"):
+        table[f"trajectory_setpoint.{axis}"] = [f"trajectory_setpoint.position[{i}]"]
+    table["acceleration.x"] = ["vehicle_local_position.ax"]
+    table["acceleration.y"] = ["vehicle_local_position.ay"]
+
     for i in range(3):
         table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]
     table["imu.accel_vibration_metric"] = ["vehicle_imu_status.accel_vibration_metric"]

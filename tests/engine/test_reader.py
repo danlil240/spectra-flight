@@ -98,10 +98,14 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
         name for name in CANONICAL
         if all(resolve(log, name) is None for log in (quad_log, octo, fifo))
     ]
-    assert none == []
+    # No public log flies Offboard, so none holds offboard_control_mode.
+    offboard_only = {"offboard.heartbeat"}
+    assert set(none) == offboard_only
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
     fifo_only = {"gyro_fifo.dt"}
-    assert all(resolve(quad_log, name) is not None for name in set(CANONICAL) - fifo_only)
+    assert all(
+        resolve(quad_log, name) is not None for name in set(CANONICAL) - fifo_only - offboard_only
+    )
 
 
 @pytest.mark.reallog
