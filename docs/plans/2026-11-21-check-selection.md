@@ -642,5 +642,50 @@ Checks (examples\sitl-gate\checks.yaml, vehicle px4_sih_quadx)
   Hover hold is back to the brief's `speed_setpoint < 0.2`; it selects what `< 1.0` did on the
   old source, so the `sitllog` values are unchanged (stock-2 0.409 m over 29.5 s,
   weak_position_gain 0.835 m over 30.7 s).
+- Ruling F-3: `run_sitl.sh` drops a trailing CR from each parameter line, requires a number as
+  the value (exit 2 otherwise), and after copying the log runs `check_params.py` (pyulog),
+  which compares the log's initial parameters with the file: exit 2 on any difference, before
+  the analysis. `.gitattributes` keeps `*.sh` and `*.params` LF. `run_sitl.sh` now also needs
+  a Python with pyulog (`python3`, `python`, or `PYTHON`).
 
 ## Deferred
+
+Not fixed on this branch (Ruling F-4): the minors the ledger deferred and the final review
+marked DEFER, one line each.
+
+- Task 1: `min_duration_s: null` is accepted silently (it acts as 0, so the result is the same).
+- Task 1: upper-case `OR`/`AND` give a mode-name error (still exit 2 naming the token; only the
+  wording confuses).
+- Task 1: `mode in [A,,B]` is accepted (the empty item is dropped; the result is unchanged).
+- Task 1 (moot): the not-measured reason was only a comment (the placeholder is gone).
+- Task 2 (moot): a `when` check with `required: true` exited 1 before Task 3 evaluated it.
+- Task 2: `test_checks_without_when_are_unchanged` is nearly a tautology (the unchanged tests
+  and the `levels_*.json` pins are the real guard).
+- Task 2: a command just inside a span whose acknowledgement lands just outside counts as
+  unanswered for that selection (`commands/acks.py`). Fix later: filter the commands by the
+  selection but match them against every acknowledgement in the log; count rejections by
+  the acknowledgement's time.
+- Task 2: an event measure's mode spans start at the first `nav_state` sample.
+- Task 2: a not-measured finding's detail repeats its title.
+- Task 2: `_evaluate_selected` is not isolated the way analyzers are (an exception there is
+  exit 3); a per-group `try/except` giving an `engine.check_selection.error` finding would
+  harden it.
+- Task 2: `check_selection` imports private `segments` helpers (`_intersect`, `_merge_short`,
+  `_runs`).
+- Task 3: the span rule's boundaries are not pinned (a unit test of `_sample_runs`: the exact
+  span, the 1.5-period gap).
+- Task 3: `speed` is weakly covered (`climb_setpoint` got a value check with the switch to
+  `trajectory_setpoint`).
+- Task 3: `height_m` on a flight without a takeoff says "the flight never matched", not why.
+- Task 3: the lazy import of `sig` is repeated in `check_selection`.
+- Task 4: `fly.py` reads MAVSDK's private `exc._result.result` (MAVSDK is pinned to 3.17.4).
+- Task 4: a failure of the stick sender in `fly.py` surfaces only after the landing (the
+  flight still fails, exit 4).
+- Task 4: `Pitch rate overshoot` is `required: true`, so a stock run that misses a pitch step
+  fails the gate (3 of 3 stock runs and both acceptance runs measured it; watch for flakes).
+- Task 4: the build-time claims disagree (README about 7 minutes, `run_sitl.sh` 10 to 30, the
+  report 10).
+- Task 4: nothing guards the build volume against two runs at once (the flow is local, one
+  run at a time).
+- Final review: pre-1.14 logs name `trajectory_setpoint`'s velocity `vx`/`vy`/`vz`; the new
+  canonicals have no second candidate for them, as `topic_map` is verified on 1.14+ only.
