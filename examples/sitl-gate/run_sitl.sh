@@ -1,0 +1,112 @@
+#!/bin/sh
+# The SITL gate: fly PX4 SIH headless in the PX4 development container with a parameter file
+# applied, copy the log out and check it with spectra-flight against checks.yaml.
+#
+#   run_sitl.sh [PARAM_FILE] [OUT_DIR]
+#
+# PARAM_FILE  parameters to fly with, one "NAME VALUE" per line, # comments (default
+#             params/stock.params beside this script). SDLOG_PROFILE 17 is always set.
+# OUT_DIR     where flight.ulg, its results, px4.log and fly.log go
+#             (default sitl-logs/<parameter file name>).
+#
+# Exit code: spectra-flight's: 0 no check of level fail broken; 1 at least one is; 2 the log,
+# the check file or the parameter file cannot be used; 3 an internal error in spectra-flight.
+# 4: the simulation or the flight failed, so there is no log to check.
+#
+# The first run clones PX4 and builds px4_sitl into the Docker volume $PX4_VOLUME (about
+# 10 to 30 minutes); later runs reuse it. Needs docker and spectra-flight on the PATH, or
+# SPECTRA_FLIGHT set to the command. Works from Linux, WSL and Git Bash on Windows.
+set -u
+
+here=$(dirname "$0")
+params=${1:-$here/params/stock.params}
+name=$(basename "$params" .params)
+out=${2:-sitl-logs/$name}
+
+PX4_TAG=${PX4_TAG:-v1.15.4}
+PX4_IMAGE=${PX4_IMAGE:-px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427aaf174a7cb6a89950c69083653e7f67543f49b9ce20928}
+PX4_VOLUME=${PX4_VOLUME:-spectra-flight-px4-$PX4_TAG}
+SPECTRA_FLIGHT=${SPECTRA_FLIGHT:-spectra-flight}
+PX4=/work/PX4-Autopilot
+ROOTFS=$PX4/build/px4_sitl_default/rootfs
+
+# Paths inside the container must reach docker unchanged (Git Bash rewrites /paths otherwise).
+dk() { env MSYS_NO_PATHCONV=1 docker "$@"; }
+say() { echo "[run_sitl] $*"; }
+
+if [ ! -f "$params" ]; then
+    say "no parameter file: $params"
+    exit 2
+fi
+# "NAME VALUE" lines to PX4 shell commands, applied at boot before the modules and the logger
+# start (rcS sources the first px4-rc.params on the PATH).
+rc_params=$(sed 's/#.*//' "$params" | awk '
+    NF == 0 { next }
+    NF != 2 || $1 !~ /^[A-Z][A-Z0-9_]*$/ { print "bad line: " $0 > "/dev/stderr"; bad = 1; next }
+    { print "param set " $1 " " $2 }
+    END { exit bad }') || { say "cannot use $params"; exit 2; }
+mkdir -p "$out" || exit 2
+
+say "PX4 $PX4_TAG in $PX4_IMAGE, build volume $PX4_VOLUME"
+cid=$(dk run -d --rm -v "$PX4_VOLUME:/work" "$PX4_IMAGE" sleep infinity) || exit 4
+trap 'dk rm -f "$cid" >/dev/null 2>&1' EXIT INT TERM
+
+dk exec -i "$cid" sh -c 'mkdir -p /tmp/sitl/path && cat > /tmp/sitl/fly.py' < "$here/fly.py" &&
+dk exec -i "$cid" sh -c 'cat > /tmp/sitl/requirements.txt' < "$here/requirements.txt" &&
+printf 'param set SDLOG_PROFILE 17\n%s\n' "$rc_params" |
+    dk exec -i "$cid" sh -c 'cat > /tmp/sitl/path/px4-rc.params' || exit 4
+
+say "building px4_sitl and installing MAVSDK, once per volume"
+dk exec -e PX4_TAG="$PX4_TAG" "$cid" sh -ec '
+    if [ ! -f /work/.built-$PX4_TAG ]; then
+        rm -rf /work/PX4-Autopilot
+        git clone --depth 1 --branch $PX4_TAG \
+            https://github.com/PX4/PX4-Autopilot.git /work/PX4-Autopilot
+        # Only the submodules px4_sitl uses, shallow (the build would fetch them whole).
+        git -C /work/PX4-Autopilot submodule update --init --recursive --depth 1 --jobs 8 -- \
+            src/modules/mavlink/mavlink src/lib/events/libevents src/lib/heatshrink/heatshrink \
+            src/drivers/gps/devices src/modules/uxrce_dds_client/Micro-XRCE-DDS-Client \
+            Tools/simulation/gz Tools/simulation/jmavsim/jMAVSim \
+            Tools/simulation/jsbsim/jsbsim_bridge
+        make -C /work/PX4-Autopilot px4_sitl
+        touch /work/.built-$PX4_TAG
+    fi
+    if ! cmp -s /tmp/sitl/requirements.txt /work/python/requirements.txt; then
+        rm -rf /work/python
+        pip3 install -q --disable-pip-version-check --root-user-action=ignore \
+            --target /work/python -r /tmp/sitl/requirements.txt
+        cp /tmp/sitl/requirements.txt /work/python/
+    fi' || { say "build failed"; exit 4; }
+
+say "starting PX4 SIH (sihsim_quadx) with $params"
+dk exec "$cid" sh -c "rm -rf $ROOTFS/log $ROOTFS/parameters*.bson $ROOTFS/dataman" &&
+# The PX4 shell needs a stdin that stays open (it spins on end of file).
+dk exec -d -e HEADLESS=1 -w "$PX4" "$cid" sh -c \
+    'tail -f /dev/null | PATH=/tmp/sitl/path:$PATH make px4_sitl sihsim_quadx \
+        > /tmp/sitl/px4.out 2>&1' || exit 4
+
+say "flying"
+dk exec -e PYTHONPATH=/work/python "$cid" \
+    timeout 900 python3 -u -W ignore::FutureWarning /tmp/sitl/fly.py > "$out/fly.log" 2>&1
+fly_rc=$?
+cat "$out/fly.log"
+sleep 3  # the logger closes the file at disarm
+dk exec "$cid" cat /tmp/sitl/px4.out > "$out/px4.log" 2>/dev/null
+if [ "$fly_rc" -ne 0 ]; then
+    say "the flight failed (fly.py exit $fly_rc); see $out/px4.log"
+    exit 4
+fi
+
+ulg=$(dk exec "$cid" sh -c "ls -t $ROOTFS/log/*/*.ulg 2>/dev/null | head -n 1")
+if [ -z "$ulg" ]; then
+    say "PX4 wrote no log; see $out/px4.log"
+    exit 4
+fi
+dk exec "$cid" cat "$ulg" > "$out/flight.ulg" || exit 4
+say "log $ulg -> $out/flight.ulg"
+dk rm -f "$cid" >/dev/null 2>&1
+
+$SPECTRA_FLIGHT analyze "$out/flight.ulg" --checks "$here/checks.yaml" --out "$out"
+rc=$?
+say "spectra-flight exit $rc"
+exit $rc

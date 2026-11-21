@@ -1,0 +1,4 @@
+# A bad change: the horizontal position P gain at a third of stock (0.95).
+MC_ROLLRATE_P 0.15
+MC_PITCHRATE_P 0.15
+MPC_XY_P 0.32

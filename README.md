@@ -61,9 +61,7 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 ## What does not work yet
 
 Drag analysis, the identified vehicle model, crash investigation, fixed-wing and VTOL
-analyzers, and the HTML report. A check's `when` selects by flight mode and in-air state
-only: conditions on samples (`speed_setpoint`, `speed`, `height_m`, `climb_setpoint`) are
-accepted but report "not measured" for now. Logs from fixed-wing and VTOL vehicles
+analyzers, and the HTML report. Logs from fixed-wing and VTOL vehicles
 get the flight summary only; the tuning analyzers report themselves as not applicable.
 
 ## Logging for tuning
@@ -189,6 +187,12 @@ level. The report lists each such check with `over <when> (<seconds> s)`, and it
 results file's `checks.results` has `when` and `selected_s`.
 
 [`examples/pipeline`](examples/pipeline) gates a simulation run on a log with a check file.
+[`examples/sitl-gate`](examples/sitl-gate) does it end to end: it flies a scripted flight in
+PX4 SIH in the PX4 development container (Docker), with a parameter file applied, and checks
+the log with `when`-selected checks on the hover, the mission and the rate loops. Stock
+parameters pass; tripled rate gains or a third of the position gain fail, and the tests marked
+`sitllog` keep it so on its logs (`spike/sitl-logs/` or `SPECTRA_FLIGHT_SITL_LOGS`; skipped
+when absent).
 
 ## App
 

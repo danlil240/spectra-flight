@@ -1,0 +1,5 @@
+# PX4 v1.15.4 defaults for the SIH quadrotor (sihsim_quadx), stated so that the bad files
+# differ from this one in the one change they make.
+MC_ROLLRATE_P 0.15
+MC_PITCHRATE_P 0.15
+MPC_XY_P 0.95

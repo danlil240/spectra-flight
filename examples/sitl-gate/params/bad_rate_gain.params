@@ -1,0 +1,4 @@
+# A bad change: the roll and pitch rate P gains tripled (stock 0.15).
+MC_ROLLRATE_P 0.45
+MC_PITCHRATE_P 0.45
+MPC_XY_P 0.95

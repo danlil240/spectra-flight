@@ -1,0 +1,51 @@
+# Checks for the SITL gate's test flight (fly.py) on PX4 v1.15.4 SIH (sihsim_quadx). They run
+# beside the built-in checks (`defaults: extend`). Each limit sits at least 30 % above the
+# largest value of three stock flights and below the value of the bad change it is there to
+# stop; README.md has the numbers. List the measures with `spectra-flight measures`.
+
+vehicle: px4_sih_quadx
+defaults: extend
+checks:
+  # 30 s in Position mode with centred sticks. speed_setpoint is the velocity setpoint the
+  # position controller logs (vehicle_local_position_setpoint), which includes its correction
+  # of the position error; below 1 m/s it holds the whole hover, where 0.2 m/s would keep only
+  # the samples with less than about 0.2 m of error (13 s of the 30).
+  # Stock 0.41 m at most; MPC_XY_P at a third: 0.84 m.
+  - name: Hover hold
+    measure: commands.position.horizontal_error_rms_m
+    max: 0.6
+    when: mode == POSITION and speed_setpoint < 1.0
+    min_duration_s: 15
+    required: true
+
+  # The four-waypoint mission at 8 m/s. Stock 1.02 m at most; MPC_XY_P at a third: 2.16 m.
+  - name: Mission tracking
+    measure: commands.position.horizontal_error_rms_m
+    max: 1.5
+    when: mode == MISSION
+    required: true
+
+  # Rate-loop step response over the whole flight. Pitch: stock 0.11 at most, rate gains
+  # tripled 0.34. The flight's roll steps are measured in only some runs (stock 0.04 once), so
+  # only pitch is required.
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.20
+  - name: Pitch rate overshoot
+    measure: rate.pitch.overshoot
+    max: 0.20
+    required: true
+
+  # No oscillation peak in any stock run (0 rad/s).
+  - name: Roll rate oscillation
+    measure: oscillation.roll.peak_rms
+    max: 0.05
+  - name: Pitch rate oscillation
+    measure: oscillation.pitch.peak_rms
+    max: 0.05
+
+  # Every arm, takeoff and mode command of fly.py is acknowledged in the stock logs.
+  - name: Every command answered
+    measure: commands.unanswered_count
+    max: 0
+    required: true

@@ -1,4 +1,5 @@
-"""Shared fixtures: the public PX4 logs and the quad log loaded once per session."""
+"""Shared fixtures: the public PX4 logs, the SITL gate logs and the quad log loaded once per
+session."""
 
 from __future__ import annotations
 
@@ -26,6 +27,12 @@ FIFO_OCTO_QUIET_LOG_NAME = "5bb11f24-a27a-4ac2-a00a-ac00abca78be.ulg"  # same oc
 def log_dir() -> Path:
     override = os.environ.get("SPECTRA_FLIGHT_TEST_LOGS")
     return Path(override) if override else REPO_ROOT / "spike" / "logs"
+
+
+def sitl_log_dir() -> Path:
+    """The logs of examples/sitl-gate, one folder per run (stock-1, bad_rate_gain, ...)."""
+    override = os.environ.get("SPECTRA_FLIGHT_SITL_LOGS")
+    return Path(override) if override else REPO_ROOT / "spike" / "sitl-logs"
 
 
 def _require(name: str) -> Path:
@@ -74,3 +81,16 @@ def fifo_octo_quiet_path() -> Path:
 def quad_log(quad_log_path: Path) -> FlightLog:
     """The quadrotor log, loaded once with every topic the canonical set needs."""
     return load_ulog(quad_log_path, topics_for(CANONICAL))
+
+
+@pytest.fixture(scope="session")
+def sitl_log():
+    """The log of one examples/sitl-gate run by its folder name; skips when it is absent."""
+
+    def get(run: str) -> Path:
+        path = sitl_log_dir() / run / "flight.ulg"
+        if not path.is_file():
+            pytest.skip(f"SITL gate log not found: {path}")
+        return path
+
+    return get

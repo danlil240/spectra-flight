@@ -256,4 +256,374 @@ def test_height_condition(): ...                # height_m > 1 selects the air t
 
 ## Amendments made during execution
 
+### Task 4: the SITL gate (2026-11-21)
+
+**Versions.** PX4 `v1.15.4` (shallow clone; only the submodules `px4_sitl` uses, shallow);
+container `px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427aaf174a7cb6a89950c69083653e7f67543f49b9ce20928`
+(built 2024-06-12; Docker 29.9.3); SIH `sihsim_quadx` (airframe 10040, 250 Hz, real time);
+`mavsdk==3.17.4` (Python, gRPC API; `mavsdk` 4.x is the native binding with another API, so
+the brief's API needs the 3.x line). Build volume `spectra-flight-px4-v1.15.4`.
+
+**How it runs here.** Docker is not reachable inside WSL Ubuntu (Docker Desktop's WSL
+integration is off for it; not changed), so `run_sitl.sh` ran in Git Bash on Windows against
+Docker Desktop, with `SPECTRA_FLIGHT=.venv/Scripts/spectra-flight.exe` for the analysis. The
+script is POSIX `sh`; container paths go through `env MSYS_NO_PATHCONV=1 docker`, files cross
+by stdin/stdout, not bind mounts, so it also runs on Linux and WSL.
+
+**Choices and deviations.**
+- Parameters: PX4's SITL `rcS` sources the first `px4-rc.params` on the `PATH` after the
+  airframe defaults and before the modules and the logger start; `run_sitl.sh` writes
+  `param set SDLOG_PROFILE 17` and one `param set` per `NAME VALUE` line there. Each run
+  deletes `rootfs/parameters*.bson`, `dataman` and `log/` first.
+- `make px4_sitl sihsim_quadx` runs with `tail -f /dev/null` as stdin: with a closed stdin the
+  PX4 shell spins on end of file (30 MB of prompts in 7 s).
+- Clone: a recursive shallow clone fails the build (the NuttX submodule has no `nuttx-*` tag
+  for `px_update_git_header.py`), and leaving the submodules to the build fetches them with
+  full history (nlohmann_json alone took over 10 minutes). The script clones shallow and
+  fetches the 8 submodules the build initialised, `--depth 1 --recursive`. Verified on a fresh
+  volume: first run 10 minutes including the flight, exit 0.
+- `fly.py`: Mission mode is refused (DENIED) for about a second after the upload in some runs
+  (navigator still checking it); `start_mission` is tried up to 10 times, 1 s apart. That
+  refusal shows as the built-in warning "Commands and acknowledgements: 1 rejected"; it is a
+  warning, not a fail. `fly.py` ends with `os._exit` (MAVSDK's open streams kept the
+  interpreter alive after an error) and runs under `timeout 900`. The centred sticks are sent
+  at 20 Hz from before Position mode until the landing: without them PX4 v1.15 takes manual
+  control as lost in Mission and Hold (`COM_RCL_EXCEPT` 0) and returns home.
+- Exit code 4 from `run_sitl.sh` when the simulation or the flight fails (no log to check);
+  0 to 3 are spectra-flight's.
+- **Hover hold: `speed_setpoint < 1.0`, not `< 0.2`** (Ruling: closest working alternative
+  that keeps the sample-level `when`). `speed_setpoint` reads
+  `vehicle_local_position_setpoint.vx/vy`, which in Position mode is the position
+  controller's output and includes `MPC_XY_P` times the position error. In the stock hovers it
+  stays below 0.85 m/s but is above 0.2 m/s for 57 % of the hover: `< 0.2` selected 12.6 to
+  13.4 s of the 30 (stock) and 14.8 s (weak gain), under `min_duration_s: 15`, so the check was
+  "not measured" on every run, and what it did select were the samples with less than about
+  0.2 m of error. `trajectory_setpoint.velocity` (what the flight task asks for) is exactly 0
+  through the hover. At `< 1.0` the whole hover is selected (29.5 to 31.3 s) in all runs. Open
+  question for the engine: map `speed_setpoint` to `trajectory_setpoint.velocity`.
+- Ruling P3: `commands.unanswered_count` was 0 in all three stock runs (11 to 12 commands
+  each, slowest acknowledgement 12 ms), so the `required: true` check stays.
+
+**Values per run** (from `spectra-flight analyze` with the check file below):
+
+| Measure | stock-1 | stock-2 | stock-3 | bad_rate_gain | weak_position_gain | Limit |
+|---|---|---|---|---|---|---|
+| Hover hold, m (`< 1.0`) | 0.417 | 0.409 | 0.406 | 0.412 | **0.835** | 0.6 |
+| Hover hold selected, s | 30.4 | 29.5 | 31.3 | 31.3 | 30.7 | min 15 |
+| Hover hold, m (`< 0.2`) | 0.137 (13.4 s) | 0.141 (12.6 s) | 0.132 (12.7 s) | 0.134 (13.4 s) | 0.304 (14.8 s) | - |
+| Mission tracking, m | 0.973 | 1.017 | 0.968 | 0.957 | **2.161** | 1.5 |
+| `rate.pitch.overshoot` | 0.068 | 0.068 | 0.106 | **0.338** | 0.045 | 0.20, required |
+| `rate.roll.overshoot` | not measured | not measured | 0.041 | not measured | not measured | 0.20 |
+| `oscillation.roll.peak_rms`, rad/s | 0 | 0 | 0 | 0 | 0 | 0.05 |
+| `oscillation.pitch.peak_rms`, rad/s | 0 | 0 | 0 | 0 | 0 | 0.05 |
+| `commands.unanswered_count` | 0 | 0 | 0 | 0 | 0 | 0, required |
+| `commands.offboard.rate_hz` | 10.00 | 10.00 | 10.00 | 10.00 | 10.00 | - |
+
+- Limits: hover 0.6 (stock max 0.417 x 1.3 = 0.54; weak 0.835); mission 1.5 (1.017 x 1.3 =
+  1.32; weak 2.161); pitch overshoot 0.20 (0.106 x 1.3 = 0.14; bad 0.338). Roll overshoot takes
+  the same 0.20: it is measured in one run of five (elsewhere "the step response first moves
+  the wrong way ... the rate setpoint follows the measured attitude"), so it is not required.
+- Fault sizes: the brief's (rate P 0.15 -> 0.45; `MPC_XY_P` 0.95 -> 0.32) separate on their
+  intended measures, so they were not grown. Oscillation does not separate at any size tried:
+  0 rad/s with the rate P gains tripled and, in one probe run (not kept as a fault), quadrupled
+  (0.60; pitch overshoot 0.41). SIH shows no oscillation peak; the oscillation checks keep a
+  0.05 rad/s limit for vehicles that do.
+- Kept logs (`spike/sitl-logs/`, git-ignored): stock-1 to stock-3, bad_rate_gain,
+  weak_position_gain (55 MB each). stock-1 and stock-2 were flown before the `start_mission`
+  retry and `os._exit` were added (same flight profile; neither was refused); stock-3's first
+  attempt was refused Mission mode and was flown again after the fix.
+
+**Acceptance runs** (`run_sitl.sh` end to end, final files, about 3.5 minutes each):
+`accept-stock` exit 0, `accept-bad_rate_gain` exit 1 (Pitch rate overshoot 32.9 % over 20 %),
+`accept-weak_position_gain` exit 1 (Hover hold 0.885 m over 0.6 m; Mission tracking 2.055 m
+over 1.5 m).
+
+<details><summary>Stock: exit 0</summary>
+
+```
+Summary
+  Vehicle class                       multicopter
+  Firmware                            v1.15.4
+  Hardware                            PX4_SITL
+  Log duration                        201.9 s
+  Flight time (in air)                158.2 s
+  Airframe id                         10040
+  Distance flown                      367.7 m
+  Max horizontal speed                7.37 m/s
+  Max altitude above takeoff          11.22 m
+  Max tilt                            37.78 deg
+  Battery used (charge)               0 mAh
+  Battery used (capacity)             49.34 %
+  Minimum battery voltage under load  15.3 V
+
+Summary findings
+  level  finding                             value          limit            window
+  info   Minimum battery voltage under load  15.3 V                          64.1-74.1 s
+  info   Estimator resets                    2 count                         40.1-50.1 s
+  info   Parameters changed from default     51 params
+  pass   Accelerometer clipping              0 count        <= 0 count       40.7-198.8 s
+  pass   Data-link loss                      0 s            <= 0 s           40.7-198.8 s
+  pass   Dropped log samples                 0 s            <= 0.5 s         40.7-198.8 s
+  pass   GPS horizontal accuracy             0.9 m          <= 3 m           35.7-45.7 s
+  pass   GPS fix type                        3              >= 3             35.7-45.7 s
+  pass   GPS satellites                      10 satellites  >= 6 satellites  35.7-45.7 s
+  pass   RC link loss                        0 s            <= 0 s           40.7-198.8 s
+  pass   Vibration level                     1.945 m/s^2    <= 30 m/s^2      191.8-201.8 s
+
+Tuning findings
+  level    finding                       value         limit          window
+  warning  Pitch rate tracking           0.1557 rad/s  <= 0.15 rad/s  159.7-169.7 s
+  warning  Roll rate tracking            0.1861 rad/s  <= 0.15 rad/s  164.7-174.7 s
+  info     Pitch attitude step response  7.652 %                      84.2-87.2 s
+  info     Pitch attitude tracking       0.02831 rad                  159.7-169.7 s
+  info     Roll attitude step response   6.442 %                      173.4-176.4 s
+  info     Roll attitude tracking        0.0288 rad                   164.7-174.7 s
+  info     Yaw attitude step response    23.6 %                       103.7-106.7 s
+  info     Yaw attitude tracking         0.04552 rad                  99.7-109.7 s
+  info     Motor command oscillation     0                            40.7-198.8 s
+  info     Yaw rate oscillation          0 rad/s                      40.7-198.8 s
+  info     Down position step response                                40.7-198.8 s
+  info     Down position tracking        0.1505 m                     112.7-122.7 s
+  info     East position step response                                40.7-198.8 s
+  info     East position tracking        0.5299 m                     153.7-163.7 s
+  info     North position step response                               40.7-198.8 s
+  info     North position tracking       0.5222 m                     134.7-144.7 s
+  info     Yaw rate step response                      <= 30 %        153.6-155.1 s
+  info     Down velocity step response                                45.7-55.7 s
+  info     Down velocity tracking        0.1035 m/s                   40.7-50.7 s
+  info     East velocity step response   0 %                          145.7-155.7 s
+  info     East velocity tracking        0.767 m/s                    137.7-147.7 s
+  info     North velocity step response  3.871 %                      130.7-140.7 s
+  info     North velocity tracking       0.6794 m/s                   121.7-131.7 s
+  pass     Pitch rate integrator         0 %           <= 5 %         40.7-198.8 s
+  pass     Roll rate integrator          0 %           <= 5 %         40.7-198.8 s
+  pass     Yaw rate integrator           0 %           <= 5 %         40.7-198.8 s
+  pass     Motors at their limits        0.1164 %      <= 5 %         193.8-198.8 s
+  pass     Unallocated torque            0 %           <= 5 %         40.7-198.8 s
+  pass     Pitch rate oscillation        0 rad/s       <= 0.05 rad/s  40.7-198.8 s
+  pass     Roll rate oscillation         0 rad/s       <= 0.05 rad/s  40.7-198.8 s
+  pass     Pitch rate step response      9.015 %       <= 20 %        159.6-161.1 s
+  pass     Roll rate step response       3.568 %       <= 20 %        164.4-165.9 s
+  pass     Yaw rate tracking             0.1316 rad/s  <= 0.15 rad/s  150.7-160.7 s
+
+Commands findings
+  level    finding                                    value        limit          window
+  warning  Commands and acknowledgements              1 rejected   <= 0 rejected  79.3-89.3 s
+  info     Altitude error                             0.1554 m                    175.4-185.4 s
+  info     Horizontal acceleration against its limit  2.872 m/s^2                 115.7-125.7 s
+  info     Horizontal position error                  0.7591 m                    133.6-143.6 s
+  info     Horizontal velocity error                  1.007 m/s                   154.9-164.9 s
+  info     Vertical velocity error                    0.1036 m/s                  35.7-45.7 s
+  pass     Every command answered                     0 commands   <= 0 commands
+  pass     Hover hold                                 0.4077 m     <= 0.6 m       54.0-85.3 s
+  pass     Mission tracking                           0.974 m      <= 1.5 m       85.3-151.5 s
+  pass     Climb rate against its limit               1.532 m/s    <= 3.3 m/s     44.0-54.0 s
+  pass     Descent rate against its limit             1.16 m/s     <= 1.65 m/s    174.9-184.9 s
+  pass     Speed against its limit                    7.37 m/s     <= 13.2 m/s    111.1-121.1 s
+  pass     Tilt against its limit                     37.78 deg    <= 49.5 deg    142.6-152.6 s
+  pass     Requested mode against actual mode         0 s          <= 0 s         40.7-198.8 s
+  pass     Offboard setpoint stream                   0.148 s      <= 0.5 s       164.5-174.5 s
+
+Not applicable: noise (no raw gyro at a useful rate: the log has no sensor_gyro_fifo and sensor_gyro is logged at 1 Hz (needs 400 Hz or more); log the raw gyro with SDLOG_PROFILE bit 8 (Raw FIFO high-rate IMU (Gyro), value 256))
+
+Checks (examples\sitl-gate\checks.yaml, vehicle px4_sih_quadx)
+  pass  Hover hold        commands.position.horizontal_error_rms_m  over mode == POSITION and speed_setpoint < 1.0 (31 s)
+  pass  Mission tracking  commands.position.horizontal_error_rms_m  over mode == MISSION (66 s)
+  28 passed, 3 warnings, 0 failed, 1 not measured
+[run_sitl] spectra-flight exit 0
+```
+</details>
+
+<details><summary>bad_rate_gain: exit 1</summary>
+
+```
+Summary
+  Vehicle class                       multicopter
+  Firmware                            v1.15.4
+  Hardware                            PX4_SITL
+  Log duration                        200.7 s
+  Flight time (in air)                157 s
+  Airframe id                         10040
+  Distance flown                      367.7 m
+  Max horizontal speed                7.37 m/s
+  Max altitude above takeoff          11.32 m
+  Max tilt                            37.36 deg
+  Battery used (charge)               0 mAh
+  Battery used (capacity)             47.54 %
+  Minimum battery voltage under load  15.3 V
+
+Summary findings
+  level  finding                             value          limit            window
+  info   Minimum battery voltage under load  15.3 V                          64.1-74.1 s
+  info   Estimator resets                    2 count                         39.9-49.9 s
+  info   Parameters changed from default     53 params
+  pass   Accelerometer clipping              0 count        <= 0 count       40.7-197.7 s
+  pass   Data-link loss                      0 s            <= 0 s           40.7-197.7 s
+  pass   Dropped log samples                 0 s            <= 0.5 s         40.7-197.7 s
+  pass   GPS horizontal accuracy             0.9 m          <= 3 m           35.7-45.7 s
+  pass   GPS fix type                        3              >= 3             35.7-45.7 s
+  pass   GPS satellites                      10 satellites  >= 6 satellites  35.7-45.7 s
+  pass   RC link loss                        0 s            <= 0 s           40.7-197.7 s
+  pass   Vibration level                     2.033 m/s^2    <= 30 m/s^2      190.9-200.7 s
+
+Tuning findings
+  level    finding                       value         limit          window
+  fail     Pitch rate step response      32.89 %       <= 20 %        158.8-160.3 s
+  warning  Roll rate tracking            0.1839 rad/s  <= 0.15 rad/s  163.7-173.7 s
+  info     Pitch attitude step response  0 %                          83.4-86.4 s
+  info     Pitch attitude tracking       0.0243 rad                   149.7-159.7 s
+  info     Roll attitude step response   0 %                          172.7-175.7 s
+  info     Roll attitude tracking        0.02784 rad                  163.7-173.7 s
+  info     Yaw attitude step response    21.98 %                      102.9-105.9 s
+  info     Yaw attitude tracking         0.04699 rad                  100.7-110.7 s
+  info     Motor command oscillation     0                            40.7-197.7 s
+  info     Yaw rate oscillation          0 rad/s                      40.7-197.7 s
+  info     Down position step response                                40.7-197.7 s
+  info     Down position tracking        0.1485 m                     72.7-82.7 s
+  info     East position step response                                40.7-197.7 s
+  info     East position tracking        0.5359 m                     152.7-162.7 s
+  info     North position step response  0 %                          118.9-138.9 s
+  info     North position tracking       0.5334 m                     133.7-143.7 s
+  info     Roll rate step response                     <= 20 %        163.7-165.2 s
+  info     Yaw rate step response                      <= 30 %        152.4-153.9 s
+  info     Down velocity step response                                45.7-55.7 s
+  info     Down velocity tracking        0.1053 m/s                   40.7-50.7 s
+  info     East velocity step response   0 %                          113.2-123.2 s
+  info     East velocity tracking        0.7807 m/s                   136.7-146.7 s
+  info     North velocity step response  0 %                          128.2-138.2 s
+  info     North velocity tracking       0.6858 m/s                   121.7-131.7 s
+  pass     Pitch rate integrator         0 %           <= 5 %         40.7-197.7 s
+  pass     Roll rate integrator          0 %           <= 5 %         40.7-197.7 s
+  pass     Yaw rate integrator           0 %           <= 5 %         40.7-197.7 s
+  pass     Motors at their limits        0.619 %       <= 5 %         192.7-197.7 s
+  pass     Unallocated torque            0.3817 %      <= 5 %         154.1-159.1 s
+  pass     Pitch rate oscillation        0 rad/s       <= 0.05 rad/s  40.7-197.7 s
+  pass     Roll rate oscillation         0 rad/s       <= 0.05 rad/s  40.7-197.7 s
+  pass     Pitch rate tracking           0.1225 rad/s  <= 0.15 rad/s  158.7-168.7 s
+  pass     Yaw rate tracking             0.1361 rad/s  <= 0.15 rad/s  151.7-161.7 s
+
+Commands findings
+  level    finding                                    value        limit          window
+  warning  Commands and acknowledgements              1 rejected   <= 0 rejected  78.3-88.3 s
+  info     Altitude error                             0.152 m                     74.3-84.3 s
+  info     Horizontal acceleration against its limit  2.839 m/s^2                 114.4-124.4 s
+  info     Horizontal position error                  0.7705 m                    132.9-142.9 s
+  info     Horizontal velocity error                  1.022 m/s                   153.9-163.9 s
+  info     Vertical velocity error                    0.1054 m/s                  35.7-45.7 s
+  pass     Every command answered                     0 commands   <= 0 commands
+  pass     Hover hold                                 0.4233 m     <= 0.6 m       53.8-84.3 s
+  pass     Mission tracking                           0.9803 m     <= 1.5 m       84.3-150.3 s
+  pass     Climb rate against its limit               1.54 m/s     <= 3.3 m/s     44.0-54.0 s
+  pass     Descent rate against its limit             1.236 m/s    <= 1.65 m/s    175.0-185.0 s
+  pass     Speed against its limit                    7.37 m/s     <= 13.2 m/s    110.0-120.0 s
+  pass     Tilt against its limit                     37.36 deg    <= 49.5 deg    125.6-135.6 s
+  pass     Requested mode against actual mode         0 s          <= 0 s         40.7-197.7 s
+  pass     Offboard setpoint stream                   0.212 s      <= 0.5 s       148.5-158.5 s
+
+Not applicable: noise (no raw gyro at a useful rate: the log has no sensor_gyro_fifo and sensor_gyro is logged at 1 Hz (needs 400 Hz or more); log the raw gyro with SDLOG_PROFILE bit 8 (Raw FIFO high-rate IMU (Gyro), value 256))
+
+Checks (examples\sitl-gate\checks.yaml, vehicle px4_sih_quadx)
+  pass  Hover hold        commands.position.horizontal_error_rms_m  over mode == POSITION and speed_setpoint < 1.0 (31 s)
+  pass  Mission tracking  commands.position.horizontal_error_rms_m  over mode == MISSION (66 s)
+  27 passed, 2 warnings, 1 failed, 2 not measured
+[run_sitl] spectra-flight exit 1
+```
+</details>
+
+<details><summary>weak_position_gain: exit 1</summary>
+
+```
+Summary
+  Vehicle class                       multicopter
+  Firmware                            v1.15.4
+  Hardware                            PX4_SITL
+  Log duration                        221.6 s
+  Flight time (in air)                177.9 s
+  Airframe id                         10040
+  Distance flown                      373.5 m
+  Max horizontal speed                7.193 m/s
+  Max altitude above takeoff          10.56 m
+  Max tilt                            37.56 deg
+  Battery used (charge)               0 mAh
+  Battery used (capacity)             48.28 %
+  Minimum battery voltage under load  15.3 V
+
+Summary findings
+  level  finding                             value          limit            window
+  info   Minimum battery voltage under load  15.3 V                          64.1-74.1 s
+  info   Estimator resets                    2 count                         40.1-50.1 s
+  info   Parameters changed from default     52 params
+  pass   Accelerometer clipping              0 count        <= 0 count       40.7-218.6 s
+  pass   Data-link loss                      0 s            <= 0 s           40.7-218.6 s
+  pass   Dropped log samples                 0 s            <= 0.5 s         40.7-218.6 s
+  pass   GPS horizontal accuracy             0.9 m          <= 3 m           35.7-45.7 s
+  pass   GPS fix type                        3              >= 3             35.7-45.7 s
+  pass   GPS satellites                      10 satellites  >= 6 satellites  35.7-45.7 s
+  pass   RC link loss                        0 s            <= 0 s           40.7-218.6 s
+  pass   Vibration level                     2.297 m/s^2    <= 30 m/s^2      211.8-221.6 s
+
+Tuning findings
+  level    finding                       value         limit          window
+  warning  Roll rate tracking            0.1857 rad/s  <= 0.15 rad/s  180.7-190.7 s
+  warning  Yaw rate tracking             0.1817 rad/s  <= 0.15 rad/s  146.7-156.7 s
+  info     Pitch attitude step response  7.064 %                      84.2-87.2 s
+  info     Pitch attitude tracking       0.02683 rad                  175.7-185.7 s
+  info     Roll attitude step response   7.328 %                      178.7-181.7 s
+  info     Roll attitude tracking        0.0287 rad                   180.7-190.7 s
+  info     Yaw attitude step response    49.68 %                      192.2-195.2 s
+  info     Yaw attitude tracking         0.06474 rad                  147.7-157.7 s
+  info     Motor command oscillation     0                            40.7-218.6 s
+  info     Yaw rate oscillation          0 rad/s                      40.7-218.6 s
+  info     Down position step response                                40.7-218.6 s
+  info     Down position tracking        0.1514 m                     112.7-122.7 s
+  info     East position step response                                104.1-124.1 s
+  info     East position tracking        1.205 m                      121.7-131.7 s
+  info     North position step response                               129.1-149.1 s
+  info     North position tracking       1.034 m                      147.7-157.7 s
+  info     Yaw rate step response                      <= 30 %        122.5-124.0 s
+  info     Down velocity step response                                45.7-55.7 s
+  info     Down velocity tracking        0.09771 m/s                  40.7-50.7 s
+  info     East velocity step response                                160.7-170.7 s
+  info     East velocity tracking        0.6837 m/s                   106.7-116.7 s
+  info     North velocity step response                               130.7-140.7 s
+  info     North velocity tracking       0.6402 m/s                   134.7-144.7 s
+  pass     Pitch rate integrator         0 %           <= 5 %         40.7-218.6 s
+  pass     Roll rate integrator          0 %           <= 5 %         40.7-218.6 s
+  pass     Yaw rate integrator           0 %           <= 5 %         40.7-218.6 s
+  pass     Motors at their limits        0.02924 %     <= 5 %         170.9-175.9 s
+  pass     Unallocated torque            0 %           <= 5 %         40.7-218.6 s
+  pass     Pitch rate oscillation        0 rad/s       <= 0.05 rad/s  40.7-218.6 s
+  pass     Roll rate oscillation         0 rad/s       <= 0.05 rad/s  40.7-218.6 s
+  pass     Pitch rate step response      4.946 %       <= 20 %        185.5-187.0 s
+  pass     Pitch rate tracking           0.1393 rad/s  <= 0.15 rad/s  175.7-185.7 s
+  pass     Roll rate step response       6.034 %       <= 20 %        180.6-182.1 s
+
+Commands findings
+  level    finding                                    value        limit          window
+  fail     Hover hold                                 0.8847 m     <= 0.6 m       54.0-85.3 s
+  fail     Mission tracking                           2.055 m      <= 1.5 m       85.3-167.5 s
+  warning  Commands and acknowledgements              1 rejected   <= 0 rejected  79.3-89.3 s
+  info     Altitude error                             0.1538 m                    192.7-202.7 s
+  info     Horizontal acceleration against its limit  2.701 m/s^2                 115.9-125.9 s
+  info     Horizontal position error                  1.596 m                     120.7-130.7 s
+  info     Horizontal velocity error                  0.9224 m/s                  170.9-180.9 s
+  info     Vertical velocity error                    0.09789 m/s                 35.7-45.7 s
+  pass     Every command answered                     0 commands   <= 0 commands
+  pass     Climb rate against its limit               1.537 m/s    <= 3.3 m/s     44.0-54.0 s
+  pass     Descent rate against its limit             0.9881 m/s   <= 1.65 m/s    192.0-202.0 s
+  pass     Speed against its limit                    7.193 m/s    <= 13.2 m/s    111.8-121.8 s
+  pass     Tilt against its limit                     37.56 deg    <= 49.5 deg    154.1-164.1 s
+  pass     Requested mode against actual mode         0 s          <= 0 s         40.7-218.6 s
+  pass     Offboard setpoint stream                   0.148 s      <= 0.5 s       181.4-191.4 s
+
+Not applicable: noise (no raw gyro at a useful rate: the log has no sensor_gyro_fifo and sensor_gyro is logged at 1 Hz (needs 400 Hz or more); log the raw gyro with SDLOG_PROFILE bit 8 (Raw FIFO high-rate IMU (Gyro), value 256))
+
+Checks (examples\sitl-gate\checks.yaml, vehicle px4_sih_quadx)
+  fail  Hover hold        commands.position.horizontal_error_rms_m  over mode == POSITION and speed_setpoint < 1.0 (31 s)
+  fail  Mission tracking  commands.position.horizontal_error_rms_m  over mode == MISSION (82 s)
+  26 passed, 3 warnings, 2 failed, 1 not measured
+[run_sitl] spectra-flight exit 1
+```
+</details>
+
 ## Deferred

@@ -1,0 +1,31 @@
+# An example GitHub Actions workflow: copy it to .github/workflows/ in the vehicle's repository,
+# with run_sitl.sh, fly.py, requirements.txt, checks.yaml and params/ in tools/sitl-gate/.
+# It flies the test flight in PX4 SIH with the parameter file under review and fails the run
+# when a check of level fail does not hold (run_sitl.sh exit 1), or when the flight could not
+# be flown (exit 4). The PX4 build is not cached here: each run clones PX4 and builds
+# px4_sitl in the container before it flies.
+name: SITL gate
+
+on:
+  pull_request:
+    paths:
+      - "tools/sitl-gate/**"
+
+jobs:
+  sitl-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install spectra-flight
+      - name: Fly and check
+        run: tools/sitl-gate/run_sitl.sh tools/sitl-gate/params/stock.params results
+      - name: Keep the log and the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sitl-gate
+          path: results
