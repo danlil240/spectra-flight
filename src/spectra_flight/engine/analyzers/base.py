@@ -178,6 +178,7 @@ def _evaluate_selected(
             carrier.setdefault(name, finding)
     rows = {row["name"]: row for row in merged.checks["results"]}
     owner = {info.name: a.name for a in analyzers for info in a.measures}
+    taken = {f.id for f in merged.findings}
 
     for (when, kind), group in groups.items():
         missing = check_selection.missing_signal(when, ctx)
@@ -203,5 +204,12 @@ def _evaluate_selected(
                 reason = None if value is not None else _why_missing(
                     check.measure, owner.get(check.measure), rerun, not_applicable)
             finding, row = selected_check(check, spans, value, reason, carrier.get(check.measure))
+            # Two names can share a slug, and a whole-flight check on a measure no finding
+            # shows takes check.<slug of the measure>: number the later ids _2, _3, ...
+            fid, n = finding.id, 2
+            while fid in taken:
+                fid, n = f"{finding.id}_{n}", n + 1
+            finding.id = row["finding"] = fid
+            taken.add(fid)
             merged.findings.append(finding)
             rows[check.name].update(row)

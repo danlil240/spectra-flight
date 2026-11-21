@@ -380,3 +380,29 @@ def test_checks_without_when_are_unchanged(monkeypatch):
     assert again.findings == results.findings and again.measures == results.measures
     assert again.checks == results.checks
     assert all({"when", "selected_s"}.isdisjoint(r) for r in results.checks["results"])
+
+
+def test_selected_checks_with_one_slug_get_distinct_ids():
+    log = quad_hover_log()
+    item = {"measure": "rate.roll.overshoot", "max": 1, "when": "mode == POSCTL"}
+    results = _run(log, [{"name": "Hover hold", **item}, {"name": "hover-hold", **item}])
+    ids = [f.id for f in results.findings]
+    assert len(ids) == len(set(ids))
+    assert (_row(results, "Hover hold")["finding"], _row(results, "hover-hold")["finding"]) == (
+        "check.hover_hold", "check.hover_hold_2")
+    assert _finding(results, "check.hover_hold_2").check == "hover-hold"
+
+
+def test_a_selected_check_named_after_a_checked_measure_gets_its_own_id():
+    log = quad_hover_log()                    # no commands: no finding shows the measure
+    measure = "commands.unanswered_count"
+    results = _run(log, [
+        {"name": "Every command answered", "measure": measure, "max": 0, "required": True},
+        {"name": measure, "measure": measure, "max": 0, "when": "in_air == true"},
+    ])
+    ids = [f.id for f in results.findings]
+    assert len(ids) == len(set(ids))
+    assert _row(results, "Every command answered")["finding"] == "check.commands_unanswered_count"
+    row = _row(results, measure)
+    assert row["finding"] == "check.commands_unanswered_count_2"
+    assert _finding(results, row["finding"]).check == measure
