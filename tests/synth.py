@@ -688,12 +688,13 @@ def quad_hover_log(
 DRAG_RATE_HZ = 100.0
 DRAG_HEIGHT_M = 10.0
 _DRAG_CLIMB_S = 7.0  # cosine climb (and descent) of DRAG_HEIGHT_M
-_DRAG_RAMP_S = 2.0  # cosine speed ramps
+_DRAG_RAMP_S = 2.0  # cosine speed ramps, at least
+_DRAG_RAMP_RATE = 4.0  # m/s per s of ramp: longer ramps above 8 m/s keep the reversals gentle
 _DRAG_STEADY_S = 5.0  # steady speed on each leg
-_DRAG_BLOCK_S = 3 * _DRAG_RAMP_S + 2 * _DRAG_STEADY_S  # out, reverse, back, stop
 _DRAG_SLEW_S = 4.0  # cosine yaw slew between the yaws, in a hover
 _DRAG_HOVER_S = 2.0  # after the climb and before the descent
 GRAVITY = 9.80665
+_ATTITUDE_TOL = 1e-10  # m/s^2, max |body x/y specific force - drag model| of the solved attitude
 
 DRAG_KNOBS: dict[str, object] = {
     "bcoef": (40.0, 50.0),  # EKF2_BCOEF_X, EKF2_BCOEF_Y (kg/m^2)
@@ -714,6 +715,15 @@ DRAG_KNOBS: dict[str, object] = {
 }
 
 
+def _ramp_s(speed: float) -> float:
+    return max(_DRAG_RAMP_S, speed / _DRAG_RAMP_RATE)
+
+
+def _block_s(speed: float) -> float:
+    """Out, reverse, back, stop: three ramps and two steady stretches."""
+    return 3 * _ramp_s(speed) + 2 * _DRAG_STEADY_S
+
+
 def _drag_timeline(speeds, yaws_deg) -> tuple[dict[str, float], list[tuple]]:
     """The flight's events and its blocks: ("legs", t0, yaw_deg, direction (n, e), speed) and
     ("slew", t0, yaw_from_deg, yaw_to_deg)."""
@@ -727,7 +737,7 @@ def _drag_timeline(speeds, yaws_deg) -> tuple[dict[str, float], list[tuple]]:
         for direction in ((1.0, 0.0), (0.0, 1.0)):
             for speed in speeds:
                 blocks.append(("legs", t, float(yaw), direction, float(speed)))
-                t += _DRAG_BLOCK_S
+                t += _block_s(float(speed))
     land = t + _DRAG_HOVER_S + _DRAG_CLIMB_S
     events = {"arm": 2.0, "takeoff": takeoff, "legs": takeoff + _DRAG_CLIMB_S + _DRAG_HOVER_S,
               "land": land, "disarm": land + 2.0, "end": land + 3.0}
@@ -739,10 +749,10 @@ def _cos_step(x: np.ndarray) -> np.ndarray:
     return (1.0 - np.cos(np.pi * np.clip(x, 0.0, 1.0))) / 2.0
 
 
-def _leg_shape(tau: np.ndarray) -> np.ndarray:
-    """Speed fraction over one block: ramp to +1, steady, ramp to -1, steady, ramp to 0. Its
-    integral is zero, so the vehicle ends the block where it started."""
-    r, s = _DRAG_RAMP_S, _DRAG_STEADY_S
+def _leg_shape(tau: np.ndarray, r: float) -> np.ndarray:
+    """Speed fraction over one block with ramps of r s: ramp to +1, steady, ramp to -1, steady,
+    ramp to 0. Its integral is zero, so the vehicle ends the block where it started."""
+    s = _DRAG_STEADY_S
     return (_cos_step(tau / r) - 2.0 * _cos_step((tau - r - s) / r)
             + _cos_step((tau - 2 * r - 2 * s) / r))
 
@@ -756,6 +766,58 @@ def _attitude_from(thrust_dir: np.ndarray, yaw: np.ndarray) -> np.ndarray:
     x_b /= np.linalg.norm(x_b, axis=1, keepdims=True)
     y_b = np.cross(z_b, x_b)
     return np.stack([x_b, y_b, z_b], axis=2)
+
+
+def _euler_dcm(roll: np.ndarray, pitch: np.ndarray, yaw: np.ndarray) -> np.ndarray:
+    """Body-to-NED rotations (n, 3, 3) from ZYX Euler angles."""
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    return np.stack([
+        np.stack([cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy], axis=-1),
+        np.stack([cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy], axis=-1),
+        np.stack([-sp, sr * cp, cr * cp], axis=-1),
+    ], axis=1)
+
+
+def _solve_attitude(f_ned: np.ndarray, v_air: np.ndarray, yaw: np.ndarray, drag) -> np.ndarray:
+    """Body-to-NED rotations (n, 3, 3) with heading `yaw` whose body x/y specific force,
+    (R^T f_ned)_xy, equals drag(R^T v_air), shape (n, 2). Newton per sample on roll and pitch
+    (Jacobian by finite differences, steps capped at 0.2 rad), from the drag-free attitude.
+    Raises RuntimeError when it does not reach _ATTITUDE_TOL."""
+    start = _attitude_from(f_ned / np.linalg.norm(f_ned, axis=1, keepdims=True), yaw)
+    roll = np.arctan2(start[:, 2, 1], start[:, 2, 2])
+    pitch = -np.arcsin(np.clip(start[:, 2, 0], -1.0, 1.0))
+
+    def residual(roll: np.ndarray, pitch: np.ndarray) -> np.ndarray:
+        r = _euler_dcm(roll, pitch, yaw)
+        return (np.einsum("nji,nj->ni", r, f_ned)[:, :2]
+                - drag(np.einsum("nji,nj->ni", r, v_air)))
+
+    h = 1e-7
+    error = np.inf
+    for _ in range(60):
+        res = residual(roll, pitch)
+        error = float(np.abs(res).max())
+        if error < _ATTITUDE_TOL:
+            r = _euler_dcm(roll, pitch, yaw)
+            thrust = -np.einsum("nji,nj->ni", r, f_ned)[:, 2]  # along body -z, per unit mass
+            if np.any(thrust <= 0.0):
+                raise RuntimeError(
+                    "drag_flight_log: the force balance has no upright attitude (thrust would "
+                    "point down); the drag is too strong for the flight")
+            return r
+        d_roll = (residual(roll + h, pitch) - res) / h
+        d_pitch = (residual(roll, pitch + h) - res) / h
+        det = d_roll[:, 0] * d_pitch[:, 1] - d_pitch[:, 0] * d_roll[:, 1]
+        step_roll = (d_pitch[:, 1] * res[:, 0] - d_pitch[:, 0] * res[:, 1]) / det
+        step_pitch = (d_roll[:, 0] * res[:, 1] - d_roll[:, 1] * res[:, 0]) / det
+        scale = np.minimum(1.0, 0.2 / np.maximum(np.hypot(step_roll, step_pitch), 1e-300))
+        roll = roll - scale * step_roll
+        pitch = pitch - scale * step_pitch
+    raise RuntimeError(
+        f"drag_flight_log: the attitude did not converge (max |specific force - drag| "
+        f"{error:.2e} m/s^2); the drag is too strong for the flight's accelerations")
 
 
 def _dcm_to_quaternion(r: np.ndarray) -> np.ndarray:
@@ -794,16 +856,17 @@ def drag_flight_log(**overrides) -> FlightLog:
     """A multicopter drag flight with known EKF2 drag coefficients, wind, bias and density.
 
     Arms at 2 s, takes off at 5 s and climbs DRAG_HEIGHT_M in 7 s. Then, at each yaw, on a
-    north-south and then an east-west line, one block per speed: a 2 s cosine ramp to the speed,
-    5 s steady, a 2 s ramp to the reverse speed, 5 s steady, a 2 s ramp to a stop (out and back,
-    ending where it started). Between yaws it hovers through a 4 s yaw slew. Then it descends in
-    7 s, lands, and disarms 2 s later (DRAG_EVENTS holds the default times; about 550 s in all).
-    OFFBOARD throughout. Knobs: the keys of DRAG_KNOBS.
+    north-south and then an east-west line, one block per speed: a cosine ramp to the speed,
+    5 s steady, a ramp to the reverse speed, 5 s steady, a ramp to a stop (out and back, ending
+    where it started); ramps last 2 s, or speed / (4 m/s^2) when that is longer. Between yaws it
+    hovers through a 4 s yaw slew. Then it descends in 7 s, lands, and disarms 2 s later
+    (DRAG_EVENTS holds the default times; 580 s in all). OFFBOARD throughout. Knobs: the keys
+    of DRAG_KNOBS.
 
-    The 100 Hz attitude is solved from force balance (iterated to a fixed point: the drag
-    depends on the attitude), so the body x/y specific force is exactly the drag model while
-    airborne. The measured specific force is that, rotated about body y by board_tilt_deg, plus
-    bias_xy and white noise.
+    The 100 Hz attitude is solved per sample from force balance (Newton: the drag depends on
+    the attitude), so the body x/y specific force is the drag model to 1e-10 m/s^2 while
+    airborne; RuntimeError if it cannot be solved. The measured specific force is that, rotated
+    about body y by board_tilt_deg, plus bias_xy and white noise.
     """
     unknown = set(overrides) - set(DRAG_KNOBS)
     if unknown:
@@ -827,8 +890,8 @@ def drag_flight_log(**overrides) -> FlightLog:
     for block in blocks:
         if block[0] == "legs":
             _, t0, yaw_deg, direction, speed = block
-            inside = (t >= t0) & (t < t0 + _DRAG_BLOCK_S)
-            shape = speed * _leg_shape(t[inside] - t0)
+            inside = (t >= t0) & (t < t0 + _block_s(speed))
+            shape = speed * _leg_shape(t[inside] - t0, _ramp_s(speed))
             vel[inside, 0] = shape * direction[0]
             vel[inside, 1] = shape * direction[1]
         else:
@@ -852,19 +915,10 @@ def drag_flight_log(**overrides) -> FlightLog:
     wind = np.stack([wn0 * np.cos(turn) - we0 * np.sin(turn),
                      wn0 * np.sin(turn) + we0 * np.cos(turn), np.zeros(n)], axis=1)
     f_ned = a_kin - np.array([0.0, 0.0, GRAVITY])
-    r = _attitude_from(f_ned / np.linalg.norm(f_ned, axis=1, keepdims=True), yaw)
-    for _ in range(100):  # a contraction: the drag barely moves the tilt that sets it
-        u = np.einsum("nji,nj->ni", r, vel - wind)
-        d_body = np.zeros((n, 3))
-        d_body[:, :2] = drag_specific_force(u, rho, k, mu) * airborne
-        thrust = f_ned - np.einsum("nij,nj->ni", r, d_body)  # along body -z
-        r_new = _attitude_from(thrust / np.linalg.norm(thrust, axis=1, keepdims=True), yaw)
-        change = float(np.abs(r_new - r).max())
-        r = r_new
-        if change < 1e-12:
-            break
+    r = _solve_attitude(
+        f_ned, vel - wind, yaw, lambda u: drag_specific_force(u, rho, k, mu) * airborne)
     q = _dcm_to_quaternion(r)
-    specific = np.einsum("nji,nj->ni", r, f_ned)  # x, y: the drag at the final attitude
+    specific = np.einsum("nji,nj->ni", r, f_ned)  # x, y: the drag at this attitude
     tilt = math.radians(float(o["board_tilt_deg"]))
     c, s = math.cos(tilt), math.sin(tilt)
     measured = specific @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]).T

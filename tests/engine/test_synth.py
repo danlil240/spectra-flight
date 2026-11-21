@@ -260,12 +260,16 @@ def drag_log():
     return drag_flight_log(noise=0.0)
 
 
-def test_drag_flight_specific_force_is_the_drag(drag_log):
+def _drag_model_error(log, bcoef, mcoef):
+    """Max |logged body x/y specific force - EKF2's drag model| over the airborne 50 Hz
+    instants, the model computed from the logged attitude and velocity and the true wind, and
+    the model's largest value."""
     # EKF2's model: a_i = b_i - 0.5 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i, k_i = 1/BCOEF_i
-    rho, k, mu, wind = 1.18, np.array([1 / 40.0, 1 / 50.0]), 0.15, np.array([3.0, -2.0, 0.0])
-    pos = drag_log.topics[("vehicle_local_position", 0)]
-    att = drag_log.topics[("vehicle_attitude", 0)]
-    acc = drag_log.topics[("vehicle_acceleration", 0)]
+    rho, k, mu = 1.18, 1.0 / np.asarray(bcoef, dtype=float), mcoef
+    wind = np.array([3.0, -2.0, 0.0])
+    pos = log.topics[("vehicle_local_position", 0)]
+    att = log.topics[("vehicle_attitude", 0)]
+    acc = log.topics[("vehicle_acceleration", 0)]
     t = pos["timestamp"]
     t = t[(t > DRAG_EVENTS["takeoff"] + 0.5) & (t < DRAG_EVENTS["land"] - 0.5)]
     i_pos = np.searchsorted(pos["timestamp"], t)
@@ -278,12 +282,30 @@ def test_drag_flight_specific_force_is_the_drag(drag_log):
     speed = np.hypot(u[:, 0], u[:, 1])[:, None]
     model = -0.5 * rho * k * u * speed - mu * np.sqrt(rho / 1.225) * u
     measured = np.stack([acc[f"xyz[{i}]"][i_att] for i in range(2)], axis=1)
-    assert np.abs(measured - model).max() < 1e-3
-    assert np.abs(model).max() > 3.0  # the fast legs are really there
+    return float(np.abs(measured - model).max()), float(np.abs(model).max())
+
+
+def test_drag_flight_specific_force_is_the_drag(drag_log):
+    error, largest = _drag_model_error(drag_log, (40.0, 50.0), 0.15)
+    assert error < 1e-3
+    assert largest > 3.0  # the fast legs are really there
+
+
+@pytest.mark.parametrize("bcoef, mcoef", [((25.0, 30.0), 0.15), ((15.0, 15.0), 0.5)])
+def test_strong_drag_flight_still_follows_the_model(bcoef, mcoef):
+    log = drag_flight_log(noise=0.0, bcoef=bcoef, mcoef=mcoef)
+    error, largest = _drag_model_error(log, bcoef, mcoef)
+    assert error < 1e-3
+    assert largest > 5.0
+
+
+def test_impossible_drag_raises():
+    with pytest.raises(RuntimeError, match="too strong"):
+        drag_flight_log(bcoef=(10.0, 10.0), mcoef=0.8)
 
 
 def test_drag_flight_shape(drag_log):
-    assert 500.0 <= drag_log.duration_s <= 550.0
+    assert 500.0 <= drag_log.duration_s <= 600.0
     landed = get(drag_log, "land.landed")
     assert first_time(landed, lambda y: y == 0) == DRAG_EVENTS["takeoff"]
     assert get(drag_log, "status.vehicle_type").y[0] == 1
