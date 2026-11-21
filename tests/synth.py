@@ -674,3 +674,266 @@ def quad_hover_log(
         info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
         dropouts=[(float(opts["dropout_s"]), 1.0)] if float(opts["dropout_s"]) > 0 else [],
     )
+
+
+# --- the drag flight ---------------------------------------------------------------------
+#
+# A multicopter flying legs out and back at several speeds and yaws on two perpendicular lines,
+# whose body x/y specific force is exactly EKF2's multirotor drag model:
+#     a_i = b_i - 0.5 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i,  i = body x, y,
+# with k_i = 1 / EKF2_BCOEF_i, mu = EKF2_MCOEF, u = R_bn^T (v - (w_n, w_e, 0)) and |u| the norm
+# of (u_x, u_y). The attitude comes from force balance: thrust along body -z, that drag and
+# gravity give the flown acceleration.
+
+DRAG_RATE_HZ = 100.0
+DRAG_HEIGHT_M = 10.0
+_DRAG_CLIMB_S = 7.0  # cosine climb (and descent) of DRAG_HEIGHT_M
+_DRAG_RAMP_S = 2.0  # cosine speed ramps
+_DRAG_STEADY_S = 5.0  # steady speed on each leg
+_DRAG_BLOCK_S = 3 * _DRAG_RAMP_S + 2 * _DRAG_STEADY_S  # out, reverse, back, stop
+_DRAG_SLEW_S = 4.0  # cosine yaw slew between the yaws, in a hover
+_DRAG_HOVER_S = 2.0  # after the climb and before the descent
+GRAVITY = 9.80665
+
+DRAG_KNOBS: dict[str, object] = {
+    "bcoef": (40.0, 50.0),  # EKF2_BCOEF_X, EKF2_BCOEF_Y (kg/m^2)
+    "mcoef": 0.15,  # EKF2_MCOEF (1/s)
+    "wind_ne": (3.0, -2.0),  # m/s, at takeoff
+    "wind_turn_deg": 0.0,  # the wind direction turns linearly by this much, takeoff to landing
+    "bias_xy": (0.0, 0.0),  # m/s^2, added to the measured body x, y specific force
+    "board_tilt_deg": 0.0,  # the accelerometer is rotated about body y by this much
+    "rho": 1.18,  # kg/m^3
+    "log_rho": True,  # False: no vehicle_air_data topic
+    "accel_topic": "vehicle_acceleration",  # or "sensor_combined"
+    "speeds": (3, 6, 9, 12),  # m/s
+    "yaws_deg": (0, 90, 180, 270),
+    "noise": 0.15,  # m/s^2, white, on each axis of the 100 Hz specific force
+    "params": {},  # merged into FlightLog.params last
+    "autopilot_wind": None,  # "airspeed" | "drag": a wind topic and the matching EKF2 parameter
+    "seed": 1,
+}
+
+
+def _drag_timeline(speeds, yaws_deg) -> tuple[dict[str, float], list[tuple]]:
+    """The flight's events and its blocks: ("legs", t0, yaw_deg, direction (n, e), speed) and
+    ("slew", t0, yaw_from_deg, yaw_to_deg)."""
+    takeoff = 5.0
+    t = takeoff + _DRAG_CLIMB_S + _DRAG_HOVER_S
+    blocks: list[tuple] = []
+    for j, yaw in enumerate(yaws_deg):
+        if j:
+            blocks.append(("slew", t, float(yaws_deg[j - 1]), float(yaw)))
+            t += _DRAG_SLEW_S
+        for direction in ((1.0, 0.0), (0.0, 1.0)):
+            for speed in speeds:
+                blocks.append(("legs", t, float(yaw), direction, float(speed)))
+                t += _DRAG_BLOCK_S
+    land = t + _DRAG_HOVER_S + _DRAG_CLIMB_S
+    events = {"arm": 2.0, "takeoff": takeoff, "legs": takeoff + _DRAG_CLIMB_S + _DRAG_HOVER_S,
+              "land": land, "disarm": land + 2.0, "end": land + 3.0}
+    return events, blocks
+
+
+def _cos_step(x: np.ndarray) -> np.ndarray:
+    """0 -> 1 over x in 0..1 with zero slope at both ends; clipped outside."""
+    return (1.0 - np.cos(np.pi * np.clip(x, 0.0, 1.0))) / 2.0
+
+
+def _leg_shape(tau: np.ndarray) -> np.ndarray:
+    """Speed fraction over one block: ramp to +1, steady, ramp to -1, steady, ramp to 0. Its
+    integral is zero, so the vehicle ends the block where it started."""
+    r, s = _DRAG_RAMP_S, _DRAG_STEADY_S
+    return (_cos_step(tau / r) - 2.0 * _cos_step((tau - r - s) / r)
+            + _cos_step((tau - 2 * r - 2 * s) / r))
+
+
+def _attitude_from(thrust_dir: np.ndarray, yaw: np.ndarray) -> np.ndarray:
+    """Body-to-NED rotations (n, 3, 3) with body z = -thrust_dir and heading `yaw` (PX4's
+    bodyzToAttitude)."""
+    z_b = -thrust_dir
+    y_c = np.stack([-np.sin(yaw), np.cos(yaw), np.zeros_like(yaw)], axis=1)
+    x_b = np.cross(y_c, z_b)
+    x_b /= np.linalg.norm(x_b, axis=1, keepdims=True)
+    y_b = np.cross(z_b, x_b)
+    return np.stack([x_b, y_b, z_b], axis=2)
+
+
+def _dcm_to_quaternion(r: np.ndarray) -> np.ndarray:
+    """PX4 quaternions [w, x, y, z], shape (4, n), from rotations (n, 3, 3); w >= 0."""
+    trace = r[:, 0, 0] + r[:, 1, 1] + r[:, 2, 2]
+    diagonal = np.stack([1 + trace, 1 + 2 * r[:, 0, 0] - trace, 1 + 2 * r[:, 1, 1] - trace,
+                         1 + 2 * r[:, 2, 2] - trace])
+    # candidate c is the quaternion scaled by 4 q_c; the largest q_c is the best conditioned
+    candidates = np.stack([
+        np.stack([diagonal[0], r[:, 2, 1] - r[:, 1, 2], r[:, 0, 2] - r[:, 2, 0],
+                  r[:, 1, 0] - r[:, 0, 1]]),
+        np.stack([r[:, 2, 1] - r[:, 1, 2], diagonal[1], r[:, 0, 1] + r[:, 1, 0],
+                  r[:, 0, 2] + r[:, 2, 0]]),
+        np.stack([r[:, 0, 2] - r[:, 2, 0], r[:, 0, 1] + r[:, 1, 0], diagonal[2],
+                  r[:, 1, 2] + r[:, 2, 1]]),
+        np.stack([r[:, 1, 0] - r[:, 0, 1], r[:, 0, 2] + r[:, 2, 0], r[:, 1, 2] + r[:, 2, 1],
+                  diagonal[3]]),
+    ])
+    best = np.argmax(diagonal, axis=0)
+    q = candidates[best, :, np.arange(r.shape[0])].T
+    q = q / np.linalg.norm(q, axis=0)
+    return q * np.where(q[0] < 0, -1.0, 1.0)
+
+
+def drag_specific_force(u: np.ndarray, rho: float, k: np.ndarray, mu: float) -> np.ndarray:
+    """EKF2's drag specific force (n, 2) on body x, y, from the body air velocity (n, >= 2)."""
+    speed = np.hypot(u[:, 0], u[:, 1])[:, None]
+    return -0.5 * rho * k * u[:, :2] * speed - mu * math.sqrt(rho / 1.225) * u[:, :2]
+
+
+# Times (s) of the default drag flight's events: arm, takeoff, first leg, land, disarm, end.
+DRAG_EVENTS: dict[str, float] = _drag_timeline(DRAG_KNOBS["speeds"], DRAG_KNOBS["yaws_deg"])[0]
+
+
+def drag_flight_log(**overrides) -> FlightLog:
+    """A multicopter drag flight with known EKF2 drag coefficients, wind, bias and density.
+
+    Arms at 2 s, takes off at 5 s and climbs DRAG_HEIGHT_M in 7 s. Then, at each yaw, on a
+    north-south and then an east-west line, one block per speed: a 2 s cosine ramp to the speed,
+    5 s steady, a 2 s ramp to the reverse speed, 5 s steady, a 2 s ramp to a stop (out and back,
+    ending where it started). Between yaws it hovers through a 4 s yaw slew. Then it descends in
+    7 s, lands, and disarms 2 s later (DRAG_EVENTS holds the default times; about 550 s in all).
+    OFFBOARD throughout. Knobs: the keys of DRAG_KNOBS.
+
+    The 100 Hz attitude is solved from force balance (iterated to a fixed point: the drag
+    depends on the attitude), so the body x/y specific force is exactly the drag model while
+    airborne. The measured specific force is that, rotated about body y by board_tilt_deg, plus
+    bias_xy and white noise.
+    """
+    unknown = set(overrides) - set(DRAG_KNOBS)
+    if unknown:
+        raise TypeError(f"unknown override(s) {sorted(unknown)}; known: {sorted(DRAG_KNOBS)}")
+    o = {**DRAG_KNOBS, **overrides}
+    if o["accel_topic"] not in ("vehicle_acceleration", "sensor_combined"):
+        raise ValueError(f"unknown accel_topic {o['accel_topic']!r}")
+    if o["autopilot_wind"] not in (None, "airspeed", "drag"):
+        raise ValueError(f"unknown autopilot_wind {o['autopilot_wind']!r}")
+    rng = np.random.default_rng(int(o["seed"]))
+    rho, mu = float(o["rho"]), float(o["mcoef"])
+    k = 1.0 / np.asarray(o["bcoef"], dtype=np.float64)
+    events, blocks = _drag_timeline(o["speeds"], o["yaws_deg"])
+    takeoff, land, end = events["takeoff"], events["land"], events["end"]
+
+    # --- trajectory (100 Hz) -------------------------------------------------------------
+    t = _grid(end, DRAG_RATE_HZ)
+    n = len(t)
+    vel = np.zeros((n, 3))
+    yaw = np.full(n, math.radians(float(o["yaws_deg"][0])))
+    for block in blocks:
+        if block[0] == "legs":
+            _, t0, yaw_deg, direction, speed = block
+            inside = (t >= t0) & (t < t0 + _DRAG_BLOCK_S)
+            shape = speed * _leg_shape(t[inside] - t0)
+            vel[inside, 0] = shape * direction[0]
+            vel[inside, 1] = shape * direction[1]
+        else:
+            _, t0, y0, y1 = block
+            after = t >= t0
+            yaw[after] = math.radians(y0) + math.radians(y1 - y0) * _cos_step(
+                (t[after] - t0) / _DRAG_SLEW_S)
+    z = -DRAG_HEIGHT_M * (_cos_step((t - takeoff) / _DRAG_CLIMB_S)
+                          - _cos_step((t - land + _DRAG_CLIMB_S) / _DRAG_CLIMB_S))
+    vel[:, 2] = np.gradient(z, t)
+    pos = np.zeros((n, 3))
+    pos[1:, :2] = np.cumsum(vel[1:, :2] + vel[:-1, :2], axis=0) / (2.0 * DRAG_RATE_HZ)
+    pos[:, 2] = z
+    a_kin = np.gradient(vel, t, axis=0)
+    airborne = ((t >= takeoff) & (t < land))[:, None]
+
+    # --- wind and force balance ----------------------------------------------------------
+    turn = math.radians(float(o["wind_turn_deg"])) * np.clip(
+        (t - takeoff) / (land - takeoff), 0.0, 1.0)
+    wn0, we0 = (float(w) for w in o["wind_ne"])
+    wind = np.stack([wn0 * np.cos(turn) - we0 * np.sin(turn),
+                     wn0 * np.sin(turn) + we0 * np.cos(turn), np.zeros(n)], axis=1)
+    f_ned = a_kin - np.array([0.0, 0.0, GRAVITY])
+    r = _attitude_from(f_ned / np.linalg.norm(f_ned, axis=1, keepdims=True), yaw)
+    for _ in range(100):  # a contraction: the drag barely moves the tilt that sets it
+        u = np.einsum("nji,nj->ni", r, vel - wind)
+        d_body = np.zeros((n, 3))
+        d_body[:, :2] = drag_specific_force(u, rho, k, mu) * airborne
+        thrust = f_ned - np.einsum("nij,nj->ni", r, d_body)  # along body -z
+        r_new = _attitude_from(thrust / np.linalg.norm(thrust, axis=1, keepdims=True), yaw)
+        change = float(np.abs(r_new - r).max())
+        r = r_new
+        if change < 1e-12:
+            break
+    q = _dcm_to_quaternion(r)
+    specific = np.einsum("nji,nj->ni", r, f_ned)  # x, y: the drag at the final attitude
+    tilt = math.radians(float(o["board_tilt_deg"]))
+    c, s = math.cos(tilt), math.sin(tilt)
+    measured = specific @ np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]).T
+    measured[:, :2] += np.asarray(o["bias_xy"], dtype=np.float64)
+    measured += rng.normal(0.0, float(o["noise"]), measured.shape)
+    w_skew = np.einsum("nji,njk->nik", r, np.gradient(r, t, axis=0))  # R^T dR/dt
+    rates = np.stack([w_skew[:, 2, 1], w_skew[:, 0, 2], w_skew[:, 1, 0]])
+
+    # --- topics --------------------------------------------------------------------------
+    t_pos = _grid(end, 50.0)
+    at_pos = np.round(t_pos * DRAG_RATE_HZ).astype(int)
+    n_pos = len(t_pos)
+    t10 = _grid(end, 10.0)
+    at10 = np.round(t10 * DRAG_RATE_HZ).astype(int)
+    n10 = len(t10)
+    armed = (t10 >= events["arm"]) & (t10 < events["disarm"])
+    landed = (t10 < takeoff) | (t10 >= land)
+    topics: dict[tuple[str, int], dict[str, np.ndarray]] = {
+        ("vehicle_status", 0): _topic(
+            t10, nav_state=np.full(n10, NAV_OFFBOARD, np.uint8),
+            nav_state_user_intention=np.full(n10, NAV_OFFBOARD, np.uint8),
+            arming_state=np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8),
+            vehicle_type=np.ones(n10, np.uint8), is_vtol=np.zeros(n10, np.int8),
+            failsafe=np.zeros(n10, np.int8), gcs_connection_lost=np.zeros(n10, np.int8),
+            failure_detector_status=np.zeros(n10, np.uint16),
+            system_type=np.full(n10, 2, np.uint8)),
+        ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
+        ("vehicle_local_position", 0): _topic(
+            t_pos, x=pos[at_pos, 0], y=pos[at_pos, 1], z=pos[at_pos, 2],
+            vx=vel[at_pos, 0], vy=vel[at_pos, 1], vz=vel[at_pos, 2],
+            xy_valid=np.ones(n_pos, np.int8), z_valid=np.ones(n_pos, np.int8),
+            dist_bottom=-pos[at_pos, 2],
+            **{f"{name}_reset_counter": np.zeros(n_pos, np.uint8)
+               for name in ("xy", "z", "vxy", "vz", "heading")}),
+        ("vehicle_attitude", 0): _topic(
+            t, **{f"q[{i}]": q[i] for i in range(4)}, quat_reset_counter=np.zeros(n, np.uint8)),
+        ("vehicle_angular_velocity", 0): _topic(t, **{f"xyz[{i}]": rates[i] for i in range(3)}),
+    }
+    if o["accel_topic"] == "vehicle_acceleration":
+        topics[("vehicle_acceleration", 0)] = _topic(
+            t, **{f"xyz[{i}]": measured[:, i] for i in range(3)})
+    else:
+        topics[("sensor_combined", 0)] = _topic(
+            t, **{f"accelerometer_m_s2[{i}]": measured[:, i] for i in range(3)},
+            **{f"gyro_rad[{i}]": rates[i] for i in range(3)})
+    if o["log_rho"]:
+        topics[("vehicle_air_data", 0)] = _topic(
+            t10, rho=np.full(n10, rho), baro_alt_meter=-pos[at10, 2])
+    if o["autopilot_wind"] is not None:  # the estimator's wind, here the true one
+        topics[("wind", 0)] = _topic(
+            t10, windspeed_north=wind[at10, 0], windspeed_east=wind[at10, 1],
+            variance_north=np.full(n10, 0.1), variance_east=np.full(n10, 0.1))
+
+    params = {
+        "SYS_AUTOSTART": 1100.0, "MAV_TYPE": 2.0, "CA_ROTOR_COUNT": 4.0,
+        "EKF2_ARSP_THR": 5.0 if o["autopilot_wind"] == "airspeed" else 0.0,
+        "EKF2_DRAG_CTRL": 1.0 if o["autopilot_wind"] == "drag" else 0.0,
+    }
+    params.update({name: float(value) for name, value in dict(o["params"]).items()})
+    messages = [
+        LogMessage(events["arm"], "info", "[commander] Armed by external command"),
+        LogMessage(takeoff, "info", "[commander] Takeoff detected"),
+        LogMessage(land, "info", "[commander] Landing detected"),
+        LogMessage(events["disarm"], "info", "[commander] Disarmed by landing"),
+    ]
+    return FlightLog(
+        path=None, duration_s=float(end), start_time_utc=START_TIME_UTC, topics=topics,
+        logged_topics=sorted(topics), params=params, default_params={}, changed_params=[],
+        messages=messages,
+        info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
+        dropouts=[],
+    )

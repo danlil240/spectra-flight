@@ -3,7 +3,14 @@ import pytest
 from scipy.signal import cont2discrete, correlate, lfilter
 
 from spectra_flight.engine.topic_map import get, resolve
-from tests.synth import ACRO_RATE_SCALE, EVENTS, TILT_SCALE, quad_hover_log
+from tests.synth import (
+    ACRO_RATE_SCALE,
+    DRAG_EVENTS,
+    EVENTS,
+    TILT_SCALE,
+    drag_flight_log,
+    quad_hover_log,
+)
 
 
 def first_time(sig, predicate):
@@ -234,3 +241,76 @@ def test_pilot_feedback_moves_the_stick_with_the_attitude():
 def test_pilot_feedback_needs_the_closed_loop():
     with pytest.raises(ValueError):
         quad_hover_log(pilot_feedback=1.0)
+
+
+# --- the drag flight ---------------------------------------------------------------------
+
+def _dcm(q: np.ndarray) -> np.ndarray:
+    """Body-to-NED rotation matrices (n, 3, 3) from PX4 quaternions [w, x, y, z], shape (4, n)."""
+    w, x, y, z = q / np.sqrt((q * q).sum(axis=0))
+    return np.stack([
+        np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)], -1),
+        np.stack([2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)], -1),
+        np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1),
+    ], axis=1)
+
+
+@pytest.fixture(scope="module")
+def drag_log():
+    return drag_flight_log(noise=0.0)
+
+
+def test_drag_flight_specific_force_is_the_drag(drag_log):
+    # EKF2's model: a_i = b_i - 0.5 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i, k_i = 1/BCOEF_i
+    rho, k, mu, wind = 1.18, np.array([1 / 40.0, 1 / 50.0]), 0.15, np.array([3.0, -2.0, 0.0])
+    pos = drag_log.topics[("vehicle_local_position", 0)]
+    att = drag_log.topics[("vehicle_attitude", 0)]
+    acc = drag_log.topics[("vehicle_acceleration", 0)]
+    t = pos["timestamp"]
+    t = t[(t > DRAG_EVENTS["takeoff"] + 0.5) & (t < DRAG_EVENTS["land"] - 0.5)]
+    i_pos = np.searchsorted(pos["timestamp"], t)
+    i_att = np.searchsorted(att["timestamp"], t)
+    assert np.array_equal(att["timestamp"][i_att], t)
+    assert np.array_equal(acc["timestamp"][i_att], t)
+    r = _dcm(np.stack([att[f"q[{i}]"][i_att] for i in range(4)]))
+    v = np.stack([pos[a][i_pos] for a in ("vx", "vy", "vz")], axis=1)
+    u = np.einsum("nji,nj->ni", r, v - wind)[:, :2]
+    speed = np.hypot(u[:, 0], u[:, 1])[:, None]
+    model = -0.5 * rho * k * u * speed - mu * np.sqrt(rho / 1.225) * u
+    measured = np.stack([acc[f"xyz[{i}]"][i_att] for i in range(2)], axis=1)
+    assert np.abs(measured - model).max() < 1e-3
+    assert np.abs(model).max() > 3.0  # the fast legs are really there
+
+
+def test_drag_flight_shape(drag_log):
+    assert 500.0 <= drag_log.duration_s <= 550.0
+    landed = get(drag_log, "land.landed")
+    assert first_time(landed, lambda y: y == 0) == DRAG_EVENTS["takeoff"]
+    assert get(drag_log, "status.vehicle_type").y[0] == 1
+    assert set(np.unique(get(drag_log, "status.nav_state").y)) == {14}
+    assert resolve(drag_log, "specific_force.x") == "vehicle_acceleration.xyz[0]"
+    assert resolve(drag_log, "air.rho") == "vehicle_air_data.rho"
+    assert resolve(drag_log, "wind.north") is None
+    for key, data in drag_log.topics.items():
+        assert np.all(np.diff(data["timestamp"]) > 0), key
+        assert {len(v) for v in data.values()} == {len(data["timestamp"])}, key
+
+
+def test_drag_flight_knobs():
+    log = drag_flight_log(accel_topic="sensor_combined", log_rho=False, autopilot_wind="airspeed",
+                          params={"EKF2_MCOEF": 0.2})
+    assert resolve(log, "specific_force.x") == "sensor_combined.accelerometer_m_s2[0]"
+    assert resolve(log, "air.rho") is None
+    assert log.params["EKF2_ARSP_THR"] > 0 and log.params["EKF2_DRAG_CTRL"] == 0
+    assert log.params["EKF2_MCOEF"] == 0.2
+    assert get(log, "wind.north").y == pytest.approx(3.0)
+    with pytest.raises(TypeError):
+        drag_flight_log(no_such_knob=1)
+
+
+def test_drag_flight_runs_through_the_pipeline(drag_log):
+    from spectra_flight.engine.pipeline import analyze_log
+
+    results, _ = analyze_log(drag_log)
+    assert results.vehicle["vehicle_class"] == "multicopter"
+    assert not [f.id for f in results.findings if f.id.endswith(".error")]

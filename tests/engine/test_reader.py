@@ -98,13 +98,16 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
         name for name in CANONICAL
         if all(resolve(log, name) is None for log in (quad_log, octo, fifo))
     ]
-    # No public log flies Offboard, so none holds offboard_control_mode.
+    # No public log flies Offboard, so none holds offboard_control_mode. EKF2 publishes `wind`
+    # only while it fuses airspeed or drag, which none of them does (the format is there).
     offboard_only = {"offboard.heartbeat"}
-    assert set(none) == offboard_only
+    wind_only = {"wind.north", "wind.east"}
+    assert set(none) == offboard_only | wind_only
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
     fifo_only = {"gyro_fifo.dt"}
     assert all(
-        resolve(quad_log, name) is not None for name in set(CANONICAL) - fifo_only - offboard_only
+        resolve(quad_log, name) is not None
+        for name in set(CANONICAL) - fifo_only - offboard_only - wind_only
     )
 
 

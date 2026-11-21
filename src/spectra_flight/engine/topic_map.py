@@ -95,6 +95,20 @@ def _build() -> dict[str, list[str]]:
     table["acceleration.x"] = ["vehicle_local_position.ax"]
     table["acceleration.y"] = ["vehicle_local_position.ay"]
 
+    # Body (FRD) specific force, m/s^2, for the drag fit. vehicle_acceleration is the
+    # estimator's bias-corrected one; sensor_combined is the raw IMU, with no bias correction.
+    for i, axis in enumerate("xyz"):
+        table[f"specific_force.{axis}"] = [
+            f"vehicle_acceleration.xyz[{i}]",
+            f"sensor_combined.accelerometer_m_s2[{i}]",
+        ]
+    table["air.rho"] = ["vehicle_air_data.rho"]  # kg/m^3
+    # The estimator's wind, m/s NED: msg/Wind.msg fields windspeed_north, windspeed_east, as
+    # in the `wind` format of a v1.15.4 SITL log and of v1.16-era logs. EKF2 publishes it only
+    # while it fuses airspeed or drag; otherwise the topic is declared but holds no samples.
+    table["wind.north"] = ["wind.windspeed_north"]
+    table["wind.east"] = ["wind.windspeed_east"]
+
     for i in range(3):
         table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]
     table["imu.accel_vibration_metric"] = ["vehicle_imu_status.accel_vibration_metric"]

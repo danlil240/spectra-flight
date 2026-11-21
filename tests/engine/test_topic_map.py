@@ -12,7 +12,7 @@ from spectra_flight.engine.topic_map import (
     resolve_all,
     topics_for,
 )
-from tests.synth import quad_hover_log
+from tests.synth import drag_flight_log, quad_hover_log
 
 
 @pytest.fixture(scope="module")
@@ -48,7 +48,10 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
         integrator_windup=True, velocity_loop=True, gyro_fifo=True, closed_loop=True,
         commands=True,
     )
-    unresolved = [name for name in CANONICAL if resolve(log, name) is None]
+    # the drag fit's signals (specific force, air density, the estimator's wind): drag flight
+    drag = drag_flight_log(autopilot_wind="drag")
+    unresolved = [name for name in CANONICAL if resolve(log, name) is None
+                  and resolve(drag, name) is None]
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"
     assert resolve(log, "position_setpoint.x") == "vehicle_local_position_setpoint.x"
