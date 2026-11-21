@@ -774,7 +774,8 @@ Found in review or on the real logs and left for later, roughly by value:
 - Yaw's instrument strength is capped near 0.67 by the 0.5 s stage-one horizon against the yaw
   attitude loop's 0.9 s time constant; on the public logs yaw has too few stick windows anyway.
 - `_Pool.missing` is a mutable attribute set from outside; split detection relies on the
-  identity of the regressor array; the sha1 pin of Task 3 may differ across platforms;
+  identity of the regressor array; the sha1 pin of Task 3 differed across platforms and even BLAS thread
+  counts (2e-14), so it now compares stored values to a tolerance;
   `mode_spans` fuses touching input spans (harmless, `split_spans` never yields them); the
   seed-1 roll fit is computed twice in the tests; the quiet-hover test uses `MIN_INSTRUMENT`
   rather than a literal 0.2.
