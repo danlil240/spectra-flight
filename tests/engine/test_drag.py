@@ -144,13 +144,14 @@ def test_unresolved_body_drag():
 def test_body_drag_beyond_ekf2s_range_is_not_resolved():
     """A weak body drag (BCOEF 1000 kg/m², noisy) the fit resolves statistically, but whose whole
     interval lies above the largest EKF2_BCOEF (200): not resolved for the grade, the measures
-    and the proposal, and the finding says why."""
+    and the proposal, and the finding says why. In calm air: EKF2's blend weighs k_y by the side
+    air of an x leg, so a side wind lets the 20 times larger k_y swamp this weak k_x."""
     from spectra_flight.engine.analyzers.drag import limits
     from spectra_flight.engine.analyzers.drag.fit import fit_drag
     from spectra_flight.engine.analyzers.drag.grade import grade
     from spectra_flight.engine.analyzers.drag.samples import prepare_samples
 
-    log = drag_flight_log(bcoef=(1000.0, 50.0), noise=1.0)
+    log = drag_flight_log(bcoef=(1000.0, 50.0), noise=1.0, wind_ne=(0.0, 0.0))
     ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
     s, _ = prepare_samples(ctx)
     fit = fit_drag(s)
@@ -268,10 +269,11 @@ def test_proposal_at_a_or_b(default_out):
     out = default_out
     p = out.proposals
     assert list(p) == PROPOSED
-    # BCOEF to 3 significant figures, MCOEF to 0.01
+    # BCOEF to 3 significant figures, MCOEF to 2
     assert p["EKF2_BCOEF_X"] == float(f"{out.measures['drag.bcoef_x']:.3g}") == 40.0
-    assert p["EKF2_BCOEF_Y"] == float(f"{out.measures['drag.bcoef_y']:.3g}") == 50.0
-    assert p["EKF2_MCOEF"] == round(out.measures["drag.mcoef"], 2) == 0.15
+    assert p["EKF2_BCOEF_Y"] == float(f"{out.measures['drag.bcoef_y']:.3g}")
+    assert p["EKF2_BCOEF_Y"] == pytest.approx(50.0, abs=0.15)
+    assert p["EKF2_MCOEF"] == float(f"{out.measures['drag.mcoef']:.2g}") == 0.15
     assert p["EKF2_DRAG_CTRL"] == 1
     for name, value in p.items():
         lo, hi = drag.EKF2_LIMITS[name]

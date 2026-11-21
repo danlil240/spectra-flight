@@ -34,9 +34,17 @@ separated from the drag gets a grade that says so, or no number at all.
 
 - A drag fit per body axis in exactly the form EKF2 uses (`drag_fusion.cpp`). The proposed
   parameters then mean what PX4 means by them:
-  `a_i = −½·ρ·u_i·|u| / BCOEF_i − MCOEF·√(ρ/1.225)·u_i`, for i = x, y. Here `u` is the air
+  `a_i = −½·ρ·u_i·|u|·k_eff − MCOEF·√(ρ/1.225)·u_i`, for i = x, y, with
+  `k_eff = |(u_x/BCOEF_x, u_y/BCOEF_y)| / |(u_x, u_y)|` on both axes. Here `u` is the air
   velocity in the body frame: ground velocity minus the horizontal wind, rotated by the
-  attitude. `a` is the body-frame specific force.
+  attitude, and `|u|` its 3D norm. `a` is the body-frame specific force.
+  - *2026-11-22, final review (R-25, R-26):* corrected against PX4 v1.15.4
+    `src/modules/ekf2/EKF/drag_fusion.cpp` (`Ekf::fuseDrag`). `|u|` is
+    `rel_wind_body.norm()`, the norm of the 3D body air velocity, vertical included (this
+    text had the horizontal pair). When both BCOEF are above 1, EKF2 blends them: `bcoef_inv`
+    becomes `|(u_x/BCOEF_x, u_y/BCOEF_y)| / |(u_x, u_y)|` for both axes (the "elliptic"
+    distribution), in place of `1/BCOEF_i`. The proposals always set both, so EKF2 always runs
+    blended, and the fit fits the blended form; this text had `1/BCOEF_i` per axis.
 - Wind handling, Daniel's choice (joint solve): one steady horizontal wind, solved together with
   the drag terms. The autopilot's estimate is used instead when the log has one and it was
   actually estimating.
@@ -141,6 +149,9 @@ Velocity and attitude already have canonical names.
 - **Solve:** for a given wind, the rest is linear. `k` and `μ` are held non-negative and the
   biases are free. The wind is found by minimizing the remaining residual over two variables
   (variable projection).
+  - *2026-11-22 (R-26):* with EKF2's blend, `(1/BCOEF_x, 1/BCOEF_y) = κ·(cos φ, sin φ)`,
+    φ in [0, π/2]. For a given wind and φ the rest is linear in κ, μ and the biases (κ, μ
+    held non-negative); the outer search is over the wind and φ, three variables.
 - **Wind and biases need yaw spread** (Claude's call, from the builder check). The wind enters
   the body frame through `R(ψ)ᵀ·w`. With yaw held fixed, its linear part is a constant, the
   same as a bias. Wind and bias come apart only when the same flight is flown at several yaws.

@@ -1,29 +1,41 @@
 """EKF2's multirotor drag model fitted to a flight, with the wind solved jointly.
 
-Per body axis i in {x, y}, in EKF2's exact form (drag_fusion.cpp):
+In EKF2's exact form (PX4 v1.15.4, src/modules/ekf2/EKF/drag_fusion.cpp, Ekf::fuseDrag), per
+body axis i in {x, y}:
 
-    a_i = b_i - 1/2 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i
+    a_i = b_i - 1/2 rho k_eff u_i |u| - mu sqrt(rho / 1.225) u_i
+    k_eff = |(k_x u_x, k_y u_y)| / |(u_x, u_y)|
 
-with k_i = 1/BCOEF_i, mu = MCOEF, b_i a constant accelerometer bias, u = R_bn^T (v - (w_n, w_e, 0))
-the body air velocity and |u| the norm of its horizontal pair. For a given wind the model is
-linear in (k_x, k_y, mu, b_x, b_y): a bounded least-squares problem (k, mu >= 0) solved exactly
-from its 5x5 normal equations. The wind is found by minimising what that solve leaves (variable
-projection) with Nelder-Mead over (w_n, w_e).
+with k_i = 1/BCOEF_i, mu = MCOEF, b_i a constant accelerometer bias,
+u = R_bn^T (v - (w_n, w_e, 0)) the body air velocity and |u| its full 3D norm
+(rel_wind_body.norm(), the vertical included). EKF2 blends the two coefficients this way
+("elliptic") whenever both BCOEF are above 1, which they always are once proposed (an
+unresolved one is proposed at its upper limit), so the fit uses the blended form throughout.
+
+With (k_x, k_y) = kappa (cos phi, sin phi), phi in [0, pi/2], the model is linear in
+(kappa, mu, b_x, b_y) for a given wind and phi: a bounded least-squares problem
+(kappa, mu >= 0) solved exactly from its 4x4 normal equations. The wind and phi are found by
+minimising what that solve leaves (variable projection) with Nelder-Mead over (w_n, w_e, phi):
+coarsely from five cold starts, then the best refined. The search clips phi into [0, pi/2],
+so the cost is flat beyond either end: an axis without drag lands at k exactly 0, as kappa does
+in the bounded solve, and its interval then starts at 0 (not resolved).
 
 The wind enters the body frame through R(yaw)^T w; at one yaw its linear part is a constant, the
 same as a bias. With too little yaw spread the free constants are therefore reported as one
 offset per axis in place of bias + wind, and the wind is not reported ("not separated"); it is
 still solved, so the speed-squared term sees the air velocity. When EKF2 fused airspeed, its
-wind is used as it is and only the linear part is solved ("autopilot"): with drag fusion alone the
-autopilot's wind comes from the logged coefficients and would hand them back. Otherwise the wind
-is always solved first: the yaw spread counts samples by airspeed, which needs it.
+wind is used as it is and only phi and the linear part are solved ("autopilot"): with drag
+fusion alone the autopilot's wind comes from the logged coefficients and would hand them back.
+Otherwise the wind is always solved first: the yaw spread counts samples by airspeed, which
+needs it.
 
 The 95 % intervals come from a moving-block bootstrap over BLOCK_S blocks within each stretch, so
 thousands of correlated samples are not treated as independent; each resample's outer solve
-starts from the optimum. The wind is also re-solved, with k and mu held and the biases re-fitted,
-on consecutive windows of at least WINDOW_S, each grown until it has its own yaw spread; a window
-that differs from the global wind by more than WIND_CHANGE_MS and its own bootstrap half-width
-marks it as changing.
+starts from the optimum. k_x and k_y are taken per resample from its kappa and phi, so their
+intervals, and which counts as resolved, read per axis. The wind is also re-solved, with kappa,
+phi and mu held and the biases re-fitted, on consecutive windows of at least WINDOW_S, each grown
+until it has its own yaw spread; a window that differs from the global wind by more than
+WIND_CHANGE_MS and its own bootstrap half-width marks it as changing.
 """
 
 from __future__ import annotations
@@ -47,20 +59,25 @@ RHO_REF = 1.225  # kg/m^3, EKF2's reference density for the momentum drag
 START_SPEED_MS = 5.0  # the outer solve also starts from the four compass points at this speed
 START_STEP_MS = 1.0  # initial simplex edge from a cold start
 RESAMPLE_STEP_MS = 0.2  # initial simplex edge from the optimum (bootstrap, windows)
-_XATOL = 1e-4  # m/s
+PHI_START = math.pi / 4.0  # rad, phi of a cold start: k_x = k_y
+PHI_STEP = 0.3  # rad, initial simplex edge in phi from a cold start
+PHI_RESAMPLE_STEP = 0.1  # rad, from the optimum
+_XATOL = 1e-4  # m/s and rad
 _FATOL = 1e-12  # (m/s^2)^2, on the mean squared residual
-_MAXITER = 400
+_COARSE_XATOL = 0.05  # the cold starts stop here; the best is then refined
+_COARSE_FATOL = 1e-5
+_MAXITER = 600
 
 _KEYS = ("k_x", "k_y", "mcoef", "bias_x", "bias_y", "wind_n", "wind_e")
-# the bounded variables (k_x, k_y, mu) each either free or held at 0: the 8 faces of the box
-_FREE = np.array([[bool(m >> i & 1) for i in range(3)] + [True, True] for m in range(8)])
+# the bounded variables (kappa, mu) each either free or held at 0: the 4 faces of the box
+_FREE = np.array([[bool(m >> i & 1) for i in range(2)] + [True, True] for m in range(4)])
 
 
 @dataclass(frozen=True, eq=False)
 class DragFit:
     """The fitted coefficients, wind and their 95 % intervals. Body FRD, NED."""
 
-    k: np.ndarray  # (2,) 1/BCOEF_x, 1/BCOEF_y, m^2/kg
+    k: np.ndarray  # (2,) 1/BCOEF_x, 1/BCOEF_y, m^2/kg: kappa (cos phi, sin phi)
     mcoef: float  # MCOEF, 1/s
     bias: np.ndarray | None  # (2,) m/s^2, body x, y accelerometer bias; None when not separated
     offset: np.ndarray | None  # (2,) m/s^2, the bias not separated from the wind; only then
@@ -90,8 +107,8 @@ def _normal_equations(
     q: np.ndarray, lin: np.ndarray, f: np.ndarray, wt: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """The weighted normal equations G x = h of the stacked x and y rows, columns
-    [q_x, 0, lin_x, 1, 0] and [0, q_y, lin_y, 0, 1] against f, and sum(wt f^2); q, lin and f
-    are (n, 2)."""
+    [q_x, lin_x, 1, 0] and [q_y, lin_y, 0, 1] against f, and sum(wt f^2); q, lin and f are
+    (n, 2). The unknowns are (kappa, mu, b_x, b_y)."""
     z = np.vstack([q.T, lin.T, np.ones(len(wt)), f.T])
     return _from_gram((z * wt) @ z.T)
 
@@ -100,86 +117,124 @@ def _from_gram(m: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     """The normal equations from the weighted Gram matrix of the rows
     q_x q_y lin_x lin_y 1 f_x f_y."""
     g = np.array([
-        [m[0, 0], 0.0, m[0, 2], m[0, 4], 0.0],
-        [0.0, m[1, 1], m[1, 3], 0.0, m[1, 4]],
-        [m[0, 2], m[1, 3], m[2, 2] + m[3, 3], m[2, 4], m[3, 4]],
-        [m[0, 4], 0.0, m[2, 4], m[4, 4], 0.0],
-        [0.0, m[1, 4], m[3, 4], 0.0, m[4, 4]],
+        [m[0, 0] + m[1, 1], m[0, 2] + m[1, 3], m[0, 4], m[1, 4]],
+        [m[0, 2] + m[1, 3], m[2, 2] + m[3, 3], m[2, 4], m[3, 4]],
+        [m[0, 4], m[2, 4], m[4, 4], 0.0],
+        [m[1, 4], m[3, 4], 0.0, m[4, 4]],
     ])
-    h = np.array([m[0, 5], m[1, 6], m[2, 5] + m[3, 6], m[4, 5], m[4, 6]])
+    h = np.array([m[0, 5] + m[1, 6], m[2, 5] + m[3, 6], m[4, 5], m[4, 6]])
     return g, h, float(m[5, 5] + m[6, 6])
 
 
 def _bounded_solve(g: np.ndarray, h: np.ndarray, ff: float) -> tuple[np.ndarray, float]:
-    """argmin |A x - b|^2 with x[0:3] >= 0, from its normal equations, and that minimum.
+    """argmin |A x - b|^2 with x[0:2] >= 0, from its normal equations, and that minimum.
 
     The problem is convex, so its minimum is the unconstrained minimum on one face of the box;
     every face's is solved in one batched call and the best feasible one kept."""
     free = _FREE
-    gg = g * (free[:, :, None] & free[:, None, :]) + np.eye(5) * ~free[:, None, :]
-    gg = gg + np.eye(5) * (1e-12 * max(np.trace(g), 1e-300))  # a hover gives an empty column
+    size = len(h)
+    gg = g * (free[:, :, None] & free[:, None, :]) + np.eye(size) * ~free[:, None, :]
+    gg = gg + np.eye(size) * (1e-12 * max(np.trace(g), 1e-300))  # a hover gives an empty column
     x = np.linalg.solve(gg, (h * free)[:, :, None])[:, :, 0]
     cost = ff - 2.0 * x @ h + np.einsum("bi,ij,bj->b", x, g, x)
-    cost[(x[:, :3] < 0.0).any(axis=1)] = np.inf
+    cost[(x[:, :2] < 0.0).any(axis=1)] = np.inf
     best = int(np.argmin(cost))
     return x[best], float(cost[best])
 
 
+def _clipped(phi: float) -> float:
+    """phi clipped into [0, pi/2]."""
+    return min(max(float(phi), 0.0), math.pi / 2.0)
+
+
+def _per_axis(kappa: float, phi: float) -> np.ndarray:
+    """(k_x, k_y) = kappa (cos phi, sin phi), phi clipped into [0, pi/2]; exactly 0 at an end."""
+    phi = _clipped(phi)
+    if phi == 0.0 or phi == math.pi / 2.0:
+        return kappa * np.array([float(phi == 0.0), float(phi != 0.0)])
+    return kappa * np.array([math.cos(phi), math.sin(phi)])
+
+
 class _Problem:
-    """The samples' fixed parts, stored by row (2, n) for speed: the ground velocity in body
-    x, y, the body x, y of a unit north and a unit east wind, density terms and the measured
+    """The samples' fixed parts, stored by row (3, n) for speed: the ground velocity in body
+    axes, the body axes of a unit north and a unit east wind, density terms and the measured
     specific force. `z` is the work array of the rows q_x q_y lin_x lin_y 1 f_x f_y."""
 
     def __init__(self, s: DragSamples, sel: np.ndarray | slice = slice(None)):
         r = s.r_bn[sel]
-        self.u_ground = np.ascontiguousarray(np.einsum("nji,nj->in", r, s.v_ned[sel])[:2])
-        self.per_north = np.ascontiguousarray(r[:, 0, :2].T)  # R^T (1, 0, 0), body x, y
-        self.per_east = np.ascontiguousarray(r[:, 1, :2].T)
+        self.u_ground = np.ascontiguousarray(np.einsum("nji,nj->in", r, s.v_ned[sel]))
+        # (3, n, 2): R^T (1, 0, 0) and R^T (0, 1, 0), the body axes of a unit north and east wind
+        self.per_wind = np.ascontiguousarray(np.transpose(r[:, :2, :], (2, 0, 1)))
         rho = s.rho[sel]
-        self.half_rho = 0.5 * rho
-        self.root_rho = np.sqrt(rho / RHO_REF)
+        self.neg_half_rho = -0.5 * rho
+        self.neg_root_rho = -np.sqrt(rho / RHO_REF)
         self.f = np.ascontiguousarray(s.f_xy[sel].T)
         self.n = len(rho)
         self.z = np.empty((7, self.n))
         self.z[4] = 1.0
         self.z[5:] = self.f
+        # the Gram block of the rows that do not depend on the wind (1 f_x f_y), for the last
+        # weights it was taken with (None: all ones)
+        self._fixed_wt: np.ndarray | None = None
+        self._fixed = self.z[4:] @ self.z[4:].T
 
     def air(self, wind: np.ndarray) -> np.ndarray:
-        """Body air velocity (2, n) for a wind (2,) or (n, 2)."""
+        """Body air velocity (3, n) for a horizontal wind (2,) or (n, 2)."""
         if wind.ndim == 1:
-            return self.u_ground - wind[0] * self.per_north - wind[1] * self.per_east
-        return self.u_ground - wind[:, 0] * self.per_north - wind[:, 1] * self.per_east
+            return self.u_ground - self.per_wind @ wind
+        return self.u_ground - np.einsum("ink,nk->in", self.per_wind, wind)
 
-    def _fill(self, wind: np.ndarray) -> None:
-        """Rows 0-3 of z: the k column (-1/2 rho u_i |u|) and the mu column
-        (-sqrt(rho/1.225) u_i) for this wind."""
+    def _fill(self, wind: np.ndarray, phi: float) -> None:
+        """Rows 0-3 of z: the kappa column (-1/2 rho u_i |u| times the blend at phi) and the mu
+        column (-sqrt(rho/1.225) u_i) for this wind."""
         u = self.air(wind)
-        speed = np.sqrt(u[0] * u[0] + u[1] * u[1])
-        np.multiply(u, -self.half_rho * speed, out=self.z[0:2])
-        np.multiply(u, -self.root_rho, out=self.z[2:4])
+        xx, yy = u[0] * u[0], u[1] * u[1]
+        horizontal = xx + yy
+        cc = math.cos(_clipped(phi)) ** 2
+        # |u| times the blend |(cos phi u_x, sin phi u_y)| / |(u_x, u_y)| under one root;
+        # the floor makes it 0 where there is no horizontal air
+        xx *= cc
+        yy *= 1.0 - cc
+        xx += yy  # cos^2 u_x^2 + sin^2 u_y^2
+        np.multiply(u[2], u[2], out=yy)
+        yy += horizontal  # |u|^2
+        xx *= yy
+        xx /= np.maximum(horizontal, 1e-30, out=horizontal)
+        np.sqrt(xx, out=xx)
+        xx *= self.neg_half_rho
+        np.multiply(u[:2], xx, out=self.z[0:2])
+        np.multiply(u[:2], self.neg_root_rho, out=self.z[2:4])
 
-    def solve(self, wind: np.ndarray, wt: np.ndarray | None = None) -> tuple[np.ndarray, float]:
-        """(k_x, k_y, mu, b_x, b_y) for this wind and the weighted mean squared residual;
+    def solve(self, wind: np.ndarray, phi: float, wt: np.ndarray | None = None
+              ) -> tuple[np.ndarray, float]:
+        """(kappa, mu, b_x, b_y) for this wind and phi and the weighted mean squared residual;
         wt None weighs every sample 1."""
-        self._fill(wind)
-        gram = self.z @ (self.z if wt is None else self.z * wt).T
+        self._fill(wind, phi)
+        z = self.z
+        gram = np.empty((7, 7))
+        gram[:4] = (z[:4] if wt is None else z[:4] * wt) @ z.T
+        gram[4:, :4] = gram[:4, 4:].T
+        if wt is not self._fixed_wt:  # the bootstrap holds one resample's weights many times
+            self._fixed_wt = wt
+            self._fixed = (z[4:] if wt is None else z[4:] * wt) @ z[4:].T
+        gram[4:, 4:] = self._fixed
         x, cost = _bounded_solve(*_from_gram(gram))
         return x, cost / (2.0 * gram[4, 4])
 
-    def _model(self, x: np.ndarray, wind: np.ndarray) -> np.ndarray:
-        self._fill(wind)
+    def _model(self, x: np.ndarray, wind: np.ndarray, phi: float) -> np.ndarray:
+        self._fill(wind, phi)
         z = self.z
-        return np.stack([x[0] * z[0] + x[2] * z[2] + x[3], x[1] * z[1] + x[2] * z[3] + x[4]])
+        return np.stack([x[0] * z[0] + x[1] * z[2] + x[2], x[0] * z[1] + x[1] * z[3] + x[3]])
 
-    def predict(self, x: np.ndarray, wind: np.ndarray) -> np.ndarray:
+    def predict(self, x: np.ndarray, wind: np.ndarray, phi: float) -> np.ndarray:
         """The model's body x, y specific force (n, 2)."""
-        return self._model(x, wind).T
+        return self._model(x, wind, phi).T
 
-    def held_cost(self, x: np.ndarray, wind: np.ndarray, wt: np.ndarray | None = None
-                  ) -> float:
-        """Weighted mean squared residual with the coefficients x[0:3] held and the biases
+    def held_cost(self, x: np.ndarray, wind: np.ndarray, phi: float,
+                  wt: np.ndarray | None = None) -> float:
+        """Weighted mean squared residual with kappa, mu (x[0:2]) and phi held and the biases
         fitted (the weighted mean of what the drag leaves)."""
-        res = self.f - self._model(np.concatenate([x[:3], [0.0, 0.0]]), wind)
+        res = self.f - self._model(np.array([x[0], x[1], 0.0, 0.0]), wind, phi)
         if wt is None:
             return float(res.var(axis=1).sum() / 2.0)
         total = wt.sum()
@@ -187,12 +242,14 @@ class _Problem:
         return float(wt @ (res[0] * res[0] + res[1] * res[1]) / (2.0 * total))
 
 
-def _nelder_mead(cost: Callable[[np.ndarray], float], start: np.ndarray, step: float
+def _nelder_mead(cost: Callable[[np.ndarray], float], start: np.ndarray,
+                 steps: tuple[float, ...], xatol: float = _XATOL, fatol: float = _FATOL
                  ) -> tuple[np.ndarray, float]:
+    """Nelder-Mead from `start`, its initial simplex `steps` long along each axis."""
     start = np.asarray(start, dtype=np.float64)
-    simplex = np.array([start, start + [step, 0.0], start + [0.0, step]])
+    simplex = np.vstack([start, start + np.diag(np.asarray(steps, dtype=np.float64))])
     res = minimize(cost, start, method="Nelder-Mead", options={
-        "initial_simplex": simplex, "xatol": _XATOL, "fatol": _FATOL, "maxiter": _MAXITER})
+        "initial_simplex": simplex, "xatol": xatol, "fatol": fatol, "maxiter": _MAXITER})
     return np.asarray(res.x), float(res.fun)
 
 
@@ -246,8 +303,8 @@ def _percentiles(values: np.ndarray) -> list[tuple[float, float]]:
 
 
 def _yaw_spread(yaw: np.ndarray, u: np.ndarray) -> float:
-    """1 - |mean(exp(i yaw))| over the samples whose body air velocity u (2, n) is above
-    SPREAD_AIRSPEED_MS; 0 without any."""
+    """1 - |mean(exp(i yaw))| over the samples whose horizontal body air velocity (rows 0 and 1
+    of u) is above SPREAD_AIRSPEED_MS; 0 without any."""
     fast = np.hypot(u[0], u[1]) > SPREAD_AIRSPEED_MS
     if not fast.any():
         return 0.0
@@ -256,8 +313,8 @@ def _yaw_spread(yaw: np.ndarray, u: np.ndarray) -> float:
 
 def _window_spans(s: DragSamples, u: np.ndarray) -> list[tuple[float, float, np.ndarray]]:
     """Consecutive windows (t0, t1, sample indices), each at least WINDOW_S long and grown by
-    BLOCK_S steps until its own yaw spread (airspeed u (2, n)) reaches SEPARATION_SPREAD. A
-    tail that never reaches it is left out."""
+    BLOCK_S steps until its own yaw spread (body air velocity u, rows x, y first) reaches
+    SEPARATION_SPREAD. A tail that never reaches it is left out."""
     spans = []
     start, t_last = float(s.t[0]), float(s.t[-1])
     while start <= t_last:
@@ -274,21 +331,22 @@ def _window_spans(s: DragSamples, u: np.ndarray) -> list[tuple[float, float, np.
     return spans
 
 
-def _wind_windows(s: DragSamples, x: np.ndarray, wind: np.ndarray, u: np.ndarray,
+def _wind_windows(s: DragSamples, x: np.ndarray, phi: float, wind: np.ndarray, u: np.ndarray,
                   bootstrap: int, rng: np.random.Generator
                   ) -> tuple[list[tuple[float, float, float, float]], bool]:
-    """The wind re-solved on each of _window_spans, the coefficients x[0:3] held and the
+    """The wind re-solved on each of _window_spans, kappa and mu (x[0:2]) and phi held and the
     biases re-fitted (a window's yaw spread is what separates them from its wind), and whether
     any window differs from `wind` by more than WIND_CHANGE_MS and its own bootstrap
     half-width."""
     windows, changing = [], False
+    steps = (RESAMPLE_STEP_MS, RESAMPLE_STEP_MS)
     for t0, t1, idx in _window_spans(s, u):
         p = _Problem(s, idx)
-        w_win, _ = _nelder_mead(lambda w, p=p: p.held_cost(x, w), wind, RESAMPLE_STEP_MS)
+        w_win, _ = _nelder_mead(lambda w, p=p: p.held_cost(x, w, phi), wind, steps)
         weights = _resample_weights(_groups(s, idx), p.n, _block_length(s.t[idx]), bootstrap,
                                     rng)
         draws = np.array([
-            _nelder_mead(lambda w, p=p, wt=wt: p.held_cost(x, w, wt), w_win, RESAMPLE_STEP_MS)[0]
+            _nelder_mead(lambda w, p=p, wt=wt: p.held_cost(x, w, phi, wt), w_win, steps)[0]
             for wt in weights]).reshape(-1, 2)
         (lo_n, hi_n), (lo_e, hi_e) = _percentiles(draws)
         half = math.hypot((hi_n - lo_n) / 2.0, (hi_e - lo_e) / 2.0)
@@ -300,13 +358,19 @@ def _wind_windows(s: DragSamples, x: np.ndarray, wind: np.ndarray, u: np.ndarray
 
 
 def _outer_solve(p: _Problem) -> np.ndarray:
-    """The wind minimising the inner solve's residual: Nelder-Mead from calm and from the four
-    compass points at START_SPEED_MS, the best kept."""
-    return min(
-        (_nelder_mead(lambda w: p.solve(w)[1], np.array(start), START_STEP_MS)
+    """(w_n, w_e, phi) minimising the inner solve's residual: Nelder-Mead from calm and from
+    the four compass points at START_SPEED_MS, each with phi at PHI_START, to the coarse
+    tolerances; the best is then refined to the fine ones."""
+    def cost(z: np.ndarray) -> float:
+        return p.solve(z[:2], z[2])[1]
+
+    best = min(
+        (_nelder_mead(cost, np.array([*start, PHI_START]),
+                      (START_STEP_MS, START_STEP_MS, PHI_STEP), _COARSE_XATOL, _COARSE_FATOL)
          for start in ((0.0, 0.0), (START_SPEED_MS, 0.0), (0.0, START_SPEED_MS),
                        (-START_SPEED_MS, 0.0), (0.0, -START_SPEED_MS))),
         key=lambda found: found[1])[0]
+    return _nelder_mead(cost, best, (RESAMPLE_STEP_MS, RESAMPLE_STEP_MS, PHI_RESAMPLE_STEP))[0]
 
 
 def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
@@ -318,23 +382,34 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
 
     if s.wind_fusion == "airspeed" and s.autopilot_wind is not None:
         mode, wind = "autopilot", np.asarray(s.autopilot_wind, dtype=np.float64)
+        phi = _clipped(_nelder_mead(lambda z: p.solve(wind, z[0])[1], np.array([PHI_START]),
+                                    (PHI_STEP,))[0][0])
         spread = _yaw_spread(s.yaw, p.air(wind))
     else:
         # the yaw spread counts airspeed, so it is taken with the solved wind. With too little,
         # the wind's linear part is not separated from the biases: the constants are reported
         # as offsets and the wind not at all, but the wind stays in the fit, so the speed-squared
         # term still sees the air velocity (a body-frame constant would not: tilt turns R^T w)
-        wind = _outer_solve(p)
+        found = _outer_solve(p)
+        wind, phi = found[:2], _clipped(found[2])
         spread = _yaw_spread(s.yaw, p.air(wind))
         mode = "solved" if spread >= SEPARATION_SPREAD else "not_separated"
-    x, _ = p.solve(wind)
+    x, _ = p.solve(wind, phi)
 
     draws = np.empty((bootstrap, 7))
     for r, wt in enumerate(weights):
-        w_r = wind
-        if mode != "autopilot":
-            w_r, _ = _nelder_mead(lambda w, wt=wt: p.solve(w, wt)[1], wind, RESAMPLE_STEP_MS)
-        draws[r, :5] = p.solve(w_r, wt)[0]
+        if mode == "autopilot":
+            w_r = wind
+            phi_r = _clipped(_nelder_mead(lambda z, wt=wt: p.solve(wind, z[0], wt)[1],
+                                          np.array([phi]), (PHI_RESAMPLE_STEP,))[0][0])
+        else:
+            found = _nelder_mead(lambda z, wt=wt: p.solve(z[:2], z[2], wt)[1],
+                                 np.array([*wind, phi]),
+                                 (RESAMPLE_STEP_MS, RESAMPLE_STEP_MS, PHI_RESAMPLE_STEP))[0]
+            w_r, phi_r = found[:2], _clipped(found[2])
+        x_r = p.solve(w_r, phi_r, wt)[0]
+        draws[r, :2] = _per_axis(x_r[0], phi_r)
+        draws[r, 2:5] = x_r[1:]
         draws[r, 5:] = w_r if w_r.ndim == 1 else wt @ w_r / wt.sum()
     interval = dict(zip(_KEYS, _percentiles(draws), strict=True))
     if mode == "not_separated":
@@ -343,21 +418,21 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
             interval[key] = (math.nan, math.nan)
 
     u = p.air(wind)
-    predicted = p.predict(x, wind)
+    predicted = p.predict(x, wind, phi)
     res = s.f_xy - predicted
     ss_res = float((res * res).sum())
     ss_tot = float(((s.f_xy - s.f_xy.mean(axis=0)) ** 2).sum())
     windows, changing = ([], False)
     if mode == "solved":
-        windows, changing = _wind_windows(s, x, wind, u, bootstrap, rng)
+        windows, changing = _wind_windows(s, x, phi, wind, u, bootstrap, rng)
     wind_ne = None
     if mode != "not_separated":
         wind_ne = wind.copy() if wind.ndim == 1 else wind.mean(axis=0)
     return DragFit(
-        k=x[:2].copy(),
-        mcoef=float(x[2]),
-        bias=None if mode == "not_separated" else x[3:5].copy(),
-        offset=x[3:5].copy() if mode == "not_separated" else None,
+        k=_per_axis(x[0], phi),
+        mcoef=float(x[1]),
+        bias=None if mode == "not_separated" else x[2:4].copy(),
+        offset=x[2:4].copy() if mode == "not_separated" else None,
         wind_ne=wind_ne,
         wind_mode=mode,
         interval=interval,
@@ -366,8 +441,8 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
         residual_rms=math.sqrt(ss_res / (2 * p.n)),
         r2=1.0 - ss_res / ss_tot if ss_tot > 0.0 else 0.0,
         yaw_spread=spread,
-        airspeed_p95=np.percentile(np.abs(u), 95.0, axis=1),
-        air_xy=u.T.copy(),
+        airspeed_p95=np.percentile(np.abs(u[:2]), 95.0, axis=1),
+        air_xy=u[:2].T.copy(),
         wind_windows=windows,
         wind_changing=changing,
     )

@@ -37,11 +37,17 @@ power curve and the app form are later plans.
     `checks` was.
   - Exit codes are unchanged: 0, 1, 2 (usage, input, check-file or vehicle-file error), 3.
 - **Drag model**, in EKF2's exact form, per body axis i ∈ {x, y}:
-  `a_i = b_i − ½·ρ·k_i·u_i·|u| − μ·√(ρ/1.225)·u_i`. Here:
-  - `k_i = 1/BCOEF_i`, `μ = MCOEF`, and `b_i` is the bias;
-  - `u = R_bnᵀ·(v − (w_n, w_e, 0))`, with `|u|` the norm of the body-frame horizontal pair
-    `(u_x, u_y)` as in `drag_fusion.cpp`;
+  `a_i = b_i − ½·ρ·k_eff·u_i·|u| − μ·√(ρ/1.225)·u_i`. Here:
+  - `k_eff = |(k_x·u_x, k_y·u_y)| / |(u_x, u_y)|`, `k_i = 1/BCOEF_i`, `μ = MCOEF`, and `b_i`
+    is the bias;
+  - `u = R_bnᵀ·(v − (w_n, w_e, 0))`, with `|u|` its 3D norm;
   - `a` is the body specific force.
+  - *2026-11-22, final review (R-25, R-26):* PX4 v1.15.4 `src/modules/ekf2/EKF/drag_fusion.cpp`
+    (`Ekf::fuseDrag`) takes `|u|` as `rel_wind_body.norm()`, the 3D body norm; this
+    constraint said "the norm of the body-frame horizontal pair", which was wrong. It also
+    blends BCOEF_X and _Y into `k_eff` for both axes whenever both are above 1, which they
+    always are once proposed; this constraint had `k_i` per axis. The fit takes
+    `(k_x, k_y) = κ·(cos φ, sin φ)` with φ searched with the wind.
 - **Drag findings and measures:**
   - Every drag finding is in job `drag` and is `info`, except the two warnings the spec names
     (`drag.ekf2` mismatch, `drag.tilt_check` disagreement).

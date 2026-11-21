@@ -331,10 +331,10 @@ def test_report_prints_param_set_lines(tmp_path, monkeypatch, capsys):
     assert cli.main(["analyze", str(src)]) == 0
     lines = capsys.readouterr().out.splitlines()
     block = lines[lines.index("Proposed parameters") + 1:][:4]
-    assert block == ["param set EKF2_BCOEF_X 40", "param set EKF2_BCOEF_Y 50",
+    assert block == ["param set EKF2_BCOEF_X 40", "param set EKF2_BCOEF_Y 50.1",
                      "param set EKF2_MCOEF 0.15", "param set EKF2_DRAG_CTRL 1"]
     proposals = read_results(tmp_path / "flight.results.json").proposals
-    assert proposals == {"EKF2_BCOEF_X": 40.0, "EKF2_BCOEF_Y": 50.0, "EKF2_MCOEF": 0.15,
+    assert proposals == {"EKF2_BCOEF_X": 40.0, "EKF2_BCOEF_Y": 50.1, "EKF2_MCOEF": 0.15,
                          "EKF2_DRAG_CTRL": 1}
 
 

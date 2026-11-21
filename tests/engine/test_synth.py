@@ -264,7 +264,9 @@ def _drag_model_error(log, bcoef, mcoef):
     """Max |logged body x/y specific force - EKF2's drag model| over the airborne 50 Hz
     instants, the model computed from the logged attitude and velocity and the true wind, and
     the model's largest value."""
-    # EKF2's model: a_i = b_i - 0.5 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i, k_i = 1/BCOEF_i
+    # EKF2's model (v1.15.4 drag_fusion.cpp): a_i = b_i - 0.5 rho k_eff u_i |u|
+    # - mu sqrt(rho / 1.225) u_i, |u| the 3D norm, k_eff = |(k_x u_x, k_y u_y)| / |(u_x, u_y)|
+    # with k_i = 1/BCOEF_i (both BCOEF above 1 here)
     rho, k, mu = 1.18, 1.0 / np.asarray(bcoef, dtype=float), mcoef
     wind = np.array([3.0, -2.0, 0.0])
     pos = log.topics[("vehicle_local_position", 0)]
@@ -278,9 +280,11 @@ def _drag_model_error(log, bcoef, mcoef):
     assert np.array_equal(acc["timestamp"][i_att], t)
     r = _dcm(np.stack([att[f"q[{i}]"][i_att] for i in range(4)]))
     v = np.stack([pos[a][i_pos] for a in ("vx", "vy", "vz")], axis=1)
-    u = np.einsum("nji,nj->ni", r, v - wind)[:, :2]
-    speed = np.hypot(u[:, 0], u[:, 1])[:, None]
-    model = -0.5 * rho * k * u * speed - mu * np.sqrt(rho / 1.225) * u
+    u3 = np.einsum("nji,nj->ni", r, v - wind)
+    u = u3[:, :2]
+    speed = np.linalg.norm(u3, axis=1)[:, None]
+    k_eff = (np.linalg.norm(k * u, axis=1) / np.linalg.norm(u, axis=1))[:, None]
+    model = -0.5 * rho * k_eff * u * speed - mu * np.sqrt(rho / 1.225) * u
     measured = np.stack([acc[f"xyz[{i}]"][i_att] for i in range(2)], axis=1)
     return float(np.abs(measured - model).max()), float(np.abs(model).max())
 
@@ -300,8 +304,10 @@ def test_strong_drag_flight_still_follows_the_model(bcoef, mcoef):
 
 
 def test_impossible_drag_raises():
+    # with EKF2's 3D |u| (no body z drag), BCOEF 10 and MCOEF 0.8 are balanced at up to 71 deg
+    # of tilt, the air along body z; BCOEF 5 and MCOEF 1.0 would need the vehicle past 80 deg
     with pytest.raises(RuntimeError, match="too strong"):
-        drag_flight_log(bcoef=(10.0, 10.0), mcoef=0.8)
+        drag_flight_log(bcoef=(5.0, 5.0), mcoef=1.0)
 
 
 def test_drag_flight_shape(drag_log):

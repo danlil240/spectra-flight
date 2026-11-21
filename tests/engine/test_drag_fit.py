@@ -71,6 +71,31 @@ def test_recovers_the_truth(default_samples, default_fit):
     assert g.letter == "A" and g.score == 3, g
 
 
+def test_ekf2s_blend_is_fitted():
+    """EKF2 blends BCOEF_X and _Y to |(k_x u_x, k_y u_y)| / |(u_x, u_y)| on both axes whenever
+    both are above 1 (drag_fusion.cpp). With unequal coefficients and the side wind every leg
+    has, the blend is what the flight shows; the fit recovers the coefficients inside their
+    intervals (measured 30.0 / 80.1 kg/m²). The per-axis fit before it gave 28.4 / 63.3."""
+    _, fit, g = fitted(bcoef=(30.0, 80.0))
+    assert 1.0 / fit.k == pytest.approx([30.0, 80.0], rel=0.02)
+    assert inside(1 / 30.0, fit.interval["k_x"])
+    assert inside(1 / 80.0, fit.interval["k_y"])
+    assert inside(0.15, fit.interval["mcoef"])
+    assert np.hypot(*(fit.wind_ne - [3.0, -2.0])) < 0.1
+    assert g.letter == "A", g
+
+
+def test_the_speed_is_the_3d_norm():
+    """EKF2's |u| is the norm of the 3D body air velocity, the vertical included: the tilt of a
+    fast leg puts some of it on body z (|u| / |u_x, u_y| up to about 1.2 on the 12 m/s legs of
+    the default flight). Without noise the fit gives the truth; the horizontal pair, with the
+    blend, gives 34.7 / 43.7 kg/m² and MCOEF 0.140 on the same samples."""
+    s = samples_of(noise=0.0)
+    fit = fit_drag(s, bootstrap=0)
+    assert 1.0 / fit.k == pytest.approx([40.0, 50.0], rel=1e-3)
+    assert fit.mcoef == pytest.approx(0.15, rel=1e-3)
+
+
 def test_board_tilt_is_a_bias():
     # the accelerometer rotated +1 deg about body y reads c*f_x + s*f_z, and f_z is about -g:
     # a bias of -g*sin(1 deg) on body x
@@ -144,6 +169,8 @@ def test_autopilot_wind_used_only_with_airspeed():
     _, fit, _ = fitted(autopilot_wind="airspeed")
     assert fit.wind_mode == "autopilot"
     assert np.hypot(*(fit.wind_ne - [3.0, -2.0])) < 0.05
+    assert 1.0 / fit.k == pytest.approx([40.0, 50.0], rel=0.03)  # phi solved with its wind
+    assert inside(1 / 40.0, fit.interval["k_x"]) and inside(1 / 50.0, fit.interval["k_y"])
     _, fit, _ = fitted(autopilot_wind="drag")
     assert fit.wind_mode == "solved"
 
@@ -156,22 +183,29 @@ def test_fit_time(default_samples):
 
 
 def test_bounded_solve_matches_lsq_linear():
-    # the fast active-set solve over the normal equations gives lsq_linear's answer
+    # the fast active-set solve over the normal equations gives lsq_linear's answer: unknowns
+    # (kappa, mu, b_x, b_y), kappa's column q_x on the x rows and q_y on the y rows
     rng = np.random.default_rng(3)
     n = 400
     q = rng.normal(size=(n, 2))
     lin = rng.normal(size=(n, 2))
     f = rng.normal(size=(n, 2)) + np.array([0.3, -0.2])
-    for f_case in (f, -q * 0.02 + 0.1 * rng.normal(size=(n, 2))):
-        a = np.zeros((2 * n, 5))
-        a[:n, 0], a[n:, 1] = q[:, 0], q[:, 1]
-        a[:n, 2], a[n:, 2] = lin[:, 0], lin[:, 1]
-        a[:n, 3], a[n:, 4] = 1.0, 1.0
+    cases = (f, -q * 0.02 + 0.1 * rng.normal(size=(n, 2)),  # kappa would be below 0
+             q * 0.02 - lin * 0.1 + 0.1 * rng.normal(size=(n, 2)))  # kappa 0.02, mu below 0
+    found = []
+    for f_case in cases:
+        a = np.zeros((2 * n, 4))
+        a[:n, 0], a[n:, 0] = q[:, 0], q[:, 1]
+        a[:n, 1], a[n:, 1] = lin[:, 0], lin[:, 1]
+        a[:n, 2], a[n:, 3] = 1.0, 1.0
         b = np.concatenate([f_case[:, 0], f_case[:, 1]])
-        ref = lsq_linear(a, b, bounds=([0, 0, 0, -np.inf, -np.inf], np.inf), tol=1e-12).x
+        ref = lsq_linear(a, b, bounds=([0, 0, -np.inf, -np.inf], np.inf), tol=1e-12).x
         g, h, ff = _normal_equations(q, lin, f_case, np.ones(n))
         x, _ = _bounded_solve(g, h, ff)
         assert x == pytest.approx(ref, abs=1e-8)
+        found.append(x)
+    assert found[1][0] == 0.0  # held at the bound exactly
+    assert found[2][0] > 0.0 and found[2][1] == 0.0
 
 
 def test_without_bootstrap(default_samples):

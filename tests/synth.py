@@ -679,11 +679,13 @@ def quad_hover_log(
 # --- the drag flight ---------------------------------------------------------------------
 #
 # A multicopter flying legs out and back at several speeds and yaws on two perpendicular lines,
-# whose body x/y specific force is exactly EKF2's multirotor drag model:
-#     a_i = b_i - 0.5 rho k_i u_i |u| - mu sqrt(rho / 1.225) u_i,  i = body x, y,
-# with k_i = 1 / EKF2_BCOEF_i, mu = EKF2_MCOEF, u = R_bn^T (v - (w_n, w_e, 0)) and |u| the norm
-# of (u_x, u_y). The attitude comes from force balance: thrust along body -z, that drag and
-# gravity give the flown acceleration.
+# whose body x/y specific force is exactly EKF2's multirotor drag model (PX4 v1.15.4
+# drag_fusion.cpp, Ekf::fuseDrag):
+#     a_i = b_i - 0.5 rho k_eff u_i |u| - mu sqrt(rho / 1.225) u_i,  i = body x, y,
+#     k_eff = |(k_x u_x, k_y u_y)| / |(u_x, u_y)|  (EKF2's blend, when both BCOEF are above 1),
+# with k_i = 1 / EKF2_BCOEF_i, mu = EKF2_MCOEF, u = R_bn^T (v - (w_n, w_e, 0)) and |u| its 3D
+# norm. The attitude comes from force balance: thrust along body -z, that drag and gravity give
+# the flown acceleration.
 
 DRAG_RATE_HZ = 100.0
 DRAG_HEIGHT_M = 10.0
@@ -695,6 +697,9 @@ _DRAG_SLEW_S = 4.0  # cosine yaw slew between the yaws, in a hover
 _DRAG_HOVER_S = 2.0  # after the climb and before the descent
 GRAVITY = 9.80665
 _ATTITUDE_TOL = 1e-10  # m/s^2, max |body x/y specific force - drag model| of the solved attitude
+# EKF2's model has no body z drag, so a drag too strong for the flight can be "balanced" by
+# tilting until the air comes along body z; a solved tilt beyond this is refused
+_MAX_TILT_DEG = 80.0
 
 DRAG_KNOBS: dict[str, object] = {
     "bcoef": (40.0, 50.0),  # EKF2_BCOEF_X, EKF2_BCOEF_Y (kg/m^2)
@@ -807,6 +812,10 @@ def _solve_attitude(f_ned: np.ndarray, v_air: np.ndarray, yaw: np.ndarray, drag)
                 raise RuntimeError(
                     "drag_flight_log: the force balance has no upright attitude (thrust would "
                     "point down); the drag is too strong for the flight")
+            if np.any(r[:, 2, 2] < math.cos(math.radians(_MAX_TILT_DEG))):
+                raise RuntimeError(
+                    f"drag_flight_log: the force balance tilts the vehicle beyond "
+                    f"{_MAX_TILT_DEG:g} deg; the drag is too strong for the flight")
             return r
         d_roll = (residual(roll + h, pitch) - res) / h
         d_pitch = (residual(roll, pitch + h) - res) / h
@@ -844,9 +853,19 @@ def _dcm_to_quaternion(r: np.ndarray) -> np.ndarray:
 
 
 def drag_specific_force(u: np.ndarray, rho: float, k: np.ndarray, mu: float) -> np.ndarray:
-    """EKF2's drag specific force (n, 2) on body x, y, from the body air velocity (n, >= 2)."""
-    speed = np.hypot(u[:, 0], u[:, 1])[:, None]
-    return -0.5 * rho * k * u[:, :2] * speed - mu * math.sqrt(rho / 1.225) * u[:, :2]
+    """EKF2's drag specific force (n, 2) on body x, y, from the body air velocity (n, 3), as
+    Ekf::fuseDrag predicts it: |u| is the 3D norm, and k_i = 1/BCOEF_i (0 for a BCOEF of 1 or
+    less, which EKF2 does not use) is blended to |(k_x u_x, k_y u_y)| / |(u_x, u_y)| on both
+    axes when both BCOEF are above 1."""
+    k = np.where(np.asarray(k) < 1.0, np.asarray(k, dtype=np.float64), 0.0)  # BCOEF > 1
+    speed = np.linalg.norm(u, axis=1)[:, None]
+    k_eff = np.broadcast_to(k, u[:, :2].shape)
+    if k[0] > 0.0 and k[1] > 0.0:
+        horizontal = np.hypot(u[:, 0], u[:, 1])
+        blend = np.hypot(k[0] * u[:, 0], k[1] * u[:, 1]) / np.where(horizontal > 0.0,
+                                                                     horizontal, 1.0)
+        k_eff = blend[:, None]
+    return -0.5 * rho * k_eff * u[:, :2] * speed - mu * math.sqrt(rho / 1.225) * u[:, :2]
 
 
 # Times (s) of the default drag flight's events: arm, takeoff, first leg, land, disarm, end.
