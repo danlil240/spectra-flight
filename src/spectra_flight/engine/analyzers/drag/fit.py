@@ -11,8 +11,9 @@ from its 5x5 normal equations. The wind is found by minimising what that solve l
 projection) with Nelder-Mead over (w_n, w_e).
 
 The wind enters the body frame through R(yaw)^T w; at one yaw its linear part is a constant, the
-same as a bias. With too little yaw spread the fit therefore solves one free body offset per axis
-in place of bias + wind, with the wind held at 0 ("not separated"). When EKF2 fused airspeed, its
+same as a bias. With too little yaw spread the free constants are therefore reported as one
+offset per axis in place of bias + wind, and the wind is not reported ("not separated"); it is
+still solved, so the speed-squared term sees the air velocity. When EKF2 fused airspeed, its
 wind is used as it is and only the linear part is solved ("autopilot"): with drag fusion alone the
 autopilot's wind comes from the logged coefficients and would hand them back. Otherwise the wind
 is always solved first: the yaw spread counts samples by airspeed, which needs it.
@@ -20,8 +21,9 @@ is always solved first: the yaw spread counts samples by airspeed, which needs i
 The 95 % intervals come from a moving-block bootstrap over BLOCK_S blocks within each stretch, so
 thousands of correlated samples are not treated as independent; each resample's outer solve
 starts from the optimum. The wind is also re-solved, with k and mu held and the biases re-fitted,
-on consecutive WINDOW_S windows that have their own yaw spread; a window that differs from the
-global wind by more than WIND_CHANGE_MS and its own bootstrap half-width marks it as changing.
+on consecutive windows of at least WINDOW_S, each grown until it has its own yaw spread; a window
+that differs from the global wind by more than WIND_CHANGE_MS and its own bootstrap half-width
+marks it as changing.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ from .samples import DragSamples
 
 SEPARATION_SPREAD = 0.25  # yaw spread below which wind and bias are not separated
 BLOCK_S = 10.0  # s, the bootstrap's block length
-WINDOW_S = 120.0  # s, the wind steadiness check's window
+WINDOW_S = 120.0  # s, the wind steadiness check's shortest window
 WIND_CHANGE_MS = 1.0  # m/s, a window wind this far from the global one (beyond its interval)
 
 SPREAD_AIRSPEED_MS = 2.0  # yaw spread counts samples above this airspeed
@@ -61,7 +63,7 @@ class DragFit:
     k: np.ndarray  # (2,) 1/BCOEF_x, 1/BCOEF_y, m^2/kg
     mcoef: float  # MCOEF, 1/s
     bias: np.ndarray | None  # (2,) m/s^2, body x, y accelerometer bias; None when not separated
-    offset: np.ndarray | None  # (2,) m/s^2, bias + the wind's constant part, when not separated
+    offset: np.ndarray | None  # (2,) m/s^2, the bias not separated from the wind; only then
     wind_ne: np.ndarray | None  # (2,) m/s north, east: solved, or the autopilot's mean
     wind_mode: str  # "solved" | "autopilot" | "not_separated"
     # 95 %: k_x k_y mcoef wind_n wind_e bias_x bias_y; (nan, nan) for what was not solved, and
@@ -241,21 +243,35 @@ def _yaw_spread(yaw: np.ndarray, u: np.ndarray) -> float:
     return float(1.0 - abs(np.exp(1j * yaw[fast]).mean()))
 
 
+def _window_spans(s: DragSamples, u: np.ndarray) -> list[tuple[float, float, np.ndarray]]:
+    """Consecutive windows (t0, t1, sample indices), each at least WINDOW_S long and grown by
+    BLOCK_S steps until its own yaw spread (airspeed u (2, n)) reaches SEPARATION_SPREAD. A
+    tail that never reaches it is left out."""
+    spans = []
+    start, t_last = float(s.t[0]), float(s.t[-1])
+    while start <= t_last:
+        end = start + WINDOW_S
+        while True:
+            idx = np.nonzero((s.t >= start) & (s.t < end))[0]
+            if len(idx) >= 2 and _yaw_spread(s.yaw[idx], u[:, idx]) >= SEPARATION_SPREAD:
+                spans.append((start, min(end, t_last), idx))
+                break
+            if end > t_last:
+                return spans
+            end += BLOCK_S
+        start = end
+    return spans
+
+
 def _wind_windows(s: DragSamples, x: np.ndarray, wind: np.ndarray, u: np.ndarray,
                   bootstrap: int, rng: np.random.Generator
                   ) -> tuple[list[tuple[float, float, float, float]], bool]:
-    """The wind re-solved on consecutive WINDOW_S windows with their own yaw spread, the
-    coefficients x[0:3] held and the biases re-fitted (a window's yaw spread is what separates
-    them from its wind), and whether any window differs from `wind` by more than WIND_CHANGE_MS
-    and its own bootstrap half-width."""
+    """The wind re-solved on each of _window_spans, the coefficients x[0:3] held and the
+    biases re-fitted (a window's yaw spread is what separates them from its wind), and whether
+    any window differs from `wind` by more than WIND_CHANGE_MS and its own bootstrap
+    half-width."""
     windows, changing = [], False
-    t_first, t_last = float(s.t[0]), float(s.t[-1])
-    for j in range(max(1, math.ceil((t_last - t_first) / WINDOW_S))):
-        t0 = t_first + j * WINDOW_S
-        t1 = t0 + WINDOW_S
-        idx = np.nonzero((s.t >= t0) & ((s.t < t1) | (s.t == t_last)))[0]
-        if len(idx) < 2 or _yaw_spread(s.yaw[idx], u[:, idx]) < SEPARATION_SPREAD:
-            continue
+    for t0, t1, idx in _window_spans(s, u):
         p = _Problem(s, idx)
         w_win, _ = _nelder_mead(lambda w, p=p: p.held_cost(x, w), wind, RESAMPLE_STEP_MS)
         weights = _resample_weights(_groups(s, idx), p.n, _block_length(s.t[idx]), bootstrap,
@@ -268,8 +284,18 @@ def _wind_windows(s: DragSamples, x: np.ndarray, wind: np.ndarray, u: np.ndarray
         off = float(np.hypot(*(w_win - wind)))
         beyond_interval = not off <= half  # also when there were no resamples (nan)
         changing |= bool(off > WIND_CHANGE_MS and beyond_interval)
-        windows.append((t0, min(t1, t_last), float(w_win[0]), float(w_win[1])))
+        windows.append((t0, t1, float(w_win[0]), float(w_win[1])))
     return windows, changing
+
+
+def _outer_solve(p: _Problem) -> np.ndarray:
+    """The wind minimising the inner solve's residual: Nelder-Mead from calm and from the four
+    compass points at START_SPEED_MS, the best kept."""
+    return min(
+        (_nelder_mead(lambda w: p.solve(w)[1], np.array(start), START_STEP_MS)
+         for start in ((0.0, 0.0), (START_SPEED_MS, 0.0), (0.0, START_SPEED_MS),
+                       (-START_SPEED_MS, 0.0), (0.0, -START_SPEED_MS))),
+        key=lambda found: found[1])[0]
 
 
 def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
@@ -283,23 +309,19 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
         mode, wind = "autopilot", np.asarray(s.autopilot_wind, dtype=np.float64)
         spread = _yaw_spread(s.yaw, p.air(wind))
     else:
-        # the yaw spread counts airspeed, so it is taken with the solved wind: with too little,
-        # that wind is not separated from the biases, and the offsets are fitted in calm air
-        wind = min(
-            (_nelder_mead(lambda w: p.solve(w)[1], np.array(start), START_STEP_MS)
-             for start in ((0.0, 0.0), (START_SPEED_MS, 0.0), (0.0, START_SPEED_MS),
-                           (-START_SPEED_MS, 0.0), (0.0, -START_SPEED_MS))),
-            key=lambda found: found[1])[0]
+        # the yaw spread counts airspeed, so it is taken with the solved wind. With too little,
+        # the wind's linear part is not separated from the biases: the constants are reported
+        # as offsets and the wind not at all, but the wind stays in the fit, so the speed-squared
+        # term still sees the air velocity (a body-frame constant would not: tilt turns R^T w)
+        wind = _outer_solve(p)
         spread = _yaw_spread(s.yaw, p.air(wind))
-        mode = "solved"
-        if spread < SEPARATION_SPREAD:
-            mode, wind = "not_separated", np.zeros(2)
+        mode = "solved" if spread >= SEPARATION_SPREAD else "not_separated"
     x, _ = p.solve(wind)
 
     draws = np.empty((bootstrap, 7))
     for r, wt in enumerate(weights):
         w_r = wind
-        if mode == "solved":
+        if mode != "autopilot":
             w_r, _ = _nelder_mead(lambda w, wt=wt: p.solve(w, wt)[1], wind, RESAMPLE_STEP_MS)
         draws[r, :5] = p.solve(w_r, wt)[0]
         draws[r, 5:] = w_r if w_r.ndim == 1 else wt @ w_r / wt.sum()

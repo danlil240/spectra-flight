@@ -46,6 +46,11 @@ def inside(value, interval):
     return interval[0] <= value <= interval[1]
 
 
+def window_offsets(fit):
+    return [math.hypot(w_n - fit.wind_ne[0], w_e - fit.wind_ne[1])
+            for _, _, w_n, w_e in fit.wind_windows]
+
+
 def test_recovers_the_truth(default_samples, default_fit):
     fit, g = default_fit
     bcoef = 1.0 / fit.k
@@ -56,6 +61,9 @@ def test_recovers_the_truth(default_samples, default_fit):
     assert inside(0.15, fit.interval["mcoef"])
     assert fit.resolved == {"k_x": True, "k_y": True}
     assert fit.wind_mode == "solved" and not fit.wind_changing
+    # a steady wind: every window agrees with the global wind far inside WIND_CHANGE_MS
+    assert len(fit.wind_windows) >= 3
+    assert max(window_offsets(fit)) < 0.1
     assert np.hypot(*(fit.wind_ne - [3.0, -2.0])) < 0.3
     assert fit.bias is not None and fit.offset is None
     assert fit.predicted.shape == (len(default_samples.t), 2)
@@ -80,12 +88,21 @@ def test_one_yaw_is_not_separated():
     assert fit.bias is None and fit.wind_ne is None and fit.offset is not None
     assert g.score <= 1 and g.limiting == "wind", g
     assert "bias" in g.reason
+    # the wind stays in the fit, so the speed-squared term sees the air velocity: the
+    # coefficients are not skewed by it (measured within 0.6 %; seeds 1-3 within 1.3 %)
+    assert 1.0 / fit.k == pytest.approx([40.0, 50.0], rel=0.03)
+    assert fit.mcoef == pytest.approx(0.15, rel=0.03)
+    assert inside(1 / 40.0, fit.interval["k_x"])
+    assert inside(1 / 50.0, fit.interval["k_y"])
+    assert inside(0.15, fit.interval["mcoef"])
 
 
 def test_turning_wind_lowers_the_grade():
     _, fit, g = fitted(wind_turn_deg=120.0)
     assert fit.wind_changing
-    assert len(fit.wind_windows) >= 2
+    # windows grow until they have their own yaw spread; two of three are well past 1 m/s
+    assert len(fit.wind_windows) >= 3
+    assert sum(off > 1.3 for off in window_offsets(fit)) >= 2
     assert g.score <= 2 and g.parts["wind"] == "B", g
 
 
