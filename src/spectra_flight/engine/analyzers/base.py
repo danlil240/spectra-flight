@@ -36,14 +36,22 @@ class AnalyzerOutput:
     checks: dict | None = None
 
 
+# What a check's `when` may select for a measure: "flight" nothing (a whole-flight number),
+# "mode" stretches of the air time, "sample" also conditions on signal samples, "event" stretches
+# of the whole log (counts of things that happen at an instant, on the ground too).
+SELECTIONS = ("flight", "mode", "sample", "event")
+
+
 @dataclass(frozen=True)
 class MeasureInfo:
     """One entry of the measure catalogue: a number an analyzer may publish and a check may
-    name. `unit` is the unit of the stored value ("fraction" for a share of 1)."""
+    name. `unit` is the unit of the stored value ("fraction" for a share of 1); `selection`
+    is what a check's `when` may select (one of SELECTIONS)."""
 
     name: str
     unit: str
     description: str
+    selection: str = "mode"
 
 
 class NotApplicable(Exception):

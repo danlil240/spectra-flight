@@ -177,16 +177,21 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
 
 MEASURES = (
     MeasureInfo("commands.sent_count", "commands",
-                "Commands in the log that change what the vehicle does"),
+                "Commands in the log that change what the vehicle does",
+                "event"),
     MeasureInfo("commands.rejected_count", "rejected",
                 "Acknowledgements that refuse such a command (rejected, denied, unsupported, "
-                "failed)"),
+                "failed)",
+                "event"),
     MeasureInfo("commands.unanswered_count", "commands",
-                "Such commands with no acknowledgement in the log within 1 s"),
+                "Such commands with no acknowledgement in the log within 1 s",
+                "event"),
     MeasureInfo("commands.other_rejected_count", "rejected",
-                "Refused requests for information, which are not flight commands"),
+                "Refused requests for information, which are not flight commands",
+                "event"),
     MeasureInfo("commands.ack_delay_max_s", "s",
-                "Longest time between a flight command and its acknowledgement"),
+                "Longest time between a flight command and its acknowledgement",
+                "event"),
 )
 
 ANALYZER = Analyzer("command_acks", "commands", ("*",), CANONICALS, run, MEASURES)

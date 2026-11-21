@@ -31,6 +31,7 @@ from typing import Any
 
 import yaml
 
+from .check_selection import SAMPLE_NAMES, Clause, parse_when
 from .results import Finding
 
 CHECK_LEVELS = ("fail", "warning")
@@ -40,9 +41,7 @@ OUTCOMES = ("fail", "warning", "pass", NOT_MEASURED)
 DEFAULT_SOURCE = "default"
 _DEFAULT_FILE = "checks_default.yaml"
 _FILE_KEYS = {"vehicle", "defaults", "checks"}
-_CHECK_KEYS = {"name", "measure", "max", "min", "level", "required"}
-# Keys of the main design's format that this version does not run yet.
-_NOT_YET = {"when", "min_duration_s"}
+_CHECK_KEYS = {"name", "measure", "max", "min", "level", "required", "when", "min_duration_s"}
 
 
 class CheckFileError(ValueError):
@@ -57,6 +56,9 @@ class Check:
     min: float | None = None
     level: str = "fail"
     required: bool = False
+    when: tuple[Clause, ...] = ()  # the part of the flight the measure is held over
+    when_text: str = ""  # `when` as written, for messages
+    min_duration_s: float = 0.0  # the least selected time for the check to count
 
     def holds(self, value: float) -> bool:
         return (self.max is None or value <= self.max) and (self.min is None or value >= self.min)
@@ -94,6 +96,42 @@ def _number(value: Any, where: str, key: str) -> float | None:
     return float(value)
 
 
+def _parse_selection(
+    item: dict, where: str, measure: str, selection: str
+) -> tuple[tuple[Clause, ...], str]:
+    """The `when` of a check, parsed and checked against what the measure's selection kind
+    takes: nothing for a whole-flight measure, span clauses for a mode or event measure, sample
+    clauses too for a sample measure, and `in_air == false` for an event measure only."""
+    if "when" not in item:
+        return (), ""
+    text = item["when"]
+    if not isinstance(text, str):
+        raise CheckFileError(f"{where}: when must be text, not {text!r}")
+    try:
+        clauses = parse_when(text)
+    except ValueError as exc:
+        raise CheckFileError(f"{where}: when {text!r}: {exc}") from exc
+    for clause in clauses:
+        if selection == "flight":
+            raise CheckFileError(
+                f"{where}: {measure} is a whole-flight number and takes no when "
+                f"(found {clause.name})"
+            )
+        if clause.name in SAMPLE_NAMES and selection != "sample":
+            raise CheckFileError(
+                f"{where}: {measure} cannot be selected by {clause.name}: only the "
+                "setpoint-response measures (commands.position.*, commands.altitude_*, "
+                "commands.velocity.*) take conditions on samples"
+            )
+        ground = clause.value is (clause.op == "!=")  # in_air == false, or in_air != true
+        if clause.name == "in_air" and ground and selection != "event":
+            raise CheckFileError(
+                f"{where}: {measure} is measured in the air, so in_air == false selects "
+                "nothing; only the command counts (commands.sent_count and the like) take it"
+            )
+    return clauses, text.strip()
+
+
 def _parse_check(item: Any, where: str, known: dict) -> Check:
     if not isinstance(item, dict):
         raise CheckFileError(f"{where}: a check must be a mapping, not {item!r}")
@@ -101,9 +139,6 @@ def _parse_check(item: Any, where: str, known: dict) -> Check:
     if not isinstance(name, str) or not name.strip():
         raise CheckFileError(f"{where}: a check needs a name")
     where = f"{where}, check {name!r}"
-    not_yet = sorted(_NOT_YET & item.keys())
-    if not_yet:
-        raise CheckFileError(f"{where}: {', '.join(not_yet)} is not supported yet")
     unknown = sorted(str(k) for k in item.keys() - _CHECK_KEYS)
     if unknown:
         raise CheckFileError(
@@ -131,7 +166,13 @@ def _parse_check(item: Any, where: str, known: dict) -> Check:
     level = item.get("level", "fail")
     if level not in CHECK_LEVELS:
         raise CheckFileError(f"{where}: level must be one of {CHECK_LEVELS}, not {level!r}")
-    return Check(name.strip(), measure, high, low, level, required)
+    when, when_text = _parse_selection(item, where, measure, known[measure][0].selection)
+    min_duration = _number(item.get("min_duration_s"), where, "min_duration_s")
+    if min_duration is not None and (not when or min_duration < 0):
+        reason = "needs a when" if not when else f"must be 0 or more, not {min_duration:g}"
+        raise CheckFileError(f"{where}: min_duration_s {reason}")
+    return Check(name.strip(), measure, high, low, level, required, when, when_text,
+                 min_duration or 0.0)
 
 
 def parse_checks(text: str, source: str, known: dict | None = None) -> tuple[CheckSet, str]:
@@ -239,6 +280,12 @@ def apply_checks(
     grouped: dict[str, tuple[Finding, list[tuple[Check, float | None, str]]]] = {}
     rows: list[dict] = []
     for check in checks.checks:
+        if check.when:
+            # Selection is evaluated in Task 2; until then a selected check is not measured and
+            # never sets the level of a whole-flight finding.
+            rows.append({"name": check.name, "measure": check.measure, "value": None,
+                         "outcome": NOT_MEASURED, "finding": None})
+            continue
         value = _value(measures, check.measure)
         outcome = _outcome(check, value)
         finding = carrier.get(check.measure)

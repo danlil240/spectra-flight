@@ -135,9 +135,9 @@ MEASURES = tuple(
     for key, title, unit, _, _, what in _ITEMS
     for info in (
         MeasureInfo(_names(key, unit)[0], unit,
-                    f"RMS distance of the vehicle {what}, in the air"),
+                    f"RMS distance of the vehicle {what}, in the air", "sample"),
         MeasureInfo(_names(key, unit)[1], unit,
-                    f"Largest distance of the vehicle {what}, in the air"),
+                    f"Largest distance of the vehicle {what}, in the air", "sample"),
     )
 )
 
