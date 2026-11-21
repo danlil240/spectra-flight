@@ -1,5 +1,6 @@
 {
  "closed_loop": {
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -42,6 +43,7 @@
   "commands.position.horizontal": "info",
   "commands.velocity.horizontal": "info",
   "commands.velocity.vertical": "info",
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -84,6 +86,7 @@
   "tuning.velocity.north.tracking": "info"
  },
  "fifo": {
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -117,6 +120,7 @@
   "tuning.rate.yaw.tracking": "pass"
  },
  "plain": {
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -147,6 +151,7 @@
   "tuning.rate.yaw.tracking": "pass"
  },
  "underdamped": {
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",
@@ -181,6 +186,7 @@
   "commands.position.horizontal": "info",
   "commands.velocity.horizontal": "info",
   "commands.velocity.vertical": "info",
+  "drag.not_measured": "info",
   "summary.accel_clipping": "pass",
   "summary.battery_min_voltage": "info",
   "summary.data_link_loss": "pass",

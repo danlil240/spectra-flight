@@ -1,7 +1,7 @@
 """PlotView: draws a PlotSpec as stacked Spectra canvases with a linked time axis.
 
-Panels over step lag or frequency are drawn on the same stack but are not linked to the time
-axis: they keep their own x range.
+Panels over step lag, frequency or airspeed are drawn on the same stack but are not linked to
+the time axis: they keep their own x range.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ _X_LABELS = {
     "time": "time since log start (s)",
     "lag": "time after step (s)",
     "frequency": "frequency (Hz)",
+    "airspeed": "airspeed (m/s)",
 }
 _CANVAS_SIZE = (900, 260)
 _SAME_RANGE_RTOL = 1e-5  # Spectra holds view limits as float32

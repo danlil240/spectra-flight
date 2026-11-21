@@ -16,7 +16,8 @@ from spectra_flight.engine.signals import Signal, parse_ref
 SCHEMA_VERSION = 1
 LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
 JOBS = ("summary", "tuning", "crash", "commands", "drag")
-PANEL_X = ("time", "lag", "frequency")  # what a panel's x axis is: log time, step lag, or Hz
+# what a panel's x axis is: log time, step lag, Hz, or airspeed in m/s
+PANEL_X = ("time", "lag", "frequency", "airspeed")
 
 
 @dataclass
@@ -45,7 +46,7 @@ class PlotPanel:
     ylabel: str
     signals: list[str]  # signal references
     labels: list[str] = field(default_factory=list)  # same length as signals, or empty
-    x: str = "time"  # one of PANEL_X; "lag"/"frequency" panels do not follow the timeline
+    x: str = "time"  # one of PANEL_X; only "time" panels follow the timeline
 
 
 @dataclass

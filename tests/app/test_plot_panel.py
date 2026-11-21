@@ -316,6 +316,24 @@ def test_lag_panel_is_not_linked_to_the_time_range(lag_view):
     assert view._panels[1].view == pytest.approx((0.0, 0.5), abs=1e-4)
 
 
+def test_airspeed_panel_is_not_linked_to_time(lag_view):
+    view = lag_view
+    view.show_plot(_lag_spec(x="airspeed"))
+    render(view)
+    emitted = []
+    view.time_range_changed.connect(lambda a, b: emitted.append((a, b)))
+    view.set_time_range(10.0, 20.0)
+    render(view)
+    assert emitted == [(10.0, 20.0)]
+    assert view._panels[0].view == pytest.approx((10.0, 20.0), abs=1e-4)
+    assert view._panels[1].view == pytest.approx((0.0, 0.5), abs=1e-4)
+    labels = []
+    for panel in view._panels:
+        panel.axes = type("A", (), {"set_xlabel": lambda self, t: labels.append(t)})()
+    view._label_time_axis()
+    assert labels == ["time since log start (s)", "airspeed (m/s)"]
+
+
 def test_zooming_a_lag_panel_emits_no_time_range(lag_view):
     view = lag_view
     view.show_plot(_lag_spec())

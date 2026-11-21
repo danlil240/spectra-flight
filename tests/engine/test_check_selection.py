@@ -46,7 +46,7 @@ def test_every_measure_declares_a_valid_selection():
     assert kinds["commands.sent_count"] == "event"
     assert kinds["commands.offboard.time_s"] == "mode"
     assert kinds["commands.limits.speed_ratio"] == "mode"
-    assert {n for n, k in kinds.items() if n.startswith("summary.")} == {
+    assert {n for n, k in kinds.items() if n.startswith(("summary.", "drag."))} == {
         n for n, k in kinds.items() if k == "flight"}
 
 
