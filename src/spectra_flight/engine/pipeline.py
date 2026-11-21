@@ -126,6 +126,7 @@ def analyze_log(
         events=sorted(output.events, key=lambda e: e["t"]),
         checks=output.checks,
         vehicle_file=None if vehicle_data is None else as_results_block(vehicle_data),
+        proposals=dict(output.proposals),
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects

@@ -77,8 +77,8 @@ class Results:
     of the same message (same text and level, occurrences less than 60 s apart) is collapsed
     into one event at the first occurrence that also carries `count` (int, at least 2) and
     `t_last` (float, time of the last occurrence); a single message has neither key. These
-    two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks` and a finding's
-    `measures` and `check`.
+    two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks`, `vehicle_file`,
+    `proposals` and a finding's `measures` and `check`.
 
     NaN and infinity are written as null, so any float field can read back as None.
     """
@@ -98,6 +98,9 @@ class Results:
     # {"file", "vehicle", "mass_kg", "mass_source", "values"}, see vehicle_file.py;
     # None when no vehicle file or mass was given (and in a file written before it existed).
     vehicle_file: dict | None = None
+    # Proposed autopilot parameters, name -> value ({} when none); None in a file written before
+    # proposals existed.
+    proposals: dict[str, float] | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""

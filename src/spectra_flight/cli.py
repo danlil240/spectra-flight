@@ -8,6 +8,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
+
 from spectra_flight import __version__
 from spectra_flight.engine import pipeline as pipeline_module
 from spectra_flight.engine import segments as segments_module
@@ -51,8 +53,14 @@ def _table(rows: list[tuple[str, ...]]) -> list[str]:
     ]
 
 
+def _param_value(value: float) -> str:
+    """A parameter value as `param set` takes it: no exponent, no trailing zeros (0.15, 40, 1)."""
+    return np.format_float_positional(float(value), trim="-")
+
+
 def format_results(results: Results, json_path: Path) -> list[str]:
-    """The plain-text report: summary block, then findings grouped by job."""
+    """The plain-text report: summary block, findings grouped by job, then the proposed
+    parameters as `param set` lines to paste into the autopilot's console."""
     lines = [f"Results: {json_path}", ""]
     if results.summary:
         lines.append("Summary")
@@ -67,6 +75,11 @@ def format_results(results: Results, json_path: Path) -> list[str]:
         rows = [("level", "finding", "value", "limit", "window")]
         rows += [(f.level, f.title, value_text(f), limit_text(f), _window(f)) for f in found]
         lines += ["  " + line for line in _table(rows)]
+        lines.append("")
+    if results.proposals:
+        lines.append("Proposed parameters")
+        lines += [f"param set {name} {_param_value(value)}"
+                  for name, value in results.proposals.items()]
         lines.append("")
     for item in results.not_applicable:
         lines.append(f"Not applicable: {item['analyzer']} ({item['reason']})")

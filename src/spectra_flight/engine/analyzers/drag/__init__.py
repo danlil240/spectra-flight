@@ -3,7 +3,9 @@
 One analyzer, drag_fit, for multicopters. With a grade of A, B or C it gives the fit (graded,
 with the wind, airspeed, residual and biases), the body x and y ballistic coefficients (with
 CdA and drag in N when the mass is known, and Cd with a reference area) and the momentum drag
-coefficient, each with its 95 % interval. With no grade it gives one finding, drag.not_measured:
+coefficient, each with its 95 % interval, and drag.ekf2: the EKF2 drag parameters it proposes
+(at A or B only) next to the ones the log flew with, a warning when drag fusion was on with
+values more than a factor of 2 off. With no grade it gives one finding, drag.not_measured:
 why, and what to fly. The fit is first run without its bootstrap: when the speed or the residual
 already rules a grade out, the intervals are not worth computing.
 """
@@ -42,6 +44,18 @@ CANONICALS = tuple(dict.fromkeys((
     "wind.east",
 )))
 
+# The range PX4 accepts for each proposed parameter. PX4 v1.15.4 (tag commit 99c40407ffd7),
+# src/modules/ekf2/module.yaml: EKF2_DRAG_CTRL (line 1034) type boolean; EKF2_BCOEF_X (line
+# 1053) and EKF2_BCOEF_Y (line 1068) min 0.0, max 200.0 kg/m^2; EKF2_MCOEF (line 1083) min 0,
+# max 1.0 1/s.
+EKF2_LIMITS: dict[str, tuple[float, float]] = {
+    "EKF2_BCOEF_X": (0.0, 200.0),
+    "EKF2_BCOEF_Y": (0.0, 200.0),
+    "EKF2_MCOEF": (0.0, 1.0),
+    "EKF2_DRAG_CTRL": (0.0, 1.0),  # boolean: 0 off, 1 on
+}
+MISMATCH_FACTOR = 2.0  # a flown value further than this from the proposal (either way) warns
+
 _AXES = {"x": ("front", 0, "SENS_BOARD_Y_OFF", "pitch"), "y": ("side", 1, "SENS_BOARD_X_OFF",
                                                                 "roll")}
 
@@ -58,6 +72,16 @@ def _num(value: float) -> str:
     return f"{value:#.3g}"
 
 
+def _param(value: float) -> str:
+    """A parameter value as `param set` takes it: the shortest float32 text, no exponent, no
+    trailing zeros (ULog parameters are float32, so a logged 0.15 reads 0.15)."""
+    return np.format_float_positional(np.float32(value), trim="-")
+
+
+def _listed(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
 def _from_deg(wind_ne: np.ndarray) -> int:
     """The direction the wind comes from, degrees clockwise from north (meteorological)."""
     toward = math.degrees(math.atan2(float(wind_ne[1]), float(wind_ne[0])))
@@ -66,6 +90,27 @@ def _from_deg(wind_ne: np.ndarray) -> int:
 
 def _hull(s: DragSamples) -> tuple[float, float]:
     return (s.stretches[0][0], s.stretches[-1][1])
+
+
+def _where(wind_ne: np.ndarray) -> str:
+    return f"{float(math.hypot(*wind_ne)):.1f} m/s from {_from_deg(wind_ne)}°"
+
+
+def _autopilot_drag_wind(s: DragSamples) -> np.ndarray | None:
+    """The autopilot's mean wind (north, east) when it came from drag fusion, else None."""
+    if s.wind_fusion != "drag" or s.autopilot_wind is None:
+        return None
+    rows = s.autopilot_wind[np.all(np.isfinite(s.autopilot_wind), axis=1)]
+    return rows.mean(axis=0) if len(rows) else None
+
+
+def _above(fit: DragFit, axis: str) -> tuple[float, str]:
+    """The lower bound an unresolved BCOEF is shown to be above (inf when there is none), and
+    its text, " (above N kg/m²)" or ""."""
+    hi = fit.interval[f"k_{axis}"][1]
+    if hi > 0.0:
+        return 1.0 / hi, f" (above {_num(1.0 / hi)} kg/m²)"
+    return math.inf, ""
 
 
 # --- what the analyzer gives -----------------------------------------------------------------
@@ -116,8 +161,7 @@ def _fit_finding(fit: DragFit, s: DragSamples, g: Grade) -> str:
                      f"{fit.yaw_spread:.2f}, so the legs need flying at several headings to "
                      "tell the two apart.")
     else:
-        speed = float(math.hypot(*fit.wind_ne))
-        where = f"{speed:.1f} m/s from {_from_deg(fit.wind_ne)}°"
+        where = _where(fit.wind_ne)
         if fit.wind_mode == "autopilot":
             parts.append(f"Wind {where} on average, taken from the autopilot's airspeed fusion.")
         elif fit.wind_changing:
@@ -127,6 +171,10 @@ def _fit_finding(fit: DragFit, s: DragSamples, g: Grade) -> str:
                          f"stretch differed by {off:.1f} m/s.")
         else:
             parts.append(f"Wind {where}, solved with the drag and steady.")
+    autopilot = _autopilot_drag_wind(s)
+    if autopilot is not None:  # its wind rests on the coefficients the log flew with
+        parts.append(f"The autopilot's wind, from drag fusion with the coefficients the log "
+                     f"flew with: {_where(autopilot)} on average.")
     p95 = fit.airspeed_p95
     parts.append(f"Airspeed up to {p95[0]:.1f} m/s along body x and {p95[1]:.1f} m/s along "
                  "body y (95th percentile).")
@@ -155,8 +203,7 @@ def _body(
     name = f"BCOEF_{axis.upper()}"
     key = f"k_{axis}"
     if not fit.resolved[key]:
-        hi = fit.interval[key][1]
-        above = f" (above {_num(1.0 / hi)} kg/m²)" if hi > 0.0 else ""
+        _, above = _above(fit, axis)
         return None, (f"{name} not resolved at the speeds flown{above}: the drag along body "
                       f"{axis} that grows with the square of the airspeed is too small to tell "
                       "from none.")
@@ -195,6 +242,136 @@ def _momentum(fit: DragFit, s: DragSamples) -> str:
         density = (f"the air density was not logged, so {rho:g} kg/m³ was assumed and the "
                    f"√(ρ/{RHO_REF:g}) correction is 1")
     return f"MCOEF {_num(fit.mcoef)} 1/s (95 %: {_num(lo)} to {_num(hi)}); {density}."
+
+
+def _proposals(fit: DragFit) -> tuple[dict[str, float], list[str]]:
+    """The proposed parameters (BCOEF to 3 significant figures, MCOEF to 0.01, each clamped
+    into EKF2_LIMITS; an unresolved BCOEF is its upper limit) and a sentence for each value
+    that is not simply the fit's."""
+    proposals: dict[str, float] = {}
+    notes: list[str] = []
+
+    def clamped(name: str, value: float, fitted: float, unit: str) -> float:
+        lo, hi = EKF2_LIMITS[name]
+        if lo <= value <= hi:
+            return value
+        end, which = (hi, "upper") if value > hi else (lo, "lower")
+        notes.append(f"{name} is held at its {which} limit, {_param(end)}: the fit gives "
+                     f"{_num(fitted)} {unit}.")
+        return end
+
+    for axis, (_, i, _, _) in _AXES.items():
+        name = f"EKF2_BCOEF_{axis.upper()}"
+        if fit.resolved[f"k_{axis}"]:
+            bcoef = 1.0 / float(fit.k[i])
+            proposals[name] = clamped(name, float(f"{bcoef:.3g}"), bcoef, "kg/m²")
+        else:
+            proposals[name] = EKF2_LIMITS[name][1]
+            _, above = _above(fit, axis)
+            notes.append(f"{name} is its upper limit, {_param(proposals[name])}: the body {axis} "
+                         f"drag was not resolved at the speeds flown{above}.")
+    proposals["EKF2_MCOEF"] = clamped("EKF2_MCOEF", round(fit.mcoef, 2), fit.mcoef, "1/s")
+    proposals["EKF2_DRAG_CTRL"] = 1.0
+    return proposals, notes
+
+
+def _ratio_text(name: str, flown: float, proposed: float, model: str) -> str | None:
+    """Why `flown` is more than MISMATCH_FACTOR from `proposed`, or None when it is not; 0 turns
+    the `model` off in EKF2."""
+    if flown <= 0.0:
+        if proposed <= 0.0:
+            return None
+        return (f"{name} (flown 0, which turns the {model} model off, where "
+                f"{_param(proposed)} is proposed)")
+    if proposed <= 0.0:
+        return f"{name} (flown {_param(flown)}, where 0 is proposed)"
+    ratio = flown / proposed
+    if ratio > MISMATCH_FACTOR:
+        return f"{name} (flown {_param(flown)}, {ratio:.1f} times the proposed {_param(proposed)})"
+    if ratio < 1.0 / MISMATCH_FACTOR:
+        return (f"{name} (flown {_param(flown)}, {1.0 / ratio:.1f} times less than the proposed "
+                f"{_param(proposed)})")
+    return None
+
+
+def _mismatches(fit: DragFit, proposals: dict[str, float], flown: dict[str, float]) -> list[str]:
+    """The flown parameters more than MISMATCH_FACTOR from the proposal. A flown BCOEF of 0
+    claims no body drag, so it matches an unresolved one; any other is compared with the
+    bound the flight shows it above (capped at the upper limit, which is the proposal), and
+    is off only when under half of it: it claims more body drag than the flight shows."""
+    found: list[str] = []
+    for axis in _AXES:
+        name = f"EKF2_BCOEF_{axis.upper()}"
+        if name not in flown:
+            continue
+        value = flown[name]
+        if fit.resolved[f"k_{axis}"]:
+            text = _ratio_text(name, value, proposals[name], f"body {axis} drag")
+            if text is not None:
+                found.append(text)
+            continue
+        above, _ = _above(fit, axis)
+        bound = min(above, EKF2_LIMITS[name][1])
+        if 0.0 < value < bound / MISMATCH_FACTOR:
+            shown = f"above {_num(above)} kg/m²" if math.isfinite(above) else "not resolved"
+            found.append(f"{name} (flown {_param(value)}, under half of {_num(bound)} kg/m², "
+                         f"where the flight shows the body {axis} BCOEF {shown})")
+    if "EKF2_MCOEF" in flown:
+        text = _ratio_text("EKF2_MCOEF", flown["EKF2_MCOEF"], proposals["EKF2_MCOEF"],
+                           "momentum drag")
+        if text is not None:
+            found.append(text)
+    return found
+
+
+def _ekf2(
+    ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade, out: AnalyzerOutput
+) -> Finding:
+    """The drag.ekf2 finding (and, at A or B, the proposals into `out`): the proposed values
+    next to the ones the log flew with; a warning when drag fusion was on and one is more than
+    a factor of 2 off."""
+    params = ctx.log.params
+    flown = {name: float(params[name]) for name in EKF2_LIMITS if name in params}
+    fusion_on = flown.get("EKF2_DRAG_CTRL", 0.0) > 0.0
+    log_parts = []
+    if flown:
+        log_parts.append("The log flew with "
+                         + _listed([f"{name} {_param(v)}" for name, v in flown.items()]) + ".")
+    missing = [name for name in EKF2_LIMITS if name not in flown]
+    if missing:
+        log_parts.append(_listed(missing) + (" is" if len(missing) == 1 else " are")
+                         + " not in the log.")
+    if "EKF2_DRAG_CTRL" in flown:
+        log_parts.append("Drag fusion was on, so the autopilot estimated the wind with its drag "
+                         "coefficients." if fusion_on else
+                         "Drag fusion was off, so the autopilot did not use its drag coefficients.")
+
+    level = "info"
+    if g.letter not in ("A", "B"):
+        parts = [f"No EKF2 drag parameters proposed: they are proposed only at grade A or B, "
+                 f"and this fit is grade {g.letter} ({g.reason}).", *log_parts]
+    else:
+        proposals, notes = _proposals(fit)
+        out.proposals.update(proposals)
+        parts = ["Proposed " + _listed([f"{name} {_param(v)}" for name, v in proposals.items()])
+                 + ".", *notes, *log_parts]
+        off = _mismatches(fit, proposals, flown)
+        if off:
+            parts.append(f"More than a factor of {MISMATCH_FACTOR:g} from the proposal: "
+                         + "; ".join(off) + ".")
+            if fusion_on:
+                level = "warning"
+                skew = "Such a mismatch skews the wind the autopilot estimates"
+                autopilot = _autopilot_drag_wind(s)
+                if autopilot is not None and fit.wind_mode == "solved":
+                    diff = math.hypot(*(autopilot - fit.wind_ne))
+                    skew += (f": its mean wind differed from the solved one by {diff:.1f} "
+                             "m/s")
+                parts.append(skew + ".")
+            else:
+                parts.append("That matters once drag fusion is on.")
+    return Finding("drag.ekf2", "drag", level, "EKF2 drag parameters", " ".join(parts), None,
+                   "", None, None, _hull(s), [])
 
 
 def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> AnalyzerOutput:
@@ -252,6 +429,9 @@ def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> A
         "drag.momentum", "drag", "info", "Momentum drag", _momentum(fit, s), fit.mcoef, "1/s",
         None, None, window, [], measures={"drag.mcoef": 1.0},
     ))
+
+    # drag.ekf2 (no measures: no check sets its level)
+    out.findings.append(_ekf2(ctx, s, fit, g, out))
 
     if fit.wind_ne is not None:
         out.measures["drag.wind_speed_ms"] = float(math.hypot(*fit.wind_ne))

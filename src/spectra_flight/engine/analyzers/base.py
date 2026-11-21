@@ -39,6 +39,9 @@ class AnalyzerOutput:
     derived: dict[str, Signal] = field(default_factory=dict)  # key is the name after "derived:"
     # Reasons a part of the analyzer could not run (one axis, say) while the rest did.
     not_applicable: list[str] = field(default_factory=list)
+    # Autopilot parameter values the analyzer proposes, name -> value (the `proposals` of the
+    # results file; the CLI prints them as `param set` lines).
+    proposals: dict[str, float] = field(default_factory=dict)
     # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
     checks: dict | None = None
 
@@ -76,7 +79,8 @@ class Analyzer:
 
 
 def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
-    """Add `part` to `into`; a repeated finding id, plot id or measure name raises ValueError."""
+    """Add `part` to `into`; a repeated finding id, plot id, measure name or proposed parameter
+    raises ValueError."""
     known_findings = {f.id for f in into.findings}
     known_plots = {p.id for p in into.plots}
     for finding in part.findings:
@@ -90,12 +94,16 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     for name in part.measures:
         if name in into.measures:
             raise ValueError(f"duplicate measure {name!r}")
+    for name in part.proposals:
+        if name in into.proposals:
+            raise ValueError(f"duplicate proposed parameter {name!r}")
     into.findings.extend(part.findings)
     into.plots.extend(part.plots)
     into.measures.update(part.measures)
     into.summary.update(part.summary)
     into.events.extend(part.events)
     into.derived.update(part.derived)
+    into.proposals.update(part.proposals)
 
 
 def run_analyzers(

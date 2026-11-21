@@ -4,13 +4,19 @@ with known coefficients and wind, then on the public logs."""
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from spectra_flight.engine import analyzers, segments, vehicle
 from spectra_flight.engine.analyzers import drag
-from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
+from spectra_flight.engine.analyzers.base import (
+    AnalysisContext,
+    AnalyzerOutput,
+    _merge,
+    run_analyzers,
+)
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import detect_vehicle
 from spectra_flight.engine.vehicle_file import VehicleData, with_mass
@@ -70,7 +76,7 @@ def test_the_job_is_registered_and_its_measures_declared():
 def test_default_flight(default_out):
     out = default_out
     ids = {f.id for f in out.findings}
-    assert ids == {"drag.fit", "drag.body.x", "drag.body.y", "drag.momentum"}
+    assert ids == {"drag.fit", "drag.body.x", "drag.body.y", "drag.momentum", "drag.ekf2"}
     fit = _finding(out, "drag.fit")
     assert fit.value == 3 and fit.unit == ""
     # the default wind is (3, -2) m/s north, east: 3.6 m/s blowing toward 326 deg, so it comes
@@ -144,6 +150,7 @@ def test_slow_flight_says_what_to_fly():
     # no drag numbers: the grade (0 = none) is the only measure
     assert out.measures["drag.grade"] == 0
     assert _drag_measures(out) == {"drag.grade"}
+    assert out.proposals == {}  # no drag.ekf2 either: not measured says it all
 
 
 def test_plots(default_out):
@@ -170,6 +177,141 @@ def test_plots(default_out):
     # the fitted curve follows the binned measurement
     binned, fitted = out.derived["drag.curve_x.binned"], out.derived["drag.curve_x.fitted"]
     assert np.abs(binned.y - fitted.y).max() < 0.3
+
+
+# --- the EKF2 proposal ------------------------------------------------------------------------
+PROPOSED = ["EKF2_BCOEF_X", "EKF2_BCOEF_Y", "EKF2_MCOEF", "EKF2_DRAG_CTRL"]
+
+
+def _flown(log, **params):
+    """The log with these parameters as flown."""
+    return replace(log, params={**log.params, **{k: float(v) for k, v in params.items()}})
+
+
+def _mismatch(detail):
+    """The sentence of a drag.ekf2 detail that names the parameters too far from the
+    proposal."""
+    return detail.split("from the proposal: ", 1)[1].split(". Such", 1)[0]
+
+
+@pytest.fixture(scope="module")
+def linear_log():
+    """Momentum drag only: the body drag is not resolved."""
+    return drag_flight_log(bcoef=(1e9, 1e9))
+
+
+def test_limits_are_px4s():
+    # PX4 v1.15.4, src/modules/ekf2/module.yaml
+    assert drag.EKF2_LIMITS == {
+        "EKF2_BCOEF_X": (0.0, 200.0), "EKF2_BCOEF_Y": (0.0, 200.0), "EKF2_MCOEF": (0.0, 1.0),
+        "EKF2_DRAG_CTRL": (0.0, 1.0),
+    }
+
+
+def test_proposal_at_a_or_b(default_out):
+    out = default_out
+    p = out.proposals
+    assert list(p) == PROPOSED
+    # BCOEF to 3 significant figures, MCOEF to 0.01
+    assert p["EKF2_BCOEF_X"] == float(f"{out.measures['drag.bcoef_x']:.3g}") == 40.0
+    assert p["EKF2_BCOEF_Y"] == float(f"{out.measures['drag.bcoef_y']:.3g}") == 50.0
+    assert p["EKF2_MCOEF"] == round(out.measures["drag.mcoef"], 2) == 0.15
+    assert p["EKF2_DRAG_CTRL"] == 1
+    for name, value in p.items():
+        lo, hi = drag.EKF2_LIMITS[name]
+        assert lo <= value <= hi
+    ekf2 = _finding(out, "drag.ekf2")
+    assert (ekf2.job, ekf2.level, ekf2.value, ekf2.measures) == ("drag", "info", None, {})
+    assert "EKF2_BCOEF_X 40" in ekf2.detail and "EKF2_MCOEF 0.15" in ekf2.detail
+    assert "not in the log" in ekf2.detail  # the synthetic log has no BCOEF or MCOEF
+
+    # a fit above the parameter's range is clamped into it, and the detail says so
+    out, _ = _run(drag_flight_log(bcoef=(300.0, 50.0)))
+    assert out.measures["drag.bcoef_x"] > 250.0
+    assert out.proposals["EKF2_BCOEF_X"] == drag.EKF2_LIMITS["EKF2_BCOEF_X"][1]
+    assert "upper limit" in _finding(out, "drag.ekf2").detail
+
+
+def test_no_proposal_below_b():
+    out, _ = _run(drag_flight_log(yaws_deg=(0,)))
+    assert out.measures["drag.grade"] == 1  # C: one heading, the wind not separated
+    assert out.proposals == {}
+    ekf2 = _finding(out, "drag.ekf2")
+    assert ekf2.level == "info"
+    assert "grade C" in ekf2.detail and "only at grade A or B" in ekf2.detail
+    assert "param set" not in ekf2.detail
+
+
+def test_unresolved_proposes_the_upper_limit(linear_log):
+    out, _ = _run(linear_log)
+    assert out.measures["drag.grade"] >= 2
+    upper = drag.EKF2_LIMITS["EKF2_BCOEF_X"][1]
+    assert out.proposals["EKF2_BCOEF_X"] == upper
+    assert out.proposals["EKF2_BCOEF_Y"] == drag.EKF2_LIMITS["EKF2_BCOEF_Y"][1]
+    assert out.proposals["EKF2_MCOEF"] == 0.15
+    detail = _finding(out, "drag.ekf2").detail
+    assert "upper limit" in detail and "not resolved" in detail
+
+
+def test_mismatch_warns_only_with_drag_fusion_on(default_log):
+    flown = {"EKF2_BCOEF_X": 100, "EKF2_BCOEF_Y": 100, "EKF2_MCOEF": 0.15}
+    out, _ = _run(_flown(default_log, EKF2_DRAG_CTRL=1, **flown))
+    ekf2 = _finding(out, "drag.ekf2")
+    assert ekf2.level == "warning"
+    # 100 / 40 = 2.5 is more than a factor of 2; 100 / 50 = 2.0 is not
+    mismatch = _mismatch(ekf2.detail)
+    assert "EKF2_BCOEF_X" in mismatch and "2.5 times" in mismatch
+    assert "EKF2_BCOEF_Y" not in mismatch and "EKF2_MCOEF" not in mismatch
+    assert out.proposals["EKF2_BCOEF_X"] == 40.0  # the proposal does not follow the log
+
+    out, _ = _run(_flown(default_log, EKF2_DRAG_CTRL=0, **flown))
+    assert _finding(out, "drag.ekf2").level == "info"
+    assert "Drag fusion was off" in _finding(out, "drag.ekf2").detail
+
+    # a flown MCOEF a third of the proposal warns too
+    out, _ = _run(_flown(default_log, EKF2_DRAG_CTRL=1, EKF2_BCOEF_X=40, EKF2_BCOEF_Y=50,
+                         EKF2_MCOEF=0.05))
+    ekf2 = _finding(out, "drag.ekf2")
+    assert ekf2.level == "warning"
+    mismatch = _mismatch(ekf2.detail)
+    assert "EKF2_MCOEF" in mismatch and "3.0 times" in mismatch and "EKF2_BCOEF" not in mismatch
+
+
+def test_mismatch_only_at_a_or_b():
+    log = drag_flight_log(yaws_deg=(0,), params={"EKF2_DRAG_CTRL": 1, "EKF2_BCOEF_X": 100,
+                                                 "EKF2_BCOEF_Y": 100, "EKF2_MCOEF": 0.15})
+    out, _ = _run(log)
+    assert _finding(out, "drag.ekf2").level == "info"
+
+
+def test_unresolved_mismatch_compares_with_the_bound(linear_log):
+    # the flight shows BCOEF far above the parameter's range, so the bound is its upper limit
+    upper = drag.EKF2_LIMITS["EKF2_BCOEF_X"][1]
+    base = {"EKF2_DRAG_CTRL": 1, "EKF2_BCOEF_Y": upper, "EKF2_MCOEF": 0.15}
+    out, _ = _run(_flown(linear_log, EKF2_BCOEF_X=0.4 * upper, **base))
+    ekf2 = _finding(out, "drag.ekf2")
+    assert ekf2.level == "warning"
+    mismatch = _mismatch(ekf2.detail)
+    assert "EKF2_BCOEF_X" in mismatch and "under half" in mismatch
+    assert "EKF2_BCOEF_Y" not in mismatch
+    for flown in (upper, 1.2 * upper, 0.6 * upper, 0.0):  # 0 turns the body drag model off
+        out, _ = _run(_flown(linear_log, EKF2_BCOEF_X=flown, **base))
+        assert _finding(out, "drag.ekf2").level == "info", flown
+
+
+def test_autopilot_wind_shown_with_drag_fusion(default_out):
+    out, _ = _run(drag_flight_log(autopilot_wind="drag"))
+    detail = _finding(out, "drag.fit").detail
+    # the synthetic autopilot's wind is the true one, so both read the same
+    assert detail.count("3.6 m/s from 146°") == 2
+    assert "solved with the drag" in detail and "autopilot" in detail
+    assert "autopilot" not in _finding(default_out, "drag.fit").detail
+
+
+def test_merge_refuses_a_repeated_proposal():
+    into = AnalyzerOutput(proposals={"EKF2_MCOEF": 0.15})
+    with pytest.raises(ValueError, match="EKF2_MCOEF"):
+        _merge(into, AnalyzerOutput(proposals={"EKF2_MCOEF": 0.2}))
 
 
 # --- the public logs --------------------------------------------------------------------------

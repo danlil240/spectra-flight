@@ -57,12 +57,16 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 - Check files: the limits behind every warning and failure are checks in a YAML file, not
   constants in the code. A built-in set runs by default; a file of your own tightens, relaxes
   or adds limits and gates a pipeline through the exit code. See "Check files" below.
+- Drag, for multicopters: EKF2's drag coefficients (`EKF2_BCOEF_X`, `EKF2_BCOEF_Y`,
+  `EKF2_MCOEF`) and the wind, fitted from a flight, graded, and proposed as `param set` lines.
+  See "Drag (multicopter)" below.
 
 ## What does not work yet
 
-Drag analysis, the identified vehicle model, crash investigation, fixed-wing and VTOL
-analyzers, and the HTML report. Logs from fixed-wing and VTOL vehicles
-get the flight summary only; the tuning analyzers report themselves as not applicable.
+The drag tilt check and power curve, vertical drag, the identified vehicle model, crash
+investigation, fixed-wing and VTOL analyzers, and the HTML report. Logs from fixed-wing and
+VTOL vehicles get the flight summary only; the tuning analyzers report themselves as not
+applicable.
 
 ## Logging for tuning
 
@@ -201,6 +205,69 @@ the log with `when`-selected checks on the hover, the mission and the rate loops
 parameters pass; tripled rate gains or a third of the position gain fail, and the tests marked
 `sitllog` keep it so on its logs (`spike/sitl-logs/` or `SPECTRA_FLIGHT_SITL_LOGS`; skipped
 when absent).
+
+## Drag (multicopter)
+
+```
+spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
+```
+
+Fits EKF2's multirotor drag model to the flight: per body axis x and y, the ballistic
+coefficient (`EKF2_BCOEF_X`, `EKF2_BCOEF_Y`, kg/m²) and the momentum drag coefficient
+(`EKF2_MCOEF`, 1/s), in the form EKF2 uses them, with one steady wind and the accelerometer
+biases solved together with them. Each coefficient has a 95 % interval.
+
+What to fly: straight legs at several speeds, out and back on two perpendicular lines, nose
+first, on a calm day, above 10 m; then the same legs at other headings, so the wind can be
+told from accelerometer bias. Grade A needs an airspeed of 8 m/s along a body axis (95th
+percentile). A flight that cannot support a fit gives one finding, "Drag not measured", with
+the reason and what to fly.
+
+`--vehicle FILE` names a YAML file of the vehicle's physical data; every field is optional.
+With the mass, the body drag findings add the drag area CdA and the drag in N at 5 and
+10 m/s; with the reference areas, the drag coefficient Cd. `--mass-kg` gives the take-off mass
+of this flight and overrides the file's.
+
+```yaml
+vehicle: quad_x500
+type: multicopter
+mass_kg: 2.10
+reference_area_m2: {front: 0.045, side: 0.050, top: 0.110}
+propulsion:
+  rotor_count: 4
+  prop_diameter_m: 0.254   # sets the height above which samples count
+```
+
+The fit's grade is A, B or C, the worst of its parts: the airspeed reached, how the wind was
+handled, the width of the intervals, the residual, the air density source and the
+accelerometer source. The "Drag fit" finding names the part that set it.
+
+- The wind and a constant accelerometer bias look the same while the vehicle keeps one
+  heading. With too little change of heading the wind is "not separated from sensor bias":
+  the fit solves one offset per axis in place of both, the coefficients still come from how
+  the drag changes with speed, and the grade is at most C.
+- A body axis flown too slowly to show drag that grows with the square of the airspeed is
+  "not resolved at the speeds flown (above N kg/m²)". It does not lower the grade.
+
+At grade A or B the report lists the proposed values after the findings, ready to paste into
+the PX4 console (the MAVLink shell, or the MAVLink Console in QGroundControl):
+
+```
+Proposed parameters
+param set EKF2_BCOEF_X 40
+param set EKF2_BCOEF_Y 50
+param set EKF2_MCOEF 0.15
+param set EKF2_DRAG_CTRL 1
+```
+
+BCOEF is given to 3 significant figures and MCOEF to 0.01, each within the range PX4 accepts;
+an unresolved BCOEF is proposed at its upper limit, 200. `EKF2_DRAG_CTRL 1` turns drag fusion
+on, so EKF2 estimates the wind from these coefficients. The "EKF2 drag parameters" finding
+shows the proposal next to the values the log flew with. It is a warning when drag fusion was
+on and a flown value is more than a factor of 2 from the proposal (an unresolved BCOEF: when
+the flown value is under half the bound), since that skews the wind EKF2 estimates. At grade C
+nothing is proposed, and the finding says why. The proposals are also in the results file,
+under `proposals`.
 
 ## App
 

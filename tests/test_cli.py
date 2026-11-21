@@ -315,3 +315,41 @@ def test_mass_alone_makes_a_vehicle_block(log_file, tmp_path):
     assert cli.main(["analyze", str(log_file), "--quiet", "--mass-kg", "1.2"]) == 0
     block = read_results(tmp_path / "flight.results.json").vehicle_file
     assert block["mass_kg"] == 1.2 and block["vehicle"] == ""
+
+
+# --- proposed parameters ----------------------------------------------------------------------
+def test_report_prints_param_set_lines(tmp_path, monkeypatch, capsys):
+    from spectra_flight.engine.analyzers import drag
+    from tests.synth import drag_flight_log
+
+    src = tmp_path / "flight.ulg"
+    src.write_bytes(b"")
+    monkeypatch.setattr(
+        pipeline, "load_ulog", lambda p, topics=None: replace(drag_flight_log(), path=Path(p))
+    )
+    monkeypatch.setattr(cli, "ALL", drag.ANALYZERS)
+    assert cli.main(["analyze", str(src)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    block = lines[lines.index("Proposed parameters") + 1:][:4]
+    assert block == ["param set EKF2_BCOEF_X 40", "param set EKF2_BCOEF_Y 50",
+                     "param set EKF2_MCOEF 0.15", "param set EKF2_DRAG_CTRL 1"]
+    proposals = read_results(tmp_path / "flight.results.json").proposals
+    assert proposals == {"EKF2_BCOEF_X": 40.0, "EKF2_BCOEF_Y": 50.0, "EKF2_MCOEF": 0.15,
+                         "EKF2_DRAG_CTRL": 1}
+
+
+def test_no_proposals_no_block(log_file, tmp_path, capsys):
+    assert cli.main(["analyze", str(log_file)]) == 0
+    assert "Proposed parameters" not in capsys.readouterr().out
+    assert read_results(tmp_path / "flight.results.json").proposals == {}
+
+
+def test_a_results_file_without_proposals_reads(log_file, tmp_path):
+    assert cli.main(["analyze", str(log_file), "--quiet"]) == 0
+    path = tmp_path / "flight.results.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["proposals"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    results = read_results(path)
+    assert results.proposals is None
+    assert not any("Proposed" in line for line in cli.format_results(results, path))
