@@ -108,6 +108,12 @@ def _build() -> dict[str, list[str]]:
     # while it fuses airspeed or drag; otherwise the topic is declared but holds no samples.
     table["wind.north"] = ["wind.windspeed_north"]
     table["wind.east"] = ["wind.windspeed_east"]
+    # True airspeed, m/s, NAN when invalid: EKF2 fuses airspeed_validated, or the raw airspeed
+    # topic when that is missing (v1.15.4 EKF2.cpp, UpdateAirspeedSample).
+    table["air.true_airspeed"] = [
+        "airspeed_validated.true_airspeed_m_s",
+        "airspeed.true_airspeed_m_s",
+    ]
 
     for i in range(3):
         table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]

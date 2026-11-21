@@ -48,8 +48,9 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
         integrator_windup=True, velocity_loop=True, gyro_fifo=True, closed_loop=True,
         commands=True,
     )
-    # the drag fit's signals (specific force, air density, the estimator's wind): drag flight
-    drag = drag_flight_log(autopilot_wind="drag")
+    # the drag fit's signals (specific force, air density, the estimator's wind, the airspeed
+    # sensor's): a drag flight whose wind came from airspeed fusion
+    drag = drag_flight_log(autopilot_wind="airspeed")
     unresolved = [name for name in CANONICAL if resolve(log, name) is None
                   and resolve(drag, name) is None]
     assert unresolved == []

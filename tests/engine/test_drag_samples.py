@@ -146,5 +146,14 @@ def test_autopilot_wind():
     assert s.autopilot_wind.shape == (len(s.t), 2)
     assert s.autopilot_wind == pytest.approx(np.tile([3.0, -2.0], (len(s.t), 1)))
 
-    s, _ = prepare_samples(context(drag_flight_log(autopilot_wind="airspeed")))
+    log = drag_flight_log(autopilot_wind="airspeed")
+    s, _ = prepare_samples(context(log))
     assert s.wind_fusion == "airspeed"
+    # EKF2_ARSP_THR > 0 alone is not airspeed fusion: without airspeed data in the log, the
+    # wind is not taken from it (nor from drag fusion, which is off here)
+    assert log.params["EKF2_ARSP_THR"] > 0
+    s, _ = prepare_samples(context(without(log, "airspeed_validated")))
+    assert s.wind_fusion is None
+    s, _ = prepare_samples(context(dataclasses.replace(
+        without(log, "airspeed_validated"), params={**log.params, "EKF2_DRAG_CTRL": 1.0})))
+    assert s.wind_fusion == "drag"

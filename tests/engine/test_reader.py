@@ -100,8 +100,9 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
     ]
     # No public log flies Offboard, so none holds offboard_control_mode. EKF2 publishes `wind`
     # only while it fuses airspeed or drag, which none of them does (the format is there).
+    # Nor does any have an airspeed sensor.
     offboard_only = {"offboard.heartbeat"}
-    wind_only = {"wind.north", "wind.east"}
+    wind_only = {"wind.north", "wind.east", "air.true_airspeed"}
     assert set(none) == offboard_only | wind_only
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
     fifo_only = {"gyro_fifo.dt"}

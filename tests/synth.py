@@ -998,6 +998,11 @@ def drag_flight_log(**overrides) -> FlightLog:
         topics[("wind", 0)] = _topic(
             t10, windspeed_north=wind[at10, 0], windspeed_east=wind[at10, 1],
             variance_north=np.full(n10, 0.1), variance_east=np.full(n10, 0.1))
+    if o["autopilot_wind"] == "airspeed":  # the sensor EKF2 took the wind from
+        air_speed = np.linalg.norm((vel - wind)[at10], axis=1)
+        topics[("airspeed_validated", 0)] = _topic(
+            t10, true_airspeed_m_s=air_speed, calibrated_airspeed_m_s=air_speed,
+            indicated_airspeed_m_s=air_speed)
 
     params = {
         "SYS_AUTOSTART": 1100.0, "MAV_TYPE": 2.0, "CA_ROTOR_COUNT": 4.0,

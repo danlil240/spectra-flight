@@ -47,6 +47,7 @@ CANONICALS = tuple(dict.fromkeys((
     "air.rho",
     "wind.north",
     "wind.east",
+    "air.true_airspeed",
 )))
 
 # EKF2_LIMITS (the range PX4 accepts for each proposed parameter) lives in limits.py, beside
@@ -271,9 +272,10 @@ def _momentum(fit: DragFit, s: DragSamples) -> str:
 
 
 def _proposals(fit: DragFit) -> tuple[dict[str, float], list[str]]:
-    """The proposed parameters (BCOEF to 3 significant figures, MCOEF to 0.01, each clamped
-    into EKF2_LIMITS; an unresolved BCOEF is its upper limit) and a sentence for each value
-    that is not simply the fit's."""
+    """The proposed parameters (BCOEF to 3 significant figures, MCOEF to 2, each clamped into
+    EKF2_LIMITS; an unresolved BCOEF is its upper limit) and a sentence for each value that is
+    not simply the fit's. MCOEF is above 0 at A or B (a 0 has no relative interval and grades
+    none), and 2 significant figures keep it so: never the 0.00 that turns momentum drag off."""
     proposals: dict[str, float] = {}
     notes: list[str] = []
 
@@ -302,7 +304,7 @@ def _proposals(fit: DragFit) -> tuple[dict[str, float], list[str]]:
                 why = f"was not resolved at the speeds flown{_above(fit, axis)[1]}"
             notes.append(f"{name} is its upper limit, {_param(proposals[name])}: the body {axis} "
                          f"drag {why}.")
-    proposals["EKF2_MCOEF"] = clamped("EKF2_MCOEF", round(fit.mcoef, 2), fit.mcoef, "1/s")
+    proposals["EKF2_MCOEF"] = clamped("EKF2_MCOEF", float(f"{fit.mcoef:.2g}"), fit.mcoef, "1/s")
     proposals["EKF2_DRAG_CTRL"] = 1.0
     return proposals, notes
 

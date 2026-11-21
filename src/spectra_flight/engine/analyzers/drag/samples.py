@@ -59,10 +59,11 @@ def min_height(ctx: AnalysisContext) -> float:
     return MIN_HEIGHT_M
 
 
-def wind_fusion(params: dict[str, float]) -> str | None:
-    """What EKF2 fused the wind from: airspeed (EKF2_ARSP_THR > 0), else drag
+def wind_fusion(params: dict[str, float], has_airspeed: bool) -> str | None:
+    """What EKF2 fused the wind from: airspeed (EKF2_ARSP_THR > 0 and airspeed data in the
+    log: the parameter alone does not mean there was a sensor), else drag
     (EKF2_DRAG_CTRL > 0), else None."""
-    if params.get("EKF2_ARSP_THR", 0.0) > 0:
+    if params.get("EKF2_ARSP_THR", 0.0) > 0 and has_airspeed:
         return "airspeed"
     if params.get("EKF2_DRAG_CTRL", 0.0) > 0:
         return "drag"
@@ -227,6 +228,7 @@ def prepare_samples(ctx: AnalysisContext) -> tuple[DragSamples | None, str]:
     ref = topic_map.resolve(ctx.log, "specific_force.x")
     accel_source = parse_ref(ref)[1] if ref is not None else "vehicle_acceleration"
     wind = _stacked(ctx, ["wind.north", "wind.east"])
+    airspeed = _stacked(ctx, ["air.true_airspeed"])  # its rows are finite: there was data
     autopilot_wind = None if wind is None else np.stack(
         [np.interp(t, wind[0], wind[1][:, i]) for i in range(2)], axis=1)
 
@@ -243,5 +245,5 @@ def prepare_samples(ctx: AnalysisContext) -> tuple[DragSamples | None, str]:
         accel_source=accel_source,
         stretches=stretches,
         autopilot_wind=autopilot_wind,
-        wind_fusion=wind_fusion(ctx.log.params),
+        wind_fusion=wind_fusion(ctx.log.params, airspeed is not None),
     ), ""

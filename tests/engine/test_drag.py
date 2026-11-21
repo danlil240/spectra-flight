@@ -503,6 +503,38 @@ def test_an_axis_not_flown_is_not_read(default_log):
     assert drag._mismatches(fit, drag._proposals(fit)[0], {"EKF2_BCOEF_Y": 10.0}) != []
 
 
+# --- proposal details -------------------------------------------------------------------------
+def test_proposal_clamps_and_rounding(default_log):
+    """A BCOEF above 200 whose interval reaches 200 or below is resolved for EKF2 and held at
+    its upper limit; MCOEF has 2 significant figures, so a small one is never 0.00."""
+    from spectra_flight.engine.analyzers.drag.fit import fit_drag
+    from spectra_flight.engine.analyzers.drag.limits import beyond_ekf2, body_resolved
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    s, _ = prepare_samples(ctx)
+    fit = fit_drag(s, bootstrap=20)
+    weak = replace(fit, k=np.array([1.0 / 250.0, fit.k[1]]),
+                   interval={**fit.interval, "k_x": (1.0 / 400.0, 1.0 / 150.0)},
+                   resolved={"k_x": True, "k_y": True})
+    assert not beyond_ekf2(weak, "x") and body_resolved(weak)["k_x"]
+    proposals, notes = drag._proposals(weak)
+    assert proposals["EKF2_BCOEF_X"] == 200.0
+    assert "EKF2_BCOEF_X is held at its upper limit, 200: the fit gives 250 kg/m²." in notes
+
+    for mcoef, proposed in ((0.004237, 0.0042), (0.1537, 0.15), (0.0461, 0.046)):
+        assert drag._proposals(replace(fit, mcoef=mcoef))[0]["EKF2_MCOEF"] == proposed
+
+
+def test_low_yaw_spread_says_not_separated_never_assumed_calm(default_out):
+    out, _ = _run(drag_flight_log(yaws_deg=(0,)))
+    assert "Wind not separated from sensor bias" in _finding(out, "drag.fit").detail
+    assert "not separated from sensor bias" in _finding(out, "drag.ekf2").detail  # the grade's
+    for found in (out, default_out):
+        texts = [t for f in found.findings for t in (f.title, f.detail)]
+        assert not any("assumed calm" in t for t in [*texts, *found.proposal_notes])
+
+
 def test_proposal_notes(default_out, linear_log):
     assert default_out.proposal_notes == ["From the drag fit, grade A."]
     out, _ = _run(linear_log)
