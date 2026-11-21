@@ -41,12 +41,14 @@ the plan is listed under "Calls to review".
 - **Grade** (`drag/grade.py`). The worst of six parts, the first part with that letter named:
   airspeed (95th percentile per body axis ≥ 8, 5, 3 m/s for A, B, C), the wind (not
   separated: C; changing: B), the relative half-width of the intervals (≤ 0.15, 0.30, 0.60;
-  MCOEF and the resolved BCOEFs only), the R² of the fit (≥ 0.8, 0.6, 0.3), the density
+  MCOEF and the resolved BCOEFs only, see below), the R² of the fit (≥ 0.8, 0.6, 0.3), the density
   source (assumed: B) and the accelerometer source (`sensor_combined`: B).
 - **The analyzer** `drag_fit` (job `drag`, multicopters): `drag.fit` (the grade, the wind and
   how it was handled, airspeed, residual, biases, a board-alignment hint for a large bias),
   `drag.body.x` / `.y` (BCOEF, with the mass CdA and the drag in N at 5 and 10 m/s, with an
-  area Cd; "not resolved at the speeds flown (above N kg/m²)" when the interval reaches 0),
+  area Cd; "not resolved at the speeds flown (above N kg/m²)" when the interval reaches 0,
+  and "not resolved for EKF2" when the whole BCOEF interval lies above 200 kg/m², the largest
+  `EKF2_BCOEF_X|Y`: the drag is below what EKF2 can represent),
   `drag.momentum`, `drag.ekf2`, `drag.tilt_check`, and `drag.not_measured` with what to fly.
   Measures `drag.bcoef_x|y`, `drag.mcoef`, `drag.cda_x|y_m2`, `drag.cd_x|y`,
   `drag.wind_speed_ms`, `drag.airspeed_max_ms`, `drag.fit_rms_ms2` and `drag.grade` (0 when
@@ -60,6 +62,11 @@ the plan is listed under "Calls to review".
   the CLI report prints them as `param set` lines under "Proposed parameters". `drag.ekf2` is
   a warning when drag fusion is on in the log and a flown value is more than a factor of 2
   from the proposal.
+- **Resolved, for EKF2** (`drag/limits.py`, R-22). The fit calls a body term resolved when its
+  95 % interval clears 0. A term whose whole BCOEF interval lies above PX4's largest
+  `EKF2_BCOEF` (200 kg/m², `EKF2_LIMITS`) is real but too small for EKF2, so `body_resolved`
+  counts it as not resolved for the grade's interval part, the BCOEF, CdA and Cd measures and
+  the proposal (200), in that one place.
 - **Tilt cross-check** (`drag/tilt.py`). On steady level samples (kinematic acceleration
   under 0.3 m/s², climb rate under 0.3 m/s), the drag per unit mass from the tilt, `g·tan(tilt)`,
   against the fit's; the median ratio less 1, in %, with a block-bootstrap interval. A warning
@@ -83,38 +90,42 @@ east–west line, 6 s at speed and a 2 s hold between legs; the whole set at yaw
 
 | Run | `SIH_KDV` | MCOEF (95 %) | Expected | Error | Wind | Biases x, y | BCOEF | R² | Grade |
 |---|---|---|---|---|---|---|---|---|---|
-| `drag-kdv015` | 0.15 | 0.1448 (0.140 to 0.147) | 0.1503 | −3.7 % | 0.36 m/s | −0.004, −0.041 m/s² | not resolved (above 1333, 818 kg/m²) | 0.62 | B (residual) |
-| `drag-kdv030` | 0.30 | 0.2913 (0.282 to 0.294) | 0.3007 | −3.1 % | 0.23 m/s | +0.029, +0.047 m/s² | not resolved (above 557, 544 kg/m²) | 0.84 | A |
-| `drag-kdv015-first` | 0.15 | 0.1441 (0.132 to 0.147) | 0.1503 | −4.1 % | 0.35 m/s | −0.013, −0.023 m/s² | BCOEF_Y "resolved", ±132 % | 0.62 | none |
+| `drag-kdv015-first` | 0.15 | 0.1441 (0.132 to 0.147) | 0.1503 | −4.1 % | 0.35 m/s | −0.013, −0.023 m/s² | x above 460; y 321 to 4814 kg/m², beyond EKF2 | 0.624 | B (residual) |
+| `drag-kdv015` | 0.15 | 0.1448 (0.140 to 0.147) | 0.1503 | −3.7 % | 0.36 m/s | −0.004, −0.041 m/s² | above 1333, 818 kg/m² | 0.617 | B (residual) |
+| `drag-kdv030` | 0.30 | 0.2913 (0.282 to 0.294) | 0.3007 | −3.1 % | 0.23 m/s | +0.029, +0.047 m/s² | above 557, 544 kg/m² | 0.844 | A |
 
-Both accepted runs propose `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200 (not resolved, so the upper
-limit), `EKF2_MCOEF` 0.14 and 0.29, and `EKF2_DRAG_CTRL` 1. The tilt cross-check reads −10.2 %
-and −9.6 % (info).
+`drag-kdv015-first` and `drag-kdv015` are two flights with the same file, and all three runs
+pass the same acceptance. All propose `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200 (not resolved, so
+the upper limit), `EKF2_MCOEF` 0.14, 0.14 and 0.29, and `EKF2_DRAG_CTRL` 1. The tilt
+cross-check reads −9.3 %, −10.2 % and −9.6 % (info).
 
 What the numbers say about SIH and about the fit:
 
-- **MCOEF is 3 to 4 % low, and its interval misses the truth.** The fit uses the estimator's
-  velocity. With SIH's ground-truth velocity in its place the same samples give 0.1489 and
-  0.2996 (−0.9 % and −0.4 %): the estimate runs 1 to 2 % fast on the long legs. The interval
-  covers the fit's noise, not the estimator's error.
+- **MCOEF is 3 to 4 % low, and its interval misses the truth** (R-23, a known limit). The fit
+  uses the estimator's velocity, which runs 1 to 2.5 % fast on the long legs against SIH's
+  ground truth. With the ground-truth velocity in its place the same samples give 0.1478,
+  0.1489 and 0.2996 (−1.7, −0.9 and −0.4 %). The interval covers the fit's noise, not the
+  estimator's error.
 - **The residual is SIH's accelerometer noise**: 0.5, 1.7 and 1.4 m/s² per sample (x, y, z)
   in `sih.cpp`, through the 30 Hz filter and logged at 20 Hz, about 0.6 m/s² per 10 Hz bin on
-  body y. At `SIH_KDV` 0.15 the drag reaches 1.5 m/s², so R² is 0.62, two hundredths above
-  the B threshold.
+  body y. At `SIH_KDV` 0.15 the drag reaches 1.5 m/s², so R² is 0.617 and 0.624, two
+  hundredths above the B threshold of 0.6 (R-23, a known limit).
 - **The wind and the biases come from the estimator's accelerometer bias correction**
   (`vehicle_acceleration`): on `sensor_combined`'s raw accelerometer the wind is under
   0.04 m/s and the biases under 0.004 m/s².
-- **The first flight with `SIH_KDV` 0.15 was not measured.** The body-y speed-squared term
-  came out "resolved", its interval (BCOEF 320 to 4800 kg/m²) just clear of 0 and ±132 % wide,
-  which grades none. With ground-truth velocity it is not resolved and the grade is B, so the
-  term is the velocity estimate's error, not drag. A second flight with the same file passed;
-  the acceptance tests read it, and `drag-kdv015-first` is kept with a test that pins its
-  result. One flight in three failed this way; more flights would say how often it happens.
-  See "Not done, and open" for the analyzer change that would stop it.
-- **The tilt cross-check reads about −10 %**: the fit's drag is below `g·tan(tilt)` by more
-  than the MCOEF's 3 to 4 %. Inside the 20 % warning margin, and not explained.
+- **The first flight with `SIH_KDV` 0.15 led to R-22.** Its body-y speed-squared term came out
+  statistically "resolved": the interval just clears 0, as a BCOEF 321 to 4814 kg/m², ±132 %
+  wide. With ground-truth velocity it is not resolved, so the term is the velocity estimate's
+  error, not drag. Before R-22 its width graded the flight none; a second flight with the same
+  file passed. Since R-22 the term counts as not resolved (all of it is above 200), the flight
+  grades B like the second one, and both pass the same acceptance.
+- **The tilt cross-check reads −9 to −10 %**: the fit's drag is below `g·tan(tilt)` by more
+  than the MCOEF's 3 to 4 %. Inside the 20 % warning margin, and not explained (R-23, a known
+  limit).
 - **The gate's stock flight** (`stock-2`, `SIH_KDV` 1.0) is not measured: its BCOEF_X comes
-  out "resolved" with a ±99 % interval, the same pattern, and body y was barely flown.
+  out statistically resolved with a ±99 % interval, 16 to 309 kg/m², which reaches into
+  EKF2's range, so R-22 does not apply and the width grades none. Body y was barely flown
+  (1.3 m/s at the 95th percentile).
 
 ## Values that moved
 
@@ -129,6 +140,7 @@ From the plan's starting values:
 | The slow-flight test | `speeds=(1, 2)` gives none | the same in calm air; in a 3.6 m/s wind it is honestly C by airspeed (R-10) | the grade is on airspeed, as the design says |
 | `drag.grade` when not measured | absent | 0 (R-17) | the design's measure list defines 0 = none |
 | Quick path | one fit | a fit without the bootstrap first; the bootstrap only when the flight can be graded (R-15) | the 2 s budget on the public logs |
+| Resolved BCOEF | the interval clears 0 | and its whole BCOEF interval is not above 200 kg/m² (R-22) | a tiny term from the velocity estimate's error graded an SIH flight none |
 | Unresolved BCOEF mismatch | flown under half the flight's bound warns | flown under half of min(bound, 200) warns (R-20) | PX4 cannot hold more than 200, so the literal bound flagged every legal value |
 | Tilt check minimum | about 50 samples | 600 samples (60 s), and only samples whose tilt drag is at least 0.2 m/s² (R-21) | 50 let a flight with 2 s legs through; 60 s is six bootstrap blocks |
 | Full test suite | about 5 minutes | about 15 minutes (R-4) | measured: 869 tests before this task |
@@ -155,9 +167,9 @@ were.
 - **Biases are unknowns, and the wind is solved, not assumed** (design calls). On SIH the
   biases come back under 0.05 m/s² and the wind under 0.4 m/s, both traced to the
   estimator's accelerometer bias correction.
-- **The SIH acceptance reads the second flight with `SIH_KDV` 0.15**, not the first, which was
-  not measured. Both are kept and both are tested; the choice is disclosed here and in the
-  test, and it is the reviewer's to undo.
+- **R-22, resolved for EKF2.** A BCOEF interval wholly above 200 kg/m² counts as not
+  resolved. It hides a real but weak body drag (the finding gives its interval), which EKF2
+  could not use anyway.
 - **R-14, not separated.** The world-frame wind solve with free offsets is better than the
   body-frame offset the plan asked for on the synthetic one-yaw flight; it has not met a real
   single-heading log.
@@ -183,16 +195,16 @@ were.
   synthetic flight, and the wind-steadiness check, the tilt check and the board-alignment hint
   have met no real air.
 - **Vertical drag**: it needs the thrust model of the vehicle-model milestone.
-- **A speed-squared term "resolved" beyond PX4's range.** On SIH the velocity estimate's error
-  can make a BCOEF come out "resolved" with its whole interval above 200 kg/m² (the first
-  `SIH_KDV` 0.15 flight; `stock-2`), and its width then grades the flight none. Counting such a
-  term as not resolved (EKF2 cannot use it, the reasoning of R-20) would grade those flights;
-  it is an analyzer change, not made here.
-- **MCOEF intervals leave out the velocity estimate's error** (1 to 2 % on SIH), so they miss
-  the truth by about that much.
-- **The tilt cross-check's −10 % on SIH**, beyond the MCOEF's own error, is not explained.
-- **`drag.fit` says the fit explains "62%" in its grade sentence and "61 %" in its residual
-  sentence** (R² 0.617, rounded in `grade.py`, floored in the finding).
+- **Known limits (R-23):**
+  - MCOEF intervals leave out the velocity estimate's error (1 to 2.5 % on SIH against its
+    ground truth), so they miss the truth by about that much;
+  - at `SIH_KDV` 0.15 the grade is B by R² 0.617 and 0.624, two hundredths above the 0.6
+    threshold, set by SIH's accelerometer noise and the 20 Hz `vehicle_acceleration` log rate;
+  - the tilt cross-check's −9 to −10 % on SIH, beyond the MCOEF's own error, is not
+    explained.
+- **A BCOEF statistically resolved but reaching into EKF2's range with a wide interval**
+  (`stock-2`: 16 to 309 kg/m², ±99 %) still grades none. That is the rule as designed; whether
+  the velocity estimate's error is behind it there too was not looked into.
 - **Deferred minors worth a follow-up** (the review notes, summarised):
   - samples: the height is measured from the first takeoff for every span (a log with flights
     from different elevations); specific-force gaps neither split a stretch nor mark a bin;

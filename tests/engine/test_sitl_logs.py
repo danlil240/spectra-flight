@@ -5,9 +5,9 @@ The logs come from `examples/sitl-gate/run_sitl.sh PARAM_FILE spike/sitl-logs/<r
 v1.15.4 SIH, the scripted flight of fly.py): stock-1 to stock-3 with params/stock.params, and
 bad_rate_gain and weak_position_gain with the files of those names; drag-kdv015 and
 drag-kdv030 with `FLY_ARGS="--pattern drag"` and params/drag_kdv015.params and
-params/drag_kdv030.params (drag-kdv015-first is an earlier flight with drag_kdv015.params, see
-its test). Put them in SPECTRA_FLIGHT_SITL_LOGS (default spike/sitl-logs); the tests skip when
-they are absent.
+params/drag_kdv030.params, and drag-kdv015-first, an earlier flight with drag_kdv015.params.
+Put them in SPECTRA_FLIGHT_SITL_LOGS (default spike/sitl-logs); the tests skip when they are
+absent.
 """
 
 from __future__ import annotations
@@ -178,8 +178,10 @@ def test_a_value_that_is_not_a_number_is_refused(sitl_log, tmp_path):
 # SIH v1.15.4's drag is -SIH_KDV * v on the inertial velocity: no quadratic term and no wind.
 # The fit's MCOEF is referred to sea level (a = -MCOEF * sqrt(rho / 1.225) * u), so SIH's
 # SIH_KDV / SIH_MASS comes back as SIH_KDV / SIH_MASS / sqrt(mean rho / 1.225), and the body
-# drag (BCOEF) is not resolved.
-DRAG_RUNS = {"drag-kdv015": 0.15, "drag-kdv030": 0.30}  # run -> SIH_KDV of its file
+# drag (BCOEF) is not resolved: either statistically, or beyond the largest EKF2_BCOEF (the
+# velocity estimate's error can make a tiny speed-squared term come out, see the record).
+# run -> SIH_KDV of its file; drag-kdv015-first and drag-kdv015 are two flights of one file
+DRAG_RUNS = {"drag-kdv015-first": 0.15, "drag-kdv015": 0.15, "drag-kdv030": 0.30}
 RHO_SEA_LEVEL = 1.225
 
 
@@ -248,7 +250,9 @@ def test_sih_body_drag_is_not_resolved(drag_run, run):
         assert body["value"] is None
         assert "not resolved" in body["detail"], body["detail"]
         assert f"drag.bcoef_{axis}" not in results["measures"]
-    assert fit.resolved == {"k_x": False, "k_y": False}
+    from spectra_flight.engine.analyzers.drag.limits import body_resolved
+
+    assert body_resolved(fit) == {"k_x": False, "k_y": False}
 
 
 @pytest.mark.parametrize("run", sorted(DRAG_RUNS))
@@ -269,27 +273,14 @@ def test_sih_grade_is_a_or_b_with_a_proposal(drag_run, run):
     assert "EKF2_MCOEF" in results["proposals"]
 
 
-def test_the_first_kdv015_flight_is_not_measured(drag_run):
-    """The first of two flights with drag_kdv015.params (kept as drag-kdv015-first; the
-    acceptance above reads the second) is not measured: the speed-squared term along body y
-    comes out "resolved", its 95 % interval just clear of 0, and so wide that the interval part
-    of the grade is none. Its whole interval lies beyond PX4's largest EKF2_BCOEF_Y (200 kg/m²),
-    and a fit with SIH's ground-truth velocity in place of the estimate does not resolve it: the
-    term is the velocity estimate's error, not drag. MCOEF itself is within 10 %."""
-    _, results, findings, fit, params, rho = drag_run("drag-kdv015-first")
-    assert results["measures"]["drag.grade"] == 0
-    assert "BCOEF_Y" in findings["drag.not_measured"]["detail"]
-    assert fit.resolved == {"k_x": False, "k_y": True}
-    assert 1.0 / fit.interval["k_y"][1] > 200.0
-    expected = params["SIH_KDV"] / params["SIH_MASS"] / math.sqrt(rho / RHO_SEA_LEVEL)
-    assert fit.mcoef == pytest.approx(expected, rel=0.10)
-
-
 def test_the_gate_flight_gives_a_drag_result_or_not_measured(gate):
-    """stock-2 (the gate's flight: a hover, a mission at 8 m/s, a slow offboard square): either
-    graded or not measured, and analysed without an error."""
+    """stock-2 (the gate's flight: a hover, a mission at 8 m/s, a slow offboard square, with
+    SIH_KDV 1.0) is analysed without an error and not measured: its BCOEF_X comes out
+    statistically resolved with a ±99 % interval (16 to 309 kg/m²), which reaches into EKF2's
+    range, so it counts and grades none."""
     code, results, _ = gate("stock-2")
     assert code == 0
-    ids = {f["id"] for f in results["findings"] if f["job"] == "drag"}
-    assert len(ids & {"drag.fit", "drag.not_measured"}) == 1, ids
-    assert "drag.grade" in results["measures"]
+    found = {f["id"]: f for f in results["findings"] if f["job"] == "drag"}
+    assert set(found) == {"drag.not_measured"}
+    assert "the widest 95 % interval (BCOEF_X) is ±99%" in found["drag.not_measured"]["detail"]
+    assert results["measures"]["drag.grade"] == 0

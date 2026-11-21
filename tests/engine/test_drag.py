@@ -3,6 +3,7 @@ with known coefficients and wind, then on the public logs."""
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import replace
 
@@ -140,6 +141,60 @@ def test_unresolved_body_drag():
     assert "drag.mcoef" in out.measures
 
 
+def test_body_drag_beyond_ekf2s_range_is_not_resolved():
+    """A weak body drag (BCOEF 1000 kg/m², noisy) the fit resolves statistically, but whose whole
+    interval lies above the largest EKF2_BCOEF (200): not resolved for the grade, the measures
+    and the proposal, and the finding says why."""
+    from spectra_flight.engine.analyzers.drag import limits
+    from spectra_flight.engine.analyzers.drag.fit import fit_drag
+    from spectra_flight.engine.analyzers.drag.grade import grade
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+
+    log = drag_flight_log(bcoef=(1000.0, 50.0), noise=1.0)
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    s, _ = prepare_samples(ctx)
+    fit = fit_drag(s)
+    lo, hi = fit.interval["k_x"]
+    assert fit.resolved["k_x"] and lo > 0.0  # statistically resolved
+    assert 1.0 / hi > limits.EKF2_LIMITS["EKF2_BCOEF_X"][1] == 200.0
+    assert limits.beyond_ekf2(fit, "x") and not limits.beyond_ekf2(fit, "y")
+    assert limits.body_resolved(fit) == {"k_x": False, "k_y": True}
+    # counted, its interval (more than ±30 %) would set the grade; it does not
+    assert (hi - lo) / 2.0 / fit.k[0] > 0.30
+    g = grade(fit, s)
+    assert g.parts["interval"] == "A" and g.letter == "A"
+
+    data = VehicleData(mass_kg=2.0, area_front_m2=0.05, area_side_m2=0.04)
+    out, _ = _run(log, data)
+    assert out.measures["drag.grade"] == 3
+    body_x = _finding(out, "drag.body.x")
+    assert body_x.value is None
+    assert "not resolved" in body_x.detail
+    assert "below what EKF2_BCOEF_X can represent" in body_x.detail
+    assert f"{1.0 / hi:.0f} to {1.0 / lo:.0f} kg/m²" in body_x.detail
+    assert "200 kg/m²" in body_x.detail
+    assert not {"drag.bcoef_x", "drag.cda_x_m2", "drag.cd_x"} & set(out.measures)
+    assert {"drag.bcoef_y", "drag.cda_y_m2", "drag.cd_y"} <= set(out.measures)
+    assert out.proposals["EKF2_BCOEF_X"] == 200.0
+    assert "below what it can represent" in _finding(out, "drag.ekf2").detail
+
+
+def test_the_share_explained_reads_the_same_everywhere(default_log, default_out):
+    """R² as a percentage is written one way, by grade.explained, in the grade's reason and in
+    the drag.fit detail."""
+    from spectra_flight.engine.analyzers.drag.fit import fit_drag
+    from spectra_flight.engine.analyzers.drag.grade import explained, grade
+    from spectra_flight.engine.analyzers.drag.samples import prepare_samples
+
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    s, _ = prepare_samples(ctx)
+    fit = fit_drag(s, bootstrap=0)
+    share = explained(fit)
+    assert share == f"{math.floor(fit.r2 * 100)} %"
+    assert f"the fit explains {share} of the drag signal" in grade(fit, s).reasons["residual"]
+    assert f"the fit explains {share} of the body x, y" in _finding(default_out, "drag.fit").detail
+
+
 def test_slow_flight_says_what_to_fly():
     # calm air: the airspeed is the ground speed, 2 m/s at most
     out, na = _run(drag_flight_log(speeds=(1, 2), wind_ne=(0, 0)))
@@ -226,11 +281,13 @@ def test_proposal_at_a_or_b(default_out):
     assert "EKF2_BCOEF_X 40" in ekf2.detail and "EKF2_MCOEF 0.15" in ekf2.detail
     assert "not in the log" in ekf2.detail  # the synthetic log has no BCOEF or MCOEF
 
-    # a fit above the parameter's range is clamped into it, and the detail says so
+    # a BCOEF whose whole interval is above the parameter's range is not resolved for EKF2: the
+    # upper limit is proposed, and the detail says why
     out, _ = _run(drag_flight_log(bcoef=(300.0, 50.0)))
-    assert out.measures["drag.bcoef_x"] > 250.0
+    assert "drag.bcoef_x" not in out.measures
     assert out.proposals["EKF2_BCOEF_X"] == drag.EKF2_LIMITS["EKF2_BCOEF_X"][1]
-    assert "upper limit" in _finding(out, "drag.ekf2").detail
+    detail = _finding(out, "drag.ekf2").detail
+    assert "upper limit" in detail and "below what it can represent" in detail
 
 
 def test_no_proposal_below_b():

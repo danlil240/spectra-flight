@@ -21,7 +21,8 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
 from .fit import RHO_REF, DragFit, fit_drag
-from .grade import Grade, grade
+from .grade import Grade, explained, grade
+from .limits import EKF2_LIMITS, beyond_ekf2, body_resolved
 from .samples import DragSamples, prepare_samples
 from .tilt import TILT_WARN_PCT, TiltCheck, steady_seconds, tilt_check
 
@@ -45,16 +46,8 @@ CANONICALS = tuple(dict.fromkeys((
     "wind.east",
 )))
 
-# The range PX4 accepts for each proposed parameter. PX4 v1.15.4 (tag commit 99c40407ffd7),
-# src/modules/ekf2/module.yaml: EKF2_DRAG_CTRL (line 1034) type boolean; EKF2_BCOEF_X (line
-# 1053) and EKF2_BCOEF_Y (line 1068) min 0.0, max 200.0 kg/m^2; EKF2_MCOEF (line 1083) min 0,
-# max 1.0 1/s.
-EKF2_LIMITS: dict[str, tuple[float, float]] = {
-    "EKF2_BCOEF_X": (0.0, 200.0),
-    "EKF2_BCOEF_Y": (0.0, 200.0),
-    "EKF2_MCOEF": (0.0, 1.0),
-    "EKF2_DRAG_CTRL": (0.0, 1.0),  # boolean: 0 off, 1 on
-}
+# EKF2_LIMITS (the range PX4 accepts for each proposed parameter) lives in limits.py, beside
+# the rule that counts a BCOEF beyond it as not resolved; it is re-exported here.
 MISMATCH_FACTOR = 2.0  # a flown value further than this from the proposal (either way) warns
 
 _AXES = {"x": ("front", 0, "SENS_BOARD_Y_OFF", "pitch"), "y": ("side", 1, "SENS_BOARD_X_OFF",
@@ -112,6 +105,27 @@ def _above(fit: DragFit, axis: str) -> tuple[float, str]:
     if hi > 0.0:
         return 1.0 / hi, f" (above {_num(1.0 / hi)} kg/m²)"
     return math.inf, ""
+
+
+def _beyond(fit: DragFit, axis: str) -> str:
+    """For a BCOEF beyond EKF2's range: " (95 %: L to H kg/m², all above U, the largest
+    EKF2_BCOEF_<AXIS>)"."""
+    lo, hi = fit.interval[f"k_{axis}"]
+    name = f"EKF2_BCOEF_{axis.upper()}"
+    return (f" (95 %: {_num(1.0 / hi)} to {_num(1.0 / lo)} kg/m², all above "
+            f"{_param(EKF2_LIMITS[name][1])} kg/m², the largest {name})")
+
+
+def _unresolved(fit: DragFit, axis: str) -> str:
+    """Why the body drag along `axis` counts as not resolved, one sentence without its period."""
+    name = f"BCOEF_{axis.upper()}"
+    if beyond_ekf2(fit, axis):
+        return (f"{name} not resolved for EKF2{_beyond(fit, axis)}: the drag along body {axis} "
+                f"that grows with the square of the airspeed is below what EKF2_{name} can "
+                "represent")
+    _, above = _above(fit, axis)
+    return (f"{name} not resolved at the speeds flown{above}: the drag along body {axis} that "
+            "grows with the square of the airspeed is too small to tell from none")
 
 
 # --- what the analyzer gives -----------------------------------------------------------------
@@ -180,7 +194,7 @@ def _fit_finding(fit: DragFit, s: DragSamples, g: Grade) -> str:
     parts.append(f"Airspeed up to {p95[0]:.1f} m/s along body x and {p95[1]:.1f} m/s along "
                  "body y (95th percentile).")
     parts.append(f"Residual {fit.residual_rms:.2f} m/s²: the fit explains "
-                 f"{math.floor(max(fit.r2, 0.0) * 100):.0f} % of the body x, y specific force.")
+                 f"{explained(fit)} of the body x, y specific force.")
     c = _constant(fit)
     x, y = (f"{round(float(v), 2) + 0.0:+.2f}" for v in c)  # + 0.0: no "-0.00"
     if fit.bias is None:
@@ -203,11 +217,8 @@ def _body(
     side, i, _, _ = _AXES[axis]
     name = f"BCOEF_{axis.upper()}"
     key = f"k_{axis}"
-    if not fit.resolved[key]:
-        _, above = _above(fit, axis)
-        return None, (f"{name} not resolved at the speeds flown{above}: the drag along body "
-                      f"{axis} that grows with the square of the airspeed is too small to tell "
-                      "from none.")
+    if not body_resolved(fit)[key]:
+        return None, _unresolved(fit, axis) + "."
     bcoef = 1.0 / float(fit.k[i])
     lo, hi = fit.interval[key]
     out.measures[f"drag.bcoef_{axis}"] = bcoef
@@ -261,16 +272,20 @@ def _proposals(fit: DragFit) -> tuple[dict[str, float], list[str]]:
                      f"{_num(fitted)} {unit}.")
         return end
 
+    resolved = body_resolved(fit)
     for axis, (_, i, _, _) in _AXES.items():
         name = f"EKF2_BCOEF_{axis.upper()}"
-        if fit.resolved[f"k_{axis}"]:
+        if resolved[f"k_{axis}"]:
             bcoef = 1.0 / float(fit.k[i])
             proposals[name] = clamped(name, float(f"{bcoef:.3g}"), bcoef, "kg/m²")
         else:
             proposals[name] = EKF2_LIMITS[name][1]
-            _, above = _above(fit, axis)
+            if beyond_ekf2(fit, axis):
+                why = f"is below what it can represent{_beyond(fit, axis)}"
+            else:
+                why = f"was not resolved at the speeds flown{_above(fit, axis)[1]}"
             notes.append(f"{name} is its upper limit, {_param(proposals[name])}: the body {axis} "
-                         f"drag was not resolved at the speeds flown{above}.")
+                         f"drag {why}.")
     proposals["EKF2_MCOEF"] = clamped("EKF2_MCOEF", round(fit.mcoef, 2), fit.mcoef, "1/s")
     proposals["EKF2_DRAG_CTRL"] = 1.0
     return proposals, notes
@@ -301,12 +316,13 @@ def _mismatches(fit: DragFit, proposals: dict[str, float], flown: dict[str, floa
     bound the flight shows it above (capped at the upper limit, which is the proposal), and
     is off only when under half of it: it claims more body drag than the flight shows."""
     found: list[str] = []
+    resolved = body_resolved(fit)
     for axis in _AXES:
         name = f"EKF2_BCOEF_{axis.upper()}"
         if name not in flown:
             continue
         value = flown[name]
-        if fit.resolved[f"k_{axis}"]:
+        if resolved[f"k_{axis}"]:
             text = _ratio_text(name, value, proposals[name], f"body {axis} drag")
             if text is not None:
                 found.append(text)

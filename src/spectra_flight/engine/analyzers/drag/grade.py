@@ -11,6 +11,7 @@ import math
 from dataclasses import dataclass
 
 from .fit import DragFit
+from .limits import body_resolved
 from .samples import RHO_DEFAULT, DragSamples
 
 LETTERS = ("none", "C", "B", "A")  # by score
@@ -45,18 +46,25 @@ def _at_most(value: float, thresholds: tuple[float, float, float]) -> str:
 
 
 def _relative_half_widths(fit: DragFit) -> dict[str, float]:
-    """Half the 95 % interval over the value, for mcoef and the resolved k; an unresolved term
-    does not count."""
+    """Half the 95 % interval over the value, for mcoef and the resolved k; an unresolved term,
+    or one beyond EKF2's range (limits.body_resolved), does not count."""
     values = {"mcoef": fit.mcoef, "k_x": float(fit.k[0]), "k_y": float(fit.k[1])}
+    resolved = body_resolved(fit)
     out = {}
     for key, value in values.items():
-        if key != "mcoef" and not fit.resolved[key]:
+        if key != "mcoef" and not resolved[key]:
             continue
         lo, hi = fit.interval[key]
         out[key] = (hi - lo) / 2.0 / abs(value) if value != 0.0 else math.inf
         if math.isnan(out[key]):
             out[key] = math.inf
     return out
+
+
+def explained(fit: DragFit) -> str:
+    """The share of the body x, y specific force the fit explains, as every drag text says it:
+    R² in whole percent, rounded down, never below 0 ("61 %")."""
+    return f"{math.floor(max(fit.r2, 0.0) * 100):.0f} %"
 
 
 def _part_speed(fit: DragFit, s: DragSamples) -> tuple[str, str]:
@@ -92,7 +100,7 @@ def _part_interval(fit: DragFit, s: DragSamples) -> tuple[str, str]:
 
 
 def _part_residual(fit: DragFit, s: DragSamples) -> tuple[str, str]:
-    return _at_least(fit.r2, R2), (f"the fit explains {fit.r2:.0%} of the drag signal "
+    return _at_least(fit.r2, R2), (f"the fit explains {explained(fit)} of the drag signal "
                                    f"(residual {fit.residual_rms:.2f} m/s²)")
 
 

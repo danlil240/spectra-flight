@@ -247,7 +247,9 @@ accelerometer source. The "Drag fit" finding names the part that set it.
   the fit solves one offset per axis in place of both, the coefficients still come from how
   the drag changes with speed, and the grade is at most C.
 - A body axis flown too slowly to show drag that grows with the square of the airspeed is
-  "not resolved at the speeds flown (above N kg/m²)". It does not lower the grade.
+  "not resolved at the speeds flown (above N kg/m²)". It does not lower the grade. Nor does
+  one whose whole BCOEF interval lies above 200 kg/m², the largest `EKF2_BCOEF_X|Y`: that drag
+  is below what EKF2 can represent, and it is "not resolved for EKF2".
 
 At grade A or B the report lists the proposed values after the findings, ready to paste into
 the PX4 console (the MAVLink shell, or the MAVLink Console in QGroundControl):

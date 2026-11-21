@@ -147,34 +147,43 @@ FLY_ARGS="--pattern drag" ./run_sitl.sh params/drag_kdv030.params ../../spike/si
   with no speed-squared term and no wind. The fit's MCOEF is referred to sea level
   (`a = −MCOEF·√(ρ/1.225)·u`), so it should come out as
   `SIH_KDV / SIH_MASS / √(ρ̄/1.225)`, with ρ̄ the mean logged `vehicle_air_data.rho` (1.219
-  here, so 0.1503 and 0.3007), and BCOEF should be "not resolved".
+  here, so 0.1503 and 0.3007), and BCOEF should be "not resolved": either the interval
+  reaches 0, or it lies wholly above 200 kg/m², the largest `EKF2_BCOEF_X|Y`, which EKF2 cannot
+  represent.
 - The checks of `checks.yaml` are run too and fail Hover hold and Mission tracking (this flight
   has neither mode), so the run exits 1; the drag findings are what it is for.
 
 | Run | MCOEF fitted (95 %) | Expected | Wind | Bias x, y | BCOEF | Grade | Proposed |
 |---|---|---|---|---|---|---|---|
-| `drag-kdv015` | 0.145 (0.140 to 0.147) | 0.150 (−3.7 %) | 0.36 m/s | −0.00, −0.04 m/s² | not resolved (above 1333, 818 kg/m²) | B (R² 0.62) | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.14 |
-| `drag-kdv030` | 0.291 (0.282 to 0.294) | 0.301 (−3.1 %) | 0.23 m/s | +0.03, +0.05 m/s² | not resolved (above 557, 544 kg/m²) | A | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.29 |
-| `drag-kdv015-first` | 0.144 (0.132 to 0.147) | 0.150 (−4.1 %) | 0.35 m/s | −0.01, −0.02 m/s² | BCOEF_Y "resolved" (320 to 4800 kg/m², ±132 %) | none | nothing |
+| `drag-kdv015-first` | 0.144 (0.132 to 0.147) | 0.150 (−4.1 %) | 0.35 m/s | −0.01, −0.02 m/s² | x: above 460 kg/m²; y: 321 to 4814 kg/m², beyond EKF2 | B (R² 0.62) | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.14 |
+| `drag-kdv015` | 0.145 (0.140 to 0.147) | 0.150 (−3.7 %) | 0.36 m/s | −0.00, −0.04 m/s² | above 1333, 818 kg/m² | B (R² 0.62) | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.14 |
+| `drag-kdv030` | 0.291 (0.282 to 0.294) | 0.301 (−3.1 %) | 0.23 m/s | +0.03, +0.05 m/s² | above 557, 544 kg/m² | A (R² 0.84) | `EKF2_BCOEF_X` 200, `EKF2_BCOEF_Y` 200, `EKF2_MCOEF` 0.29 |
 
-- **The MCOEF comes out 3 to 4 % low**, and its interval misses the truth. The fit uses the
-  estimator's velocity; with SIH's ground-truth velocity (`vehicle_local_position_groundtruth`)
-  in its place the same samples give 0.149 and 0.300 (−1 % and −0.4 %).
+`drag-kdv015-first` and `drag-kdv015` are two flights with the same file; all three runs pass
+the same acceptance tests.
+
+- **The MCOEF comes out 3 to 4 % low, and its interval misses the truth** (a known limit).
+  The fit uses the estimator's velocity, which runs 1 to 2.5 % fast on the long legs against
+  SIH's ground truth (`vehicle_local_position_groundtruth`); with the ground truth in its place
+  the same samples give 0.148, 0.149 and 0.300 (−1.7, −0.9 and −0.4 %). The interval covers the
+  fit's own noise, not the velocity estimate's error.
 - **The residual is mostly sensor noise.** SIH adds accelerometer noise of 0.5, 1.7 and
   1.4 m/s² (x, y, z) per sample, and `vehicle_acceleration` is logged at 20 Hz after its
   30 Hz filter, so a 10 Hz bin holds about 0.6 m/s² of noise on body y. With `SIH_KDV` 0.15
-  the drag reaches only 1.5 m/s², so the fit explains 62 % of the signal (grade B by the
-  residual); with 0.30, 84 % (A).
+  the drag reaches only 1.5 m/s², so the fit explains 61 to 62 % of the signal: grade B by the
+  residual, with R² 0.617 and 0.624 against the B threshold of 0.6, a margin of two
+  hundredths (a known limit). With 0.30, 84 % (A).
 - **The wind (0.2 to 0.4 m/s) and the biases (up to 0.05 m/s²)** come from the estimator's
   accelerometer bias correction: the same fit on `sensor_combined`'s raw accelerometer gives a
   wind under 0.04 m/s and biases under 0.004 m/s².
-- **The first flight with `drag_kdv015.params` was not measured.** Its body y speed-squared
-  term came out "resolved", the interval just clear of 0 (BCOEF 320 to 4800 kg/m², all beyond
-  PX4's largest, 200), and ±132 % wide, which grades none. With ground-truth velocity it is not
-  resolved and the grade is B, so the term is the velocity estimate's error, not drag. The
-  second flight with the same file is the one the tests accept; the first is kept as
-  `drag-kdv015-first` and its own test pins this.
-- **The tilt cross-check reads −10 %** on both accepted runs (the fit's drag below
-  `g·tan(tilt)`), inside its 20 % warning margin. It is not explained yet.
+- **A speed-squared term beyond EKF2's range.** In `drag-kdv015-first` the body y term comes
+  out statistically "resolved": its interval just clears 0, but as a BCOEF it is 321 to
+  4814 kg/m², all above the 200 EKF2 can hold, and ±132 % wide. With ground-truth velocity it
+  is not resolved, so it is the velocity estimate's error, not drag. Such a term counts as not
+  resolved (the finding says the drag is below what `EKF2_BCOEF_Y` can represent): it does not
+  enter the grade, and 200 is proposed. Before that rule this flight graded none.
+- **The tilt cross-check reads −9 to −10 %** on all three runs (the fit's drag below
+  `g·tan(tilt)`), more than the MCOEF's own 3 to 4 % and inside its 20 % warning margin. It is
+  a known limit, not explained.
 
-The tests marked `sitllog` read `drag-kdv015`, `drag-kdv030` and `drag-kdv015-first` as well.
+The tests marked `sitllog` read `drag-kdv015-first`, `drag-kdv015` and `drag-kdv030` as well.
