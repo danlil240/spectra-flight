@@ -14,7 +14,7 @@ import numpy as np
 
 from .vehicle_file import VehicleData
 
-MAX_TILT_DEG = 5.0  # rotors tilted further from body z are out of scope
+TILTED_ROTOR_DEG = 5.0  # rotors tilted further from body z are out of scope
 
 
 class GeometryError(ValueError):
@@ -59,10 +59,10 @@ def rotor_geometry(params: dict[str, float], data: VehicleData | None) -> RotorG
         )
     for i in range(count):
         tilt = _tilt_deg(params, i)
-        if tilt > MAX_TILT_DEG:
+        if tilt > TILTED_ROTOR_DEG:
             raise GeometryError(
                 f"rotor {i} is tilted {tilt:.0f} degrees from body z (CA_ROTOR{i}_AX/AY/AZ); "
-                f"the model handles at most {MAX_TILT_DEG:g}"
+                f"the model handles at most {TILTED_ROTOR_DEG:g}"
             )
     spin = np.empty(count)
     for i in range(count):

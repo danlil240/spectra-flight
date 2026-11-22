@@ -53,7 +53,10 @@ class ModelSamples:
 
 
 def _rate_hz(t: np.ndarray) -> float:
-    return float(1.0 / np.median(np.diff(t))) if len(t) > 1 else 0.0
+    if len(t) < 2:
+        return 0.0
+    step = float(np.median(np.diff(t)))
+    return 1.0 / step if step > 0.0 else 0.0
 
 
 def _gaps(t: np.ndarray) -> list[tuple[float, float]]:
@@ -152,7 +155,7 @@ def model_samples(
     u = np.stack([np.interp(t_av, tm, um[:, i]) for i in range(n_rotors)], axis=1)
     keep = (span_id >= 0) & (height >= h_min) & (t_av >= tm[0]) & (t_av <= tm[-1])
     keep &= np.isfinite(u).all(axis=1)  # a NaN command drops the samples it touches
-    for a, b in _gaps(t_av) + _gaps(tm):
+    for a, b in _gaps(tm):  # (a hole in t_av holds no sample of its own)
         keep &= ~((t_av > a) & (t_av < b))
     for a, b in _saturated_spans(tm, um):
         keep &= ~((t_av >= a) & (t_av < b))
@@ -161,7 +164,6 @@ def model_samples(
     if len(tf) == 0:
         raise NotApplicable("the specific force holds no finite samples")
     f_z = np.interp(t_av, tf, yf)
-    keep &= np.isfinite(f_z)
     if not keep.any():
         raise NotApplicable(no_air + " with the motor commands in range and finite")
 

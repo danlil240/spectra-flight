@@ -171,14 +171,56 @@ def test_geometry_error_is_not_applicable(log):
         model_samples(context(dataclasses.replace(log, params=params)))
 
 
-def test_hover_thrust_is_the_median_of_valid_estimates(log):
+def test_hover_thrust_is_the_median_of_valid_estimates_in_kept_stretches(log, samples):
     t = np.arange(0.0, log.duration_s, 0.1)
-    value = np.where(t < 15, 0.1, np.where(t < 70, 0.5, 0.9))  # 0.1 before it is valid
-    valid = (t > 15).astype(np.int8)
+    kept0, kept1 = samples.t[0], samples.t[-1]
+    # 0.5 only where valid and kept (about 22 s); 0.9 where invalid inside the kept time (about
+    # 75 s); 0.1, valid, outside it (about 24 s): either mask left out moves the median
+    value = np.where((t < kept0) | (t > kept1), 0.1, np.where(t < 85.0, 0.9, 0.5))
+    valid = ((t >= 85.0) | (t < kept0) | (t > kept1)).astype(np.int8)
     topics = {**log.topics, ("hover_thrust_estimate", 0): {
         "timestamp": t, "hover_thrust": value, "valid": valid}}
     found = model_samples(context(dataclasses.replace(log, topics=topics)))
     assert found.hover_thrust == pytest.approx(0.5)
+
+
+def test_values_of_the_samples(log, samples):
+    t = samples.t
+    motors = log.topics[("actuator_motors", 0)]
+    for i in range(4):
+        expected = np.interp(t, motors["timestamp"], motors[f"control[{i}]"])
+        assert np.allclose(samples.u[:, i], expected)
+    assert np.allclose(samples.f_z, -9.8 - 0.5 * np.sin(t), atol=1e-3)
+    av = log.topics[("vehicle_angular_velocity", 0)]
+    idx = np.searchsorted(av["timestamp"], t)
+    assert np.allclose(samples.w[:, 1], av["xyz[1]"][idx])
+    assert np.allclose(samples.wdot[:, 2], av["xyz_derivative[2]"][idx])
+
+
+def test_w_z_is_the_body_z_component_of_the_air_velocity(log, samples):
+    ctx = context(log)
+    att = log.topics[("vehicle_attitude", 0)]
+    vel = log.topics[("vehicle_local_position", 0)]
+    t = samples.t
+    q = np.stack([np.interp(t, att["timestamp"], att[f"q[{i}]"]) for i in range(4)], axis=1)
+    q /= np.linalg.norm(q, axis=1, keepdims=True)
+    v = np.stack([np.interp(t, vel["timestamp"], vel[f"v{a}"]) for a in "xyz"], axis=1)
+    w, x, y, z = q.T
+    # body z axis in NED (third column of R_bn), written out independently of the module
+    bz = np.stack([2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)], axis=1)
+    assert np.allclose(samples.w_z, (bz * v).sum(axis=1), atol=1e-6)
+    windy = model_samples(ctx, wind_ne=(3.0, -2.0))
+    v[:, 0] -= 3.0
+    v[:, 1] += 2.0
+    assert np.allclose(windy.w_z, (bz * v).sum(axis=1), atol=1e-6)
+    # level flight: w_z is the vertical velocity
+    level = bz[:, 2] > 0.999999
+    assert level.any()
+    assert np.allclose(samples.w_z[level], vel_z(vel, t)[level], atol=2e-2)
+
+
+def vel_z(vel, t):
+    return np.interp(t, vel["timestamp"], vel["vz"])
 
 
 def test_cutoffs_and_thr_mdl_fac_come_from_the_parameters(log):
