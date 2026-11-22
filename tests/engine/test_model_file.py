@@ -20,7 +20,10 @@ from spectra_flight.engine.analyzers import drag
 from spectra_flight.engine.analyzers.base import AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED, ModelBuildError, build_model
+from spectra_flight.engine.analyzers.model.fit import KEYS
 from spectra_flight.engine.model_file import (
+    COEFFICIENTS,
+    GRADES_BY_SOURCE,
     MODEL_FORMAT,
     MODEL_VERSION,
     Coefficient,
@@ -37,6 +40,25 @@ SPEC_ORDER = ("format", "version", "vehicle", "type", "engine_version", "created
 DURATION_S = 150.0  # long enough for every coefficient, short enough to keep the tests quick
 
 
+def _coefficients(**kw) -> dict[str, Coefficient]:
+    """One of every coefficient the v1 contract names; a few of each source."""
+    out = {name: Coefficient(None, "", "none", "not_determined", None, "not determined: why")
+           for name in COEFFICIENTS}
+    out.update(
+        thrust_per_kg=Coefficient(4.96, "m/s^2", "A", "identified", (4.88, 5.03)),
+        a=Coefficient(0.3, "", "none", "log_parameter", None,
+                      "not determined, held at the autopilot's value"),
+        c=Coefficient(0.0, "", "none", "default", None, "not determined: no voltage"),
+        inertia_xx=Coefficient(0.025, "kg m^2", "n/a", "measured", None, "measured"),
+        inertia_zz=Coefficient(None, "kg m^2", "none", "not_determined", None,
+                               "needs torque_to_thrust_m (thrust stand)"),
+        mass=Coefficient(2.1, "kg", "n/a", "vehicle_file"),
+        bcoef_x=Coefficient(41.0, "kg/m^2", "B", "identified", None, "from the drag fit"),
+    )
+    out.update(kw)
+    return out
+
+
 def _model(**kw) -> ModelFile:
     base = dict(
         vehicle="quad_x500",
@@ -48,14 +70,7 @@ def _model(**kw) -> ModelFile:
                   "v_ref": 15.8, "w_z_source": "ground velocity"}],
         geometry={"source": "vehicle_file", "rotor_count": 1,
                   "rotors": [{"x": 0.15, "y": 0.15, "spin": 1}]},
-        coefficients={
-            "thrust_per_kg": Coefficient(4.96, "m/s^2", "A", "identified", (4.88, 5.03)),
-            "a": Coefficient(0.3, "", "none", "log_parameter", None,
-                             "not determined, held at the autopilot's value"),
-            "inertia_zz": Coefficient(None, "kg m^2", "none", "not_determined", None,
-                                      "needs torque_to_thrust_m (thrust stand)"),
-            "mass": Coefficient(2.1, "kg", "n/a", "vehicle_file"),
-        },
+        coefficients=_coefficients(),
         not_modelled=list(NOT_MODELLED),
     )
     return ModelFile(**{**base, **kw})
@@ -101,8 +116,8 @@ def test_a_not_determined_coefficient_is_null_with_a_note(tmp_path):
 ])
 def test_an_inconsistent_coefficient_is_not_written(tmp_path, coefficient, key):
     path = tmp_path / "model.yaml"
-    with pytest.raises(ModelFileError, match=rf"coefficients\.x\.{key}"):
-        write_model_file(_model(coefficients={"x": coefficient}), path)
+    with pytest.raises(ModelFileError, match=rf"coefficients\.mu_z\.{key}"):
+        write_model_file(_model(coefficients=_coefficients(mu_z=coefficient)), path)
     assert list(tmp_path.iterdir()) == []  # nothing written, not even a temporary file
 
 
@@ -131,6 +146,85 @@ def test_a_file_that_cannot_be_used_names_the_key(tmp_path, edit, key):
     with pytest.raises(ModelFileError, match=key) as error:
         read_model_file(path)
     assert str(path) in str(error.value)
+
+
+def _rotor(**kw) -> dict:
+    return {"x": 0.15, "y": 0.15, "spin": 1, **kw}
+
+
+def _coefficient(name: str, **kw):
+    return lambda d: d["coefficients"][name].update(**kw)
+
+
+@pytest.mark.parametrize("edit, key", [
+    # version: the integer 1 only; type multicopter; text is text
+    (lambda d: d.update(version=1.0), "version"),
+    (lambda d: d.update(version=True), "version"),
+    (lambda d: d.update(version="1"), "version"),
+    (lambda d: d.update(type="fixed_wing"), "type"),
+    (lambda d: d.update(vehicle=3), "vehicle"),
+    # geometry: source, rotor_count, rotor_count rotors of x, y, spin
+    (lambda d: d.update(geometry=[]), "geometry"),
+    (lambda d: d["geometry"].update(source="guess"), r"geometry\.source"),
+    (lambda d: d["geometry"].pop("source"), r"geometry\.source"),
+    (lambda d: d["geometry"].update(rotor_count=1.0), r"geometry\.rotor_count"),
+    (lambda d: d["geometry"].update(rotor_count=0), r"geometry\.rotor_count"),
+    (lambda d: d["geometry"].update(rotor_count=2), r"geometry\.rotors"),
+    (lambda d: d["geometry"].update(rotors={"x": 0.1}), r"geometry\.rotors"),
+    (lambda d: d["geometry"].update(rotors=[_rotor(x="0.15")]), r"geometry\.rotors\[0\]\.x"),
+    (lambda d: d["geometry"].update(rotors=[_rotor(y=None)]), r"geometry\.rotors\[0\]\.y"),
+    (lambda d: d["geometry"].update(rotors=[_rotor(spin=0)]), r"geometry\.rotors\[0\]\.spin"),
+    (lambda d: d["geometry"].update(rotors=[_rotor(spin=1.0)]), r"geometry\.rotors\[0\]\.spin"),
+    (lambda d: d["geometry"]["rotors"][0].pop("spin"), r"geometry\.rotors\[0\]\.spin"),
+    (lambda d: d["geometry"]["rotors"][0].update(z=0.0), r"geometry\.rotors\[0\]\.z"),
+    (lambda d: d["geometry"].update(colour="red"), r"geometry\.colour"),
+    # flights: at least one; log text, sha256 64 hex digits, the known keys' types
+    (lambda d: d.update(flights=[]), "flights"),
+    (lambda d: d["flights"][0].update(log=7), r"flights\[0\]\.log"),
+    (lambda d: d["flights"][0].update(log=""), r"flights\[0\]\.log"),
+    (lambda d: d["flights"][0].update(sha256="ab" * 31), r"flights\[0\]\.sha256"),
+    (lambda d: d["flights"][0].update(sha256="xy" * 32), r"flights\[0\]\.sha256"),
+    (lambda d: d["flights"][0].update(sha256=12), r"flights\[0\]\.sha256"),
+    (lambda d: d["flights"][0].update(duration_s="long"), r"flights\[0\]\.duration_s"),
+    (lambda d: d["flights"][0].update(trim_rad_s2=[0.1]), r"flights\[0\]\.trim_rad_s2"),
+    (lambda d: d["flights"][0].update(mass_source=2), r"flights\[0\]\.mass_source"),
+    (lambda d: d["flights"][0].update(pilot="me"), r"flights\[0\]\.pilot"),
+    # coefficients: every name of the contract, and no other
+    (lambda d: d["coefficients"].pop("eff_y"), r"coefficients\.eff_y"),
+    (lambda d: d["coefficients"].pop("bcoef_y"), r"coefficients\.bcoef_y"),
+    (lambda d: d["coefficients"].update(eff_w=dict(d["coefficients"]["eff_x"])),
+     r"coefficients\.eff_w"),
+    # the grade goes with the source (GRADES_BY_SOURCE), a value with any source but
+    # not_determined, an interval with identified only
+    (_coefficient("eff_x", value=1.0, grade="A"), r"coefficients\.eff_x\.value"),
+    (_coefficient("inertia_zz", grade="A"), r"coefficients\.inertia_zz\.grade"),
+    (_coefficient("thrust_per_kg", grade="n/a"), r"coefficients\.thrust_per_kg\.grade"),
+    (_coefficient("thrust_per_kg", grade="none"), r"coefficients\.thrust_per_kg\.grade"),
+    (_coefficient("mass", grade="A"), r"coefficients\.mass\.grade"),
+    (_coefficient("mass", grade="none"), r"coefficients\.mass\.grade"),
+    (_coefficient("a", grade="B"), r"coefficients\.a\.grade"),
+    (_coefficient("mass", interval=[2.0, 2.2]), r"coefficients\.mass\.interval"),
+    # unit and note are text
+    (_coefficient("thrust_per_kg", unit=5), r"coefficients\.thrust_per_kg\.unit"),
+    (_coefficient("thrust_per_kg", unit=None), r"coefficients\.thrust_per_kg\.unit"),
+    (_coefficient("a", note=3), r"coefficients\.a\.note"),
+    (lambda d: d.update(excitation={"lift": 1.0}), r"excitation\.lift"),
+])
+def test_the_v1_contract_names_the_key_it_breaks(tmp_path, edit, key):
+    path = _edited(tmp_path, edit)
+    with pytest.raises(ModelFileError, match=key) as error:
+        read_model_file(path)
+    assert str(path) in str(error.value)
+
+
+def test_the_contract_names_every_coefficient_the_build_writes():
+    assert set(COEFFICIENTS) == set(KEYS) | {
+        "thrust_max", "mass", "inertia_xx", "inertia_yy", "inertia_zz", "torque_to_thrust",
+        "bcoef_x", "bcoef_y", "mcoef"}
+    assert GRADES_BY_SOURCE == {
+        "identified": ("A", "B", "C"), "measured": ("n/a",), "vehicle_file": ("n/a",),
+        "override": ("n/a",), "log_parameter": ("none", "n/a"), "default": ("none", "n/a"),
+        "not_determined": ("none",)}
 
 
 def test_a_missing_or_broken_file_is_a_model_file_error(tmp_path):
@@ -186,6 +280,8 @@ def _synthetic(name: str):
         "heavy": {"seed": 3, "t_max_n": 6.0},
         "gappy": {},
         "fac0": {"seed": 4, "thr_mdl_fac_param": 0.0},
+        "wide": {"seed": 5, "positions": tuple((1.25 * x, 1.25 * y)
+                                               for x, y in MODEL_KNOBS["positions"])},
     }
     if name == "fixed_wing":
         return quad_hover_log(vehicle_type=2)
@@ -420,6 +516,21 @@ def test_a_log_the_fit_cannot_use_is_named_among_good_logs(logs, monkeypatch):
         build_model([good, gappy, other], _vehicle())
     assert str(gappy) in str(error.value)
     assert str(good) not in str(error.value) and str(other) not in str(error.value)
+
+
+def test_excitation_uses_each_flights_own_geometry(logs, monkeypatch):
+    seen = []
+    real = build.excitation
+
+    def spy(fit, flights):
+        seen.extend(g for _, g in flights)
+        return real(fit, flights)
+
+    monkeypatch.setattr(build, "excitation", spy)
+    first, wide = logs("a", "wide")
+    _, warnings = build_model([first, wide], None)  # each log's own CA_ROTORn positions
+    assert any("rotor positions" in w for w in warnings)
+    assert [float(g.x[0]) for g in seen] == [0.2, 0.25]
 
 
 def test_logs_flying_different_thr_mdl_fac_warn(logs):

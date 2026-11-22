@@ -28,6 +28,35 @@ identified value, `none` for one the logs did not determine (also a value held a
 autopilot's or a default), and `n/a` for a value given rather than fitted (measured, the
 vehicle file's, --mass-kg).
 
+The version 1 contract, which `read_model_file` holds a file to and `write_model_file` holds a
+model to (anything else is a ModelFileError naming the key):
+
+- `format` spectra-flight-model; `version` the integer 1 (not 1.0); `type` multicopter;
+  `vehicle`, `engine_version` and `created` text; no other top-level key (`excitation` is
+  optional).
+- `flights`: at least one mapping; `log` non-empty text (POSIX separators as written) and
+  `sha256` 64 hex digits, both required; `duration_s`, `mass_kg`, `v_ref` a number or null,
+  `mass_source`, `w_z_source` text or null, `trim_rad_s2` three numbers (each may be null) or
+  null; no other key.
+- `geometry`: `source` vehicle_file or log_parameters, `rotor_count` an integer of at least 1,
+  `rotors` that many mappings of `x` and `y` (finite numbers, metres) and `spin` (the integer 1
+  or -1); no other key in either.
+- `coefficients`: exactly COEFFICIENTS (the fit's, the thrust in newtons, the mass, the
+  inertia, the torque per thrust and the drag job's). Each has `value` (a finite number, or
+  null exactly when the source is not_determined, which then has a note), `unit` (text),
+  `grade` and `source`, optionally `interval` ([low, high], identified only) and `note` (text).
+  The grade goes with the source (GRADES_BY_SOURCE):
+
+  | source | grade |
+  |---|---|
+  | identified | A, B, C |
+  | measured, vehicle_file, override | n/a |
+  | log_parameter, default | none (held: the logs did not determine it), n/a |
+  | not_determined | none |
+
+- `not_modelled`: a list of text; `excitation`: thrust, roll, pitch, yaw, each a number or
+  null.
+
 `write_model_file` checks the model as `read_model_file` does and writes it atomically (a
 temporary file replaced into place), so a model that cannot be read back is never written and
 no partial file appears. Both raise ModelFileError, whose message names the file and the key.
@@ -38,6 +67,7 @@ from __future__ import annotations
 import datetime as _dt
 import math
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,14 +78,44 @@ import yaml
 MODEL_FORMAT = "spectra-flight-model"
 MODEL_VERSION = 1
 
+MODEL_TYPE = "multicopter"
+
 SOURCES = ("identified", "measured", "vehicle_file", "override", "log_parameter", "default",
            "not_determined")
 GRADES = ("A", "B", "C", "none", "n/a")
+# The grades each source allows: fitted values are graded, given ones are not (n/a), and a
+# value held at the autopilot's or a default is one the logs did not determine (none)
+GRADES_BY_SOURCE = {
+    "identified": ("A", "B", "C"),
+    "measured": ("n/a",),
+    "vehicle_file": ("n/a",),
+    "override": ("n/a",),
+    "log_parameter": ("none", "n/a"),
+    "default": ("none", "n/a"),
+    "not_determined": ("none",),
+}
+# Every coefficient of a version 1 file, no more, no less: the fit's (fit.KEYS), the thrust in
+# newtons, the mass, the inertia, the torque per thrust and the drag job's
+COEFFICIENTS = (
+    "thrust_per_kg", "thrust_max", "a", "c", "tau_d", "tau_m", "lag_total", "eff_x", "eff_y",
+    "eff_z", "damp_x", "damp_y", "damp_z", "mu_z", "mass", "inertia_xx", "inertia_yy",
+    "inertia_zz", "torque_to_thrust", "bcoef_x", "bcoef_y", "mcoef",
+)
+GEOMETRY_SOURCES = ("vehicle_file", "log_parameters")
+EXCITATION_PARTS = ("thrust", "roll", "pitch", "yaw")
 
 _TOP_KEYS = ("format", "version", "vehicle", "type", "engine_version", "created", "flights",
              "geometry", "coefficients", "not_modelled", "excitation")
 _REQUIRED = _TOP_KEYS[:-1]
 _COEFFICIENT_KEYS = ("value", "interval", "unit", "grade", "source", "note")
+_GEOMETRY_KEYS = ("source", "rotor_count", "rotors")
+_ROTOR_KEYS = ("x", "y", "spin")
+# a flight's keys: number or null, text or null; log and sha256 are required text
+_FLIGHT_NUMBERS = ("duration_s", "mass_kg", "v_ref")
+_FLIGHT_TEXTS = ("mass_source", "w_z_source")
+_FLIGHT_KEYS = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2", "v_ref",
+                "w_z_source")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class _Flow(dict):
@@ -143,12 +203,80 @@ def _text(value: Any, where: str, key: str, allow_empty: bool = True) -> str:
             value = value.strftime("%Y-%m-%dT%H:%M:%S")
         else:
             value = value.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    if isinstance(value, bool) or not isinstance(value, str | int | float):
+    if not isinstance(value, str):
         raise ModelFileError(f"{where}: {key} must be text, not {value!r}")
-    text = str(value)
-    if not allow_empty and not text.strip():
+    if not allow_empty and not value.strip():
         raise ModelFileError(f"{where}: {key} must not be empty")
-    return text
+    return value
+
+
+def _unknown(raw: dict, known: tuple[str, ...], where: str, key: str) -> None:
+    extra = sorted(str(k) for k in raw.keys() - set(known))
+    if extra:
+        raise ModelFileError(f"{where}: {key}.{extra[0]} is not a known key "
+                             f"(known: {', '.join(known)})")
+
+
+def _flight(i: int, raw: Any, where: str) -> dict:
+    key = f"flights[{i}]"
+    if not isinstance(raw, dict):
+        raise ModelFileError(f"{where}: {key} must be a mapping, not {raw!r}")
+    _unknown(raw, _FLIGHT_KEYS, where, key)
+    for part in ("log", "sha256"):
+        if part not in raw:
+            raise ModelFileError(f"{where}: {key}.{part} is missing")
+    _text(raw["log"], where, f"{key}.log", allow_empty=False)
+    sha = raw["sha256"]
+    if not isinstance(sha, str) or not _SHA256.fullmatch(sha):
+        raise ModelFileError(f"{where}: {key}.sha256 must be 64 hex digits (lower case), "
+                             f"not {sha!r}")
+    for part in _FLIGHT_NUMBERS:
+        value = raw.get(part)
+        if value is not None and not _is_number(value):
+            raise ModelFileError(f"{where}: {key}.{part} must be a number or null, "
+                                 f"not {value!r}")
+    for part in _FLIGHT_TEXTS:
+        if raw.get(part) is not None:
+            _text(raw[part], where, f"{key}.{part}")
+    trim = raw.get("trim_rad_s2")
+    if trim is not None and (not isinstance(trim, list) or len(trim) != 3 or not all(
+            v is None or _is_number(v) for v in trim)):
+        raise ModelFileError(f"{where}: {key}.trim_rad_s2 must be three numbers (or nulls) or "
+                             f"null, not {trim!r}")
+    return raw
+
+
+def _geometry(raw: Any, where: str) -> dict:
+    if not isinstance(raw, dict):
+        raise ModelFileError(f"{where}: geometry must be a mapping, not {raw!r}")
+    _unknown(raw, _GEOMETRY_KEYS, where, "geometry")
+    for part in _GEOMETRY_KEYS:
+        if part not in raw:
+            raise ModelFileError(f"{where}: geometry.{part} is missing")
+    if raw["source"] not in GEOMETRY_SOURCES:
+        raise ModelFileError(f"{where}: geometry.source must be one of "
+                             f"{', '.join(GEOMETRY_SOURCES)}, not {raw['source']!r}")
+    count = raw["rotor_count"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ModelFileError(f"{where}: geometry.rotor_count must be an integer of at least 1, "
+                             f"not {count!r}")
+    rotors = raw["rotors"]
+    if not isinstance(rotors, list) or len(rotors) != count:
+        raise ModelFileError(f"{where}: geometry.rotors must be a list of rotor_count "
+                             f"({count}) rotors")
+    for i, rotor in enumerate(rotors):
+        key = f"geometry.rotors[{i}]"
+        if not isinstance(rotor, dict):
+            raise ModelFileError(f"{where}: {key} must be a mapping of x, y and spin")
+        _unknown(rotor, _ROTOR_KEYS, where, key)
+        for part in ("x", "y"):
+            if not _is_number(rotor.get(part)):
+                raise ModelFileError(f"{where}: {key}.{part} must be a number (m), "
+                                     f"not {rotor.get(part)!r}")
+        spin = rotor.get("spin")
+        if isinstance(spin, bool) or spin not in (1, -1) or not isinstance(spin, int):
+            raise ModelFileError(f"{where}: {key}.spin must be 1 or -1, not {spin!r}")
+    return raw
 
 
 def _coefficient(name: str, raw: Any, where: str) -> Coefficient:
@@ -165,7 +293,7 @@ def _coefficient(name: str, raw: Any, where: str) -> Coefficient:
     value = raw["value"]
     if value is not None and not _is_number(value):
         raise ModelFileError(f"{where}: {key}.value must be a number or null, not {value!r}")
-    unit = _text(raw["unit"] if raw["unit"] is not None else "", where, f"{key}.unit")
+    unit = _text(raw["unit"], where, f"{key}.unit")
     grade, source = raw["grade"], raw["source"]
     if grade not in GRADES:
         raise ModelFileError(f"{where}: {key}.grade must be one of {', '.join(GRADES)}, "
@@ -178,8 +306,11 @@ def _coefficient(name: str, raw: Any, where: str) -> Coefficient:
         if (not isinstance(interval, list | tuple) or len(interval) != 2
                 or not all(_is_number(v) for v in interval) or interval[0] > interval[1]):
             raise ModelFileError(f"{where}: {key}.interval must be [low, high], not {interval!r}")
+        if source != "identified":
+            raise ModelFileError(f"{where}: {key}.interval is only for an identified value, "
+                                 f"not one from {source}")
         interval = (float(interval[0]), float(interval[1]))
-    note = _text(raw.get("note") or "", where, f"{key}.note")
+    note = _text(raw["note"], where, f"{key}.note") if raw.get("note") is not None else ""
     if source == "not_determined":
         if value is not None:
             raise ModelFileError(f"{where}: {key}.value must be null when the source is "
@@ -189,6 +320,9 @@ def _coefficient(name: str, raw: Any, where: str) -> Coefficient:
     elif value is None:
         raise ModelFileError(f"{where}: {key}.value is null but the source is {source} "
                              "(not_determined says why a value is missing)")
+    if grade not in GRADES_BY_SOURCE[source]:
+        raise ModelFileError(f"{where}: {key}.grade {grade} does not go with the source "
+                             f"{source} (it takes {', '.join(GRADES_BY_SOURCE[source])})")
     return Coefficient(None if value is None else float(value), unit, grade, source, interval,
                        note)
 
@@ -200,9 +334,9 @@ def _parse(data: Any, where: str) -> ModelFile:
     if fmt != MODEL_FORMAT:
         raise ModelFileError(f"{where}: format must be {MODEL_FORMAT}, not {fmt!r}")
     version = data.get("version")
-    if isinstance(version, bool) or version != MODEL_VERSION:
+    if type(version) is not int or version != MODEL_VERSION:  # (1.0 and True are not 1)
         raise ModelFileError(f"{where}: version {version!r} is not one this reader knows "
-                             f"(it reads version {MODEL_VERSION})")
+                             f"(it reads version {MODEL_VERSION}, an integer)")
     unknown = sorted(str(k) for k in data.keys() - set(_TOP_KEYS))
     if unknown:
         raise ModelFileError(f"{where}: unknown key {', '.join(unknown)} "
@@ -210,32 +344,44 @@ def _parse(data: Any, where: str) -> ModelFile:
     for key in _REQUIRED:
         if key not in data:
             raise ModelFileError(f"{where}: {key} is missing")
+    if data["type"] != MODEL_TYPE:
+        raise ModelFileError(f"{where}: type must be {MODEL_TYPE} (version {MODEL_VERSION} "
+                             f"models multicopters), not {data['type']!r}")
     flights = data["flights"]
-    if not isinstance(flights, list) or not all(isinstance(f, dict) for f in flights):
-        raise ModelFileError(f"{where}: flights must be a list of mappings")
-    for i, flight in enumerate(flights):
-        for key in ("log", "sha256"):
-            if key not in flight:
-                raise ModelFileError(f"{where}: flights[{i}].{key} is missing")
-    if not isinstance(data["geometry"], dict):
-        raise ModelFileError(f"{where}: geometry must be a mapping")
+    if not isinstance(flights, list) or not flights:
+        raise ModelFileError(f"{where}: flights must be a list of at least one flight")
+    flights = [_flight(i, flight, where) for i, flight in enumerate(flights)]
+    geometry = _geometry(data["geometry"], where)
     coefficients = data["coefficients"]
     if not isinstance(coefficients, dict):
         raise ModelFileError(f"{where}: coefficients must be a mapping")
+    names = [str(name) for name in coefficients]
+    for name in COEFFICIENTS:
+        if name not in names:
+            raise ModelFileError(f"{where}: coefficients.{name} is missing")
+    for name in names:
+        if name not in COEFFICIENTS:
+            raise ModelFileError(f"{where}: coefficients.{name} is not a coefficient of "
+                                 f"version {MODEL_VERSION}")
     not_modelled = data["not_modelled"]
     if not isinstance(not_modelled, list) or not all(isinstance(s, str) for s in not_modelled):
         raise ModelFileError(f"{where}: not_modelled must be a list of text")
     excitation = data.get("excitation") or {}
-    if not isinstance(excitation, dict) or not all(
-            v is None or _is_number(v) for v in excitation.values()):
+    if not isinstance(excitation, dict):
         raise ModelFileError(f"{where}: excitation must map each part to a number or null")
+    for part, value in excitation.items():
+        if part not in EXCITATION_PARTS:
+            raise ModelFileError(f"{where}: excitation.{part} is not a part "
+                                 f"(known: {', '.join(EXCITATION_PARTS)})")
+        if value is not None and not _is_number(value):
+            raise ModelFileError(f"{where}: excitation.{part} must be a number or null")
     return ModelFile(
         vehicle=_text(data["vehicle"], where, "vehicle"),
-        type=_text(data["type"], where, "type", allow_empty=False),
+        type=data["type"],
         engine_version=_text(data["engine_version"], where, "engine_version"),
         created=_text(data["created"], where, "created"),
         flights=flights,
-        geometry=data["geometry"],
+        geometry=geometry,
         coefficients={str(name): _coefficient(str(name), raw, where)
                       for name, raw in coefficients.items()},
         not_modelled=list(not_modelled),
