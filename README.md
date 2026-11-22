@@ -63,7 +63,7 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 
 ## What does not work yet
 
-The drag tilt check and power curve, vertical drag, the identified vehicle model, crash
+The drag power curve, vertical drag, the identified vehicle model, crash
 investigation, fixed-wing and VTOL analyzers, and the HTML report. Logs from fixed-wing and
 VTOL vehicles get the flight summary only; the tuning analyzers report themselves as not
 applicable.
@@ -215,13 +215,17 @@ spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
 Fits EKF2's multirotor drag model to the flight: per body axis x and y, the ballistic
 coefficient (`EKF2_BCOEF_X`, `EKF2_BCOEF_Y`, kg/m²) and the momentum drag coefficient
 (`EKF2_MCOEF`, 1/s), in the form EKF2 uses them, with one steady wind and the accelerometer
-biases solved together with them. Each coefficient has a 95 % interval.
+biases solved together with them. Each coefficient has a 95 % interval. The form is PX4
+v1.15.4's (`drag_fusion.cpp`): the speed is the 3D body airspeed, and with both BCOEF set EKF2
+blends them by the direction of the air in the body x-y plane, so the fit does too.
 
-What to fly: straight legs at several speeds, out and back on two perpendicular lines, nose
-first, on a calm day, above 10 m; then the same legs at other headings, so the wind can be
-told from accelerometer bias. Grade A needs an airspeed of 8 m/s along a body axis (95th
-percentile). A flight that cannot support a fit gives one finding, "Drag not measured", with
-the reason and what to fly.
+What to fly: straight legs at several speeds, out and back on two perpendicular lines, at
+several headings (or with sideways legs too), so the air moves along both body axes, on a calm
+day, above 10 m. The headings also let the wind be told from accelerometer bias. A nose-first
+flight puts all the air on body x: body y is then not flown and the drag is not measured.
+Grade A needs an airspeed of 8 m/s along each body axis (95th percentile); under 3 m/s along
+either, that axis was not flown. A flight that cannot support a fit gives one finding, "Drag
+not measured", with the reason and what to fly.
 
 `--vehicle FILE` names a YAML file of the vehicle's physical data; every field is optional.
 With the mass, the body drag findings add the drag area CdA and the drag in N at 5 and
@@ -238,9 +242,10 @@ propulsion:
   prop_diameter_m: 0.254   # sets the height above which samples count
 ```
 
-The fit's grade is A, B or C, the worst of its parts: the airspeed reached, how the wind was
-handled, the width of the intervals, the residual, the air density source and the
-accelerometer source. The "Drag fit" finding names the part that set it.
+The fit's grade is A, B or C, the worst of its parts: the airspeed reached along the worse
+body axis, how the wind was handled, the width of the intervals, the residual, the air
+density source and the accelerometer source. The "Drag fit" finding names the part that set
+it, and the CLI report shows the grade beside every drag number.
 
 - The wind and a constant accelerometer bias look the same while the vehicle keeps one
   heading. With too little change of heading the wind is "not separated from sensor bias":
@@ -251,19 +256,31 @@ accelerometer source. The "Drag fit" finding names the part that set it.
   one whose whole BCOEF interval lies above 200 kg/m², the largest `EKF2_BCOEF_X|Y`: that drag
   is below what EKF2 can represent, and it is "not resolved for EKF2".
 
+The "Tilt cross-check" finding compares the fit's drag with the drag the attitude shows. In
+steady level flight the thrust is along body z, so the body x, y specific force is all drag
+and equals gravity's body x, y component, −g·R_bn[2, 0:2] (g·sin(tilt) in size), which does
+not use the accelerometer. The fit's drag (less its bias) is projected on it, signed, per
+steady sample; the agreement is the median less 1, in %, with a 95 % interval. It is a warning
+when the interval excludes 0 and they differ by more than 20 %: the accelerometer scale or the
+fit is off. It needs 60 s of steady level flight.
+
 At grade A or B the report lists the proposed values after the findings, ready to paste into
-the PX4 console (the MAVLink shell, or the MAVLink Console in QGroundControl):
+the PX4 console (the MAVLink shell, or the MAVLink Console in QGroundControl), after a comment
+line with the grade and one for each value that is not simply the fit's:
 
 ```
 Proposed parameters
+# From the drag fit, grade B.
+# EKF2_BCOEF_Y is its upper limit, 200: the body y drag was not resolved at the speeds flown (above 833 kg/m²).
 param set EKF2_BCOEF_X 40
-param set EKF2_BCOEF_Y 50
+param set EKF2_BCOEF_Y 200
 param set EKF2_MCOEF 0.15
 param set EKF2_DRAG_CTRL 1
 ```
 
-BCOEF is given to 3 significant figures and MCOEF to 0.01, each within the range PX4 accepts;
-an unresolved BCOEF is proposed at its upper limit, 200. `EKF2_DRAG_CTRL 1` turns drag fusion
+BCOEF is given to 3 significant figures and MCOEF to 2, each within the range PX4 accepts;
+an unresolved BCOEF is proposed at its upper limit, 200. The notes are also in the results
+file, under `proposal_notes`. `EKF2_DRAG_CTRL 1` turns drag fusion
 on, so EKF2 estimates the wind from these coefficients. The "EKF2 drag parameters" finding
 shows the proposal next to the values the log flew with. It is a warning when drag fusion was
 on and a flown value is more than a factor of 2 from the proposal (an unresolved BCOEF: when
