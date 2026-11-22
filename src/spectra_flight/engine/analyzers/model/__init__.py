@@ -7,15 +7,17 @@ One analyzer, vehicle_model, for multicopters (docs/design/2026-11-22-vehicle-mo
 - findings model.thrust (thrust per kg at full command, in newtons with the mass, the thrust
   curve, the voltage exponent and the body z drag), model.motor (delay and lag, or their sum),
   model.roll, model.pitch and model.yaw (control effectiveness, damping, the inertia when it
-  follows, the trim), model.hover_check (the model's hover command against PX4's hover thrust
-  estimate; a warning over HOVER_WARN_PCT apart, or when the model cannot hover) and, with a
+  follows, the trim), model.hover_check (the model's hover ESC command, as the thrust demand it
+  is under the flown THR_MDL_FAC, against PX4's hover thrust estimate; a warning over
+  HOVER_WARN_PCT apart, or when the model cannot hover) and, with a
   measured inertia in the vehicle file, model.inertia_check (a warning over INERTIA_WARN_PCT
   apart). Every other finding is info. A coefficient graded none says why, and what to fly;
 - measures for every determined coefficient (a measure that is not determined is absent);
 - plots model.rates (measured and predicted angular acceleration per axis) and model.thrust
   (body z specific force, measured and predicted, and the summed command), from the fit's
   filtered curves of the first (only) flight;
-- proposals THR_MDL_FAC (the thrust curve's a) and MPC_THR_HOVER (the hover command), only
+- proposals THR_MDL_FAC (the thrust curve's a) and MPC_THR_HOVER (the hover thrust demand
+  under the proposed THR_MDL_FAC, or the flown one when a is held at it), only
   at grade A or B, with notes;
 - the results file's `model` block: every coefficient with its value, interval, grade,
   source, unit and note.
@@ -49,6 +51,7 @@ from .grade import (
     grade_fit,
     hover_command,
     inertia,
+    thrust_demand,
 )
 from .samples import MAX_ROTORS, ModelSamples, model_samples
 
@@ -59,7 +62,7 @@ ANALYZE_BOOTSTRAP = BOOTSTRAP
 ANALYZE_MAX_FIT_S = 240.0  # s of samples fitted at most
 ANALYZE_WINDOW_S = 20.0  # s, the windows a longer flight is chosen from
 
-HOVER_WARN_PCT = 10.0  # PX4's hover estimate further from the model's hover command warns
+HOVER_WARN_PCT = 10.0  # PX4's hover estimate further from the model's hover demand warns
 INERTIA_WARN_PCT = 20.0  # an identified inertia further from the measured one warns
 THR_MDL_FAC_NOTE = 0.1  # a flown THR_MDL_FAC further from the proposal gets a note
 MPC_THR_HOVER_NOTE_PCT = 10.0  # a flown MPC_THR_HOVER further from the proposal (%) gets a note
@@ -180,17 +183,22 @@ def limited(s: ModelSamples, max_s: float | None = None
             ) -> tuple[ModelSamples, float, float]:
     """The samples to fit within `analyze`'s time budget, the seconds they hold and the seconds
     of all the samples. All of them when they hold at most `max_s`; otherwise the
-    ANALYZE_WINDOW_S windows (cut within each stretch) with the most motor activity, the
-    summed variance of the commands, until `max_s` is reached, in time order. Only the
-    commands choose (selecting on the response would bias the fit). A window apart from the
-    one before it in the stretch starts a new stretch. `max_s` None: ANALYZE_MAX_FIT_S."""
+    ANALYZE_WINDOW_S windows (cut within each stretch; a stretch's remnant shorter than a
+    window joins the window before it) with the most motor activity, the summed variance of
+    the commands, as many as fit in `max_s`, in time order (at least one). The selection is
+    on the input (the commands), not the response. A window apart from the one before it in
+    the stretch starts a new stretch. `max_s` None: ANALYZE_MAX_FIT_S."""
     max_s = ANALYZE_MAX_FIT_S if max_s is None else max_s
     rate = s.rate_hz if s.rate_hz > 0.0 else 1.0
     total = len(s.t) / rate
     if total <= max_s:
         return s, total, total
     starts = np.concatenate([[0], np.flatnonzero(np.diff(s.stretch)) + 1])
-    local = np.floor((s.t - s.t[starts][s.stretch]) / ANALYZE_WINDOW_S).astype(np.int64)
+    ends = np.append(starts[1:], len(s.t)) - 1
+    since = s.t - s.t[starts][s.stretch]
+    whole = np.floor((s.t[ends] - s.t[starts]) / ANALYZE_WINDOW_S).astype(np.int64)
+    local = np.floor(since / ANALYZE_WINDOW_S).astype(np.int64)
+    local = np.minimum(local, np.maximum(whole[s.stretch] - 1, 0))  # the remnant joins
     key = s.stretch.astype(np.int64) * (int(local.max()) + 1) + local
     _, window, counts = np.unique(key, return_inverse=True, return_counts=True)
     score = np.zeros(len(counts))
@@ -199,7 +207,7 @@ def limited(s: ModelSamples, max_s: float | None = None
         score += np.bincount(window, s.u[:, i] ** 2) / counts - mean ** 2
     order = np.argsort(-score, kind="stable")
     seconds = counts[order] / rate
-    take = order[: int(np.searchsorted(np.cumsum(seconds), max_s)) + 1]
+    take = order[: max(1, int(np.searchsorted(np.cumsum(seconds), max_s, side="right")))]
     idx = np.flatnonzero(np.isin(window, take))
     new = np.concatenate([[True], (np.diff(idx) > 1) | (np.diff(s.stretch[idx]) != 0)])
     kept = dataclasses.replace(
@@ -214,10 +222,12 @@ def limited(s: ModelSamples, max_s: float | None = None
 
 
 def hover_finding(thrust_per_kg: float, a: float, n_rotors: int, estimate: float | None,
-                  window: tuple[float, float] | None) -> tuple[Finding, dict[str, float]]:
-    """model.hover_check and its measures: the model's hover command f^-1(g / (N T_max/m))
-    against PX4's hover thrust estimate; a warning over HOVER_WARN_PCT apart, or when the
-    model's thrust at full command is under the weight."""
+                  window: tuple[float, float] | None, thr_mdl_fac: float = 0.0
+                  ) -> tuple[Finding, dict[str, float]]:
+    """model.hover_check and its measures: the model's hover ESC command f^-1(g / (N T_max/m))
+    as the thrust demand it is under the flown THR_MDL_FAC (actuator_motors' units, which PX4's
+    hover thrust estimate is in), against that estimate; a warning over HOVER_WARN_PCT apart,
+    or when the model's thrust at full command is under the weight."""
     command = hover_command(thrust_per_kg, a, n_rotors)
     title = "Hover cross-check"
     if not math.isfinite(command) or command > 1.0:
@@ -228,13 +238,15 @@ def hover_finding(thrust_per_kg: float, a: float, n_rotors: int, estimate: float
         return Finding("model.hover_check", "model", "warning", title, detail, None, "%", None,
                        None, window, []), {}
     measures = {"model.hover_command": command}
-    said = f"The model hovers at {command:.3f} of full command"
+    demand = thrust_demand(command, thr_mdl_fac)
+    said = (f"The model hovers at an ESC command of {command:.3f}, a thrust demand of "
+            f"{demand:.3f} with the flown THR_MDL_FAC {_param(thr_mdl_fac)}")
     if estimate is None:
         detail = (f"{said}; PX4's hover thrust estimate (hover_thrust_estimate) is not in the "
                   "log, so there is nothing to check it against.")
         return Finding("model.hover_check", "model", "info", title, detail, None, "%", None,
                        None, window, []), measures
-    pct = 100.0 * (estimate - command) / command
+    pct = 100.0 * (estimate - demand) / demand
     measures["model.hover_error_pct"] = pct
     warn = abs(pct) > HOVER_WARN_PCT
     detail = (f"{said}; PX4's hover thrust estimate is {estimate:.3f} (the median where it is "
@@ -437,11 +449,14 @@ def _proposals(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, Coefficien
     elif hover is None:
         notes.append("MPC_THR_HOVER not proposed: the model cannot hover.")
     else:
-        value = _clamped("MPC_THR_HOVER", round(hover, 2), notes)
+        # MPC_THR_HOVER is a thrust demand: the hover ESC command through the THR_MDL_FAC it
+        # goes with, the proposed one, or the flown one when a is held at it
+        fac = proposals.get("THR_MDL_FAC", fit.values["a"])
+        value = _clamped("MPC_THR_HOVER", round(thrust_demand(hover, fac), 2), notes)
         proposals["MPC_THR_HOVER"] = value
-        if held_a:
-            notes.append(f"MPC_THR_HOVER uses the thrust curve held at the log's THR_MDL_FAC "
-                         f"({_param(fit.values['a'])}).")
+        which = "the proposed" if "THR_MDL_FAC" in proposals else "the log's"
+        notes.append(f"MPC_THR_HOVER is the hover ESC command {hover:.3f} as a thrust demand "
+                     f"with {which} THR_MDL_FAC {_param(fac)}.")
         flown = params.get("MPC_THR_HOVER")
         if flown is not None and abs(flown - value) > MPC_THR_HOVER_NOTE_PCT / 100.0 * value:
             notes.append(f"MPC_THR_HOVER: the log flew {_param(flown)}, "
@@ -594,7 +609,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     hover = None
     if _ok(grades["thrust_per_kg"]):
         finding, measures = hover_finding(fit.values["thrust_per_kg"], fit.values["a"],
-                                          n_rotors, samples.hover_thrust, window)
+                                          n_rotors, samples.hover_thrust, window,
+                                          samples.thr_mdl_fac)
         out.measures.update(measures)
         hover = measures.get("model.hover_command")
     else:
@@ -636,9 +652,9 @@ MEASURES = (
     _flight("model.inertia_yy", "kg m^2", "Pitch moment of inertia from the effectiveness"),
     _flight("model.inertia_zz", "kg m^2", "Yaw moment of inertia from the effectiveness"),
     _flight("model.hover_command", "fraction",
-            "The model's hover command, f^-1(g / (N T_max/m))"),
+            "The model's hover ESC command, f^-1(g / (N T_max/m))"),
     _flight("model.hover_error_pct", "%",
-            "PX4's hover thrust estimate from the model's hover command, % of it"),
+            "PX4's hover thrust estimate from the model's hover thrust demand, % of it"),
 )
 
 ANALYZER = Analyzer("vehicle_model", "model", ("multicopter",), CANONICALS, run, MEASURES)

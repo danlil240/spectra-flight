@@ -11,7 +11,7 @@ import pytest
 from spectra_flight.engine import analyzers, segments, vehicle
 from spectra_flight.engine.analyzers import model
 from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
-from spectra_flight.engine.analyzers.model.grade import WHAT_TO_FLY, hover_command
+from spectra_flight.engine.analyzers.model.grade import WHAT_TO_FLY, hover_command, thrust_demand
 from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.results import JOBS
 from spectra_flight.engine.segments import segment_flight
@@ -23,6 +23,7 @@ FINDINGS = ("model.thrust", "model.motor", "model.roll", "model.pitch", "model.y
             "model.hover_check")
 INERTIA = dict(zip(("xx", "yy", "zz"), MODEL_KNOBS["inertia"], strict=True))
 TRUE_HOVER = hover_command(MODEL_KNOBS["t_max_n"] / MODEL_KNOBS["mass_kg"], MODEL_KNOBS["a"], 4)
+TRUE_DEMAND = 9.80665 * MODEL_KNOBS["mass_kg"] / (4 * MODEL_KNOBS["t_max_n"])  # f_a(TRUE_HOVER)
 
 
 def vehicle_data(**kw) -> VehicleData:
@@ -116,18 +117,52 @@ def test_findings_say_how_the_inertia_follows(with_file, without_file):
 
 def test_proposals(with_file):
     results, _ = with_file
-    assert results.proposals["THR_MDL_FAC"] == pytest.approx(0.3, abs=0.05)
+    fac = results.proposals["THR_MDL_FAC"]
+    assert fac == pytest.approx(0.3, abs=0.05)
+    # MPC_THR_HOVER is a thrust demand: the hover ESC command through the proposed THR_MDL_FAC,
+    # which with the true curve is g / (N thrust_per_kg)
     hover = results.measures["model.hover_command"]
-    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(hover, abs=0.01)
-    assert any("THR_MDL_FAC" in note for note in results.proposal_notes)
+    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(
+        thrust_demand(hover, fac), abs=0.01)
+    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(TRUE_DEMAND, abs=0.01)
+    notes = results.proposal_notes
+    assert notes[0].startswith("From the vehicle model: THR_MDL_FAC (a grade A)")
+    assert not [n for n in notes if n.startswith(("THR_MDL_FAC:", "MPC_THR_HOVER:"))]  # as flown
+
+
+def test_the_thrust_curve_is_found_whatever_thr_mdl_fac_was_flown(with_file):
+    # PX4 applies THR_MDL_FAC after actuator_motors: flown at 0, the log shows the ESC command
+    results, _ = analyze_log(model_flight_log(thr_mdl_fac_param=0.0), analyzers=[model.ANALYZER])
+    flown_03 = with_file[0]
+    for r in (results, flown_03):
+        assert r.measures["model.thrust_curve_a"] == pytest.approx(MODEL_KNOBS["a"], rel=0.05)
+        assert r.proposals["THR_MDL_FAC"] == pytest.approx(MODEL_KNOBS["a"], abs=0.05)
+        assert r.proposals["MPC_THR_HOVER"] == pytest.approx(TRUE_DEMAND, abs=0.01)
+    (note,) = [n for n in results.proposal_notes if n.startswith("THR_MDL_FAC:")]
+    assert "the log flew 0," in note
+    assert not [n for n in flown_03.proposal_notes if n.startswith("THR_MDL_FAC:")]
+    # the hover check compares the demand with PX4's estimate whatever was flown
+    assert abs(results.measures["model.hover_error_pct"]) < 3.0
+
+
+def test_mpc_thr_hover_flown_far_from_the_proposal_has_a_note(default_log):
+    log = dataclasses.replace(default_log, params={**default_log.params, "MPC_THR_HOVER": 0.3})
+    results, _ = analyze_log(log, analyzers=[model.ANALYZER])
+    (note,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER:")]
+    assert "the log flew 0.3," in note and "%" in note
 
 
 def test_no_thrust_curve_proposal_without_steps_or_doublets():
     results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False),
                              analyzers=[model.ANALYZER])
-    assert "THR_MDL_FAC" not in results.proposals
-    notes = [n for n in results.proposal_notes if "THR_MDL_FAC" in n]
-    assert notes and "not proposed" in notes[0]
+    assert results.proposals == {}
+    (fac,) = [n for n in results.proposal_notes if n.startswith("THR_MDL_FAC")]
+    assert fac.startswith("THR_MDL_FAC not proposed") and "held at the autopilot's value" in fac
+    # the thrust per kg grades C here: MPC_THR_HOVER is withheld, with the reason
+    assert results.model["thrust_per_kg"]["grade"] == "C"
+    (hover,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER")]
+    assert hover.startswith("MPC_THR_HOVER not proposed (only at grade A or B): the thrust per "
+                            "kg is graded C")
 
 
 def test_no_doublets_says_what_to_fly_and_where_the_lag_comes_from():
@@ -259,7 +294,8 @@ def test_long_flights_fit_their_most_active_part():
     ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
     samples = model_samples(ctx)
     kept, fitted_s, total_s = model.limited(samples, max_s=60.0)
-    assert fitted_s == pytest.approx(60.0, abs=model.ANALYZE_WINDOW_S)
+    # at most max_s; a window is one to two ANALYZE_WINDOW_S (a stretch's remnant joins one)
+    assert 60.0 - 2 * model.ANALYZE_WINDOW_S < fitted_s <= 60.0
     assert total_s > 200.0
     assert len(kept.t) < len(samples.t)
     assert (kept.t[1:] > kept.t[:-1]).all()

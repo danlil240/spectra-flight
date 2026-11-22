@@ -112,10 +112,17 @@ def hover_command(thrust_per_kg: float, a: float, n_rotors: int) -> float:
     return (-(1.0 - a) + math.sqrt(disc)) / (2.0 * a)
 
 
+def thrust_demand(command: float, thr_mdl_fac: float) -> float:
+    """The thrust demand (actuator_motors' units) PX4 sends as the ESC `command` through
+    THR_MDL_FAC: (1 - f) c + f c^2."""
+    return (1.0 - thr_mdl_fac) * command + thr_mdl_fac * command * command
+
+
 def hover_check(fit: ModelFit, samples: ModelSamples, n_rotors: int
                 ) -> tuple[float, float] | None:
-    """(the model's hover command, how far PX4's hover estimate is from it, in percent of it);
-    None without the estimate or a determined model."""
+    """(the model's hover ESC command, how far PX4's hover estimate is from the thrust demand
+    that command is under the flown THR_MDL_FAC, in percent of it: PX4 estimates the hover
+    thrust in actuator_motors' units); None without the estimate or a determined model."""
     est = samples.hover_thrust
     t, a = fit.values["thrust_per_kg"], fit.values["a"]
     if est is None or not (math.isfinite(t) and math.isfinite(a)) or t <= 0.0:
@@ -123,7 +130,8 @@ def hover_check(fit: ModelFit, samples: ModelSamples, n_rotors: int
     model = hover_command(t, a, n_rotors)
     if not math.isfinite(model) or model <= 0.0:
         return None
-    return model, 100.0 * (est - model) / model
+    demand = thrust_demand(model, samples.thr_mdl_fac)
+    return model, 100.0 * (est - demand) / demand
 
 
 def inertia(fit: ModelFit, mass_kg: float | None, geometry: RotorGeometry, kappa: float | None

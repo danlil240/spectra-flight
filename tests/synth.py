@@ -1070,7 +1070,9 @@ MODEL_KNOBS: dict[str, object] = {
     "t_max_n": 5.0,  # N, one rotor's thrust at full command and V_ref
     "mass_kg": 1.0,
     "a": 0.3,  # thrust curve: f = (1 - a) ub + a ub^2
-    "thr_mdl_fac_param": 0.3,  # THR_MDL_FAC logged, and the controller's curve inversion
+    # THR_MDL_FAC logged: the controller's curve inversion, and what actuator_motors is logged
+    # through (the logged thrust demand is (1 - f) c + f c^2 of the ESC command c, as PX4 does)
+    "thr_mdl_fac_param": 0.3,
     "volt_exp": 1.0,  # c in (V / V_ref)^c
     "v_start": 16.8,  # V at the log's start, falling linearly to v_end at its end
     "v_end": 14.8,
@@ -1089,7 +1091,9 @@ MODEL_KNOBS: dict[str, object] = {
     "duration_s": 300.0,
     "doublets": True,  # rate doublets on roll, pitch, yaw in turn
     "vertical_steps": True,  # altitude steps of +-2 m, every 20 s
-    "hover_thrust_error": 0.0,  # hover_thrust_estimate is the true hover command times 1 + this
+    # hover_thrust_estimate is the true hover thrust demand (the hover ESC command through
+    # THR_MDL_FAC, in actuator_motors' units, as PX4 estimates it) times 1 + this
+    "hover_thrust_error": 0.0,
     "dgyro_cutoff_hz": 30.0,  # IMU_DGYRO_CUTOFF, the xyz_derivative filter
     "wdot_noise": 0.5,  # rad/s^2, white, on the logged xyz_derivative
     "fz_noise": 0.3,  # m/s^2, white, on the logged specific force
@@ -1177,7 +1181,9 @@ def model_flight_log(**overrides) -> FlightLog:
     logged xyz_derivative is the true wdot sampled at rate_hz through a causal 2nd-order
     Butterworth at dgyro_cutoff_hz (at fs = rate_hz), plus wdot_noise; the specific force is
     sampled at rate_hz plus fz_noise. Angular velocity, attitude and the 50 Hz local position
-    are logged without noise; actuator_motors holds the command in force at each instant
+    are logged without noise; actuator_motors holds the thrust demand in force at each instant:
+    the ESC command c that drives the motors, logged as (1 - f) c + f c^2 with f =
+    thr_mdl_fac_param (PX4 applies THR_MDL_FAC after actuator_motors, in the output module)
     (NaN past the rotor count).
     """
     unknown = set(overrides) - set(MODEL_KNOBS)
@@ -1377,9 +1383,10 @@ def model_flight_log(**overrides) -> FlightLog:
     i_motor = np.round(_grid(duration, motor_rate_hz) * MODEL_SIM_HZ).astype(int)
     commands = np.asarray(cmds)[i_motor // per]
     controls = np.full((12, len(i_motor)), np.nan)
-    controls[:n_rot] = commands.T
+    controls[:n_rot] = ((1.0 - a_ctrl) * commands + a_ctrl * commands ** 2).T  # the demand
 
-    hover = _curve_inverse(GRAVITY * mass / (n_rot * t_max), a)
+    hover_esc = _curve_inverse(GRAVITY * mass / (n_rot * t_max), a)
+    hover = (1.0 - a_ctrl) * hover_esc + a_ctrl * hover_esc ** 2  # in actuator_motors' units
     in_air = (t10 >= takeoff) & (t10 < land)
     mean_command = np.interp(t10, i_motor / MODEL_SIM_HZ, commands.mean(axis=1))
     current = 1.0 + 40.0 * mean_command

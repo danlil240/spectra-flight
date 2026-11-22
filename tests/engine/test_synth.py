@@ -369,6 +369,21 @@ def _hover_command(knobs):
     return (-(1 - a) + np.sqrt((1 - a) ** 2 + 4 * a * need)) / (2 * a)
 
 
+def _hover_demand(knobs):
+    """The hover ESC command through THR_MDL_FAC: what actuator_motors and PX4's hover
+    estimate show."""
+    c, f = _hover_command(knobs), knobs["thr_mdl_fac_param"]
+    return (1 - f) * c + f * c * c
+
+
+def _esc(motors, n, knobs):
+    """The ESC commands (samples, n) behind the logged thrust demands."""
+    from spectra_flight.engine.analyzers.model.samples import esc_command
+
+    u = np.stack([motors[f"control[{i}]"] for i in range(n)], axis=1)
+    return esc_command(u, knobs["thr_mdl_fac_param"])
+
+
 def _model_truth(log, **overrides):
     """True wdot (n, 3) and body z specific force (n,) at the angular-velocity times."""
     k = {**MODEL_KNOBS, **overrides}
@@ -377,7 +392,7 @@ def _model_truth(log, **overrides):
     motors = log.topics[("actuator_motors", 0)]
     assert np.array_equal(motors["timestamp"], t)
     n = len(k["positions"])
-    u = np.stack([motors[f"control[{i}]"] for i in range(n)], axis=1)
+    u = _esc(motors, n, k)
     dt = 1.0 / k["rate_hz"]
     lag = int(round(k["tau_d"] / dt))
     assert abs(lag * dt - k["tau_d"]) < 1e-12  # the commands are held on the log's grid
@@ -460,8 +475,10 @@ def test_model_flight_hovers_at_the_true_hover_command(model_log):
     t = motors["timestamp"]
     takeoff, land = _in_air(model_log)
     inside = (t >= takeoff + 8.0) & (t <= land - 10.0)
-    summed = sum(motors[f"control[{i}]"] for i in range(4))[inside]
+    summed = _esc(motors, 4, MODEL_KNOBS).sum(axis=1)[inside]
     assert summed.mean() / 4 == pytest.approx(_hover_command(MODEL_KNOBS), rel=0.01)
+    demand = sum(motors[f"control[{i}]"] for i in range(4))[inside]
+    assert demand.mean() / 4 == pytest.approx(_hover_demand(MODEL_KNOBS), rel=0.01)
     assert np.isnan(motors["control[4]"]).all() and np.isnan(motors["control[11]"]).all()
 
 
@@ -501,7 +518,7 @@ def test_model_flight_hover_thrust_estimate(model_log):
         takeoff, land = _in_air(log)
         assert np.array_equal(valid, (est["timestamp"] >= takeoff) & (est["timestamp"] < land))
         assert est["hover_thrust"][valid] == pytest.approx(
-            _hover_command(MODEL_KNOBS) * (1 + error), rel=1e-12)
+            _hover_demand(MODEL_KNOBS) * (1 + error), rel=1e-12)
 
 
 def test_model_flight_parameters(model_log):
@@ -535,7 +552,7 @@ def test_model_flight_gives_dynamic_samples(model_log):
     assert found.dynamic is True
     assert found.u.shape == (len(found.t), 4)
     assert found.voltage is not None
-    assert found.hover_thrust == pytest.approx(_hover_command(MODEL_KNOBS))
+    assert found.hover_thrust == pytest.approx(_hover_demand(MODEL_KNOBS))
     assert found.thr_mdl_fac == MODEL_KNOBS["thr_mdl_fac_param"]
     assert found.dgyro_cutoff_hz == MODEL_KNOBS["dgyro_cutoff_hz"]
     assert found.t[-1] - found.t[0] > 200.0

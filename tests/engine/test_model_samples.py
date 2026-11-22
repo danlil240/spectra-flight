@@ -8,7 +8,7 @@ import pytest
 from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
 from spectra_flight.engine.analyzers.drag.samples import EDGE_TRIM_S, min_height
 from spectra_flight.engine.analyzers.model import ANALYZERS
-from spectra_flight.engine.analyzers.model.samples import model_samples
+from spectra_flight.engine.analyzers.model.samples import esc_command, model_samples
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import quad_hover_log
@@ -235,6 +235,23 @@ def test_w_z_is_the_body_z_component_of_the_air_velocity(log, samples):
 
 def vel_z(vel, t):
     return np.interp(t, vel["timestamp"], vel["vz"])
+
+
+def test_esc_command_undoes_thr_mdl_fac():
+    c = np.linspace(0.0, 1.0, 101)
+    for fac in (0.0, 0.3, 1.0):
+        demand = (1 - fac) * c + fac * c * c
+        assert esc_command(demand, fac) == pytest.approx(c, abs=1e-12), fac
+    assert esc_command(np.array([-0.2, 1.3, np.nan]), 0.3)[:2].tolist() == [0.0, 1.0]
+    assert np.isnan(esc_command(np.array([np.nan]), 0.3)[0])
+
+
+def test_samples_hold_the_esc_command(log):
+    plain = model_samples(context(log))
+    params = {**log.params, "THR_MDL_FAC": 0.3}
+    through = model_samples(context(dataclasses.replace(log, params=params)))
+    assert through.u == pytest.approx(esc_command(plain.u, 0.3))
+    assert (through.u >= plain.u - 1e-12).all()  # the inverse lifts every command
 
 
 def test_cutoffs_and_thr_mdl_fac_come_from_the_parameters(log):

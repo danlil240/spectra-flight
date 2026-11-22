@@ -199,6 +199,15 @@ analyzer not applicable in this milestone.
 
 - In-air spans less 3 s at each end, above the drag job's minimum height (ground effect), at
   the angular-velocity topic's own rate.
+- The motor command `u` is the ESC command, recovered from `actuator_motors` through the
+  logged `THR_MDL_FAC`: `actuator_motors` holds the linear thrust demand `d`, and PX4 sends the
+  ESC `u = f_FAC⁻¹(d)` with `f_FAC(u) = (1 − a_FAC)·u + a_FAC·u²`, `a_FAC = THR_MDL_FAC`
+  (identity at 0; the stable quadratic root otherwise; clipped to [0, 1], so 0 and 1 keep their
+  meaning for the saturation rule below).
+  2026-11-22, Task 6: PX4 applies `THR_MDL_FAC` after `actuator_motors` (mixer_module,
+  `FunctionMotors::updateValues`), so the logged command is the thrust demand, not the ESC
+  command; fitted on it, `a` would be the residual curve and `THR_MDL_FAC = a` right only for
+  logs flown at 0. PX4's hover estimate and `MPC_THR_HOVER` are thrust demands too.
 - Motor commands are interpolated onto that time base. Commands at a lower rate than
   `MIN_DYNAMIC_RATE_HZ = 100` (either topic) leave only the steady thrust balance: the
   rotational parts and the motor response are not determined, "logged at N Hz; log with the
@@ -209,7 +218,11 @@ analyzer not applicable in this milestone.
 
 ### Model and fit
 
-Effective command per rotor, a delay then a first-order lag (`τ_m` may be 0):
+Effective command per rotor, a delay then a first-order lag (`τ_m` may be 0), where `u_i` is
+the ESC command recovered from `actuator_motors` through `THR_MDL_FAC` (see Samples; 2026-11-22,
+Task 6: PX4 applies `THR_MDL_FAC` after `actuator_motors`, so `a` is the vehicle's own curve
+only when the fit sees the ESC command; holding `a` at `THR_MDL_FAC` when the command range is
+narrow stays right):
 
 ```text
 τ_m · dū_i/dt = u_i(t − τ_d) − ū_i
@@ -292,7 +305,9 @@ two warnings named):
 - `model.motor`: lag and delay (or their sum).
 - `model.roll`, `model.pitch`, `model.yaw`: control effectiveness, damping, the inertia when
   it follows, the trim.
-- `model.hover_check`: the model's hover command, `f⁻¹(g / (N·T_max/m))`, against the median
+- `model.hover_check`: the model's hover command, `f⁻¹(g / (N·T_max/m))` (an ESC command),
+  as the thrust demand it is under the flown `THR_MDL_FAC` (`f_FAC` of it: PX4's estimate is in
+  `actuator_motors`' units; 2026-11-22, Task 6), against the median
   of `hover_thrust_estimate` where valid; over 10 % apart is a **warning** ("the thrust model
   and PX4's hover estimate disagree").
 - `model.inertia_check`: with a measured inertia in the vehicle file, identified against
@@ -310,7 +325,9 @@ not determined is absent (the checks machinery already reports why).
 body-z specific force measured against predicted; a panel of summed command. They reuse the
 time panels, so they follow the timeline.
 
-**Proposals:** `THR_MDL_FAC = a` and `MPC_THR_HOVER = hover command`, only at grade A or B,
+**Proposals:** `THR_MDL_FAC = a` and `MPC_THR_HOVER` = the hover command as a thrust demand
+under the proposed `THR_MDL_FAC` (the flown one when `a` is held at it; 2026-11-22, Task 6:
+`MPC_THR_HOVER` is a thrust demand, like `actuator_motors`), only at grade A or B,
 with a note when the flown value differs by more than 0.1 (`THR_MDL_FAC`) or 10 %
 (`MPC_THR_HOVER`).
 

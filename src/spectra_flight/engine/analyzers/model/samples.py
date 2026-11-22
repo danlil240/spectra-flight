@@ -1,6 +1,11 @@
 """The vehicle model's samples: motor commands, body rates, angular acceleration, body z
 specific force and air velocity on the angular-velocity topic's own time base.
 
+The motor command is the ESC command: PX4 (1.14 on) logs in actuator_motors the linear thrust
+demand u and applies THR_MDL_FAC after it (mixer_module, FunctionMotors::updateValues), sending
+the ESC c = f_FAC^-1(u) with f_FAC(c) = (1 - a_FAC) c + a_FAC c^2, a_FAC = THR_MDL_FAC; the
+samples undo that (esc_command), so the fitted thrust curve is the vehicle's own.
+
 Samples come from the in-air spans less EDGE_TRIM_S at each end, above the drag job's minimum
 height (ground effect). Motor commands are interpolated onto the angular-velocity times. A gap
 over GAP_S in either topic, or in the kept samples, starts a new stretch (filters restart there).
@@ -11,6 +16,7 @@ model is the fit's business, not this module's.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,7 +42,7 @@ class ModelSamples:
     """The kept samples, one row each, in time order. Body FRD."""
 
     t: np.ndarray  # (n,) s, the angular-velocity topic's times
-    u: np.ndarray  # (n, N) normalised motor commands of the N rotors
+    u: np.ndarray  # (n, N) the ESC command (actuator_motors through PX4's THR_MDL_FAC inverse)
     w: np.ndarray  # (n, 3) rad/s, body rates
     wdot: np.ndarray  # (n, 3) rad/s^2, PX4's filtered rate derivative
     f_z: np.ndarray  # (n,) m/s^2, body z specific force
@@ -51,6 +57,21 @@ class ModelSamples:
     w_z_source: str  # "ground velocity" | "wind"
     thr_mdl_fac: float  # THR_MDL_FAC, the autopilot's thrust curve factor
     hover_thrust: float | None  # median of the valid estimates within the kept stretches
+
+
+def esc_command(u: np.ndarray, thr_mdl_fac: float) -> np.ndarray:
+    """The ESC command c whose (1 - a) c + a c^2 is the logged thrust demand u, a = THR_MDL_FAC
+    (PX4's inverse, applied after actuator_motors); u itself when a is 0. The stable root
+    2u / ((1 - a) + sqrt((1 - a)^2 + 4 a u)); u clipped to [0, 1] first, so 0 stays 0 and 1
+    stays 1. NaN stays NaN."""
+    u = np.clip(np.asarray(u, dtype=np.float64), 0.0, 1.0)
+    a = float(thr_mdl_fac)
+    if not math.isfinite(a) or a <= 0.0:
+        return u
+    a = min(a, 1.0)
+    root = (1.0 - a) + np.sqrt((1.0 - a) ** 2 + 4.0 * a * u)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(u > 0.0, 2.0 * u / root, u)
 
 
 def _rate_hz(t: np.ndarray) -> float:
@@ -121,7 +142,10 @@ def model_samples(
     if any(m is None for m in motors):
         raise NotApplicable(f"actuator_motors does not log {n_rotors} motor channels")
     tm = np.asarray(motors[0].t, dtype=np.float64)
-    um = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1)
+    params = log.params
+    thr_mdl_fac = float(params.get("THR_MDL_FAC", 0.0))
+    um = esc_command(np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1),
+                     thr_mdl_fac)
     if len(tm) < 2:
         raise NotApplicable("actuator_motors holds too few samples")
 
@@ -210,7 +234,6 @@ def model_samples(
         picked = ye[ok & inside]
         hover = float(np.median(picked)) if len(picked) else None
 
-    params = log.params
     return ModelSamples(
         t=t,
         u=u[keep],
@@ -226,6 +249,6 @@ def model_samples(
         dgyro_cutoff_hz=_cutoff(params, "IMU_DGYRO_CUTOFF"),
         accel_cutoff_hz=_cutoff(params, "IMU_ACCEL_CUTOFF"),
         w_z_source="wind" if wind_ne is not None else "ground velocity",
-        thr_mdl_fac=float(params.get("THR_MDL_FAC", 0.0)),
+        thr_mdl_fac=thr_mdl_fac,
         hover_thrust=hover,
     )
