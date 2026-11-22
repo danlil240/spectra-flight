@@ -1,0 +1,220 @@
+"""The vehicle model's fit: coefficients, intervals and what is held, on synthetic flights whose
+dynamics are exactly the model with known coefficients."""
+
+import numpy as np
+import pytest
+
+from spectra_flight.engine.analyzers.base import AnalysisContext
+from spectra_flight.engine.analyzers.model import fit as fit_module
+from spectra_flight.engine.analyzers.model.fit import (
+    BOOTSTRAP,
+    ModelFit,
+    effective_command,
+    fit_model,
+)
+from spectra_flight.engine.analyzers.model.samples import model_samples
+from spectra_flight.engine.rotors import rotor_geometry
+from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import detect_vehicle
+from tests.synth import MODEL_KNOBS, model_flight_log
+
+ROTATIONAL = ("eff_x", "eff_y", "eff_z", "damp_x", "damp_y", "damp_z")
+LAGS = ("tau_d", "tau_m", "lag_total")
+X8_POSITIONS = tuple(p for p in MODEL_KNOBS["positions"] for _ in range(2))
+X8_SPINS = tuple(s for p in MODEL_KNOBS["spins"] for s in (p, -p))
+
+
+def flight(**knobs):
+    log = model_flight_log(**knobs)
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    return model_samples(ctx), rotor_geometry(log.params, None)
+
+
+def truth(**knobs) -> dict[str, float]:
+    k = {**MODEL_KNOBS, **knobs}
+    t_max, (ixx, iyy, izz) = k["t_max_n"], k["inertia"]
+    return {
+        "thrust_per_kg": t_max / k["mass_kg"], "a": k["a"], "c": k["volt_exp"],
+        "tau_d": k["tau_d"], "tau_m": k["tau_m"], "lag_total": k["tau_d"] + k["tau_m"],
+        "eff_x": t_max / ixx, "eff_y": t_max / iyy, "eff_z": t_max * k["kappa"] / izz,
+        "damp_x": k["damping"][0], "damp_y": k["damping"][1], "damp_z": k["damping"][2],
+        "mu_z": k["mu_z"],
+    }
+
+
+# The yaw damping is the noise-limited coefficient of the synthetic flight (yaw doublets of
+# 0.4 rad/s give d_z w_z ~ 0.2 rad/s^2 against 0.5 rad/s^2 of noise): over noise seeds 1 to 12
+# its estimate spreads 5.4 % (1 sigma), so 5 % would fail about a third of the seeds (seed 1:
+# -7.7 %; the X8: -8.7 %). Every other coefficient spreads 0.7 % or less. 15 % is 2.8 sigma.
+TOLERANCE = {"damp_z": 0.15}
+
+
+def assert_close(fit: ModelFit, true: dict[str, float], keys) -> None:
+    for key in keys:
+        if key in LAGS:
+            assert fit.values[key] == pytest.approx(true[key], abs=0.005), key
+        else:
+            assert fit.values[key] == pytest.approx(true[key], rel=TOLERANCE.get(key, 0.05)), key
+
+
+def standard_errors_off(fit: ModelFit, key: str, true: float) -> float:
+    """How many bootstrap standard errors (the 90 % interval's width / 3.29) the estimate is
+    from the truth."""
+    lo, hi = fit.intervals[key]
+    return abs(fit.values[key] - true) / ((hi - lo) / (2 * 1.645))
+
+
+@pytest.fixture(scope="module")
+def default_flight():
+    return flight()
+
+
+@pytest.fixture(scope="module")
+def default_fit(default_flight):
+    return fit_model([default_flight])
+
+
+def test_effective_command_is_the_delay_then_the_exact_lag():
+    dt, tau_m = 0.004, 0.04
+    t = np.arange(500) * dt
+    u = np.where(t >= 0.4, 0.8, 0.2)[:, None] * np.ones((1, 2))
+    u[:, 1] = 0.5  # a constant command stays where it is
+    stretch = np.zeros(500, dtype=np.int64)
+    ub = effective_command(u, t, stretch, 0.012, tau_m)
+    assert np.allclose(ub[:, 1], 0.5)
+    # the command held over each step: the step reaches the lag 3 samples later, then rises
+    # exactly as the continuous lag does at the sample times
+    k0 = 100 + 3
+    assert np.allclose(ub[:k0 + 1, 0], 0.2)
+    k = np.arange(k0 + 1, 500)
+    expected = 0.8 - 0.6 * np.exp(-(t[k] - t[k0]) / tau_m)
+    assert np.allclose(ub[k, 0], expected)
+    # a new stretch restarts the delay and the lag at its own first command
+    stretch[300:] = 1
+    split = effective_command(u, t, stretch, 0.012, tau_m)
+    assert np.allclose(split[300:, 0], 0.8)
+    assert np.allclose(split[:300], ub[:300])
+
+
+def test_effective_command_on_an_uneven_time_base_matches_the_even_one():
+    t = np.arange(400) * 0.004
+    jitter = t + np.random.default_rng(3).uniform(-1e-5, 1e-5, len(t)) * (np.arange(400) > 0)
+    u = (0.5 + 0.3 * np.sin(2 * np.pi * 2.0 * t))[:, None]
+    stretch = np.zeros(len(t), dtype=np.int64)
+    even = effective_command(u, t, stretch, 0.01, 0.05)
+    uneven = effective_command(u, jitter, stretch, 0.01, 0.05)
+    assert np.max(np.abs(even - uneven)) < 1e-3
+    assert np.allclose(effective_command(u, t, stretch, 0.0, 0.0)[1:], u[:-1])
+
+
+def test_coefficients_come_back_inside_their_intervals(default_fit):
+    true = truth()
+    assert set(default_fit.values) == set(true)
+    assert default_fit.held == {}
+    assert_close(default_fit, true, true)
+    # The intervals are 90 % ones (5th to 95th percentile) and 13 of them cannot all hold the
+    # truth for one noise draw: seed 1's specific-force noise moves mu_z 2.2 sigma (rank 5 of
+    # 200 seeds), and thrust_per_kg and a with it, just outside theirs; the other ten hold it.
+    # Every key is within 4 bootstrap standard errors (an unbiased fit, honest intervals).
+    for key, value in true.items():
+        lo, hi = default_fit.intervals[key]
+        assert lo < default_fit.values[key] < hi, key
+        assert standard_errors_off(default_fit, key, value) < 4.0, (key, (lo, hi))
+    assert default_fit.lag_split
+
+
+def test_r2_is_high_on_the_default_flight(default_fit):
+    assert set(default_fit.r2) == {"z", "x", "y", "yaw"}
+    for channel, r2 in default_fit.r2.items():
+        assert r2 >= 0.8, channel
+    assert set(default_fit.residual_rms) == {"z", "x", "y", "yaw"}
+    assert all(rms > 0.0 for rms in default_fit.residual_rms.values())
+
+
+def test_trims_v_ref_and_curves(default_flight, default_fit):
+    samples, _ = default_flight
+    assert len(default_fit.trims) == 1
+    assert np.allclose(default_fit.trims[0], MODEL_KNOBS["trim"], atol=0.05)
+    assert default_fit.v_ref == [pytest.approx(float(np.median(samples.voltage)))]
+    for channel in ("z", "x", "y", "yaw"):
+        t, measured, predicted = default_fit.curves[channel]
+        assert t.shape == measured.shape == predicted.shape
+        assert len(t) > 0.9 * len(samples.t)
+        assert np.all(np.diff(t) > 0)
+
+
+def test_without_voltage_c_is_held():
+    bare = fit_model([flight(voltage=False, duration_s=120.0)], bootstrap=0)
+    assert "c" in bare.held and "voltage" in bare.held["c"]
+    assert bare.v_ref == [None]
+    steady = fit_model([flight(v_end=MODEL_KNOBS["v_start"], duration_s=120.0)], bootstrap=0)
+    assert "c" in steady.held and "did not change" in steady.held["c"]
+
+
+def test_a_narrow_command_range_holds_a():
+    knobs = {"vertical_steps": False, "doublets": False, "thr_mdl_fac_param": 0.25}
+    calm = fit_model([flight(**knobs, duration_s=120.0)], bootstrap=0)
+    assert "a" in calm.held and "THR_MDL_FAC" in calm.held["a"]
+    assert calm.values["a"] == knobs["thr_mdl_fac_param"]
+
+
+def test_low_rate_leaves_only_the_thrust_balance():
+    slow = fit_model([flight(motor_rate_hz=50.0)], bootstrap=0)
+    for key in (*ROTATIONAL, "tau_d", "tau_m"):
+        assert key in slow.held, key
+        assert "50 Hz" in slow.held[key]
+    assert slow.values["thrust_per_kg"] == pytest.approx(truth()["thrust_per_kg"], rel=0.05)
+    assert not slow.lag_split
+
+
+def test_an_octorotor_with_coaxial_pairs_fits():
+    knobs = {"positions": X8_POSITIONS, "spins": X8_SPINS, "mass_kg": 2.0}
+    x8 = fit_model([flight(**knobs)], bootstrap=0)
+    assert x8.held == {}
+    assert_close(x8, truth(**knobs), truth(**knobs))
+
+
+def test_a_fast_log_is_fitted_at_a_fraction_of_its_rate():
+    knobs = {"rate_hz": 1000.0, "motor_rate_hz": 1000.0, "duration_s": 120.0}
+    samples, geometry = flight(**knobs)
+    assert samples.rate_hz == pytest.approx(1000.0, rel=0.01)
+    fast = fit_model([(samples, geometry)], bootstrap=0)
+    assert_close(fast, truth(), truth())
+    t, _, _ = fast.curves["x"]
+    assert np.median(np.diff(t)) == pytest.approx(1.0 / 250.0, rel=0.01)
+
+
+def test_two_flights_share_coefficients_and_keep_their_trims():
+    one = {"trim": (0.3, -0.2, 0.1), "seed": 1}
+    two = {"trim": (-0.4, 0.5, -0.2), "seed": 2}
+    both = fit_model([flight(**one, duration_s=150.0), flight(**two, duration_s=150.0)],
+                     bootstrap=0)
+    assert both.values["thrust_per_kg"] == pytest.approx(truth()["thrust_per_kg"], rel=0.05)
+    assert len(both.trims) == 2 and len(both.v_ref) == 2
+    assert np.allclose(both.trims[0], one["trim"], atol=0.05)
+    assert np.allclose(both.trims[1], two["trim"], atol=0.05)
+
+
+def test_bootstrap_zero_and_a_fixed_seed(default_flight):
+    assert BOOTSTRAP == 200
+    plain = fit_model([default_flight], bootstrap=0)
+    for key, value in plain.values.items():
+        assert plain.intervals[key] == (value, value), key
+    first = fit_model([default_flight], bootstrap=20, seed=7)
+    again = fit_model([default_flight], bootstrap=20, seed=7)
+    assert first.values == again.values
+    assert first.intervals == again.intervals
+
+
+def test_matched_filtering_matters(default_flight, default_fit, monkeypatch):
+    # With the common FIT_BAND_HZ low-pass kept, the 30 Hz derivative filter is almost a pure
+    # delay in the fitted band: left off the prediction, the delay absorbs its group delay
+    # (about 7.5 ms) and the R^2 hardly moves (0.9963 either way). What it costs is the delay,
+    # and through the shared lag the thrust balance.
+    monkeypatch.setattr(fit_module, "MATCH_DERIVATIVE_FILTER", False)
+    unmatched = fit_model([default_flight], bootstrap=0)
+    true = truth()
+    assert default_fit.values["tau_d"] == pytest.approx(true["tau_d"], abs=0.001)
+    assert unmatched.values["tau_d"] - true["tau_d"] > 0.005
+    assert (abs(unmatched.values["mu_z"] - true["mu_z"])
+            > 2 * abs(default_fit.values["mu_z"] - true["mu_z"]))
