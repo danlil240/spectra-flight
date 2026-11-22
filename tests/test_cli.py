@@ -14,7 +14,7 @@ from spectra_flight import __version__, cli
 from spectra_flight.engine import pipeline
 from spectra_flight.engine.analyzers.base import Analyzer, AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build as model_build
-from spectra_flight.engine.model_file import read_model_file
+from spectra_flight.engine.model_file import Coefficient, ModelFile, read_model_file
 from spectra_flight.engine.results import Finding, read_results
 from tests.synth import model_flight_log, quad_hover_log
 
@@ -524,3 +524,16 @@ def test_model_internal_error_exits_3(model_logs, tmp_path, monkeypatch, capsys)
     out = tmp_path / "model.yaml"
     assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 3
     assert "internal error" in capsys.readouterr().err and not out.exists()
+
+
+def test_model_an_invalid_model_from_the_engine_exits_3(model_logs, tmp_path, monkeypatch,
+                                                         capsys):
+    """A ModelFileError on writing means the engine built a model that would not read back: a
+    bug, not the user's input."""
+    bad = ModelFile("v", "multicopter", "0", "2026-11-22T10:00:00Z", [], {}, {
+        "x": Coefficient(None, "kg", "A", "identified")}, [])
+    monkeypatch.setattr(cli, "build_model", lambda paths, data: (bad, []))
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 3
+    err = capsys.readouterr().err
+    assert "internal error: ModelFileError" in err and not out.exists()

@@ -25,7 +25,7 @@ from spectra_flight.engine.checks import (
     load_checks,
 )
 from spectra_flight.engine.formatting import entry_text, format_number, limit_text, value_text
-from spectra_flight.engine.model_file import ModelFile, ModelFileError, write_model_file
+from spectra_flight.engine.model_file import ModelFile, write_model_file
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 from spectra_flight.engine.vehicle_file import (
@@ -289,10 +289,12 @@ def _model(args: argparse.Namespace) -> int:
         model, warnings = build_model(args.logs, vehicle_data)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         write_model_file(model, args.out)
-    except (OSError, VehicleFileError, ModelBuildError, ModelFileError) as exc:
+    except (OSError, VehicleFileError, ModelBuildError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
-    except Exception as exc:  # anything else is a bug
+    # anything else is a bug; a ModelFileError too: the engine built a model that would not
+    # read back
+    except Exception as exc:
         _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
         return EXIT_INTERNAL
 

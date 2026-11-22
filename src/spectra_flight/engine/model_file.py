@@ -246,6 +246,15 @@ def _parse(data: Any, where: str) -> ModelFile:
 # --- the file --------------------------------------------------------------------------------
 
 
+FILE_MODE = 0o666  # less the umask, as open() would make it
+
+
+def _umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
 def write_model_file(model: ModelFile, path: Path) -> None:
     """Write the model as YAML in the fixed key order, atomically. Raises ModelFileError for a
     model that would not read back, OSError when the file cannot be written."""
@@ -258,6 +267,7 @@ def write_model_file(model: ModelFile, path: Path) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
+        os.chmod(temp, FILE_MODE & ~_umask())  # mkstemp makes it 0600
         os.replace(temp, path)
     except BaseException:
         Path(temp).unlink(missing_ok=True)

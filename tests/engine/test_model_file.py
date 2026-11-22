@@ -6,9 +6,12 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import os
 import re
+import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -139,6 +142,17 @@ def test_a_missing_or_broken_file_is_a_model_file_error(tmp_path):
         read_model_file(bad)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_the_file_has_the_usual_mode(tmp_path):
+    mask = os.umask(0o022)
+    try:
+        path = tmp_path / "model.yaml"
+        write_model_file(_model(), path)
+        assert path.stat().st_mode & 0o777 == 0o644
+    finally:
+        os.umask(mask)
+
+
 def test_an_unquoted_created_time_reads_as_text(tmp_path):
     path = tmp_path / "model.yaml"
     write_model_file(_model(), path)
@@ -170,6 +184,8 @@ def _synthetic(name: str):
         "a": {},
         "b": {"seed": 2},
         "heavy": {"seed": 3, "t_max_n": 6.0},
+        "gappy": {},
+        "fac0": {"seed": 4, "thr_mdl_fac_param": 0.0},
     }
     if name == "fixed_wing":
         return quad_hover_log(vehicle_type=2)
@@ -323,7 +339,16 @@ def test_drag_from_a_graded_drag_fit(logs, monkeypatch):
         return AnalyzerOutput(measures={"drag.grade": 1.0})
 
     monkeypatch.setattr(drag, "run", fake)
+    winds = {}
+    real = build.model_samples
+
+    def spy(ctx, wind_ne=None):
+        winds[ctx.log.path.stem] = wind_ne
+        return real(ctx, wind_ne)
+
+    monkeypatch.setattr(build, "model_samples", spy)
     model, _ = build_model([first, second], _vehicle())
+    assert winds == {"a": None, "b": (3.0, -2.0)}  # (north, east), as the drag job gives it
     c = model.coefficients
     assert c["bcoef_x"] == Coefficient(41.0, "kg/m^2", "B", "identified", None,
                                        f"from the drag fit of {second}, grade B")
@@ -376,3 +401,40 @@ def test_every_coefficient_not_determined_still_builds(logs, monkeypatch):
     model, _ = build_model([path], None)
     assert not [k for k, c in model.coefficients.items() if c.source == "identified"]
     assert all(c.note for c in model.coefficients.values() if c.source == "not_determined")
+
+
+def test_a_log_the_fit_cannot_use_is_named_among_good_logs(logs, monkeypatch):
+    """Every stretch of one log shorter than the fit's minimum: that log is named."""
+    real = build.model_samples
+
+    def chopped(ctx, wind_ne=None):
+        s = real(ctx, wind_ne)
+        if ctx.log.path.stem != "gappy":
+            return s
+        piece = np.floor((s.t - s.t[0]) / 0.5).astype(np.int64)  # 0.5 s stretches
+        return dataclasses.replace(s, stretch=np.unique(piece, return_inverse=True)[1])
+
+    monkeypatch.setattr(build, "model_samples", chopped)
+    good, gappy, other = logs("a", "gappy", "b")
+    with pytest.raises(ModelBuildError, match="no stretch of at least 1 s") as error:
+        build_model([good, gappy, other], _vehicle())
+    assert str(gappy) in str(error.value)
+    assert str(good) not in str(error.value) and str(other) not in str(error.value)
+
+
+def test_logs_flying_different_thr_mdl_fac_warn(logs):
+    first, fac0 = logs("a", "fac0")
+    _, warnings = build_model([first, fac0], _vehicle())
+    said = [w for w in warnings if "THR_MDL_FAC" in w]
+    assert len(said) == 1 and str(first) in said[0] and str(fac0) in said[0]
+    assert "0.3" in said[0] and ": 0" in said[0]
+
+
+@pytest.mark.parametrize("logged, source", [(True, "log_parameter"), (False, "default")])
+def test_a_held_thrust_curve_says_where_its_value_comes_from(logged, source):
+    entry = {"value": 0.0 if not logged else 0.3, "interval": None, "grade": "none",
+             "source": "held", "unit": "", "note": "not determined, held"}
+    fit = types.SimpleNamespace(held={"a": "not determined, held"})
+    c = build._from_block("a", entry, fit, a_logged=logged)
+    assert c.source == source and c.grade == "none" and c.value == entry["value"]
+    assert build._from_block("c", {**entry, "value": 0.0}, fit).source == "default"

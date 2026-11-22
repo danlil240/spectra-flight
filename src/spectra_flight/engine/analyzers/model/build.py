@@ -12,9 +12,11 @@ all the logs, the vehicle file's or --mass-kg), the vehicle file's torque per th
 drag job's ballistic and momentum coefficients from the best flight graded A or B (otherwise not
 determined, with the drag job's reason).
 
-With two or more logs each log is also fitted alone; every shared coefficient graded A, B or C
-in both fits whose single-log interval does not overlap the joint one is a warning naming the
-log (the delay and the lag apart only when both fits split them).
+With two or more logs each log is also fitted alone, before the joint fit (so a log the fit
+cannot use, every stretch shorter than the fit needs, say, is named); every shared coefficient
+graded A, B or C in both fits whose single-log interval does not overlap the joint one is a
+warning naming the log (the delay and the lag apart only when both fits split them). Logs
+flying different THR_MDL_FAC warn too: a thrust curve that is held is held at the first log's.
 
 A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
 raises ModelBuildError naming the log and the reason.
@@ -100,6 +102,7 @@ class _Flight:
     samples: ModelSamples
     drag: _Drag
     airframe: str
+    thr_mdl_fac_logged: bool  # the log has THR_MDL_FAC (else the samples took 0)
 
 
 def _sha256(path: Path) -> str:
@@ -160,7 +163,8 @@ def _load(path: Path, topics: set[str], data: VehicleData | None) -> _Flight:
     airframe = ctx.vehicle.sys_name or ""
     if ctx.vehicle.airframe_id is not None:
         airframe = f"airframe {ctx.vehicle.airframe_id}"
-    return _Flight(path, digest, float(log.duration_s), geometry, samples, drag, airframe)
+    return _Flight(path, digest, float(log.duration_s), geometry, samples, drag, airframe,
+                   "THR_MDL_FAC" in log.params)
 
 
 def _fit(flights: Sequence[_Flight], who: str) -> ModelFit:
@@ -173,13 +177,14 @@ def _fit(flights: Sequence[_Flight], who: str) -> ModelFit:
 # --- the coefficients ------------------------------------------------------------------------
 
 
-def _from_block(name: str, entry: dict, fit: ModelFit) -> Coefficient:
+def _from_block(name: str, entry: dict, fit: ModelFit, a_logged: bool = True) -> Coefficient:
     """A model-file coefficient from the results block's entry (coefficient_block): a value
-    held at the autopilot's (a: THR_MDL_FAC) or a default (c: 0) says so in its source."""
+    held at the autopilot's (a: THR_MDL_FAC, when the first log has it: `a_logged`) or a
+    default (c: 0, or a: 0 without THR_MDL_FAC in the log) says so in its source."""
     source, value, note = entry["source"], entry["value"], entry["note"] or ""
     grade = entry["grade"] if entry["grade"] is not None else "n/a"
     if source == "held":
-        source = "log_parameter" if name == "a" else "default"
+        source = "log_parameter" if name == "a" and a_logged else "default"
         if value is None:
             source = "not_determined"
     if source == "not_determined":
@@ -252,7 +257,8 @@ def _coefficients(fit: ModelFit, grades: dict[str, CoefficientGrade], data: Vehi
     kappa = data.torque_to_thrust_m if data is not None else None
     identified = identified_inertia(fit, grades, mass, geometry, kappa)
     block = coefficient_block(data, fit, grades, identified, measured_inertia(data))
-    found = {name: _from_block(name, entry, fit) for name, entry in block.items()}
+    a_logged = flights[0].thr_mdl_fac_logged
+    found = {name: _from_block(name, entry, fit, a_logged) for name, entry in block.items()}
     found["mass"] = _mass(data)
     found["torque_to_thrust"] = _kappa(data)
     ordered = {name: found[name] for name in _ORDER}
@@ -325,6 +331,17 @@ def _same_rotors(flights: Sequence[_Flight]) -> list[str]:
     return warnings
 
 
+def _same_thr_mdl_fac(flights: Sequence[_Flight]) -> list[str]:
+    """A warning when the logs fly different THR_MDL_FAC: a thrust curve the flights cannot fix
+    is held at the first log's."""
+    values = [f.samples.thr_mdl_fac for f in flights]
+    if all(v == values[0] for v in values):
+        return []
+    flown = ", ".join(f"{f.path}: {v:g}" for f, v in zip(flights, values, strict=True))
+    return [f"the logs fly different THR_MDL_FAC ({flown}); where the thrust curve's a is held "
+            f"(not determined), it is held at the first log's, {values[0]:g}"]
+
+
 # --- each log alone against the joint fit ----------------------------------------------------
 
 
@@ -388,16 +405,21 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
         flights.append(_load(path, topics, vehicle_data))
     warnings = _same_rotors(flights)
 
-    report("fit", _LOAD_END)
+    warnings += _same_thr_mdl_fac(flights)
+
+    # Each log alone first (with two or more): a flight the fit cannot use fails here, named,
+    # rather than inside the joint fit.
+    alone: list[ModelFit] = []
+    if len(flights) > 1:
+        for i, f in enumerate(flights):
+            report(f"fit {f.path.name}", _LOAD_END + (_FIT_END - _LOAD_END) * i / len(flights))
+            alone.append(_fit([f], str(f.path)))
+    report("fit", _FIT_END)
     fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
     grades = grade_fit(fit)
     geometry = flights[0].geometry
-
-    if len(flights) > 1:
-        for i, f in enumerate(flights):
-            report(f"check {f.path.name}", _FIT_END + (1.0 - _FIT_END) * i / len(flights))
-            alone = _fit([f], str(f.path))
-            warnings += disagreements(f.path, fit, grades, alone, grade_fit(alone))
+    for f, own in zip(flights if alone else (), alone, strict=True):
+        warnings += disagreements(f.path, fit, grades, own, grade_fit(own))
 
     exc = excitation(fit, [f.samples for f in flights], geometry)
     data = vehicle_data
