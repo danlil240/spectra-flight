@@ -20,7 +20,7 @@ from spectra_flight.engine.analyzers import drag
 from spectra_flight.engine.analyzers.base import AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED, ModelBuildError, build_model
-from spectra_flight.engine.analyzers.model.fit import KEYS
+from spectra_flight.engine.analyzers.model.fit import KEYS, NO_SETPOINTS
 from spectra_flight.engine.model_file import (
     COEFFICIENTS,
     GRADES_BY_SOURCE,
@@ -282,9 +282,14 @@ def _synthetic(name: str):
         "fac0": {"seed": 4, "thr_mdl_fac_param": 0.0},
         "wide": {"seed": 5, "positions": tuple((1.25 * x, 1.25 * y)
                                                for x, y in MODEL_KNOBS["positions"])},
+        "nosp": {"seed": 6},
     }
     if name == "fixed_wing":
         return quad_hover_log(vehicle_type=2)
+    if name == "nosp":  # no rate setpoints: no instruments
+        log = model_flight_log(duration_s=DURATION_S, **knobs[name])
+        return dataclasses.replace(log, topics={
+            k: v for k, v in log.topics.items() if k[0] != "vehicle_rates_setpoint"})
     return model_flight_log(duration_s=DURATION_S, **knobs[name])
 
 
@@ -447,9 +452,29 @@ def test_drag_from_a_graded_drag_fit(logs, monkeypatch):
     assert winds == {"a": None, "b": (3.0, -2.0)}  # (north, east), as the drag job gives it
     c = model.coefficients
     assert c["bcoef_x"] == Coefficient(41.0, "kg/m^2", "B", "identified", None,
-                                       f"from the drag fit of {second}, grade B")
+                                       f"from the drag fit of {second.as_posix()}, grade B")
     assert c["bcoef_y"].value == 47.0 and c["mcoef"].value == 0.15 and c["mcoef"].unit == "1/s"
     assert [f["w_z_source"] for f in model.flights] == ["ground velocity", "wind"]
+
+
+def test_a_drag_job_that_fails_leaves_the_drag_not_determined(logs, monkeypatch):
+    """`analyze` isolates a failing analyzer; the model command must too: the model builds,
+    the drag coefficients say why they are missing, with the logs' paths as POSIX paths."""
+
+    def broken(ctx):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(drag, "run", broken)
+    first, second = logs("a", "b")
+    model, _ = build_model([first, second], _vehicle())
+    for key in ("bcoef_x", "bcoef_y", "mcoef"):
+        entry = model.coefficients[key]
+        assert entry.source == "not_determined" and entry.value is None
+        assert "the drag job failed: RuntimeError: boom" in entry.note
+        assert first.as_posix() in entry.note and second.as_posix() in entry.note
+    assert [f["w_z_source"] for f in model.flights] == ["ground velocity"] * 2
+    assert model.coefficients["thrust_per_kg"].source == "identified"
+    assert not [c.note for c in model.coefficients.values() if "\\" in c.note]
 
 
 def test_drag_graded_c_is_not_used(logs, monkeypatch):
@@ -531,6 +556,17 @@ def test_excitation_uses_each_flights_own_geometry(logs, monkeypatch):
     _, warnings = build_model([first, wide], None)  # each log's own CA_ROTORn positions
     assert any("rotor positions" in w for w in warnings)
     assert [float(g.x[0]) for g in seen] == [0.2, 0.25]
+
+
+def test_a_log_without_setpoints_is_named_in_the_bias_note(logs):
+    """One log without rate setpoints leaves every axis to least squares: the note says
+    which."""
+    first, bare = logs("a", "nosp")
+    model, _ = build_model([first, bare], _vehicle())
+    named = f"{NO_SETPOINTS} ({bare.as_posix()} logs no vehicle_rates_setpoint)"
+    for key in ("eff_x", "damp_y", "eff_z", "lag_total"):
+        assert named in model.coefficients[key].note, key
+    assert first.as_posix() not in model.coefficients["eff_x"].note
 
 
 def test_logs_flying_different_thr_mdl_fac_warn(logs):

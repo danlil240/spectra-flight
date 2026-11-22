@@ -5,7 +5,9 @@ file (docs/design/2026-11-22-vehicle-model-multicopter.md, "The model file" and 
 Each log is loaded with the drag and model analyzers' topics, the drag job runs on it, and its
 model samples are collected: with the drag fit's wind (its measures drag.wind_north_ms and
 drag.wind_east_ms) for the body z air velocity when the drag job graded the flight A or B, else
-the ground velocity, as `analyze` does. All flights are then fitted together at fit.py's
+the ground velocity, as `analyze` does (a drag job that fails leaves the drag not determined,
+with its error, as `analyze` isolates a failing analyzer). All flights are then fitted together
+at fit.py's
 defaults (all the samples, at the full fit rate: unlike `analyze`, no time budget), graded, and
 every coefficient is filled in: the fit's, the thrust in newtons and the inertia (one mass for
 all the logs, the vehicle file's or --mass-kg), the vehicle file's torque per thrust, and the
@@ -17,6 +19,8 @@ cannot use, every stretch shorter than the fit needs, say, is named); every shar
 graded A, B or C in both fits whose single-log interval does not overlap the joint one is a
 warning naming the log (the delay and the lag apart only when both fits split them). Logs
 flying different THR_MDL_FAC warn too: a thrust curve that is held is held at the first log's.
+When some of the logs have no rate setpoints (so no axis has instruments), the bias note names
+them. Paths in the model file (the flights' logs, the notes) are POSIX paths.
 
 A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
 raises ModelBuildError naming the log and the reason.
@@ -47,7 +51,7 @@ from ..base import NotApplicable
 from ..drag.grade import LETTERS as DRAG_LETTERS
 from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
-from .fit import KEYS, ModelFit, fit_model
+from .fit import KEYS, NO_SETPOINTS, ModelFit, fit_model
 from .grade import CoefficientGrade, excitation, grade_fit
 from .samples import ModelSamples, model_samples
 
@@ -117,12 +121,22 @@ def _named(path: Path, text: str) -> str:
     return text if str(path) in text else f"{path}: {text}"
 
 
+def _noted(path: Path, text: str) -> str:
+    """_named for the model file's notes: the path as written in flights[].log (POSIX)."""
+    return text if path.as_posix() in text else f"{path.as_posix()}: {text}"
+
+
 def _drag(ctx) -> _Drag:
-    """The drag job on one log: its grade, measures and the details of its findings."""
+    """The drag job on one log: its grade, measures and the details of its findings. A drag job
+    that fails is no drag, with its error, not the end of the model (`analyze` isolates a
+    failing analyzer too)."""
     try:
         out = drag_job.run(ctx)
     except NotApplicable as error:
         return _Drag("none", {}, {"drag.not_measured": f"the drag job does not apply: {error}"})
+    except Exception as error:  # a bug in the drag job: say so, build the rest
+        return _Drag("none", {}, {
+            "drag.not_measured": f"the drag job failed: {type(error).__name__}: {error}"})
     score = out.measures.get("drag.grade")
     letter = DRAG_LETTERS[int(score)] if score is not None and 0 <= score < len(
         DRAG_LETTERS) else "none"
@@ -172,6 +186,19 @@ def _fit(flights: Sequence[_Flight], who: str) -> ModelFit:
         return fit_model([(f.samples, f.geometry) for f in flights])
     except ValueError as error:
         raise ModelBuildError(f"{who}: the model could not be fitted: {error}") from error
+
+
+def _without_setpoints(fit: ModelFit, flights: Sequence[_Flight]) -> ModelFit:
+    """The fit with its NO_SETPOINTS notes naming the logs that have no rate setpoints, when
+    there are several logs (one such log leaves every axis to least squares)."""
+    missing = [f.path.as_posix() for f in flights if f.samples.dynamic and f.samples.w_sp is None]
+    if len(flights) < 2 or not missing:
+        return fit
+    said = (f"{NO_SETPOINTS} ({', '.join(missing)} {'logs' if len(missing) == 1 else 'log'} no "
+            "vehicle_rates_setpoint)")
+    return dataclasses.replace(
+        fit, notes={k: v.replace(NO_SETPOINTS, said) for k, v in fit.notes.items()},
+        method={k: v.replace(NO_SETPOINTS, said) for k, v in fit.method.items()})
 
 
 # --- the coefficients ------------------------------------------------------------------------
@@ -235,16 +262,17 @@ def _drag_coefficients(flights: Sequence[_Flight]) -> dict[str, Coefficient]:
         value = None if best is None else best.drag.measures.get(measure)
         if value is not None and math.isfinite(value):
             out[name] = Coefficient(float(value), unit, best.drag.letter, "identified", None,
-                                    f"from the drag fit of {best.path}, grade {best.drag.letter}")
+                                    f"from the drag fit of {best.path.as_posix()}, grade "
+                                    f"{best.drag.letter}")
             continue
         if best is not None:
-            note = _named(best.path, _drag_reason(best, finding))
+            note = _noted(best.path, _drag_reason(best, finding))
         elif len(flights) == 1:
             note = _drag_reason(flights[0], finding)
         else:  # each log's reason, and what to fly once
             fly = f" {drag_job.WHAT_TO_FLY}"
             reasons = [_drag_reason(f, finding) for f in flights]
-            note = "; ".join(_named(f.path, r.removesuffix(fly).rstrip("."))
+            note = "; ".join(_noted(f.path, r.removesuffix(fly).rstrip("."))
                              for f, r in zip(flights, reasons, strict=True))
             note += "." + (fly if any(r.endswith(fly) for r in reasons) else "")
         out[name] = Coefficient(None, unit, "none", "not_determined", None, note)
@@ -401,7 +429,7 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
 
     flights = []
     for i, path in enumerate(paths):
-        report(f"load {path.name}", _LOAD_END * i / len(paths))
+        report(f"loading {path.name}", _LOAD_END * i / len(paths))
         flights.append(_load(path, topics, vehicle_data))
     warnings = _same_rotors(flights)
 
@@ -412,10 +440,13 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     alone: list[ModelFit] = []
     if len(flights) > 1:
         for i, f in enumerate(flights):
-            report(f"fit {f.path.name}", _LOAD_END + (_FIT_END - _LOAD_END) * i / len(flights))
+            report(f"fitting {f.path.name} alone",
+                   _LOAD_END + (_FIT_END - _LOAD_END) * i / len(flights))
             alone.append(_fit([f], str(f.path)))
-    report("fit", _FIT_END)
+    report(f"fitting {paths[0].name}" if len(paths) == 1 else
+           f"fitting the {len(paths)} logs together", _FIT_END)
     fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
+    fit = _without_setpoints(fit, flights)
     grades = grade_fit(fit)
     geometry = flights[0].geometry
     for f, own in zip(flights if alone else (), alone, strict=True):

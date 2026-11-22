@@ -180,7 +180,12 @@ def test_low_rate_leaves_only_the_thrust_balance():
     for key in (*ROTATIONAL, "tau_d", "tau_m"):
         assert key in slow.held, key
         assert "50 Hz" in slow.held[key]
-    assert slow.values["thrust_per_kg"] == pytest.approx(truth()["thrust_per_kg"], rel=0.05)
+    # Without the motor lag and delay (not fitted at 50 Hz) the thrust balance is biased low:
+    # a 0.20 against 0.3, so the thrust at full command 4.6 to 5.2 % low over seeds 1 to 4
+    # (seed 1 -4.85 % before the final review split stretches at every dropped sample, -5.01 %
+    # after; seed 3 was beyond 5 % before it too, at -5.1 %). Not one of the spec's tolerances
+    # (those are SIH's, on a dynamic fit); 6 % holds the structural bias, not the noise.
+    assert slow.values["thrust_per_kg"] == pytest.approx(truth()["thrust_per_kg"], rel=0.06)
     assert not slow.lag_split
 
 

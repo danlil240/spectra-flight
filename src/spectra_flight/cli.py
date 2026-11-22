@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -198,7 +199,10 @@ def _build_parser() -> argparse.ArgumentParser:
     fit.add_argument(
         "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
     )
-    fit.add_argument("--quiet", action="store_true", help="print only the model file's path")
+    fit.add_argument(
+        "--quiet", action="store_true",
+        help="print only the model file's path (no progress on stderr)",
+    )
     return parser
 
 
@@ -281,12 +285,31 @@ def format_model(model: ModelFile, path: Path) -> list[str]:
     return lines
 
 
+def _same_file(a: Path, b: Path) -> bool:
+    """a and b name one file (also through another spelling, or a link to it)."""
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
+
+
 def _model(args: argparse.Namespace) -> int:
+    def progress(stage: str, fraction: float) -> None:
+        if not args.quiet and stage != "done":
+            _write(f"spectra-flight: {stage}", sys.stderr)
+
+    clash = next((log for log in args.logs if _same_file(args.out, log)), None)
+    if clash is not None:
+        _write(f"spectra-flight: error: --out {args.out} is one of the logs ({clash}); the "
+               "model file would overwrite it", sys.stderr)
+        return EXIT_USAGE
     try:
         vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
-        model, warnings = build_model(args.logs, vehicle_data)
+        model, warnings = build_model(args.logs, vehicle_data, progress)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         write_model_file(model, args.out)
     except (OSError, VehicleFileError, ModelBuildError) as exc:

@@ -130,6 +130,24 @@ def test_motors_pinned_at_one_drop_samples_when_long_only():
     assert window.sum() == ((base.t >= 30.0) & (base.t < 30.03)).sum() > 0
 
 
+def test_a_short_drop_splits_a_stretch():
+    """66 ms of a motor pinned at 1 at 250 Hz: over SATURATION_S, so its samples are dropped,
+    under the 0.1 s gap floor, yet the samples either side are not consecutive: the stretch
+    splits there (else the lag would hold the command from before the hole across it and the
+    filters would see a jump)."""
+    pinned = model_samples(context(with_force(quad_hover_log(motor_saturation_s=0.066))))
+    base = model_samples(context(with_force(quad_hover_log())))
+    assert not ((pinned.t >= 30.0) & (pinned.t < 30.066)).any()
+    before = pinned.stretch[pinned.t < 30.0][-1]
+    after = pinned.stretch[pinned.t >= 30.066][0]
+    assert after == before + 1
+    assert len(np.unique(pinned.stretch)) == len(np.unique(base.stretch)) + 1
+    # a stretch is a run of consecutive samples of the angular velocity's time base
+    for k in np.unique(pinned.stretch):
+        steps = np.diff(pinned.t[pinned.stretch == k])
+        assert steps.max() < 1.5 * np.median(steps), k
+
+
 def test_motors_at_10_hz_give_long_stretches(log):
     motors = log.topics[("actuator_motors", 0)]
     every = slice(None, None, 25)  # 250 Hz -> 10 Hz

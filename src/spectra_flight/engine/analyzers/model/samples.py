@@ -8,10 +8,12 @@ samples undo that (esc_command), so the fitted thrust curve is the vehicle's own
 
 Samples come from the in-air spans less EDGE_TRIM_S at each end, above the drag job's minimum
 height (ground effect). Motor commands are interpolated onto the angular-velocity times. A gap
-over GAP_S in either topic, or in the kept samples, starts a new stretch (filters restart there).
+over GAP_S (or GAP_PERIODS of the topic's periods) in either topic drops the samples within it.
 Samples where a used motor is pinned at 0 or 1 for more than SATURATION_S are dropped, and so
-is any sample with a non-finite value: nothing is zero-filled. Whether the flight excited the
-model is the fit's business, not this module's.
+is any sample with a non-finite value: nothing is zero-filled. Any dropped sample starts a new
+stretch after it (filters and the motor lag restart there, rather than carry the command from
+before the hole across it), as does a gap in the angular velocity's own time base. Whether the
+flight excited the model is the fit's business, not this module's.
 
 The rate setpoints (vehicle_rates_setpoint), the fit's instruments against closed-loop bias,
 are held from each logged sample to the next (as the rate controller holds them) onto the same
@@ -212,9 +214,11 @@ def model_samples(
     if not keep.any():
         raise NotApplicable(no_air + " with the motor commands in range and finite")
 
-    t = t_av[keep]
-    span_kept = span_id[keep]
-    new = np.concatenate([[True], (np.diff(t) > _gap_s(t_av)) | (span_kept[1:] != span_kept[:-1])])
+    index = np.flatnonzero(keep)
+    t = t_av[index]
+    span_kept = span_id[index]
+    new = np.concatenate([[True], (np.diff(index) > 1) | (np.diff(t) > _gap_s(t_av))
+                          | (span_kept[1:] != span_kept[:-1])])
     stretch = np.cumsum(new) - 1
 
     # --- body z air velocity -------------------------------------------------------------

@@ -445,13 +445,28 @@ def test_model_writes_the_file_and_exits_0(model_logs, tmp_path, capsys):
     assert read_model_file(out).coefficients["thrust_per_kg"].source == "identified"
     captured = capsys.readouterr()
     assert str(out) in captured.out and "thrust_per_kg" in captured.out
-    assert captured.err == ""
+    # progress only on stderr: what is loaded and fitted, no warning
+    assert captured.err.splitlines() == [
+        "spectra-flight: loading a.ulg", "spectra-flight: loading b.ulg",
+        "spectra-flight: fitting a.ulg alone", "spectra-flight: fitting b.ulg alone",
+        "spectra-flight: fitting the 2 logs together"]
 
 
 def test_model_quiet_prints_only_the_path(model_logs, tmp_path, capsys):
     out = tmp_path / "model.yaml"
     assert cli.main(["model", *model_logs("a"), "--out", str(out), "--quiet"]) == 0
-    assert capsys.readouterr().out == f"{out}\n"
+    assert capsys.readouterr() == (f"{out}\n", "")  # and no progress
+
+
+def test_model_refuses_to_write_over_an_input_log(model_logs, tmp_path, capsys):
+    first, second = model_logs("a", "b")
+    before = Path(second).read_bytes()
+    (Path(second).parent / "sub").mkdir()
+    for out in (second, str(Path(second).parent / "sub" / ".." / Path(second).name)):
+        assert cli.main(["model", first, second, "--out", out]) == 2
+        err = capsys.readouterr().err
+        assert "--out" in err and "is one of the logs" in err and out in err
+        assert Path(second).read_bytes() == before
 
 
 def test_model_missing_log_exits_2_and_writes_nothing(model_logs, tmp_path, capsys):
@@ -532,7 +547,7 @@ def test_model_an_invalid_model_from_the_engine_exits_3(model_logs, tmp_path, mo
     bug, not the user's input."""
     bad = ModelFile("v", "multicopter", "0", "2026-11-22T10:00:00Z", [], {}, {
         "x": Coefficient(None, "kg", "A", "identified")}, [])
-    monkeypatch.setattr(cli, "build_model", lambda paths, data: (bad, []))
+    monkeypatch.setattr(cli, "build_model", lambda paths, data, progress=None: (bad, []))
     out = tmp_path / "model.yaml"
     assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 3
     err = capsys.readouterr().err
