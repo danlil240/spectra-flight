@@ -107,6 +107,9 @@ IV_DELAYS_S = (0.1, 0.15, 0.2)  # s, the rate setpoint's delays the instruments 
 # logs F 23 and 43 gave fits worse than none (R^2 below 0), 561 a sound one
 IV_MIN_F = 100.0
 NO_SETPOINTS = "closed-loop bias possible: no setpoints to use as instruments"
+# an outer parameter at the same bound in the fit and in every resample
+AT_BOUND = ("at its bound ({bound:g}) in the fit and in every resample: the flights put it at or "
+            "beyond the limit, so its interval has no width")
 
 BOUNDS: dict[str, tuple[float, float]] = {
     "tau_d": (0.0, 0.1), "tau_m": (0.0, 0.3), "a": (0.0, 1.0), "c": (0.0, 3.0)}
@@ -156,6 +159,9 @@ class ModelFit:
     # per rotational channel: "instruments" (the rate setpoints), or why least squares was used
     method: dict[str, str] = field(default_factory=dict)
     first_stage_f: dict[str, float] = field(default_factory=dict)  # per rotational channel
+    # coefficient -> AT_BOUND: pinned at a bound in the fit and every resample (no cap on the
+    # grade, unlike a note: the interval is right, it is the bound that holds it)
+    at_bound: dict[str, str] = field(default_factory=dict)
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -494,8 +500,8 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
     """The inner solve from per-flight sums (leading dimensions broadcast: resamples, stencil
     points): coefficients, residual and total sums of squares, trims. Each rotational axis is
     least squares, or with iv[axis] two-stage least squares on its k instruments; then `q_ch`
-    is the residual's sum of squares projected on the instruments, the criterion the outer
-    parameters minimise."""
+    is the residual's sum of squares projected on the instruments, and the outer parameters
+    minimise q_ch / ssr_ch on that channel (_Problem.cost)."""
     out: dict = {}
     # f_z = th R0 + mz w_z, th = -thrust per kg, mz = -mu_z
     a00 = sum(v[..., 0] for v in var)
@@ -839,14 +845,14 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
                   "system-identification profile (SDLOG_PROFILE bit 4 or 3)")
         held.update(dict.fromkeys((*ROTATIONAL, "tau_d", "tau_m", "lag_total"), reason))
 
-    n_rotors = max(f.mix.shape[0] for f in p.flights)
     span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
     if span >= A_MIN_SPAN:
         free.append(_A)
     else:
         held["a"] = (f"not determined, held at the autopilot's value (THR_MDL_FAC "
-                     f"{thr_mdl_fac:g}): the summed command spans {span * n_rotors:.2f}, "
-                     f"{A_MIN_SPAN * n_rotors:.2f} needed; fly vertical steps")
+                     f"{thr_mdl_fac:g}): the summed command spans {span:.2f} of its range per "
+                     f"rotor (1st to 99th percentile), {A_MIN_SPAN:.2f} needed; fly vertical "
+                     "steps")
 
     ratios = [f.v_ratio for f in p.flights if f.v_ratio is not None]
     if not ratios:
@@ -932,6 +938,7 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
                           "this interval may be too narrow")
     for key, why in bias_notes.items():
         notes[key] = f"{notes[key]}; {why}" if key in notes else why
+    at_bound = _at_bound(values, intervals, free, p.rotational) if bootstrap > 0 else {}
     # without resamples there is no evidence for the split
     split = bootstrap > 0 and p.rotational and all(
         intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
@@ -954,7 +961,24 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
                     curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes,
-                    fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage)
+                    fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage,
+                    at_bound=at_bound)
+
+
+def _at_bound(values: dict[str, float], intervals: dict[str, tuple[float, float]],
+              free: list[int], rotational: bool) -> dict[str, str]:
+    """AT_BOUND for each free outer parameter whose value and interval are one bound (and the
+    lag's sum when both its parts are)."""
+    out = {}
+    for i in free:
+        key = _OUTER[i]
+        lo, hi = intervals[key]
+        for bound in BOUNDS[key]:
+            if values[key] == lo == hi == bound:
+                out[key] = AT_BOUND.format(bound=bound)
+    if rotational and "tau_d" in out and "tau_m" in out:
+        out["lag_total"] = AT_BOUND.format(bound=values["lag_total"])
+    return out
 
 
 def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float],

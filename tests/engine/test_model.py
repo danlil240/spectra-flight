@@ -3,6 +3,7 @@ block, on synthetic flights whose dynamics are the model with known coefficients
 
 import dataclasses
 import math
+import re
 import time
 
 import numpy as np
@@ -108,6 +109,17 @@ def test_measures_within_five_percent(with_file, without_file):
     assert {m for m in measures if m.startswith("model.")} <= known
 
 
+def test_the_rotational_findings_name_the_geometry_used(with_file, without_file):
+    """Also without a mass, when no inertia follows to carry the positions' caveat."""
+    for fid in ("model.roll", "model.pitch", "model.yaw"):
+        filed = by_id(with_file[0])[fid].detail
+        assert "Rotor positions from the vehicle file (rotor_positions_m)" in filed, fid
+        bare = by_id(without_file[0])[fid].detail
+        assert "Rotor positions from the log's allocation parameters (CA_ROTORn_PX/PY)" in (
+            bare), fid
+    assert "spins from CA_ROTORn_KM" in by_id(without_file[0])["model.yaw"].detail
+
+
 def test_findings_say_how_the_inertia_follows(with_file, without_file):
     roll = by_id(with_file[0])["model.roll"].detail
     assert "I_xx" in roll and "allocation parameters" not in roll  # positions from the file
@@ -149,6 +161,17 @@ def test_the_thrust_curve_is_found_whatever_thr_mdl_fac_was_flown(with_file):
     assert abs(results.measures["model.hover_error_pct"]) < 3.0
 
 
+def test_a_linear_vehicle_proposes_thr_mdl_fac_0():
+    """a = 0 fits about 0.0005 (90 %: 0 to 0.005): graded on its absolute half-width, A, so
+    THR_MDL_FAC is proposed (a width relative to a value near 0 graded it none)."""
+    results, _ = analyze_log(model_flight_log(a=0.0, gyro_feedback_noise=0.0),
+                             analyzers=[model.ANALYZER])
+    assert results.model["a"]["grade"] in ("A", "B")
+    assert results.model["a"]["value"] == pytest.approx(0.0, abs=0.01)
+    assert results.proposals["THR_MDL_FAC"] == pytest.approx(0.0, abs=0.01)
+    assert results.measures["model.thrust_curve_a"] == pytest.approx(0.0, abs=0.01)
+
+
 def test_mpc_thr_hover_flown_far_from_the_proposal_has_a_note(default_log):
     log = dataclasses.replace(default_log, params={**default_log.params, "MPC_THR_HOVER": 0.3})
     results, _ = analyze_log(log, analyzers=[model.ANALYZER])
@@ -169,6 +192,12 @@ def test_no_thrust_curve_proposal_without_steps_or_doublets():
     (hover,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER")]
     assert hover.startswith("MPC_THR_HOVER not proposed (only at grade A or B): the thrust per "
                             "kg is graded C")
+    # the thrust finding's span and the held a's are one number, said the same way
+    said = re.search(r"the summed command spanned (\d\.\d\d) of its range per rotor \(1st to "
+                     r"99th percentile\)", by_id(results)["model.thrust"].detail, re.IGNORECASE)
+    held = re.search(r"the summed command spans (\d\.\d\d) of its range per rotor \(1st to "
+                     r"99th percentile\), 0\.40 needed", results.model["a"]["note"])
+    assert said and held and said[1] == held[1]
 
 
 def test_no_doublets_says_what_to_fly_and_where_the_lag_comes_from():
@@ -216,6 +245,36 @@ def test_without_setpoints_the_findings_say_closed_loop_bias_is_possible(default
         assert "instrumental variables" not in found[fid].detail, fid
         assert results.model[key]["grade"] in ("C", "none"), key
     assert "closed-loop bias possible" in results.model["lag_total"]["note"]
+
+
+MIRRORED = tuple((x, -y) for x, y in MODEL_KNOBS["positions"])
+
+
+def test_mirrored_rotor_positions_warn_and_identify_nothing_of_the_roll(default_log):
+    """Rotor positions that do not match the motors (here the y positions mirrored, as a wrong
+    rotor order gives) fit a negative roll effectiveness with a narrow interval: graded none
+    with the reason, kept out of the measures, the block and the inertia, and a warning."""
+    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER],
+                             vehicle_data=vehicle_data(rotor_positions_m=MIRRORED))
+    found = by_id(results)
+    check = found["model.rotor_check"]
+    assert check.level == "warning" and check.job == "model"
+    assert "roll effectiveness" in check.detail and "negative" in check.detail
+    assert "rotor positions from the vehicle file" in check.detail.lower()
+    assert "pitch" not in check.detail and "yaw" not in check.detail
+    assert "model.roll_effectiveness" not in results.measures
+    assert "model.inertia_xx" not in results.measures
+    assert "model.pitch_effectiveness" in results.measures
+    entry = results.model["eff_x"]
+    assert entry["source"] == "not_determined" and entry["value"] is None
+    assert entry["note"].startswith("the effectiveness is negative: the rotor positions or "
+                                    "their order do not match the motors")
+    assert results.model["inertia_xx"]["note"].startswith("eff_x is negative: the rotor "
+                                                          "positions")
+    assert "not determined: the effectiveness is negative" in found["model.roll"].detail
+    good = by_id(analyze_log(default_log, analyzers=[model.ANALYZER],
+                             vehicle_data=vehicle_data())[0])
+    assert "model.rotor_check" not in good
 
 
 def test_hover_check_warns_when_px4_disagrees():
@@ -325,9 +384,30 @@ def test_fit_notes_reach_the_findings_and_the_block(default_log, monkeypatch):
         return dataclasses.replace(fit, notes={"eff_y": "widened to the parameter's bound"})
 
     monkeypatch.setattr(model, "fit_model", noted)
-    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER])
+    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER],
+                             vehicle_data=vehicle_data())
     assert "widened to the parameter's bound" in by_id(results)["model.pitch"].detail
     assert results.model["eff_y"]["note"] == "widened to the parameter's bound"
+    # the inertia that follows from eff_y carries its caveat
+    assert results.model["inertia_yy"]["note"].endswith("; widened to the parameter's bound")
+    assert "widened to the parameter's bound)" in by_id(results)["model.pitch"].detail
+    assert "widened" not in results.model["inertia_xx"]["note"]
+
+
+def test_a_coefficient_at_its_bound_says_so(default_log, monkeypatch):
+    real = model.fit_model
+    note = "at its bound (0) in the fit and in every resample"
+
+    def pinned(*args, **kwargs):
+        fit = real(*args, **kwargs)
+        return dataclasses.replace(
+            fit, values={**fit.values, "c": 0.0}, intervals={**fit.intervals, "c": (0.0, 0.0)},
+            at_bound={"c": note})
+
+    monkeypatch.setattr(model, "fit_model", pinned)
+    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER])
+    assert note in by_id(results)["model.thrust"].detail
+    assert results.model["c"]["note"] == note and results.model["c"]["grade"] == "A"
 
 
 def test_long_flights_fit_their_most_active_part():

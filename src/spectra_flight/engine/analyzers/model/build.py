@@ -421,7 +421,7 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     for f, own in zip(flights if alone else (), alone, strict=True):
         warnings += disagreements(f.path, fit, grades, own, grade_fit(own))
 
-    exc = excitation(fit, [f.samples for f in flights], geometry)
+    exc = excitation(fit, [(f.samples, f.geometry) for f in flights])
     data = vehicle_data
     name = data.vehicle if data is not None and data.vehicle else (
         flights[0].airframe or flights[0].path.stem)

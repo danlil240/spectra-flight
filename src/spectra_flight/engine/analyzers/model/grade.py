@@ -10,17 +10,32 @@ from dataclasses import dataclass
 import numpy as np
 
 from ...rotors import RotorGeometry
-from .fit import KEYS, ModelFit, excitation_signals
+from .fit import KEYS, SPAN_PERCENTILES, ModelFit, excitation_signals
 from .samples import ModelSamples
 
 G = 9.80665  # m/s^2
 
 # (grade, interval half-width relative to the value, R^2 needed); C has no R^2 condition
 _GRADES = (("A", 0.10, 0.8), ("B", 0.25, 0.6), ("C", 0.50, -math.inf))
+# Graded on the interval's absolute half-width instead, against their natural scale of 1: the
+# thrust curve's a (on [0, 1]) and the voltage exponent c, which can be near 0, where a width
+# relative to the value means nothing (a linear vehicle's a is 0)
+ABSOLUTE = ("a", "c")
 
 LAG_SPLIT_REASON = "the flight fixes the total, not the split; sharp doublets would"
 NO_INTERVALS = "no intervals (bootstrap off)"
 NEGATIVE_DAMPING = "negative damping is not physical"
+NEGATIVE_DRAG = "a negative body z drag is not physical"
+# A negative effectiveness: the torque regressor has the wrong sign, so the geometry the fit
+# was given does not describe the motors (it is no physical vehicle's)
+NEGATIVE_EFFECTIVENESS = {
+    **dict.fromkeys(("eff_x", "eff_y"), (
+        "the effectiveness is negative: the rotor positions or their order do not match the "
+        "motors (CA_ROTORn_PX/PY, or the vehicle file's rotor_positions_m, in PX4's rotor "
+        "order)")),
+    "eff_z": ("the effectiveness is negative: the rotor spin directions or their order do not "
+              "match the motors (CA_ROTORn_KM)"),
+}
 
 WHAT_TO_FLY = {
     "thrust_curve": "climb and descend hard: the summed command must span more of its range",
@@ -69,9 +84,14 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
         return _none(key, "not determined")
     if key.startswith("damp_") and value < 0.0:
         return _none(key, NEGATIVE_DAMPING)
-    if key == "c":
-        # c can be near 0, where a width relative to the value means nothing: its interval's
-        # absolute half-width is graded against 1, the exponent's natural scale
+    if key in NEGATIVE_EFFECTIVENESS and value < 0.0:
+        if hi < 0.0:  # clear of 0: the geometry, which what to fly would not mend
+            return CoefficientGrade("none", NEGATIVE_EFFECTIVENESS[key])
+        return _none(key, f"not distinguishable from 0: its interval ({lo:.3g} to {hi:.3g}) "
+                          "holds 0")
+    if key == "mu_z" and value < 0.0:
+        return _none(key, NEGATIVE_DRAG)
+    if key in ABSOLUTE:
         half = (hi - lo) / 2.0
     else:
         half = (hi - lo) / 2.0 / abs(value) if value != 0.0 else math.inf
@@ -88,8 +108,19 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
                 return CoefficientGrade("C", note)
             return CoefficientGrade(grade, note)
     if half > _GRADES[-1][1]:
-        return _none(key, f"the interval is {2 * half:.0%} of the value wide")
+        return _none(key, _too_wide(key, value, lo, hi))
     return _none(key, f"R² {r2:.2f} is too low")
+
+
+def _too_wide(key: str, value: float, lo: float, hi: float) -> str:
+    """Why the interval is too wide for grade C, in the terms it is graded in."""
+    limit = _GRADES[-1][1]
+    if key in ABSOLUTE:
+        return f"the interval's half-width {(hi - lo) / 2.0:.2g} is over {limit:g}"
+    if value == 0.0:
+        return (f"the value is 0, so its interval ({lo:.3g} to {hi:.3g}) has no width relative "
+                "to it")
+    return f"the interval is {100.0 * (hi - lo) / abs(value):.0f} % of the value wide"
 
 
 def grade_fit(fit: ModelFit) -> dict[str, CoefficientGrade]:
@@ -157,6 +188,9 @@ def inertia(fit: ModelFit, mass_kg: float | None, geometry: RotorGeometry, kappa
         eff = fit.values[f"eff_{axis}"]
         if mass_kg is None or mass_kg <= 0.0:
             out[axis * 2] = (None, "needs the vehicle's mass (--mass-kg or the vehicle file)")
+        elif math.isfinite(eff) and eff < 0.0 and fit.intervals[f"eff_{axis}"][1] < 0.0:
+            out[axis * 2] = (None, f"eff_{axis} is negative: "
+                             + NEGATIVE_EFFECTIVENESS[f"eff_{axis}"].split(": ", 1)[1])
         elif not (math.isfinite(t_per_kg) and math.isfinite(eff) and eff > 0.0):
             out[axis * 2] = (None, f"eff_{axis} is not determined")
         elif axis == "z" and (kappa is None or kappa <= 0.0):
@@ -169,15 +203,16 @@ def inertia(fit: ModelFit, mass_kg: float | None, geometry: RotorGeometry, kappa
     return out
 
 
-def excitation(fit: ModelFit, samples: Sequence[ModelSamples], geometry: RotorGeometry
+def excitation(fit: ModelFit, flights: Sequence[tuple[ModelSamples, RotorGeometry]]
                ) -> dict[str, float]:
-    """How well the flights excited each part. `thrust`: the spread (5th to 95th percentile) of
-    the summed command over N. `roll`, `pitch`, `yaw`: the standard deviation of the axis's
-    torque term (its effectiveness times its filtered torque regressor, rad/s^2) over the RMS
-    of the axis's filtered angular-acceleration residual at the optimum; the signals of all
-    flights are pooled. nan where not computable."""
+    """How well the flights excited each part, each flight with its own rotor geometry.
+    `thrust`: the span (1st to 99th percentile, fit.SPAN_PERCENTILES, as the fit decides
+    whether to fit `a` on it) of the summed command per rotor. `roll`, `pitch`, `yaw`: the
+    standard deviation of the axis's torque term (its effectiveness times its filtered torque
+    regressor, rad/s^2) over the RMS of the axis's filtered angular-acceleration residual at the
+    optimum; the signals of all flights are pooled. nan where not computable."""
     commands, torque = [], []
-    for s in samples:
+    for s, geometry in flights:
         per_rotor, reg = excitation_signals(s, geometry, fit.values, fit.fit_rate_hz)
         commands.append(per_rotor)
         if reg is not None:
@@ -185,7 +220,7 @@ def excitation(fit: ModelFit, samples: Sequence[ModelSamples], geometry: RotorGe
     out = {"thrust": math.nan, "roll": math.nan, "pitch": math.nan, "yaw": math.nan}
     command = np.concatenate(commands) if commands else np.zeros(0)
     if len(command):
-        lo, hi = np.percentile(command, (5.0, 95.0))
+        lo, hi = np.percentile(command, SPAN_PERCENTILES)
         out["thrust"] = float(hi - lo)
     if torque:
         reg = np.concatenate(torque, axis=1)

@@ -164,6 +164,17 @@ def test_a_narrow_command_range_holds_a():
     assert calm.values["a"] == knobs["thr_mdl_fac_param"]
 
 
+def test_a_coefficient_at_its_bound_in_every_resample_says_so(default_fit):
+    """A voltage exponent of -1 (thrust rising as the battery sags) puts c at its lower bound,
+    0, in the fit and in every resample: an interval of no width, which says why."""
+    pinned = fit_model([flight(volt_exp=-1.0, duration_s=120.0)], bootstrap=50)
+    assert pinned.values["c"] == 0.0 and pinned.intervals["c"] == (0.0, 0.0)
+    assert pinned.at_bound["c"] == fit_module.AT_BOUND.format(bound=0)
+    assert pinned.at_bound["c"].startswith("at its bound (0) in the fit and in every resample")
+    assert "c" not in pinned.notes  # not a caveat on the interval: no cap on the grade
+    assert default_fit.at_bound == {}
+
+
 def test_low_rate_leaves_only_the_thrust_balance():
     slow = fit_model([flight(motor_rate_hz=50.0)], bootstrap=0)
     for key in (*ROTATIONAL, "tau_d", "tau_m"):
@@ -248,7 +259,7 @@ def test_bootstrap_zero_and_a_fixed_seed(default_flight):
     for key, value in plain.values.items():
         assert plain.intervals[key] == (value, value), key
     assert not plain.lag_split  # zero-width intervals are no evidence for the split
-    assert plain.notes == {}
+    assert plain.notes == {} and plain.at_bound == {}
     first = fit_model([default_flight], bootstrap=20, seed=7)
     again = fit_model([default_flight], bootstrap=20, seed=7)
     assert first.values == again.values

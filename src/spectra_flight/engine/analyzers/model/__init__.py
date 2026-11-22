@@ -7,11 +7,14 @@ One analyzer, vehicle_model, for multicopters (docs/design/2026-11-22-vehicle-mo
 - findings model.thrust (thrust per kg at full command, in newtons with the mass, the thrust
   curve, the voltage exponent and the body z drag), model.motor (delay and lag, or their sum),
   model.roll, model.pitch and model.yaw (control effectiveness, damping, the inertia when it
-  follows, the trim), model.hover_check (the model's hover ESC command, as the thrust demand it
-  is under the flown THR_MDL_FAC, against PX4's hover thrust estimate; a warning over
-  HOVER_WARN_PCT apart, or when the model cannot hover) and, with a
-  measured inertia in the vehicle file, model.inertia_check (a warning over INERTIA_WARN_PCT
-  apart). Every other finding is info. A coefficient graded none says why, and what to fly;
+  follows, the trim, and where the rotor geometry came from), model.hover_check (the model's
+  hover ESC command, as the thrust demand it is under the flown THR_MDL_FAC, against PX4's
+  hover thrust estimate; a warning over HOVER_WARN_PCT apart, or when the model cannot hover),
+  with a measured inertia in the vehicle file, model.inertia_check (a warning over
+  INERTIA_WARN_PCT apart) and, when an effectiveness comes out negative clear of 0 (no
+  physical vehicle's: the rotor positions, spins or order do not match the motors),
+  model.rotor_check (a warning). Every other finding is info. A coefficient graded none says
+  why, and what to fly where flying would mend it;
 - measures for every determined coefficient (a measure that is not determined is absent);
 - plots model.rates (measured and predicted angular acceleration per axis) and model.thrust
   (body z specific force, measured and predicted, and the summed command), from the fit's
@@ -46,6 +49,7 @@ from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotAp
 from .fit import BOOTSTRAP, KEYS, ModelFit, fit_model
 from .grade import (
     LAG_SPLIT_REASON,
+    NEGATIVE_EFFECTIVENESS,
     CoefficientGrade,
     G,
     excitation,
@@ -125,11 +129,12 @@ def _worst(*grades: str) -> str:
 
 
 def _reason(fit: ModelFit, grades: dict[str, CoefficientGrade], key: str) -> str | None:
-    """The grade's reason and the fit's caveat on the interval, each once; None for neither."""
+    """The grade's reason, the fit's caveat on the interval and its note on a coefficient
+    pinned at a bound, each once; None for none of them."""
     parts = [r for r in (grades[key].reason,) if r]
-    note = fit.notes.get(key)
-    if note and not any(note in p for p in parts):
-        parts.append(note)
+    for note in (fit.notes.get(key), fit.at_bound.get(key)):
+        if note and not any(note in p for p in parts):
+            parts.append(note)
     return "; ".join(parts) or None
 
 
@@ -301,7 +306,7 @@ def _thrust(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, CoefficientGr
     parts.append(_coefficient(fit, grades, "mu_z", "body z drag", " 1/s"))
     if math.isfinite(exc["thrust"]):
         parts.append(f"the summed command spanned {exc['thrust']:.2f} of its range per rotor "
-                     "(5th to 95th percentile)")
+                     "(1st to 99th percentile)")
     if fitted_s < total_s:
         parts.append(f"fitted on the {fitted_s:.0f} s with the most motor activity of the "
                      f"{total_s:.0f} s usable, to keep the analysis quick")
@@ -334,7 +339,8 @@ def _motor(fit: ModelFit, grades: dict[str, CoefficientGrade], out: AnalyzerOutp
 def identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass: float | None,
                        geometry, kappa: float | None) -> dict[str, tuple[float | None, str]]:
     """grade.inertia, kept only where the thrust per kg and the axis's effectiveness are
-    graded A, B or C."""
+    graded A, B or C; an identified one carries the effectiveness's caveat (fit.notes), as it
+    follows from it."""
     out = inertia(fit, mass, geometry, kappa)
     for axis in "xyz":
         value, why = out[axis * 2]
@@ -344,7 +350,39 @@ def identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass:
             out[axis * 2] = (None, "thrust per kg is not determined")
         elif not _ok(grades[f"eff_{axis}"]):
             out[axis * 2] = (None, f"eff_{axis} is not determined")
+        elif fit.notes.get(f"eff_{axis}"):
+            out[axis * 2] = (value, f"{why}; {fit.notes[f'eff_{axis}']}")
     return out
+
+
+def _geometry_text(geometry, axis: str) -> str:
+    """Where the rotor geometry the axis's torque regressor uses comes from."""
+    where = ("the vehicle file (rotor_positions_m)" if geometry.source == "vehicle_file" else
+             "the log's allocation parameters (CA_ROTORn_PX/PY)")
+    text = f"rotor positions from {where}"
+    return text + ", spins from CA_ROTORn_KM" if axis == "z" else text
+
+
+def _rotor_check(fit: ModelFit, grades: dict[str, CoefficientGrade], geometry, window
+                 ) -> Finding | None:
+    """model.rotor_check, a warning: an effectiveness that came out negative, clear of 0 (its
+    grade says so), which is no physical vehicle's: the rotor geometry the fit was given does
+    not match the motors. None when no effectiveness is."""
+    wrong = [(name, axis) for name, axis, _, _ in _ROTATIONAL
+             if grades[f"eff_{axis}"].reason == NEGATIVE_EFFECTIVENESS[f"eff_{axis}"]]
+    if not wrong:
+        return None
+    parts = [f"the {name} effectiveness came out negative "
+             f"({_sig(fit.values[f'eff_{axis}'])}"
+             f"{' rad/s² per m' if axis != 'z' else ' rad/s²'}; "
+             f"{_geometry_text(geometry, axis)})" for name, axis in wrong]
+    detail = (_sentences(parts) + " A negative effectiveness is no physical vehicle's: the "
+              "rotor positions, their spins or their order do not match the motors "
+              "(actuator_motors' outputs are in PX4's rotor order, CA_ROTORn). Check the "
+              "vehicle file's rotor_positions_m and the log's CA_ROTORn_PX/PY/KM; the "
+              "effectiveness and the inertia that would follow are not reported.")
+    return Finding("model.rotor_check", "model", "warning", "Rotor geometry check", detail,
+                   None, "", None, None, window, [])
 
 
 def measured_inertia(data) -> dict[str, float]:
@@ -356,7 +394,8 @@ def measured_inertia(data) -> dict[str, float]:
 
 def _rotational(name: str, axis: str, ii: str, channel: str, fit: ModelFit,
                 grades: dict[str, CoefficientGrade], identified: dict, measured: dict,
-                exc: dict[str, float], out: AnalyzerOutput) -> tuple[str, float | None]:
+                exc: dict[str, float], geometry, out: AnalyzerOutput
+                ) -> tuple[str, float | None]:
     unit = " rad/s² per m of rotor arm" if axis != "z" else " rad/s²"
     eff = f"eff_{axis}"
     parts = [_coefficient(fit, grades, eff, f"{name} effectiveness at full command", unit)]
@@ -366,6 +405,7 @@ def _rotational(name: str, axis: str, ii: str, channel: str, fit: ModelFit,
         out.measures[f"model.{name}_effectiveness"] = value
     parts.append(_coefficient(fit, grades, f"damp_{axis}", "damping", " 1/s"))
     parts.append(_r2(fit, channel, f"{name} angular acceleration"))
+    parts.append(_geometry_text(geometry, axis))
     if fit.method.get(channel) == "instruments":
         parts.append("fitted by instrumental variables on the rate setpoint, against the bias "
                      "the rate loop's feedback of gyro noise gives least squares (first-stage F "
@@ -584,7 +624,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     except ValueError as error:
         raise NotApplicable(f"the model could not be fitted: {error}") from error
     grades = grade_fit(fit)
-    exc = excitation(fit, [fit_samples], geometry)
+    exc = excitation(fit, [(fit_samples, geometry)])
     data = ctx.vehicle_data
     mass = data.mass_kg if data is not None else None
     kappa = data.torque_to_thrust_m if data is not None else None
@@ -608,7 +648,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         window, [], measures={"model.lag_total_s": 1000.0} if value is not None else {}))
     for name, axis, ii, ch in _ROTATIONAL:
         detail, value = _rotational(name, axis, ii, ch, fit, grades, identified, measured, exc,
-                                    out)
+                                    geometry, out)
         unit = "rad/s²/m" if axis != "z" else "rad/s²"
         measure = f"model.{name}_effectiveness"
         out.findings.append(Finding(
@@ -629,9 +669,10 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             "No hover cross-check: the thrust per kg is not determined.", None, "%", None, None,
             window, [])
     out.findings.append(finding)
-    check = _inertia_check(identified, measured, window)
-    if check is not None:
-        out.findings.append(check)
+    for check in (_inertia_check(identified, measured, window),
+                  _rotor_check(fit, grades, geometry, window)):
+        if check is not None:
+            out.findings.append(check)
 
     _proposals(ctx, fit, grades, hover, out)
     out.model = coefficient_block(data, fit, grades, identified, measured)

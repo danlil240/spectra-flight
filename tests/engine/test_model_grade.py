@@ -10,6 +10,8 @@ from spectra_flight.engine.analyzers.model.fit import CHANNELS, KEYS, fit_model
 from spectra_flight.engine.analyzers.model.grade import (
     LAG_SPLIT_REASON,
     NEGATIVE_DAMPING,
+    NEGATIVE_DRAG,
+    NEGATIVE_EFFECTIVENESS,
     WHAT_TO_FLY,
     CoefficientGrade,
     excitation,
@@ -164,6 +166,83 @@ def test_negative_damping_grades_none(default_fit):
     assert "not physical" not in (grade_fit(zero)["damp_y"].reason or "")  # 0 is physical
 
 
+@pytest.fixture(scope="module")
+def mirrored(default_flight):
+    """The default flight fitted with the rotors' y positions mirrored: the roll torque
+    regressor flips sign, as a wrong rotor order or a wrong position does."""
+    samples, geometry = default_flight
+    wrong = dataclasses.replace(geometry, y=-geometry.y, source="vehicle_file")
+    return wrong, fit_model([(samples, wrong)])
+
+
+def test_a_negative_effectiveness_grades_none_and_says_why(mirrored):
+    geometry, fit = mirrored
+    assert fit.values["eff_x"] < 0.0  # about -200: a narrow interval, R^2 0.87
+    grades = grade_fit(fit)
+    assert grades["eff_x"] == CoefficientGrade("none", NEGATIVE_EFFECTIVENESS["eff_x"])
+    assert grades["eff_x"].reason.startswith("the effectiveness is negative: the rotor "
+                                             "positions or their order do not match the motors")
+    assert "CA_ROTORn" in grades["eff_x"].reason
+    assert grades["eff_y"].grade == "A" and grades["eff_z"].grade == "A"
+    out = inertia(fit, 1.0, geometry, MODEL_KNOBS["kappa"])
+    assert out["xx"][0] is None
+    assert "eff_x is negative" in out["xx"][1] and "not determined" not in out["xx"][1]
+    assert out["yy"][0] is not None
+    for key in ("eff_y", "eff_z"):  # the yaw's text names the spins
+        fit_neg = _with(fit, values={**fit.values, key: -fit.values[key]},
+                        intervals={**fit.intervals, key: tuple(sorted(
+                            -v for v in fit.intervals[key]))})
+        assert grade_fit(fit_neg)[key] == CoefficientGrade("none", NEGATIVE_EFFECTIVENESS[key])
+    assert "CA_ROTORn_KM" in NEGATIVE_EFFECTIVENESS["eff_z"]
+    # a negative value whose interval holds 0 is not determined, not the geometry
+    unsure = _with(fit, intervals={**fit.intervals, "eff_x": (-400.0, 50.0)})
+    g = grade_fit(unsure)["eff_x"]
+    assert g.grade == "none" and g.reason.startswith("not distinguishable from 0")
+    assert WHAT_TO_FLY["roll"] in g.reason
+    assert inertia(unsure, 1.0, geometry, None)["xx"] == (None, "eff_x is not determined")
+
+
+def test_a_negative_body_z_drag_grades_none(default_fit):
+    fit = _with(default_fit, values={**default_fit.values, "mu_z": -0.3},
+                intervals={**default_fit.intervals, "mu_z": (-0.35, -0.25)})
+    assert grade_fit(fit)["mu_z"] == CoefficientGrade("none", NEGATIVE_DRAG)
+
+
+@pytest.fixture(scope="module")
+def linear_thrust():
+    """A linear vehicle (a = 0) flown with the vertical steps: the fit puts a at about 0.0005,
+    its interval [0, 0.005]."""
+    f = flight(a=0.0)
+    return f, fit_model([f])
+
+
+def test_a_is_graded_on_its_absolute_half_width(default_fit, linear_thrust):
+    _, fit = linear_thrust
+    assert fit.values["a"] == pytest.approx(0.0, abs=0.01)
+    assert grade_fit(fit)["a"].grade in ("A", "B")
+    wide = _with(default_fit, values={**default_fit.values, "a": 0.02},
+                 intervals={**default_fit.intervals, "a": (0.0, 0.06)})
+    assert grade_fit(wide)["a"].grade == "A"  # half-width 0.03, though 150 % of the value
+    wider = _with(default_fit, values={**default_fit.values, "a": 0.5},
+                  intervals={**default_fit.intervals, "a": (0.0, 1.0)})
+    assert grade_fit(wider)["a"].grade == "C"
+    widest = _with(default_fit, values={**default_fit.values, "a": 0.0},
+                   intervals={**default_fit.intervals, "a": (-0.6, 0.6)})
+    reason = grade_fit(widest)["a"].reason
+    assert "of the value" not in reason and "inf" not in reason
+    assert reason.startswith("the interval's half-width 0.6 is over 0.5")
+
+
+def test_the_relative_width_reason_at_a_zero_value(default_fit):
+    fit = _with(default_fit, values={**default_fit.values, "damp_y": 0.0},
+                intervals={**default_fit.intervals, "damp_y": (-0.5, 0.5)})
+    reason = grade_fit(fit)["damp_y"].reason
+    assert grade_fit(fit)["damp_y"].grade == "none"
+    assert "inf" not in reason and reason.startswith("the value is 0")
+    wide = _with(default_fit, intervals={**default_fit.intervals, "damp_x": (0.1, 1.5)})
+    assert grade_fit(wide)["damp_x"].reason.startswith("the interval is 175 % of the value wide")
+
+
 def test_no_bootstrap_grades_nothing(default_flight):
     fit = fit_model([default_flight], bootstrap=0)
     for g in grade_fit(fit).values():
@@ -172,9 +251,9 @@ def test_no_bootstrap_grades_nothing(default_flight):
 
 def test_excitation_rises_with_the_programme(default_flight, default_fit, no_doublets, no_steps):
     geometry = default_flight[1]
-    full = excitation(default_fit, [default_flight[0]], geometry)
-    flat = excitation(no_doublets[1], [no_doublets[0][0]], geometry)
-    level = excitation(no_steps[1], [no_steps[0][0]], geometry)
+    full = excitation(default_fit, [(default_flight[0], geometry)])
+    flat = excitation(no_doublets[1], [(no_doublets[0][0], geometry)])
+    level = excitation(no_steps[1], [(no_steps[0][0], geometry)])
     for axis in ("roll", "pitch", "yaw"):
         assert full[axis] > flat[axis] > 0.0, axis
     assert full["thrust"] > level["thrust"] > 0.0
