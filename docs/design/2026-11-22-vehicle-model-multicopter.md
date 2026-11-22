@@ -213,6 +213,10 @@ analyzer not applicable in this milestone.
   rotational parts and the motor response are not determined, "logged at N Hz; log with the
   high-rate or system-identification profile (`SDLOG_PROFILE` bit 4 or 3)".
 - A gap over 0.1 s in either topic splits a stretch; filters restart at each stretch.
+  2026-11-22, final review: any dropped sample splits a stretch too (a drop shorter than
+  0.1 s, such as a 66 ms saturation, left the lag holding the command from before the hole
+  and the filters seeing a jump); the 0.1 s (or 2.5 periods) floor stays for gaps in the
+  angular velocity's own time base.
 - Samples where any motor command is at 0 or 1 (saturated) for more than 50 ms are dropped:
   a saturated motor's thrust is not `f(u)` of its command.
 
@@ -268,7 +272,11 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
 - **No offset.** No constant in `f_z`; thrust is zero at zero command (the anti-goal above).
 - **Intervals.** Block bootstrap over 2 s blocks (200 resamples, fixed seed), as the drag
   fit; 5th and 95th percentiles. The outer search is restarted from the optimum for each
-  resample.
+  resample. 2026-11-22, final review: as built, each resample's optimum comes from a quadratic
+  surrogate of that resample's exact cost on a factorial stencil about the full fit's optimum
+  (fit.py's docstring), not a Nelder–Mead restart per resample (about 200 times the fit's
+  cost); the slow calibration test checks it against the restarts. A parameter at a bound in
+  the fit and in every resample (an interval of no width) says so in its note.
 - **Several flights.** Samples of all flights are stacked; `T_max/m`, `a`, `c`, `τ_d`, `τ_m`,
   the control effectiveness and damping are shared; trims and `V_ref` are per flight. A
   flight whose own fit disagrees with the joint one by more than its interval is a warning
@@ -313,6 +321,13 @@ if changed):
 | C | ≤ 50 % | any |
 | none | wider, or the part was not excited | |
 
+- 2026-11-22, final review: `a` and `c` are graded on the absolute half-width of their
+  interval against the same 10 / 25 / 50 % read as 0.10 / 0.25 / 0.50 (their natural scale is
+  1; `a` lives on [0, 1]), as a width relative to a value near 0 means nothing: a linear
+  vehicle's `a` = 0 graded none and `THR_MDL_FAC` was never proposed for it. A negative
+  effectiveness whose interval is clear of 0 grades none, "the effectiveness is negative: the
+  rotor positions or their order do not match the motors (CA_ROTORn…)", and so does a negative
+  `μ_z` ("not physical"), as the negative damping does.
 - Lag and delay are graded on their sum; the split is reported only when each part's interval
   is under 10 ms wide, else "the flight fixes the total, not the split; sharp doublets would".
 - Excitation per part, in the finding and the model file: thrust from the spread of the
@@ -326,7 +341,9 @@ if changed):
 ### Outputs
 
 **Findings, job `model`** (new entry in `JOBS`, after `drag`; every finding `info` except the
-two warnings named):
+two warnings named; 2026-11-22, final review: and `model.rotor_check`, a warning when an
+effectiveness is negative clear of 0, the rotor geometry not matching the motors; the roll,
+pitch and yaw findings name where the geometry came from):
 
 - `model.thrust`: thrust per kg at full command, the curve shape and voltage exponent, with
   the newtons when the mass is known.
@@ -399,6 +416,13 @@ coefficients:
 not_modelled: [rotor inertia, asymmetric motor response, inflow, ground effect, …]
 ```
 
+- 2026-11-22, final review: version 1 is a contract the reader enforces (model_file.py's
+  docstring): an integer `version`, the geometry's source, rotor count and rotors, each
+  flight's `log` and 64-hex `sha256`, exactly the coefficients the build writes, a grade that
+  goes with its source, text units and notes. Paths in it (the flights, the notes) are POSIX.
+  The command prints its progress on stderr unless `--quiet`, refuses an `--out` that is one of
+  its logs (exit 2), and a drag job that fails leaves the drag not determined with the error
+  rather than ending the command.
 - The file is the single source of truth the exporters will read; it is written in a fixed
   key order and reads back into the same structure (`read_model_file`), with its own
   `ModelFileError` naming the key, like the vehicle file.
@@ -444,7 +468,10 @@ record file as the drag milestone did:
 - the existing `stock-1` run (no doublets) gives the numbers it can and grades the rest.
 
 The public logs are a smoke test: no truth, but the analyzer must run on all seven in the
-existing 2 s budget per log or say why it cannot, and the hover cross-check is the one real
+existing 2 s budget per log or say why it cannot (2026-11-22, final review: the budget
+for the model analyzer is 5 s per log, as built and tested; to stay in it `analyze` fits at
+most 240 s of the flight, the 20 s windows with the most motor activity, at a 100 Hz floor of
+the fit's rate, while the model command fits every sample at the fit's defaults), and the hover cross-check is the one real
 measure of honesty there.
 
 ## Build order

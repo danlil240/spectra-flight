@@ -8,24 +8,22 @@ controller's ruling (R-16). The rulings taken while building
 are Claude's; those that change a reading of the design or the plan are R-n below, and the ones
 to look at again are under "Calls to review".
 
-**The headline.** On SIH the thrust per kg comes back within 0.2 % and moves with `SIH_T_MAX`
-(5 → 7 N: 5.002 → 7.002 m/s²), and the hover command matches SIH's to the third decimal (the
-tests hold it to 1 %). The rotational parts do not meet the spec's acceptance: the pitch
-effectiveness is 9 to 15 % low, yaw 4 to 6 %, roll −5.6 % on the stock run's `analyze` (within
-5 % elsewhere), the stock run's I_yy +13 to +18 %, the damping 14 to 54 % low or not determined,
-and the delay plus lag 3 to 17 ms short (beyond the 10 ms on the changed run), several of them
-graded A or B. The thrust curve's `a` was not tested: the flights' steps are too small to fit
-it, so it is held at `THR_MDL_FAC` 0. The cause is found and is not in the code (R-8): SIH's gyro noise is
-large and PX4's rate loop feeds it into the motor commands, so the equation-error fit's
-measurement noise is correlated with its regressor. The same samples with SIH's noise-free
-ground truth in place of the logged rates and angular acceleration fit within the acceptance
-(effectiveness within 2 %, damping within 3 %). The controller ruled (R9 of the plan's ledger)
-that a follow-up task adds an instrumental-variables solve for it.
-
-**Task 9 (R-16).** With the roll, pitch and yaw fitted by instrumental variables on the logged
-rate setpoints, every acceptance check passes on both runs, in `analyze` and in the model
-file: effectiveness within 4 %, inertia within 4 %, damping within 8 %, delay plus lag within
-4 ms (the tables under R-16). The tables below are Task 8's, least squares.
+**The headline.** Since R-16 (Task 9: the roll, pitch and yaw fitted by instrumental
+variables on the logged rate setpoints) every acceptance check passes on both SIH runs, in
+`analyze` and in the model file: the thrust per kg within 0.2 % and moving with `SIH_T_MAX`
+(5 → 7 N), the effectiveness within 4 %, the inertia within 4 %, the damping within 8 %, the
+delay plus lag within 4 ms, and the hover command SIH's to the third decimal (the tables under
+R-16). The price is in the grades: an instrumented channel's residual keeps the gyro noise
+least squares fitted away, so the rotational parts grade mostly B and C, and the thrust per kg
+grades C on the stock run (B on the changed run's `analyze`, which proposes `MPC_THR_HOVER`;
+R-9). The cause of the miss before was found in R-8 and is not in the code: SIH's gyro noise
+is large and PX4's rate loop feeds it into the motor commands, so least squares (Task 8's fit,
+whose tables under "The SIH runs" stay as the record of it) came out with the pitch
+effectiveness 9 to 15 % low, the damping 14 to 54 % low and the delay plus lag 3 to 17 ms short,
+several at grade A or B. Not tested on SIH: the thrust curve's `a` (the flights' steps are too
+small to fit it, so it is held at `THR_MDL_FAC` 0) and a real log with known values. The tables
+are as measured before the final review's fixes (below, "Final review"); the SIH acceptance
+tests pass after them.
 
 ## What was built
 
@@ -346,7 +344,7 @@ carries the noise that is also in `ω̇`. Two-stage least squares replaces the m
 `Xᵀe = 0` by `Zᵀe = 0` for instruments `Z` that move with the regressors but not with the
 noise: `β = (XᵀP_Z X)⁻¹ XᵀP_Z y`, with `P_Z = Z(ZᵀZ)⁻¹Zᵀ`, per axis, the trim (the
 per-flight mean) as before. The outer search's part for an instrumented channel is the
-residual's projection on its instruments over its residual sum of squares, `n·e'P_Z e / e'e`
+residual's projection on its instruments over its residual sum of squares, `e'P_Z e / e'e`
 (continuously updated GMM with the channel's own variance), in place of `log(e'e)`; the z
 channel keeps `log(e'e)`. The block bootstrap carries over: per block, `ZᵀZ`, `ZᵀA`, `ZᵀB`
 (so `ZᵀR` at any `a`), `Zᵀω`, `Zᵀω̇`, summed with the resample's block counts. `fit.INSTRUMENTS`
@@ -544,7 +542,9 @@ rate doublets), which makes the setpoints strong.
 
 ## Other rulings (Task 8)
 
-- **R-9, the thrust grades C on SIH.** The body z channel's R² is 0.51 to 0.60 (B needs 0.6):
+- **R-9, the thrust grades C on SIH.** (Superseded in part by R-16: the changed run's `analyze`
+  now grades it B and proposes `MPC_THR_HOVER`; the stock run stays C.) The body z channel's
+  R² is 0.51 to 0.60 (B needs 0.6):
   `specific_force.z` comes from `vehicle_acceleration`, which SIH v1.15.4 logs at 20 Hz, with
   SIH's accelerometer noise of 1.4 m/s² per sample on z through the 30 Hz filter and aliased by
   the 20 Hz logging; the ±15 % steps move it by about 1.5 m/s². The thrust per kg is still
@@ -573,11 +573,15 @@ rate doublets), which makes the setpoints strong.
   0 is inside its interval or it has none because it sits at the bound 0. `a` is checked only
   to be held at `THR_MDL_FAC` (source `held`, `log_parameter` in the model file): these flights
   cannot test it.
-- **R-14, the hover test** checks the model's hover command against SIH's within 1 %, the
-  hover check (info, under 10 %), and that `MPC_THR_HOVER` is not proposed with the "graded C"
+- **R-14, the hover test** (superseded in part by R-16: the test now pins per run whether
+  `MPC_THR_HOVER` is proposed, 0.35 on the changed run's `analyze`, not proposed with the
+  "graded C" note on the stock run) checks the model's hover command against SIH's within
+  1 %, the hover check (info, under 10 %), and that `MPC_THR_HOVER` is not proposed with the "graded C"
   note, rather than a proposed value (R-9).
-- **R-15, stock-1's grades are pinned** as observed: thrust per kg C; eff_x, eff_y, eff_z C;
-  damp_y, damp_z C; damp_x and the delay plus lag none.
+- **R-15, stock-1's grades are pinned** (superseded by R-16, which re-pinned them: thrust per
+  kg C; delay plus lag B; eff_x, eff_y A; eff_z B; damp_x, damp_y A; damp_z B) as observed:
+  thrust per kg C; eff_x, eff_y, eff_z C; damp_y, damp_z C; damp_x and the delay plus lag
+  none.
 
 ## The public logs (Step 6)
 
@@ -637,8 +641,10 @@ stretches).
   noted). `μ_z` stays 6 to 13 % low on SIH: the estimated velocity's error, not feedback (an
   instrument for `w_z` would answer it).
 - **The thrust curve's `a` on SIH**: "`a` within 0.05 of 0" is not tested. The pattern's ±15 %
-  thrust steps span 0.82 of the summed command against the 1.60 needed, so `a` is held at
-  `THR_MDL_FAC` 0; a pattern with steps over the command's range would test it.
+  thrust steps span 0.20 of the command per rotor against the 0.40 needed (Task 8's message
+  said 0.82 and 1.60, summed over the four), so `a` is held at `THR_MDL_FAC` 0; a pattern with
+  steps over the command's range would test it. The synthetic flight tests it, a linear
+  vehicle's `a` = 0 included (final review).
 - **A real flight with known values**: the model has met SIH and the public logs only; no log
   with a measured inertia, thrust stand κ or a `THR_MDL_FAC` other than 0.
 - **The thrust curve's `a` and the voltage exponent `c` on a log that fixes them**: every SIH
@@ -649,7 +655,36 @@ stretches).
   R-8 leaves in the residual.
 - **Small things seen**: the stock run's `analyze` lag interval (39.6 to 40.6 ms) does not hold
   its own value (39.5 ms; the interval is the resamples' sum of delay and lag); `c` at its bound
-  0 is written with no interval; `fe53b4ce`'s negative damping graded C (now none, R-16). On
+  0 is written with no interval (since the final review with the note "at its bound (0) in the
+  fit and in every resample"); `fe53b4ce`'s negative damping graded C (now none, R-16). On
   the closed-loop synthetic flight `analyze`'s thrust per kg comes out 1.4 % high (0.2 % with
   every sample): its 240 s selection, by command variance, moves with the noise's command
   jitter, and the thrust is at the selection's V_ref.
+
+## Final review
+
+The whole-branch review's findings, fixed (`final-fixes-report.md` in the build's working
+notes has the commands and the tests):
+
+- **Grades.** A negative effectiveness clear of 0 (mirrored rotor positions fit eff_x −200 with
+  a narrow interval and graded A) now grades none, "the effectiveness is negative: the rotor
+  positions or their order do not match the motors", the inertia says so, and
+  `model.rotor_check` warns; a negative value whose interval holds 0 is "not distinguishable
+  from 0". A negative `μ_z` grades none. `a` is graded on its absolute half-width, as `c` is:
+  a linear vehicle's `a` = 0 (0.0005, 90 %: 0 to 0.005) grades A and proposes `THR_MDL_FAC` 0
+  (it graded none, "1000 % of the value wide"). A parameter at its bound in the fit and every
+  resample says so in its note, without a cap on its grade. The identified inertia carries its
+  effectiveness's caveat. The rotational findings name the geometry's source with or without a
+  mass. The thrust finding's span and the held `a`'s are one number, per rotor, 1st to 99th
+  percentile.
+- **Samples.** Any dropped sample splits a stretch (a 66 ms saturation did not).
+- **The model file** has a version 1 contract the reader enforces (model_file.py's docstring;
+  the grade/source table there), and its notes' paths are POSIX.
+- **The model command** survives a failing drag job (the drag is not determined, with the
+  error), prints its progress on stderr unless `--quiet`, refuses an `--out` that is one of its
+  logs, names the logs without setpoints in the bias note, and computes the excitation with
+  each flight's own geometry.
+- **Docs.** This headline; R-9, R-14 and R-15 marked as superseded where R-16 changed them;
+  the outer criterion `e'P_Z e / e'e` (it had a stray `n`); the design's dated amendments (the
+  bootstrap's surrogate, the 5 s budget, the grades, the contract); the README's model file
+  example regenerated.

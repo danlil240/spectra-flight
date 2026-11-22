@@ -94,7 +94,7 @@ the logger can drop data hundreds of times a flight, and the analyses need unbro
 ```
 spectra-flight analyze LOG [--checks FILE] [--out DIR] [--quiet | --progress-json]
 spectra-flight measures [LOG]
-spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG] [--quiet]
 ```
 
 `model` is described under "Vehicle model (multicopter)".
@@ -305,7 +305,7 @@ under `proposals`.
 
 ```
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
-spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG] [--quiet]
 ```
 
 Identifies what the vehicle is, physically, from its flight logs: the reduced-form model the
@@ -359,7 +359,9 @@ What it needs:
 - **The rotor positions**: the log's `CA_ROTORn_PX/PY` (PX4's allocation geometry), unless
   the vehicle file gives `propulsion.rotor_positions_m` (body FRD, metres, PX4's rotor order).
   The allocation geometry is often not the physical one (SIH allocates with rotors at ±1 m
-  and flies 0.2 m arms), and the inertia scales with it; the findings say which was used.
+  and flies 0.2 m arms), and the inertia scales with it; the Roll, Pitch and Yaw model
+  findings say which was used. Positions, spins or an order that do not match the motors give
+  a negative effectiveness: it grades none and a Rotor geometry check warns.
 - **κ** (`propulsion.torque_to_thrust_m`) for the yaw inertia.
 
 ```yaml
@@ -389,8 +391,10 @@ file: YAML, `format: spectra-flight-model`, `version: 1`, with each coefficient'
 interval, grade, source and note, the flights (with the SHA-256 of each log), the rotor
 geometry, the drag job's coefficients when a log graded A or B, and what is not modelled. With
 two or more logs it also fits each alone and warns when one disagrees with the joint fit
-beyond both intervals. Exit codes: 0 written (also when nothing could be determined; it says
-so), 2 a log, vehicle file or option that cannot be used, 3 an internal error.
+beyond both intervals. It prints its progress (each log loaded and fitted) on stderr unless
+`--quiet`, and will not write over one of its logs. Exit codes: 0 written (also when nothing
+could be determined; it says so), 2 a log, vehicle file or option that cannot be used (an
+`--out` that is one of the logs too), 3 an internal error.
 
 ```yaml
 format: spectra-flight-model
@@ -398,9 +402,9 @@ version: 1
 vehicle: sih_quadx_stock
 type: multicopter
 coefficients:
-  thrust_per_kg: {value: 4.99218, interval: [4.97658, 5.00614], unit: m/s^2, grade: C, source: identified}
-  lag_total: {value: 0.0445455, interval: [0.0439762, 0.0452116], unit: s, grade: B, source: identified}
-  eff_z: {value: 3.18712, interval: [3.17481, 3.21437], unit: rad/s^2, grade: A, source: identified}
+  thrust_per_kg: {value: 4.99279, interval: [4.97697, 5.00664], unit: m/s^2, grade: C, source: identified}
+  lag_total: {value: 0.0501118, interval: [0.0483848, 0.0517048], unit: s, grade: C, source: identified}
+  eff_z: {value: 3.35225, interval: [3.29699, 3.38805], unit: rad/s^2, grade: A, source: identified}
   # ...
 ```
 
