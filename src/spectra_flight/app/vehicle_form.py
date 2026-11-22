@@ -169,7 +169,7 @@ class VehicleFileForm(QDialog):
 
         general = QGroupBox("Vehicle")
         form = QFormLayout(general)
-        self._add_edit(form, _FIELDS[0])
+        self._add_fields(form, "vehicle")
         self.type_combo = QComboBox()
         self.type_combo.addItem("(not given)", None)
         for kind in VEHICLE_CLASSES:
@@ -177,25 +177,24 @@ class VehicleFileForm(QDialog):
                 self.type_combo.addItem(kind.replace("_", "-"), kind)
         self.type_combo.currentIndexChanged.connect(self._changed)
         form.addRow("Type", self.type_combo)
-        self._add_edit(form, _FIELDS[1])
+        self._add_fields(form, "mass_kg")
         layout.addWidget(general)
 
         areas = QGroupBox("Reference areas")
         form = QFormLayout(areas)
-        for spec in _FIELDS[2:5]:
-            self._add_edit(form, spec)
+        self._add_fields(
+            form, "reference_area_m2.front", "reference_area_m2.side", "reference_area_m2.top"
+        )
         layout.addWidget(areas)
 
         inertia = QGroupBox("Inertia")
         form = QFormLayout(inertia)
-        for spec in _FIELDS[10:13]:
-            self._add_edit(form, spec)
+        self._add_fields(form, "inertia_kg_m2.xx", "inertia_kg_m2.yy", "inertia_kg_m2.zz")
         layout.addWidget(inertia)
 
         propulsion = QGroupBox("Propulsion")
         form = QFormLayout(propulsion)
-        for spec in _FIELDS[5:7]:
-            self._add_edit(form, spec)
+        self._add_fields(form, "propulsion.rotor_count", "propulsion.prop_diameter_m")
         self.curve = QTableWidget(0, 2)
         self.curve.setHorizontalHeaderLabels(["Throttle [0 to 1]", "Thrust [N]"])
         self.curve.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -215,7 +214,7 @@ class VehicleFileForm(QDialog):
         curve_box.addWidget(self.curve)
         curve_box.addLayout(buttons)
         form.addRow("Thrust curve", curve_box)
-        self._add_edit(form, _FIELDS[9])
+        self._add_fields(form, "propulsion.torque_to_thrust_m")
         self.positions = QTableWidget(0, 2)
         self.positions.setHorizontalHeaderLabels(["x [m]", "y [m]"])
         self.positions.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -241,8 +240,7 @@ class VehicleFileForm(QDialog):
 
         wing = QGroupBox("Wing")
         form = QFormLayout(wing)
-        for spec in _FIELDS[7:]:
-            self._add_edit(form, spec)
+        self._add_fields(form, "wing.area_m2", "wing.span_m")
         layout.addWidget(wing)
 
         self.problem = QLabel()
@@ -272,6 +270,10 @@ class VehicleFileForm(QDialog):
         else:
             self._show_title()
             self._changed()
+
+    def _add_fields(self, form: QFormLayout, *keys: str) -> None:
+        for key in keys:
+            self._add_edit(form, next(f for f in _FIELDS if f.key == key))
 
     def _add_edit(self, form: QFormLayout, spec: _Field) -> None:
         edit = QLineEdit()

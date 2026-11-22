@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import yaml
 from PySide6.QtWidgets import QMessageBox
@@ -171,6 +173,22 @@ def test_the_model_fields_are_in_the_form(form):
     assert [form.positions.horizontalHeaderItem(c).text() for c in (0, 1)] == ["x [m]", "y [m]"]
 
 
+def test_each_field_has_one_edit_in_its_own_group(form):
+    from PySide6.QtWidgets import QGroupBox, QLineEdit
+
+    owner = {
+        "inertia_kg_m2": "Inertia", "propulsion": "Propulsion", "wing": "Wing",
+        "reference_area_m2": "Reference areas",
+    }
+    for key, edit in form.edits.items():
+        assert len(form.findChildren(QLineEdit, key)) == 1
+        group = edit.parentWidget()
+        while group is not None and not isinstance(group, QGroupBox):
+            group = group.parentWidget()
+        head = key.partition(".")[0]
+        assert group.title() == owner.get(head, "Vehicle"), key
+
+
 def test_rotor_positions_round_trip(form, tmp_path, save_to):
     source = tmp_path / "model.yaml"
     source.write_text(MODEL)
@@ -182,9 +200,7 @@ def test_rotor_positions_round_trip(form, tmp_path, save_to):
     save_to(copy)
     assert form.save_as()
     expected = load_vehicle_file(source)
-    assert load_vehicle_file(copy) == expected.__class__(
-        **{**expected.__dict__, "source": str(copy)}
-    )
+    assert load_vehicle_file(copy) == replace(expected, source=str(copy))
     assert load_vehicle_file(copy).rotor_positions_m[1] == (-0.175, -0.175)
 
 
