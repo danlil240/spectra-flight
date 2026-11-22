@@ -9,6 +9,7 @@ import pytest
 from spectra_flight.engine.analyzers.model.fit import CHANNELS, KEYS, fit_model
 from spectra_flight.engine.analyzers.model.grade import (
     LAG_SPLIT_REASON,
+    NEGATIVE_DAMPING,
     WHAT_TO_FLY,
     CoefficientGrade,
     excitation,
@@ -34,7 +35,9 @@ def default_fit(default_flight):
 
 @pytest.fixture(scope="module")
 def no_doublets():
-    f = flight(doublets=False)
+    # without its gyro noise: fed back through the rate loop, the noise moves every axis by
+    # itself, and the instruments fit what it moves (the flight is not unexcited then)
+    f = flight(doublets=False, gyro_feedback_noise=0.0)
     return f, fit_model([f])
 
 
@@ -45,10 +48,12 @@ def no_steps():
 
 
 def test_default_flight_grades_every_coefficient_a(default_fit):
+    # but the yaw damping, the noise-limited coefficient (test_model_fit's TOLERANCE): fitted by
+    # instrumental variables, closed loop, its 90 % interval is 13 % of it either way, B
     grades = grade_fit(default_fit)
     assert set(grades) == set(KEYS)
     assert {k: g.grade for k, g in grades.items() if k not in ("tau_d", "tau_m")} == (
-        dict.fromkeys(set(KEYS) - {"tau_d", "tau_m"}, "A"))
+        dict.fromkeys(set(KEYS) - {"tau_d", "tau_m"}, "A") | {"damp_z": "B"})
     assert all(isinstance(g, CoefficientGrade) for g in grades.values())
 
 
@@ -128,6 +133,35 @@ def test_held_nan_and_notes(default_fit):
     noted = _with(default_fit, notes={"eff_y": "widened to the bound"})
     g = grade_fit(noted)["eff_y"]
     assert g.grade == "C" and "widened to the bound" in g.reason
+    # the fit's least squares fallback against closed-loop bias is a note: C at best
+    bias = "closed-loop bias possible: no setpoints to use as instruments"
+    biased = grade_fit(_with(default_fit, notes={"eff_x": bias, "damp_x": bias}))
+    assert biased["eff_x"] == CoefficientGrade("C", bias)
+    assert biased["damp_x"] == CoefficientGrade("C", bias)
+
+
+def test_a_channel_worse_than_its_mean_grades_none(default_fit):
+    """Instruments can leave a residual larger than the channel's own spread (R^2 below 0: the
+    public log 34d336ff's roll at a first-stage F of 23); nothing on that channel is graded."""
+    fit = _with(default_fit, r2={**default_fit.r2, "x": -3.8})
+    grades = grade_fit(fit)
+    for key in ("eff_x", "damp_x"):
+        assert grades[key].grade == "none", key
+        assert grades[key].reason.startswith("R² -3.80: the fit explains none of the motion"), key
+    assert grades["eff_y"].grade == "A"
+    assert grades["lag_total"].grade != "none"  # shared: graded on the weakest R^2 as before
+
+
+def test_negative_damping_grades_none(default_fit):
+    """A damping below 0 is not physical (the public log fe53b4ce gave -1.18 at C)."""
+    fit = _with(default_fit, values={**default_fit.values, "damp_x": -1.18},
+                intervals={**default_fit.intervals, "damp_x": (-1.3, -1.0)})
+    g = grade_fit(fit)["damp_x"]
+    assert g.grade == "none"
+    assert g.reason == f"{NEGATIVE_DAMPING}; {WHAT_TO_FLY['roll']}"
+    assert g.reason.startswith("negative damping is not physical")
+    zero = _with(default_fit, values={**default_fit.values, "damp_y": 0.0})
+    assert "not physical" not in (grade_fit(zero)["damp_y"].reason or "")  # 0 is physical
 
 
 def test_no_bootstrap_grades_nothing(default_flight):

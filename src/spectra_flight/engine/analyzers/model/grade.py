@@ -20,6 +20,7 @@ _GRADES = (("A", 0.10, 0.8), ("B", 0.25, 0.6), ("C", 0.50, -math.inf))
 
 LAG_SPLIT_REASON = "the flight fixes the total, not the split; sharp doublets would"
 NO_INTERVALS = "no intervals (bootstrap off)"
+NEGATIVE_DAMPING = "negative damping is not physical"
 
 WHAT_TO_FLY = {
     "thrust_curve": "climb and descend hard: the summed command must span more of its range",
@@ -66,6 +67,8 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
     lo, hi = fit.intervals[key]
     if not (math.isfinite(value) and math.isfinite(lo) and math.isfinite(hi)):
         return _none(key, "not determined")
+    if key.startswith("damp_") and value < 0.0:
+        return _none(key, NEGATIVE_DAMPING)
     if key == "c":
         # c can be near 0, where a width relative to the value means nothing: its interval's
         # absolute half-width is graded against 1, the exponent's natural scale
@@ -73,6 +76,11 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
     else:
         half = (hi - lo) / 2.0 / abs(value) if value != 0.0 else math.inf
     r2 = _r2(fit, key)
+    # a rotational channel's instruments can leave it worse than its mean: its own coefficients
+    # say nothing then (not the shared lag, which the other channels fix too; nor the thrust,
+    # which has no offset, so that a hover's level, not its R^2, fixes it)
+    if math.isfinite(r2) and r2 < 0.0 and _CHANNEL.get(key) in _ROTATIONAL:
+        return _none(key, f"R² {r2:.2f}: the fit explains none of the motion")
     for grade, width, r2_min in _GRADES:
         if half <= width and (r2 >= r2_min if math.isfinite(r2) else grade == "C"):
             note = fit.notes.get(key)

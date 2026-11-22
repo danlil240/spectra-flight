@@ -38,7 +38,10 @@ def by_id(results) -> dict:
 
 @pytest.fixture(scope="module")
 def default_log():
-    return model_flight_log()
+    # the analyzer's plumbing on the flight without its gyro noise fed back (whose command
+    # jitter moves analyze's 240 s selection, and with it the thrust per kg's V_ref, by 1 %);
+    # the closed-loop flight: test_the_closed_loop_flight_is_fitted_by_instruments
+    return model_flight_log(gyro_feedback_noise=0.0)
 
 
 @pytest.fixture(scope="module")
@@ -132,7 +135,8 @@ def test_proposals(with_file):
 
 def test_the_thrust_curve_is_found_whatever_thr_mdl_fac_was_flown(with_file):
     # PX4 applies THR_MDL_FAC after actuator_motors: flown at 0, the log shows the ESC command
-    results, _ = analyze_log(model_flight_log(thr_mdl_fac_param=0.0), analyzers=[model.ANALYZER])
+    results, _ = analyze_log(model_flight_log(thr_mdl_fac_param=0.0, gyro_feedback_noise=0.0),
+                             analyzers=[model.ANALYZER])
     flown_03 = with_file[0]
     for r in (results, flown_03):
         assert r.measures["model.thrust_curve_a"] == pytest.approx(MODEL_KNOBS["a"], rel=0.05)
@@ -153,7 +157,9 @@ def test_mpc_thr_hover_flown_far_from_the_proposal_has_a_note(default_log):
 
 
 def test_no_thrust_curve_proposal_without_steps_or_doublets():
-    results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False),
+    # (without the gyro noise fed back, which excites every axis by itself)
+    results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False,
+                                              gyro_feedback_noise=0.0),
                              analyzers=[model.ANALYZER])
     assert results.proposals == {}
     (fac,) = [n for n in results.proposal_notes if n.startswith("THR_MDL_FAC")]
@@ -166,13 +172,50 @@ def test_no_thrust_curve_proposal_without_steps_or_doublets():
 
 
 def test_no_doublets_says_what_to_fly_and_where_the_lag_comes_from():
-    results, _ = analyze_log(model_flight_log(doublets=False), analyzers=[model.ANALYZER])
+    results, _ = analyze_log(model_flight_log(doublets=False, gyro_feedback_noise=0.0),
+                             analyzers=[model.ANALYZER])
     found = by_id(results)
     for fid in ("model.roll", "model.pitch", "model.yaw"):
         assert WHAT_TO_FLY["roll"] in found[fid].detail, fid
         assert found[fid].value is None, fid
     assert "vertical steps only" in found["model.motor"].detail
     assert not {"model.roll_effectiveness", "model.inertia_xx"} & set(results.measures)
+
+
+def test_the_closed_loop_flight_is_fitted_by_instruments():
+    """The default synthetic flight feeds its gyro noise back through the rate loop: the roll,
+    pitch and yaw findings say they are fitted by instrumental variables, and their
+    effectiveness and the inertia come back within 5 %, which least squares does not give
+    (test_model_fit)."""
+    results, _ = analyze_log(model_flight_log(), analyzers=[model.ANALYZER],
+                             vehicle_data=vehicle_data())
+    found = by_id(results)
+    for fid in ("model.roll", "model.pitch", "model.yaw"):
+        assert "fitted by instrumental variables on the rate setpoint" in (
+            found[fid].detail.lower()), fid
+        assert "closed-loop bias possible" not in found[fid].detail, fid
+    t_max = MODEL_KNOBS["t_max_n"]
+    for name, axis, truth in (("roll", "xx", t_max / INERTIA["xx"]),
+                              ("pitch", "yy", t_max / INERTIA["yy"])):
+        assert results.measures[f"model.{name}_effectiveness"] == pytest.approx(truth, rel=0.05)
+        assert results.measures[f"model.inertia_{axis}"] == pytest.approx(INERTIA[axis],
+                                                                          rel=0.05)
+    for axis in "xy":
+        assert results.model[f"damp_{axis}"]["value"] == pytest.approx(
+            MODEL_KNOBS["damping"]["xy".index(axis)], rel=0.05)
+
+
+def test_without_setpoints_the_findings_say_closed_loop_bias_is_possible(default_log):
+    log = dataclasses.replace(default_log, topics={
+        k: v for k, v in default_log.topics.items() if k[0] != "vehicle_rates_setpoint"})
+    results, _ = analyze_log(log, analyzers=[model.ANALYZER])
+    found = by_id(results)
+    for fid, key in (("model.roll", "eff_x"), ("model.pitch", "eff_y"), ("model.yaw", "eff_z")):
+        assert "closed-loop bias possible: no setpoints to use as instruments" in (
+            found[fid].detail), fid
+        assert "instrumental variables" not in found[fid].detail, fid
+        assert results.model[key]["grade"] in ("C", "none"), key
+    assert "closed-loop bias possible" in results.model["lag_total"]["note"]
 
 
 def test_hover_check_warns_when_px4_disagrees():

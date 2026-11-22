@@ -74,6 +74,7 @@ LIMITS = {"THR_MDL_FAC": (0.0, 1.0), "MPC_THR_HOVER": (0.1, 0.8)}
 CANONICALS = tuple(dict.fromkeys((
     *(f"motors.output{i}" for i in range(MAX_ROTORS)),
     *(f"rate.{axis}.measured" for axis in topic_map.AXES),
+    *(f"rate.{axis}.setpoint" for axis in topic_map.AXES),
     *(f"angular_accel.{axis}" for axis in "xyz"),
     "specific_force.z",
     *(f"attitude.q{i}" for i in range(4)),
@@ -214,6 +215,7 @@ def limited(s: ModelSamples, max_s: float | None = None
     kept = dataclasses.replace(
         s, t=s.t[idx], u=s.u[idx], w=s.w[idx], wdot=s.wdot[idx], f_z=s.f_z[idx],
         w_z=s.w_z[idx], voltage=None if s.voltage is None else s.voltage[idx],
+        w_sp=None if s.w_sp is None else s.w_sp[idx],
         stretch=(np.cumsum(new) - 1).astype(np.int64),
     )
     return kept, len(idx) / rate, total
@@ -364,6 +366,10 @@ def _rotational(name: str, axis: str, ii: str, channel: str, fit: ModelFit,
         out.measures[f"model.{name}_effectiveness"] = value
     parts.append(_coefficient(fit, grades, f"damp_{axis}", "damping", " 1/s"))
     parts.append(_r2(fit, channel, f"{name} angular acceleration"))
+    if fit.method.get(channel) == "instruments":
+        parts.append("fitted by instrumental variables on the rate setpoint, against the bias "
+                     "the rate loop's feedback of gyro noise gives least squares (first-stage F "
+                     f"{fit.first_stage_f.get(channel, math.nan):.0f})")
     if f"damp_{axis}" not in fit.held and _ok(grades[f"damp_{axis}"]):
         out.measures[f"model.{name}_damping"] = fit.values[f"damp_{axis}"]
     inertia_value, why = identified[ii]

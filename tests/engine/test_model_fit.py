@@ -1,5 +1,7 @@
 """The vehicle model's fit: coefficients, intervals and what is held, on synthetic flights whose
-dynamics are exactly the model with known coefficients."""
+dynamics are exactly the model with known coefficients, flown closed loop: the synthetic rate
+loop feeds its gyro noise back into the motor commands (model_flight_log's gyro_feedback_noise),
+which biases least squares, so the rotational axes are fitted by instrumental variables."""
 
 import dataclasses
 
@@ -219,12 +221,14 @@ def test_a_fast_log_is_fitted_at_a_fraction_of_its_rate(fast_log):
 
 def test_vibration_near_the_fit_rate_does_not_fold_into_the_band(fast_log):
     # 0.1 rad/s at 253 Hz would land at 3 Hz if the 1000 Hz signals were cut to every 4th
-    # sample before their filters
+    # sample before their filters: it costs the R^2 nothing against the same flight unshaken
+    # (whose own R^2 the gyro noise fed back sets)
     samples, geometry = samples_of(vibrating(fast_log, 0.1, FIT_RATE_HZ + 3.0))
     shaken = fit_model([(samples, geometry)], bootstrap=0)
+    still = fit_model([samples_of(fast_log)], bootstrap=0)
     assert_close(shaken, truth(), truth())
     for channel in ("x", "y"):
-        assert shaken.r2[channel] >= 0.95, channel
+        assert shaken.r2[channel] >= still.r2[channel] - 0.01, channel
 
 
 def test_two_flights_share_coefficients_and_keep_their_trims():
@@ -267,13 +271,103 @@ def test_resamples_cut_short_by_the_search_widen_the_interval_to_the_bound(
 
 def test_matched_filtering_matters(default_flight, default_fit, monkeypatch):
     # With the common FIT_BAND_HZ low-pass kept, the 30 Hz derivative filter is almost a pure
-    # delay in the fitted band: left off the prediction, the delay absorbs its group delay
-    # (about 7.5 ms) and the R^2 hardly moves (0.9963 either way). What it costs is the delay,
-    # and through the shared lag the thrust balance.
+    # delay in the fitted band (about 7.5 ms). Left off the prediction (and off the rates and
+    # the instruments, which pass the same filters), least squares let the delay absorb it (the
+    # delay 7.5 ms long, the R^2 unmoved). The instrumental-variables channels weigh the lag
+    # less than the thrust channel, whose prediction has no derivative filter, so the delay
+    # stays (11.1 ms against 10.9 matched) and the mismatch lands on the damping (17 %
+    # low on roll and pitch, 36 % on yaw) and the R^2 (0.83 to 0.68 on roll).
     monkeypatch.setattr(fit_module, "MATCH_DERIVATIVE_FILTER", False)
     unmatched = fit_model([default_flight], bootstrap=0)
     true = truth()
-    assert default_fit.values["tau_d"] == pytest.approx(true["tau_d"], abs=0.001)
-    assert unmatched.values["tau_d"] - true["tau_d"] > 0.005
-    assert (abs(unmatched.values["mu_z"] - true["mu_z"])
-            > 2 * abs(default_fit.values["mu_z"] - true["mu_z"]))
+    assert default_fit.values["tau_d"] == pytest.approx(true["tau_d"], abs=0.002)
+    for axis in "xy":
+        assert default_fit.values[f"damp_{axis}"] == pytest.approx(true[f"damp_{axis}"], rel=0.05)
+        assert unmatched.values[f"damp_{axis}"] < 0.9 * true[f"damp_{axis}"], axis
+    for channel in ("x", "y"):
+        assert unmatched.r2[channel] < default_fit.r2[channel] - 0.1, channel
+
+
+# --- closed-loop bias: instrumental variables ----------------------------------------------
+
+
+def test_fed_back_gyro_noise_biases_least_squares_and_instruments_remove_it(
+        default_flight, default_fit, monkeypatch):
+    """The record's R-16 on the synthetic flight: its rate loop (P on the noisy rate, D on its
+    noisy filtered derivative) feeds the gyro's noise into the motor commands, as PX4's does on
+    SIH. Least squares then comes out low on the roll and pitch effectiveness (beyond the 5 %
+    tolerance) and the damping; instrumental variables on the rate setpoints recover every
+    coefficient within the tolerances. Without the noise both are right."""
+    true = truth()
+    assert all(default_fit.method[ch] == "instruments" for ch in ("x", "y", "yaw"))
+    assert_close(default_fit, true, true)
+    monkeypatch.setattr(fit_module, "INSTRUMENTS", False)
+    plain = fit_model([default_flight], bootstrap=0)
+    assert plain.method == {"x": "least squares", "y": "least squares",
+                            "yaw": "least squares"}
+    assert plain.notes == {}  # forced: no caveat
+    assert plain.values["eff_y"] < 0.95 * true["eff_y"], plain.values["eff_y"]
+    assert plain.values["eff_x"] < 0.95 * true["eff_x"], plain.values["eff_x"]
+    for axis in "xy":
+        assert plain.values[f"damp_{axis}"] < 0.9 * true[f"damp_{axis}"], axis
+    quiet = flight(gyro_feedback_noise=0.0, duration_s=150.0)
+    assert_close(fit_model([quiet], bootstrap=0), true, ROTATIONAL)
+    monkeypatch.setattr(fit_module, "INSTRUMENTS", True)
+    assert_close(fit_model([quiet], bootstrap=0), true, ROTATIONAL)
+
+
+def test_the_instrumental_solve_is_two_stage_least_squares(default_flight):
+    """The per-block sums give what two-stage least squares on the filtered signals gives: the
+    regressors (torque, rate) projected on the instruments, the trim as the flight's mean."""
+    p = fit_module._Problem([default_flight])
+    p.iv = (True, True, True)
+    x = np.array([0.012, 0.04, 0.3, 1.0])
+    sol = p.solve(x)
+    f = p.flights[0]
+    a_part, b_part = f.filtered(x[0], x[1], x[3])
+    reg = (1.0 - x[2]) * a_part + x[2] * b_part
+    for i, axis in enumerate("xyz"):
+        z = f.z[i].T - f.z[i].T.mean(axis=0)
+        regressors = np.stack([reg[i + 1], f.w[i]], axis=1)
+        regressors = regressors - regressors.mean(axis=0)
+        y = f.wdot[i] - f.wdot[i].mean()
+        fitted = z @ np.linalg.lstsq(z, regressors, rcond=None)[0]
+        beta = np.linalg.lstsq(fitted, y, rcond=None)[0]
+        assert float(sol[f"eff_{axis}"]) == pytest.approx(beta[0], rel=1e-6), axis
+        assert float(sol[f"damp_{axis}"]) == pytest.approx(-beta[1], rel=1e-6), axis
+        residual = y - regressors @ beta
+        projected = z @ np.linalg.lstsq(z, residual, rcond=None)[0]
+        ch = ("x", "y", "yaw")[i]
+        assert float(sol[f"q_{ch}"]) == pytest.approx(projected @ projected, rel=1e-6), axis
+        assert float(sol[f"ssr_{ch}"]) == pytest.approx(residual @ residual, rel=1e-6), axis
+
+
+def test_without_setpoints_least_squares_with_a_note(default_flight):
+    samples, geometry = default_flight
+    bare = fit_model([(dataclasses.replace(samples, w_sp=None), geometry)], bootstrap=0)
+    assert bare.method == dict.fromkeys(("x", "y", "yaw"), fit_module.NO_SETPOINTS)
+    assert bare.first_stage_f == {}
+    for key in (*ROTATIONAL, *LAGS):
+        assert fit_module.NO_SETPOINTS in bare.notes[key], key
+    assert "thrust_per_kg" not in bare.notes and "mu_z" not in bare.notes
+
+
+def test_weak_instruments_fall_back_to_least_squares(default_flight, monkeypatch):
+    monkeypatch.setattr(fit_module, "IV_MIN_F", 1e9)
+    weak = fit_model([default_flight], bootstrap=0)
+    for ch, axis in (("x", "x"), ("y", "y"), ("yaw", "z")):
+        f_stat = weak.first_stage_f[ch]
+        assert 100.0 < f_stat < 1e9, ch
+        assert weak.method[ch].startswith("closed-loop bias possible: the rate setpoints are "
+                                          "weak instruments"), ch
+        assert f"first-stage F {f_stat:.1f}" in weak.notes[f"eff_{axis}"], ch
+    assert "shared with an axis fitted without instruments" in weak.notes["lag_total"]
+
+
+def test_a_setpoint_that_never_moves_is_no_instrument(default_flight):
+    samples, geometry = default_flight
+    still = dataclasses.replace(samples, w_sp=np.zeros_like(samples.w_sp))
+    fit = fit_model([(still, geometry)], bootstrap=0)
+    assert fit.first_stage_f == {"x": 0.0, "y": 0.0, "yaw": 0.0}
+    assert all("first-stage F 0.0" in why for why in fit.method.values())
+    assert np.isfinite([fit.values[k] for k in ROTATIONAL]).all()

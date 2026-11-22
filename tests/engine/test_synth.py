@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from scipy.signal import butter, cont2discrete, correlate, lfilter, sosfilt
+from scipy.signal import butter, cont2discrete, correlate, lfilter, sosfilt, sosfiltfilt
 
 from spectra_flight.engine.topic_map import get, resolve
 from tests.synth import (
@@ -436,7 +436,14 @@ def model_log():
 
 @pytest.fixture(scope="module")
 def clean_model_log():
-    return model_flight_log(wdot_noise=0.0, fz_noise=0.0)
+    return model_flight_log(wdot_noise=0.0, fz_noise=0.0, gyro_feedback_noise=0.0)
+
+
+@pytest.fixture(scope="module")
+def quiet_model_log():
+    """Without the gyro noise fed back: the logged rates and their derivative are the truth's
+    (plus the white wdot_noise)."""
+    return model_flight_log(gyro_feedback_noise=0.0)
 
 
 def _filtered(wdot, knobs):
@@ -445,8 +452,8 @@ def _filtered(wdot, knobs):
 
 
 def test_model_flight_logs_the_true_angular_acceleration_through_the_dgyro_filter(
-        clean_model_log, model_log):
-    for log, noise in ((clean_model_log, 0.0), (model_log, MODEL_KNOBS["wdot_noise"])):
+        clean_model_log, quiet_model_log):
+    for log, noise in ((clean_model_log, 0.0), (quiet_model_log, MODEL_KNOBS["wdot_noise"])):
         t, wdot, _ = _model_truth(log)
         av = log.topics[("vehicle_angular_velocity", 0)]
         logged = np.stack([av[f"xyz_derivative[{i}]"] for i in range(3)], axis=1)
@@ -470,10 +477,12 @@ def test_model_flight_specific_force_is_the_vertical_model(clean_model_log):
     assert np.abs(acc["xyz[2]"] - f_z)[inside].max() < 0.01
 
 
-def test_model_flight_hovers_at_the_true_hover_command(model_log):
-    motors = model_log.topics[("actuator_motors", 0)]
+def test_model_flight_hovers_at_the_true_hover_command(quiet_model_log):
+    # (the gyro noise fed back jitters the commands, and the curve's convexity lifts the mean
+    # demand by 2 %: the calibration is checked without it)
+    motors = quiet_model_log.topics[("actuator_motors", 0)]
     t = motors["timestamp"]
-    takeoff, land = _in_air(model_log)
+    takeoff, land = _in_air(quiet_model_log)
     inside = (t >= takeoff + 8.0) & (t <= land - 10.0)
     summed = _esc(motors, 4, MODEL_KNOBS).sum(axis=1)[inside]
     assert summed.mean() / 4 == pytest.approx(_hover_command(MODEL_KNOBS), rel=0.01)
@@ -502,7 +511,8 @@ def test_model_flight_battery_sags_and_can_be_left_out(model_log):
     assert v[0] == pytest.approx(MODEL_KNOBS["v_start"], abs=0.01)
     assert v[-1] == pytest.approx(MODEL_KNOBS["v_end"], abs=0.01)
     assert np.all(np.diff(v) < 0)
-    bare = model_flight_log(voltage=False, duration_s=60.0, wdot_noise=0.0)
+    bare = model_flight_log(voltage=False, duration_s=60.0, wdot_noise=0.0,
+                            gyro_feedback_noise=0.0)
     assert ("battery_status", 0) not in bare.topics
     t, wdot, _ = _model_truth(bare, voltage=False)
     av = bare.topics[("vehicle_angular_velocity", 0)]
@@ -563,7 +573,7 @@ def test_model_flight_coaxial_x8():
     positions = tuple(p for p in quad for _ in range(2))
     spins = tuple(s * sign for s in MODEL_KNOBS["spins"] for sign in (1, -1))
     knobs = {"positions": positions, "spins": spins, "mass_kg": 2.0}
-    log = model_flight_log(**knobs, duration_s=60.0, wdot_noise=0.0)
+    log = model_flight_log(**knobs, duration_s=60.0, wdot_noise=0.0, gyro_feedback_noise=0.0)
     assert log.params["CA_ROTOR_COUNT"] == 8.0
     assert log.params["CA_ROTOR1_PX"] == log.params["CA_ROTOR0_PX"]
     assert log.params["CA_ROTOR1_KM"] == -log.params["CA_ROTOR0_KM"]
@@ -581,7 +591,8 @@ def test_model_flight_knobs():
     with pytest.raises(ValueError):
         model_flight_log(positions=((0.2, 0.2), (-0.2, -0.2)), spins=(1, 1, -1))
     calm = model_flight_log(doublets=False, vertical_steps=False, duration_s=60.0,
-                            wdot_noise=0.0, rate_hz=125.0, motor_rate_hz=50.0)
+                            wdot_noise=0.0, rate_hz=125.0, motor_rate_hz=50.0,
+                            gyro_feedback_noise=0.0)
     av = calm.topics[("vehicle_angular_velocity", 0)]
     assert np.median(np.diff(av["timestamp"])) == pytest.approx(1 / 125.0)
     motors = calm.topics[("actuator_motors", 0)]
@@ -589,6 +600,51 @@ def test_model_flight_knobs():
     takeoff, land = _in_air(calm)
     inside = (av["timestamp"] > takeoff + 8.0) & (av["timestamp"] < land - 10.0)
     assert np.abs(av["xyz_derivative[0]"][inside]).max() < 1.0  # no doublets
+
+
+def test_model_flight_feeds_its_gyro_noise_back():
+    """gyro_feedback_noise: the logged rates carry the gyro's noise (through its 40 Hz
+    low-pass), xyz_derivative carries its differences through the derivative filter, as PX4's
+    does, and the rate loop flies on them, so the noise reaches the motor commands. The rate
+    setpoints are logged at the controller's rate."""
+    noisy = model_flight_log(duration_s=60.0, wdot_noise=0.0)
+    quiet = model_flight_log(duration_s=60.0, wdot_noise=0.0, gyro_feedback_noise=0.0)
+    band = butter(2, 8.0, fs=MODEL_KNOBS["rate_hz"], output="sos")
+
+    def rates(log):
+        av = log.topics[("vehicle_angular_velocity", 0)]
+        t = av["timestamp"]
+        inside = _window(log, t)
+        w = np.stack([av[f"xyz[{i}]"] for i in range(3)], axis=1)
+        d = np.stack([av[f"xyz_derivative[{i}]"] for i in range(3)], axis=1)
+        return t, w, d, inside
+
+    t, w, d, inside = rates(noisy)
+    above = (w - sosfiltfilt(band, w, axis=0))[inside].std(axis=0)  # above the 8 Hz band
+    std = np.asarray(MODEL_KNOBS["gyro_feedback_noise"])
+    assert (above > 0.3 * std).all() and (above < 1.5 * std).all(), above
+    _, w_q, _, inside_q = rates(quiet)
+    assert ((w_q - sosfiltfilt(band, w_q, axis=0))[inside_q].std(axis=0)[:2] < 0.1 * std[:2]).all()
+    # the derivative is the logged rates' differences through the dgyro filter: the noise's
+    # exactly, the true rate's to its differences' half-sample delay (about 14 % on roll)
+    differences = np.diff(w, axis=0, prepend=w[:1]) * MODEL_KNOBS["rate_hz"]
+    error = (d - _filtered(differences, MODEL_KNOBS))[inside]
+    assert (error.std(axis=0) < 0.2 * d[inside].std(axis=0)).all()
+    # the noise reaches the motor commands: their jitter above the band is several times the
+    # quiet flight's
+    def jitter(log):
+        motors = log.topics[("actuator_motors", 0)]
+        u = np.stack([motors[f"control[{i}]"] for i in range(4)], axis=1)
+        inside = _window(log, motors["timestamp"])
+        return (u - sosfiltfilt(band, u, axis=0))[inside].std()
+
+    assert jitter(noisy) > 3.0 * jitter(quiet)
+    sp = noisy.topics[("vehicle_rates_setpoint", 0)]
+    assert np.median(np.diff(sp["timestamp"])) == pytest.approx(1.0 / 250.0)
+    assert set(sp) == {"timestamp", "roll", "pitch", "yaw"}
+    flying = _window(noisy, sp["timestamp"])
+    assert np.abs(sp["roll"][flying]).max() >= 1.0  # the doublets are in the setpoint
+    assert (sp["roll"][sp["timestamp"] < _in_air(noisy)[0]] == 0.0).all()
 
 
 def test_model_flight_runs_through_the_pipeline(model_log):

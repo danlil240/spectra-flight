@@ -12,6 +12,10 @@ over GAP_S in either topic, or in the kept samples, starts a new stretch (filter
 Samples where a used motor is pinned at 0 or 1 for more than SATURATION_S are dropped, and so
 is any sample with a non-finite value: nothing is zero-filled. Whether the flight excited the
 model is the fit's business, not this module's.
+
+The rate setpoints (vehicle_rates_setpoint), the fit's instruments against closed-loop bias,
+are held from each logged sample to the next (as the rate controller holds them) onto the same
+times; None when the log has none.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ class ModelSamples:
     w_z_source: str  # "ground velocity" | "wind"
     thr_mdl_fac: float  # THR_MDL_FAC, the autopilot's thrust curve factor
     hover_thrust: float | None  # median of the valid estimates within the kept stretches
+    w_sp: np.ndarray | None = None  # (n, 3) rad/s, the rate setpoints held; None: not logged
 
 
 def esc_command(u: np.ndarray, thr_mdl_fac: float) -> np.ndarray:
@@ -102,6 +107,13 @@ def _finite(s) -> tuple[np.ndarray, np.ndarray]:
     t, y = np.asarray(s.t, dtype=np.float64), np.asarray(s.y, dtype=np.float64)
     ok = np.isfinite(t) & np.isfinite(y)
     return t[ok], y[ok]
+
+
+def held(t_sample: np.ndarray, y: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """y (m, ...) sampled at t_sample, held from each sample to the next, at the times t; the
+    first sample before it."""
+    i = np.searchsorted(t_sample, t, side="right") - 1
+    return y[np.maximum(i, 0)]
 
 
 def _saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
@@ -219,6 +231,9 @@ def model_samples(
         tv, yv = _finite(volt)
         voltage = np.interp(t, tv, yv) if len(tv) else None
 
+    setpoints = _stacked(ctx, [f"rate.{axis}.setpoint" for axis in _AXES])
+    w_sp = None if setpoints is None else held(setpoints[0], setpoints[1], t)
+
     hover = None
     estimate, valid = sig(ctx, "hover_thrust"), sig(ctx, "hover_thrust.valid")
     if estimate is not None:
@@ -251,4 +266,5 @@ def model_samples(
         w_z_source="wind" if wind_ne is not None else "ground velocity",
         thr_mdl_fac=thr_mdl_fac,
         hover_thrust=hover,
+        w_sp=w_sp,
     )

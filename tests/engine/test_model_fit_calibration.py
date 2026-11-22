@@ -33,7 +33,7 @@ def exact_draws(p: F._Problem, x_star: np.ndarray, weights: np.ndarray) -> dict[
     for w in weights:
         def solve(x, w=w):
             parts, fixed = p.weighted(x, w[None, :])
-            return F._solve([F._combine(q, x[F._A]) for q in parts], fixed, p.rot)
+            return p.inner([F._combine(q, x[F._A]) for q in parts], fixed)
 
         def cost(z, solve=solve):
             return float(p.cost(solve(F._clip(x_star + z * scale)))[0])
@@ -51,6 +51,7 @@ def exact_draws(p: F._Problem, x_star: np.ndarray, weights: np.ndarray) -> dict[
 def test_the_quadratic_search_matches_nelder_mead_on_every_resample():
     samples, geometry = flight()
     p = F._Problem([(samples, geometry)])
+    p.iv = (True, True, True)  # as fit_model solves the default flight
     x_star = F._outer_fit(p, np.array([0.0, 0.0, samples.thr_mdl_fac, 0.0]), FREE)
     weights = F._resample_weights(p, 40, np.random.default_rng(0))
     quick, cut = F._bootstrap(p, x_star, FREE, weights, LINEAR)

@@ -1065,6 +1065,11 @@ MODEL_SIM_HZ = 1000.0
 MODEL_CONTROL_HZ = 250.0  # the controller's rate; each command is held until the next
 MODEL_HEIGHT_M = 10.0
 MODEL_KM = 0.05  # |CA_ROTORn_KM| logged: PX4's allocation value, not kappa
+MODEL_GYRO_CUTOFF_HZ = 40.0  # IMU_GYRO_CUTOFF's default: the gyro noise's low-pass
+# rad/s per axis, model_flight_log's default gyro noise, fed back: least squares then comes out
+# 8 to 10 % low on the roll and pitch effectiveness and 12 to 15 % on their damping (seed 1),
+# SIH's size (the record's R-8); yaw is kept small (its doublets are small)
+GYRO_FEEDBACK_NOISE = (0.07, 0.07, 0.01)
 
 MODEL_KNOBS: dict[str, object] = {
     "t_max_n": 5.0,  # N, one rotor's thrust at full command and V_ref
@@ -1096,6 +1101,11 @@ MODEL_KNOBS: dict[str, object] = {
     "hover_thrust_error": 0.0,
     "dgyro_cutoff_hz": 30.0,  # IMU_DGYRO_CUTOFF, the xyz_derivative filter
     "wdot_noise": 0.5,  # rad/s^2, white, on the logged xyz_derivative
+    # rad/s, white gyro noise per logged sample (a number, or one per axis), which the rate loop
+    # sees and feeds back into the motor commands: logged in the angular velocity and, as its
+    # differences, in xyz_derivative (as PX4 does). The default biases an ordinary least squares
+    # fit about as SIH's gyro noise does (the record's R-8)
+    "gyro_feedback_noise": GYRO_FEEDBACK_NOISE,
     "fz_noise": 0.3,  # m/s^2, white, on the logged specific force
     "seed": 1,
 }
@@ -1115,6 +1125,11 @@ _MODEL_AZ_MAX = 5.0  # m/s^2, the altitude loop's acceleration limit
 _MODEL_TILT_MAX = 0.3  # rad, the position loop's tilt limit
 _MODEL_K_ATT = (5.0, 5.0, 3.0)  # 1/s, attitude error to rate setpoint
 _MODEL_K_RATE = (12.0, 12.0, 3.0)  # 1/s, rate error to angular acceleration demand
+# angular acceleration demand per unit of the logged (filtered, noisy) rate derivative, PX4's
+# rate D term: what feeds the gyro's noise back most directly, as on SIH. Without noise it
+# changes nothing the fit sees; with it, it is what biases least squares as SIH does (a gain of
+# 1 gives a 1.5 % bias at the default noise, 2.5 gives 8 to 10 %; 3 makes the loop ring)
+_MODEL_K_D = (2.5, 2.5, 0.0)
 
 
 def model_events(duration_s: float) -> dict[str, float]:
@@ -1169,8 +1184,10 @@ def model_flight_log(**overrides) -> FlightLog:
     disarms 2 s after landing (model_events). OFFBOARD throughout.
 
     Simulated at MODEL_SIM_HZ (semi-implicit Euler; the lag exact for the held input; tau_d
-    rounded to the step); a controller at MODEL_CONTROL_HZ (position and altitude PD loops, a P
-    attitude loop, a P rate loop plus the doublets) asks for collective and angular
+    rounded to the step); a controller at MODEL_CONTROL_HZ (position and altitude PD loops on the
+    true state, a P attitude loop, a rate loop plus the doublets: P on the gyro's rate, D on its
+    filtered derivative, both noisy, so the gyro's noise is fed back into the commands as PX4's
+    rate loop does on SIH) asks for collective and angular
     accelerations, allocated with the pseudo-inverse of the mixing matrix (rows: 1, -y, x, s)
     and inverted through thr_mdl_fac_param, clipped to [0, 1] (a doublet during an altitude step
     can pin a motor at 1 briefly: about 0.13 s once in the default flight). On the ground the
@@ -1178,10 +1195,15 @@ def model_flight_log(**overrides) -> FlightLog:
     only.
 
     V_ref is the median of the logged 10 Hz battery voltage between takeoff and landing. The
-    logged xyz_derivative is the true wdot sampled at rate_hz through a causal 2nd-order
-    Butterworth at dgyro_cutoff_hz (at fs = rate_hz), plus wdot_noise; the specific force is
-    sampled at rate_hz plus fz_noise. Angular velocity, attitude and the 50 Hz local position
-    are logged without noise; actuator_motors holds the thrust demand in force at each instant:
+    gyro's noise is gyro_feedback_noise per sample at rate_hz (from its own random stream, so
+    the other draws do not move with it) through a 2nd-order low-pass at MODEL_GYRO_CUTOFF_HZ;
+    the logged angular velocity is the true one plus it, and the logged xyz_derivative is the
+    true wdot plus the noise's differences, sampled at rate_hz through a causal 2nd-order
+    Butterworth at dgyro_cutoff_hz (at fs = rate_hz), plus wdot_noise (not fed back); the
+    controller reads the latest of both. The rate setpoint (attitude loop plus doublet) is logged
+    in vehicle_rates_setpoint at MODEL_CONTROL_HZ. The specific force is sampled at rate_hz
+    plus fz_noise. Attitude and the 50 Hz local position are logged without noise;
+    actuator_motors holds the thrust demand in force at each instant:
     the ESC command c that drives the motors, logged as (1 - f) c + f c^2 with f =
     thr_mdl_fac_param (PX4 applies THR_MDL_FAC after actuator_motors, in the output module)
     (NaN past the rotor count).
@@ -1253,6 +1275,39 @@ def model_flight_log(**overrides) -> FlightLog:
     ub = [0.0] * n_rot
     rate_hz, motor_rate_hz = float(o["rate_hz"]), float(o["motor_rate_hz"])
     i_rate = np.round(_grid(duration, rate_hz) * MODEL_SIM_HZ).astype(int)
+    gyro_std = np.broadcast_to(np.asarray(o["gyro_feedback_noise"], dtype=np.float64), (3,))
+    gyro_noise = np.random.default_rng([int(o["seed"]), 1]).normal(
+        0.0, 1.0, (len(i_rate), 3)) * gyro_std
+    # through the gyro's own low-pass (PX4's IMU_GYRO_CUTOFF), as the controller and the log see it
+    gyro_noise = sosfilt(butter(2, min(MODEL_GYRO_CUTOFF_HZ, 0.45 * rate_hz), fs=rate_hz,
+                                output="sos"), gyro_noise, axis=0)
+    # the gyro sample the controller reads at each tick: the latest logged one
+    seen = gyro_noise[np.maximum(np.searchsorted(i_rate, np.arange(0, n_steps, per),
+                                                 side="right") - 1, 0)].tolist()
+    # the gyro's noise reaches xyz_derivative as its differences, through the derivative filter;
+    # the controller's D term reads the latest filtered sample (the filter runs in the loop)
+    noise_rate = np.diff(gyro_noise, axis=0, prepend=gyro_noise[:1]) * rate_hz
+    sos = butter(2, min(float(o["dgyro_cutoff_hz"]), 0.45 * rate_hz), fs=rate_hz, output="sos")
+    fb0, fb1, fb2, _, fa1, fa2 = sos[0].tolist()
+    filt = [[0.0, 0.0] for _ in range(3)]  # per axis, the filter's state (direct form II T)
+    dmeas = [0.0, 0.0, 0.0]  # the latest filtered derivative, as logged without wdot_noise
+    noise_rate_l = noise_rate.tolist()
+    is_rate = np.zeros(n_steps, dtype=bool)
+    is_rate[i_rate] = True
+    is_rate = is_rate.tolist()
+    k_rate_sample = 0
+
+    def derivative_sample(wd: tuple[float, float, float], k: int) -> None:
+        for i in range(3):
+            x = wd[i] + noise_rate_l[k][i]
+            st = filt[i]
+            y = fb0 * x + st[0]
+            st[0] = fb1 * x - fa1 * y + st[1]
+            st[1] = fb2 * x - fa2 * y
+            dmeas[i] = y
+
+    k_dx, k_dy, k_dz = _MODEL_K_D
+    rate_sp: list[tuple[float, float, float]] = []
     i_pos = np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
     need = np.zeros(n_steps, dtype=bool)
     need[i_rate] = need[i_pos] = True
@@ -1269,11 +1324,13 @@ def model_flight_log(**overrides) -> FlightLog:
         t = j * sim_dt
         if j % per == 0:  # --- the controller ---
             jc = j // per
+            sp_rates = (0.0, 0.0, 0.0)
             if t < arm or t >= disarm:
                 cmd = zero
             elif t < takeoff or t >= land or done:
                 cmd = idle
             else:
+                nx, ny, nz = seen[jc]
                 ax = -_MODEL_KP_XY * px - _MODEL_KD_XY * vx
                 ay = -_MODEL_KP_XY * py - _MODEL_KD_XY * vy
                 az = _MODEL_KP_Z * (z_ref[jc] - pz) - _MODEL_KD_Z * vz
@@ -1293,9 +1350,12 @@ def model_flight_log(**overrides) -> FlightLog:
                 ey = qw * dy + qx * dz - qy * dw - qz * dx
                 ez = qw * dz - qx * dy + qy * dx - qz * dw
                 sgn = 2.0 if ew >= 0.0 else -2.0
-                alpha_x = k_rx * (k_ax * sgn * ex + dbl_x[jc] - wx)
-                alpha_y = k_ry * (k_ay * sgn * ey + dbl_y[jc] - wy)
-                alpha_z = k_rz * (k_az * sgn * ez + dbl_z[jc] - wz)
+                sp_rates = (k_ax * sgn * ex + dbl_x[jc], k_ay * sgn * ey + dbl_y[jc],
+                            k_az * sgn * ez + dbl_z[jc])
+                # on the gyro's (noisy) rates and their filtered derivative
+                alpha_x = k_rx * (sp_rates[0] - wx - nx) - k_dx * dmeas[0]
+                alpha_y = k_ry * (sp_rates[1] - wy - ny) - k_dy * dmeas[1]
+                alpha_z = k_rz * (sp_rates[2] - wz - nz) - k_dz * dmeas[2]
                 tilt_cos = max(1.0 - 2.0 * (qx * qx + qy * qy), 0.5)
                 collective = (GRAVITY - az) / tilt_cos / tm_over_m
                 m_x = ixx * alpha_x / t_max
@@ -1306,6 +1366,7 @@ def model_flight_log(**overrides) -> FlightLog:
                     want = max(p0 * collective + p1 * m_x + p2 * m_y + p3 * m_z, 0.0)
                     cmd.append(min(_curve_inverse(want, a_ctrl), 1.0))
             cmds.append(cmd)
+            rate_sp.append(sp_rates)
 
         # --- motors: delay, lag, thrust curve, voltage ---
         ud = cmds[(j - nd) // per] if j >= nd else zero
@@ -1334,6 +1395,9 @@ def model_flight_log(**overrides) -> FlightLog:
                 rec_i.append(j)
                 rec.append((wx, wy, wz, wdx, wdy, wdz, *f_log, qw, qx, qy, qz,
                             px, py, pz, vx, vy, vz))
+            if is_rate[j]:
+                derivative_sample((wdx, wdy, wdz), k_rate_sample)
+                k_rate_sample += 1
             continue
         on_ground = False
         wdx = k_x * s_roll - d_x * wx + b_x
@@ -1343,6 +1407,9 @@ def model_flight_log(**overrides) -> FlightLog:
             rec_i.append(j)
             rec.append((wx, wy, wz, wdx, wdy, wdz, 0.0, 0.0, f_z, qw, qx, qy, qz,
                         px, py, pz, vx, vy, vz))
+        if is_rate[j]:
+            derivative_sample((wdx, wdy, wdz), k_rate_sample)
+            k_rate_sample += 1
 
         # --- integration (semi-implicit Euler) ---
         wx += sim_dt * wdx
@@ -1372,9 +1439,9 @@ def model_flight_log(**overrides) -> FlightLog:
     at = np.searchsorted(np.asarray(rec_i), i_rate)
     fast = recorded[at]
     t_rate = i_rate / MODEL_SIM_HZ
-    sos = butter(2, min(float(o["dgyro_cutoff_hz"]), 0.45 * rate_hz), fs=rate_hz, output="sos")
-    wdot = sosfilt(sos, fast[:, 3:6], axis=0)
+    wdot = sosfilt(sos, fast[:, 3:6] + noise_rate, axis=0)  # as the loop's filter gave it
     wdot += rng.normal(0.0, float(o["wdot_noise"]), wdot.shape)
+    gyro = fast[:, 0:3] + gyro_noise
     force = fast[:, 6:9] + rng.normal(0.0, float(o["fz_noise"]), (len(fast), 3))
     q = fast[:, 9:13].T
     slow = recorded[np.searchsorted(np.asarray(rec_i), i_pos)]
@@ -1401,8 +1468,10 @@ def model_flight_log(**overrides) -> FlightLog:
             t_rate, **{f"q[{i}]": q[i] for i in range(4)},
             quat_reset_counter=np.zeros(len(t_rate), np.uint8)),
         ("vehicle_angular_velocity", 0): _topic(
-            t_rate, **{f"xyz[{i}]": fast[:, i] for i in range(3)},
+            t_rate, **{f"xyz[{i}]": gyro[:, i] for i in range(3)},
             **{f"xyz_derivative[{i}]": wdot[:, i] for i in range(3)}),
+        ("vehicle_rates_setpoint", 0): _topic(
+            t_ctrl, **dict(zip(("roll", "pitch", "yaw"), np.asarray(rate_sp).T, strict=True))),
         ("vehicle_acceleration", 0): _topic(
             t_rate, **{f"xyz[{i}]": force[:, i] for i in range(3)}),
         ("actuator_motors", 0): _topic(

@@ -297,7 +297,7 @@ def test_the_gate_flight_gives_a_drag_result_or_not_measured(gate):
 # first-order motor lag SIH_T_TAU, drag -SIH_KDV * v, angular damping -SIH_KDW * w, inertia
 # SIH_IXX/IYY/IZZ, mass SIH_MASS. With the vehicle file's rotor positions at +-SIH_L_ROLL,
 # +-SIH_L_PITCH and torque_to_thrust_m = SIH_Q_MAX / SIH_T_MAX, the model's coefficients are
-# sih_truth's. The numbers, and why some miss: docs/design/2026-11-22-vehicle-model-multicopter-
+# sih_truth's. The numbers: docs/design/2026-11-22-vehicle-model-multicopter-
 # record.md.
 #
 # SIH's step latency, in the model's convention: SIH applies the command logged at its step t_k
@@ -323,32 +323,22 @@ EFFECTIVENESS = ("thrust_per_kg", "eff_x", "eff_y", "eff_z")
 INERTIA_AND_DAMPING = ("inertia_xx", "inertia_yy", "inertia_zz", "damp_x", "damp_y", "damp_z")
 LAG_WITHIN_S = 0.010
 INTERVAL_SLACK = 0.02  # the truth inside the interval or within 2 % of it
-# R-8 (the record): SIH's gyro noise (0.14, 0.07, 0.03 rad/s per sample) is fed back through
-# PX4's rate loop into the motor commands, so the noise in the logged angular acceleration is
-# correlated with the fit's torque regressor: the equation-error fit comes out low on the
-# effectiveness, the damping and the lag. The same samples with SIH's ground-truth rates come
-# out within the acceptance. The spec's tolerances stand; these cases fail them, and are kept
-# as strict expected failures so that a fix (or a change that makes them worse) is seen.
-BIASED = pytest.mark.xfail(strict=True, raises=AssertionError,
-                           reason="R-8: SIH's gyro noise fed back through the rate loop biases "
-                           "the equation-error fit (see the record)")
-MISSES = {  # (run, coefficient) of `analyze`'s fit that miss the acceptance
-    ("model-stock", "eff_x"), ("model-stock", "eff_y"), ("model-stock", "eff_z"),
-    ("model-stock", "inertia_yy"), ("model-stock", "damp_x"), ("model-stock", "damp_y"),
-    ("model-changed", "eff_y"), ("model-changed", "eff_z"), ("model-changed", "damp_x"),
-    ("model-changed", "damp_y"), ("model-changed", "damp_z"), ("model-changed", "lag_total"),
-}
-MOVES_MISSES = {"eff_x", "eff_y", "damp_x", "damp_y", "damp_z"}  # changed over stock
-MODEL_COMMAND_MISSES = {"eff_y", "inertia_yy", "damp_x"}  # spectra-flight model, stock run
-MODEL_COMMAND_INTERVAL_MISSES = {"eff_y", "eff_z"}  # the truth more than 2 % outside
+# R-8 and R-16 (the record): SIH's gyro noise (0.14, 0.07, 0.03 rad/s per sample) is fed back
+# through PX4's rate loop into the motor commands, so the noise in the logged angular
+# acceleration is correlated with the fit's torque regressor and least squares came out low on
+# the effectiveness, the damping and the lag (22 of these cases were strict expected failures).
+# The rotational axes are now fitted by instrumental variables on the rate setpoints, and every
+# case passes at the spec's tolerances.
 # stock-1, the gate's gentle flight with no doublets: what each part grades (analyze)
-STOCK_1_GRADES = {"thrust_per_kg": "C", "lag_total": "none", "eff_x": "C", "eff_y": "C",
-                  "eff_z": "C", "damp_x": "none", "damp_y": "C", "damp_z": "C"}
+STOCK_1_GRADES = {"thrust_per_kg": "C", "lag_total": "B", "eff_x": "A", "eff_y": "A",
+                  "eff_z": "B", "damp_x": "A", "damp_y": "A", "damp_z": "B"}
+# the run whose `analyze` grades the thrust per kg B (its body z R^2 0.61), and so proposes
+# MPC_THR_HOVER; the stock run's stays C (R^2 0.52)
+HOVER_PROPOSED = {"model-changed"}
 
 
-def _cases(keys, misses, runs=tuple(MODEL_RUNS)):
-    return [pytest.param(run, key, marks=BIASED) if (run, key) in misses
-            else pytest.param(run, key) for run in runs for key in keys]
+def _cases(keys, runs=tuple(MODEL_RUNS)):
+    return [(run, key) for run in runs for key in keys]
 
 
 def sih_truth(params):
@@ -440,7 +430,7 @@ def test_the_vehicle_files_are_sih_s_physics(sitl_log, run):
         assert y == pytest.approx(params["SIH_L_ROLL"] * py)
 
 
-@pytest.mark.parametrize(("run", "key"), _cases(EFFECTIVENESS, MISSES))
+@pytest.mark.parametrize(("run", "key"), _cases(EFFECTIVENESS))
 def test_sih_thrust_and_effectiveness_within_5_percent(model_run, run, key):
     """Thrust per kg and the roll, pitch and yaw effectiveness within 5 % of SIH's, with the
     truth inside the interval or within 2 % of it."""
@@ -451,13 +441,13 @@ def test_sih_thrust_and_effectiveness_within_5_percent(model_run, run, key):
     assert max(lo - truth, truth - hi, 0.0) <= INTERVAL_SLACK * truth, (truth, lo, hi)
 
 
-@pytest.mark.parametrize(("run", "key"), _cases(INERTIA_AND_DAMPING, MISSES))
+@pytest.mark.parametrize(("run", "key"), _cases(INERTIA_AND_DAMPING))
 def test_sih_inertia_within_10_percent_and_damping_within_30(model_run, run, key):
     _, _, block, params = model_run(run)
     assert _value(block, key) == pytest.approx(sih_truth(params)[key], rel=WITHIN[key])
 
 
-@pytest.mark.parametrize(("run", "key"), _cases(["lag_total"], MISSES))
+@pytest.mark.parametrize(("run", "key"), _cases(["lag_total"]))
 def test_sih_lag_plus_delay_is_sih_s_lag(model_run, run, key):
     """The delay plus lag within 10 ms of SIH's lag in the model's convention, sih_lag."""
     _, results, block, params = model_run(run)
@@ -483,8 +473,7 @@ def test_sih_thrust_curve_is_held_and_the_voltage_ignored(model_run, run):
         assert lo <= 0.0 <= hi, c
 
 
-@pytest.mark.parametrize("key", [pytest.param(k, marks=BIASED) if k in MOVES_MISSES else k
-                                 for k in WITHIN])
+@pytest.mark.parametrize("key", list(WITHIN))
 def test_the_changed_run_moves_with_its_parameters(model_run, key):
     """Each coefficient of the changed run over the stock run's is SIH's ratio, within the
     coefficient's tolerance: the fit follows the physics, it does not stay at stock."""
@@ -507,8 +496,9 @@ def test_the_changed_run_moves_the_lag(model_run):
 def test_sih_hover_command_and_check(model_run, run):
     """The model's hover command is SIH's, g / (4 SIH_T_MAX / SIH_MASS), within 1 % (THR_MDL_FAC
     0: the thrust demand is the command), and PX4's hover estimate agrees within 10 % (info).
-    MPC_THR_HOVER is not proposed: the thrust grades C on SIH (the body z channel's R² is under
-    0.6, from SIH's accelerometer noise logged at 20 Hz), and the note says so."""
+    The thrust grades C on the stock run (the body z channel's R² is under 0.6, from SIH's
+    accelerometer noise logged at 20 Hz): MPC_THR_HOVER is not proposed, and the note says so.
+    The changed run's reaches 0.61, B: MPC_THR_HOVER is proposed, SIH's hover command."""
     from spectra_flight.engine.analyzers.model.grade import G
 
     _, results, block, params = model_run(run)
@@ -517,6 +507,10 @@ def test_sih_hover_command_and_check(model_run, run):
     check = {f["id"]: f for f in results["findings"]}["model.hover_check"]
     assert check["level"] == "info", check["detail"]
     assert abs(results["measures"]["model.hover_error_pct"]) < 10.0
+    if run in HOVER_PROPOSED:
+        assert block["thrust_per_kg"]["grade"] == "B"
+        assert results["proposals"]["MPC_THR_HOVER"] == pytest.approx(hover, abs=0.01)
+        return
     assert block["thrust_per_kg"]["grade"] == "C"
     assert "MPC_THR_HOVER" not in results["proposals"]
     assert any("MPC_THR_HOVER not proposed" in n and "graded C" in n
@@ -545,8 +539,7 @@ def stock_model_file(sitl_log, tmp_path_factory):
     return code, read_model_file(out), sih_truth(_params(path))
 
 
-@pytest.mark.parametrize("key", [pytest.param(k, marks=BIASED) if k in MODEL_COMMAND_MISSES
-                                 else k for k in WITHIN])
+@pytest.mark.parametrize("key", list(WITHIN))
 def test_the_model_command_on_the_stock_run(stock_model_file, key):
     """The model file from all the samples at the full fit rate: each value within the same
     tolerance as `analyze`'s (the intervals: the next test)."""
@@ -557,9 +550,7 @@ def test_the_model_command_on_the_stock_run(stock_model_file, key):
     assert coefficient.value == pytest.approx(truth[key], rel=WITHIN[key])
 
 
-@pytest.mark.parametrize("key", [pytest.param(k, marks=BIASED)
-                                 if k in MODEL_COMMAND_INTERVAL_MISSES else k
-                                 for k in EFFECTIVENESS])
+@pytest.mark.parametrize("key", EFFECTIVENESS)
 def test_the_model_command_intervals_on_the_stock_run(stock_model_file, key):
     """The thrust's and the effectiveness' truth inside the model file's interval or within 2 %
     of it."""
@@ -692,16 +683,19 @@ TRUTH_SWAPS = {
 
 @pytest.mark.parametrize("swap", list(TRUTH_SWAPS))
 @pytest.mark.parametrize("run", sorted(MODEL_RUNS))
-def test_sih_ground_truth_swaps(truth_swaps, run, swap):
-    """With the ground-truth derivative (whatever the rates) the fit is within the acceptance and
-    tighter: so the model and the code are right for SIH, and the bias is the gyro noise in the
-    logged angular acceleration. With ground-truth rates but the logged derivative the bias stays
-    (pitch effectiveness over 8 % low, roll damping under 70 % of SIH's): the noise that biases
-    the fit is in the measured acceleration, correlated with the regressor (fed back)."""
+def test_sih_ground_truth_swaps(truth_swaps, run, swap, monkeypatch):
+    """Least squares (the fit before instruments, R-8's evidence). With the ground-truth
+    derivative (whatever the rates) the fit is within the acceptance and tighter: so the model
+    and the code are right for SIH, and the bias is the gyro noise in the logged angular
+    acceleration. With ground-truth rates but the logged derivative the bias stays (pitch
+    effectiveness over 8 % low, roll damping under 70 % of SIH's): the noise that biases the fit
+    is in the measured acceleration, correlated with the regressor (fed back)."""
     import dataclasses
 
+    from spectra_flight.engine.analyzers.model import fit as fit_module
     from spectra_flight.engine.analyzers.model.fit import fit_model
 
+    monkeypatch.setattr(fit_module, "INSTRUMENTS", False)
     s, geometry, params, w, wdot = truth_swaps(run)
     swapped, eff_tol, damp_tol, lag_tol = TRUTH_SWAPS[swap]
     changes = {}
@@ -722,3 +716,47 @@ def test_sih_ground_truth_swaps(truth_swaps, run, swap):
         assert fit.values[key] == pytest.approx(truth[key], rel=damp_tol), key
     assert abs(fit.values["lag_total"] - truth["lag_total"]) <= lag_tol
     assert min(fit.r2[ch] for ch in ("x", "y", "yaw")) > 0.99
+
+
+# R-16 (the record): instrumental variables on the logged rate setpoints, on the logged rates
+# and angular acceleration, agree with least squares on SIH's ground truth (R-8's "rates and
+# derivative" swap), where least squares on the logged signals does not; and the instruments
+# must start past the band's window (IV_DELAYS_S), or the setpoint's own noise biases the damping.
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_instruments_agree_with_the_ground_truth(truth_swaps, run, monkeypatch):
+    import dataclasses
+
+    from spectra_flight.engine.analyzers.model import fit as fit_module
+    from spectra_flight.engine.analyzers.model.fit import fit_model
+
+    s, geometry, params, w, wdot = truth_swaps(run)
+    truth = sih_truth(params)
+    iv = fit_model([(s, geometry)], bootstrap=0)
+    assert iv.method == {"x": "instruments", "y": "instruments", "yaw": "instruments"}
+    assert min(iv.first_stage_f.values()) > 100.0
+    monkeypatch.setattr(fit_module, "INSTRUMENTS", False)
+    plain = fit_model([(s, geometry)], bootstrap=0)
+    ground = fit_model([(dataclasses.replace(s, w=w, wdot=wdot, dgyro_cutoff_hz=None),
+                         geometry)], bootstrap=0)
+    for key, within in (("eff_x", 0.04), ("eff_y", 0.04), ("eff_z", 0.04),
+                        ("damp_x", 0.10), ("damp_y", 0.10), ("damp_z", 0.10)):
+        assert abs(iv.values[key] - ground.values[key]) <= within * truth[key], key
+        assert iv.values[key] == pytest.approx(truth[key], rel=WITHIN[key]), key
+    assert abs(iv.values["lag_total"] - ground.values["lag_total"]) <= 0.006
+    assert plain.values["eff_y"] < 0.92 * truth["eff_y"]  # least squares on the same samples
+
+
+def test_sih_instruments_without_the_delay_bias_the_damping(truth_swaps, monkeypatch):
+    """The changed run with the setpoint at 0, 50 and 100 ms: its damping comes out 30 to 36 %
+    low (fly.py's hold loop computes the setpoint from the noisy attitude estimate, so the
+    setpoint near the sample carries the noise); from 100 ms on (IV_DELAYS_S) it is within 5 %
+    (test_sih_instruments_agree_with_the_ground_truth)."""
+    from spectra_flight.engine.analyzers.model import fit as fit_module
+    from spectra_flight.engine.analyzers.model.fit import fit_model
+
+    s, geometry, params, _, _ = truth_swaps("model-changed")
+    truth = sih_truth(params)
+    monkeypatch.setattr(fit_module, "IV_DELAYS_S", (0.0, 0.05, 0.1))
+    early = fit_model([(s, geometry)], bootstrap=0)
+    for axis in "xyz":
+        assert early.values[f"damp_{axis}"] < 0.8 * truth[f"damp_{axis}"], axis

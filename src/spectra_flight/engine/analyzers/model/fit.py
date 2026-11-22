@@ -39,6 +39,25 @@ filters are linear), so `a` costs nothing to change: it is minimised exactly for
 (tau_d, tau_m, c), which a bounded Nelder-Mead (bounds by clipping) searches from the best
 point of a coarse grid.
 
+Closed-loop bias (the record's R-16): the rate loop feeds the gyro's noise into the motor
+commands, so the noise in the measured angular acceleration is correlated with the torque
+regressor and the rate, and least squares is biased (low effectiveness, damping and lag on
+SIH). Each rotational axis is therefore solved by two-stage least squares, its instruments the
+logged rate setpoint (vehicle_rates_setpoint, held between samples) at each delay of
+IV_DELAYS_S and its derivative, through the measured rate's filters (derivative filter, band):
+signals that drive the loop but that the noise does not. The delays start past the band's
+window: a setpoint the autopilot computed from the noisy attitude carries noise of its own, and
+with no delay that biased the damping on SIH. The trims are the per-flight means, as before. An
+instrumented channel's part of the outer criterion is the residual's projection on its
+instruments (the two-stage criterion) over the residual sum of squares, a GMM criterion with the
+channel's own variance (continuously updated), in place of log(residual sum of squares); the z
+channel stays least squares (no feedback bias there). Per-block sums of Z'Z, Z'(A, B), Z'w and
+Z'y carry the bootstrap as the least squares sums do. Instruments are used on an axis only when
+every flight that fits it logs the setpoints and its first-stage F (Cragg-Donald, on the band's
+effective samples) reaches IV_MIN_F; otherwise least squares, with a note on the axis's
+coefficients and the shared lag (graded no better than C). INSTRUMENTS False forces least
+squares everywhere, with no note.
+
 `a` is fitted only when the summed command spans A_MIN_SPAN per rotor (1st to 99th
 percentile), else held at THR_MDL_FAC; `c` only when the voltage spans V_MIN_SPAN of V_ref
 (V_ref is each flight's median voltage over its kept samples), else held at 0 (g = f). Below
@@ -80,6 +99,14 @@ MIN_STRETCH_S = 1.0  # shorter stretches are left out (their filters would only 
 FIT_RATE_HZ = 250.0  # a log k times as fast or more (1 % jitter) is fitted at 1/k of its rate
 INTERVAL_PERCENTILES = (5.0, 95.0)
 MATCH_DERIVATIVE_FILTER = True  # False: the prediction skips the IMU_DGYRO_CUTOFF filter
+INSTRUMENTS = True  # False: ordinary least squares on every axis, closed-loop bias and all
+IV_DELAYS_S = (0.1, 0.15, 0.2)  # s, the rate setpoint's delays the instruments are taken at
+# an axis's first-stage F (Cragg-Donald on the band's effective samples) below this falls back
+# to least squares: an order above the usual weak-instrument critical values (10 to 20 for two
+# regressors and six instruments), as the effective sample count is approximate; on the public
+# logs F 23 and 43 gave fits worse than none (R^2 below 0), 561 a sound one
+IV_MIN_F = 100.0
+NO_SETPOINTS = "closed-loop bias possible: no setpoints to use as instruments"
 
 BOUNDS: dict[str, tuple[float, float]] = {
     "tau_d": (0.0, 0.1), "tau_m": (0.0, 0.3), "a": (0.0, 1.0), "c": (0.0, 3.0)}
@@ -126,6 +153,9 @@ class ModelFit:
     curves: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]  # first flight, filtered
     notes: dict[str, str] = field(default_factory=dict)  # coefficient -> caveat on its interval
     fit_rate_hz: float = FIT_RATE_HZ  # the floor of the fit's rate it was fitted with
+    # per rotational channel: "instruments" (the rate setpoints), or why least squares was used
+    method: dict[str, str] = field(default_factory=dict)
+    first_stage_f: dict[str, float] = field(default_factory=dict)  # per rotational channel
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -237,7 +267,7 @@ class _Flight:
     """One flight's kept samples, its fixed filtered signals and its per-block sums."""
 
     def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int,
-                 fit_rate_hz: float = FIT_RATE_HZ):
+                 fit_rate_hz: float = FIT_RATE_HZ, instruments: bool = False):
         if s.u.shape[1] != g.count:
             raise ValueError(f"{s.u.shape[1]} motor commands for {g.count} rotors")
         # The fit runs on every `step`-th sample of the stretches of at least MIN_STRETCH_S: the
@@ -293,6 +323,24 @@ class _Flight:
         self.w_z = measured(s.w_z[None, :], accel_log)[0]
         self.wdot = measured(np.ascontiguousarray(s.wdot.T))
         self.w = measured(np.ascontiguousarray(s.w.T), dgyro_log)
+        # the instruments: (3, k, n) per axis, the rate setpoint at each of IV_DELAYS_S and its
+        # derivative, through the measured rates' filters
+        self.z: np.ndarray | None = None
+        if instruments and self.dynamic and s.w_sp is not None:
+            rows = []
+            for delay in IV_DELAYS_S:
+                x = np.zeros((3, len(s.t)))
+                for i0, i1 in full:
+                    ts = s.t[i0:i1]
+                    for i in range(3):
+                        x[i, i0:i1] = np.interp(ts - delay, ts, s.w_sp[i0:i1, i])
+                x = _zero_phase(band_log, _causal(dgyro_log, x, full), full)
+                d = np.zeros_like(x)
+                for i0, i1 in full:
+                    d[:, i0:i1] = np.gradient(x[:, i0:i1], s.t[i0:i1], axis=-1)
+                rows += [x[:, keep], d[:, keep]]
+            self.z = np.stack(rows, axis=1)
+        self.k_iv = 0 if self.z is None else self.z.shape[1]
 
         # blocks of BLOCK_S within each stretch, numbered from block_offset
         block = np.empty(self.n, dtype=np.int64)
@@ -311,7 +359,11 @@ class _Flight:
         for i in range(3):
             w, y = self.w[i], self.wdot[i]
             rows += [w * w, w, w * y, y, y * y]
-        self.fixed = self._block_sums(np.stack(rows))  # (B, 20)
+        for i in range(3 if self.z is not None else 0):  # per axis: ZZ (k x k), Z, Zw, Zy
+            z = self.z[i]
+            rows += list((z[:, None, :] * z[None, :, :]).reshape(-1, self.n))
+            rows += [*z, *(z * self.w[i]), *(z * self.wdot[i])]
+        self.fixed = self._block_sums(np.stack(rows))  # (B, 20 [+ 3 (k^2 + 3k)])
         # the 8 filtered rows A0 B0 A1 A2 A3 B1 B2 B3 from [ub, ub^2]: (8, 2N)
         n_rot = self.mix.shape[0]
         spread = np.zeros((8, 2 * n_rot))
@@ -319,7 +371,7 @@ class _Flight:
         spread[2:5, :n_rot] = spread[5:8, n_rot:] = self.mix[:, 1:].T
         self._spread = spread
         self._log_v = np.log(self.v_ratio) if self.v_ratio is not None else None
-        self._buf = np.empty((_NPART, self.n))
+        self._buf = np.empty((_NPART + 6 * self.k_iv, self.n))
 
     def _block_sums(self, rows: np.ndarray) -> np.ndarray:
         return np.add.reduceat(rows, self.starts, axis=1).T
@@ -359,6 +411,11 @@ class _Flight:
             np.multiply(ai, y, out=buf[k + 2])
             np.multiply(bi, y, out=buf[k + 3])
             k += 4
+        kk = self.k_iv
+        for i in range(3 if self.z is not None else 0):  # per axis: ZA, ZB
+            np.multiply(self.z[i], a[i + 1], out=buf[k:k + kk])
+            np.multiply(self.z[i], b[i + 1], out=buf[k + kk:k + 2 * kk])
+            k += 2 * kk
         return self._block_sums(buf)
 
 
@@ -378,12 +435,67 @@ def _combine(parts: np.ndarray, a) -> np.ndarray:
     for i in range(3):
         k = _PZ + _PR * i
         cols += [sq(k), lin(k + 3), lin(k + 5), lin(k + 7)]
+    kk = (parts.shape[-1] - _NPART) // 6  # the instruments per axis: ZR from ZA and ZB
+    for i in range(3 if kk else 0):
+        k = _NPART + 2 * kk * i
+        cols += [al * parts[..., k + j] + be * parts[..., k + kk + j] for j in range(kk)]
     return np.stack(np.broadcast_arrays(*cols), axis=-1)
 
 
-def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool]) -> dict:
-    """The inner least squares from per-flight sums (leading dimensions broadcast: resamples,
-    stencil points): coefficients, residual and total sums of squares, trims."""
+def _iv_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int,
+             k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """One axis's instrument sums with the per-flight means taken out (the trims): Z'Z (..., k,
+    k), Z'X (..., k, 2) for X = (torque regressor, rate), Z'y (..., k)."""
+    jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
+    vb, fb = _VZ + 3 * _VR + k * axis, _FZ + 3 * _FR + (k * k + 3 * k) * axis
+    zz = zx = zy = 0.0
+    for i in flights:
+        v, f = var[i], fix[i]
+        nf = f[..., 4][..., None]
+        r, w, y = v[..., jv + 2][..., None], f[..., jf + 1][..., None], f[..., jf + 3][..., None]
+        z = f[..., fb + k * k:fb + k * k + k]
+        zz = zz + (f[..., fb:fb + k * k].reshape(*f.shape[:-1], k, k)
+                   - z[..., :, None] * z[..., None, :] / nf[..., None])
+        zr = v[..., vb:vb + k] - z * r / nf
+        zw = f[..., fb + k * k + k:fb + k * k + 2 * k] - z * w / nf
+        zx = zx + np.stack(np.broadcast_arrays(zr, zw), axis=-1)
+        zy = zy + f[..., fb + k * k + 2 * k:fb + k * k + 3 * k] - z * y / nf
+    return zz, zx, zy
+
+
+def _solve_m(m: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """m^-1 rhs over the leading dimensions; a pseudo-inverse where m is singular."""
+    try:
+        return np.linalg.solve(m, rhs)
+    except np.linalg.LinAlgError:
+        return np.linalg.pinv(m) @ rhs
+
+
+def _two_stage(zz: np.ndarray, zx: np.ndarray, zy: np.ndarray
+               ) -> tuple[np.ndarray, np.ndarray]:
+    """Two-stage least squares from the instrument sums: the coefficients (..., 2) and the
+    residual's sum of squares projected on the instruments (...)."""
+    k = zz.shape[-1]
+    batch = np.broadcast_shapes(zz.shape[:-2], zx.shape[:-2], zy.shape[:-1])
+    zz = np.broadcast_to(zz, (*batch, k, k))
+    zx = np.broadcast_to(zx, (*batch, k, 2))
+    zy = np.broadcast_to(zy, (*batch, k))
+    solved = _solve_m(zz, np.concatenate([zx, zy[..., None]], axis=-1))  # Z'Z^-1 (Z'X, Z'y)
+    gram = np.einsum("...ki,...kj->...ij", zx, solved[..., :2])
+    rhs = np.einsum("...ki,...k->...i", zx, solved[..., 2])
+    beta = _solve_m(gram, rhs[..., None])[..., 0]
+    q = (np.einsum("...k,...k->...", zy, solved[..., 2])
+         - np.einsum("...i,...i->...", rhs, beta))
+    return beta, q
+
+
+def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
+           iv: Sequence[bool] = (False, False, False), k: int = 0) -> dict:
+    """The inner solve from per-flight sums (leading dimensions broadcast: resamples, stencil
+    points): coefficients, residual and total sums of squares, trims. Each rotational axis is
+    least squares, or with iv[axis] two-stage least squares on its k instruments; then `q_ch`
+    is the residual's sum of squares projected on the instruments, the criterion the outer
+    parameters minimise."""
     out: dict = {}
     # f_z = th R0 + mz w_z, th = -thrust per kg, mz = -mu_z
     a00 = sum(v[..., 0] for v in var)
@@ -423,13 +535,18 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool]) -> dic
                 ky = ky + yy_f - y * y / nf
                 n_all, y_all, yy_all = n_all + nf, y_all + y, yy_all + yy_f
                 sums.append((nf, r, w, y))
-            det = g00 * g11 - g01 * g01
-            c0 = (k0 * g11 - k1 * g01) / det
-            c1 = (g00 * k1 - g01 * k0) / det
+            if iv[axis]:
+                beta, out[f"q_{ch}"] = _two_stage(*_iv_sums(var, fix, flights, axis, k))
+                c0, c1 = beta[..., 0], beta[..., 1]
+            else:
+                det = g00 * g11 - g01 * g01
+                c0 = (k0 * g11 - k1 * g01) / det
+                c1 = (g00 * k1 - g01 * k0) / det
             out[f"sst_{ch}"] = yy_all - y_all * y_all / n_all
             out[f"trim_{axis}"] = [(y - c0 * r - c1 * w) / nf for nf, r, w, y in sums]
         out[f"eff_{'xyz'[axis]}"], out[f"damp_{'xyz'[axis]}"] = c0, -c1
-        out[f"ssr_{ch}"] = ky - k0 * c0 - k1 * c1
+        out[f"ssr_{ch}"] = (ky - 2.0 * (k0 * c0 + k1 * c1) + c0 * c0 * g00
+                            + 2.0 * c0 * c1 * g01 + c1 * c1 * g11)
         out[f"n_{ch}"] = n_all
     return out
 
@@ -441,9 +558,13 @@ class _Problem:
     def __init__(self, flights: Sequence[tuple[ModelSamples, RotorGeometry]],
                  fit_rate_hz: float = FIT_RATE_HZ):
         self.flights: list[_Flight] = []
+        # instruments only when every flight that fits the rotational channels has setpoints
+        dynamic = [s for s, _ in flights if s.dynamic]
+        self.instrumented = bool(INSTRUMENTS and dynamic
+                                 and all(s.w_sp is not None for s in dynamic))
         offset = 0
         for s, g in flights:
-            f = _Flight(s, g, offset, fit_rate_hz)
+            f = _Flight(s, g, offset, fit_rate_hz, self.instrumented)
             if f.n == 0:
                 raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to fit")
             self.flights.append(f)
@@ -453,6 +574,8 @@ class _Problem:
         self.rotational = any(self.rot)
         self.channels = ["z", *(CHANNELS[1:] if self.rotational else ())]
         self.fixed_total = [f.fixed.sum(axis=0) for f in self.flights]
+        self.k_iv = max(f.k_iv for f in self.flights)
+        self.iv = (False, False, False)  # the axes solved by two-stage least squares
         self._parts: dict[tuple[float, float, float], list[np.ndarray]] = {}
         self._totals: dict[tuple[float, float, float], list[np.ndarray]] = {}
 
@@ -475,7 +598,10 @@ class _Problem:
         """The inner solve with all samples at x (a: x's, or any array of them)."""
         a = x[_A] if a is None else a
         var = [_combine(t, a) for t in self.totals(x)]
-        return _solve(var, self.fixed_total, self.rot)
+        return self.inner(var, self.fixed_total)
+
+    def inner(self, var: list[np.ndarray], fix: list[np.ndarray]) -> dict:
+        return _solve(var, fix, self.rot, self.iv, self.k_iv)
 
     def weighted(self, x, weights: np.ndarray) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """Per flight, the parts' and the fixed sums of (r, n_blocks) block-weighted
@@ -486,11 +612,47 @@ class _Problem:
         return parts, fixed
 
     def cost(self, sol: dict) -> np.ndarray:
-        """The summed log residual sum of squares of the fitted channels."""
+        """Per fitted channel, the log residual sum of squares (least squares) or the residual's
+        projection on the instruments over its residual sum of squares (instruments), summed."""
         total = 0.0
-        for ch in self.channels:
-            total = total + np.log(np.maximum(sol[f"ssr_{ch}"], 1e-300))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for ch in self.channels:
+                ssr = np.maximum(sol[f"ssr_{ch}"], 1e-300)
+                total = total + (sol[f"q_{ch}"] / ssr if f"q_{ch}" in sol else np.log(ssr))
         return np.asarray(total)
+
+    def first_stage(self, x) -> dict[str, float]:
+        """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
+        statistic (the smallest squared canonical correlation between the two regressors and
+        the k instruments, per-flight means out, as an F) on the effective sample count
+        2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
+        if not (self.instrumented and self.k_iv):
+            return {}
+        var = [_combine(t, x[_A]) for t in self.totals(x)]
+        flights = [i for i, r in enumerate(self.rot) if r]
+        seconds = sum(f.n * float(np.median(np.diff(f.t))) for f in self.flights
+                      if f.dynamic and f.n > 1)
+        n_eff = 2.0 * FIT_BAND_HZ * seconds
+        k = self.k_iv
+        out = {}
+        for axis, ch in enumerate(CHANNELS[1:]):
+            zz, zx, _ = _iv_sums(var, self.fixed_total, flights, axis, k)
+            jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
+            sxx = np.zeros((2, 2))
+            for i in flights:
+                v, f = var[i], self.fixed_total[i]
+                nf = f[4]
+                r, w = v[jv + 2], f[jf + 1]
+                sxx += np.array([[v[jv] - r * r / nf, v[jv + 1] - r * w / nf],
+                                 [v[jv + 1] - r * w / nf, f[jf] - w * w / nf]])
+            try:  # (a setpoint that never moves leaves Z'Z singular: no strength at all)
+                xx = zx.T @ np.linalg.solve(zz, zx)  # X'P_Z X
+                rho2 = float(np.min(np.linalg.eigvals(np.linalg.solve(sxx, xx)).real))
+            except np.linalg.LinAlgError:
+                rho2 = 0.0
+            rho2 = min(max(rho2, 0.0), 1.0 - 1e-12) if math.isfinite(rho2) else 0.0
+            out[ch] = (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+        return out
 
     def best_a(self, x) -> float:
         """The thrust curve a minimising the cost at x's (tau_d, tau_m, c)."""
@@ -607,7 +769,7 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
     d = len(free)
     if d == 0:
         parts, fixed = p.weighted(x_star, weights)
-        sol = _solve([_combine(q, x_star[_A]) for q in parts], fixed, p.rot)
+        sol = p.inner([_combine(q, x_star[_A]) for q in parts], fixed)
         return {k: np.asarray(sol[k]) for k in keys}, {}
     step = np.array([_STEP0[_OUTER[i]] for i in free])
     lower = np.array([BOUNDS[_OUTER[i]][0] for i in free])
@@ -623,7 +785,7 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
             if key not in sums:
                 sums[key] = p.weighted(x, weights)
             parts, fixed = sums[key]
-            sols.append(_solve([_combine(q, x[_A]) for q in parts], fixed, p.rot))
+            sols.append(p.inner([_combine(q, x[_A]) for q in parts], fixed))
         costs = np.stack([p.cost(sol) for sol in sols], axis=1)  # (count, m)
         pinv = np.linalg.pinv(_basis(s))  # (q, m)
         # within the bounds and one step beyond the stencil, in steps from the center
@@ -698,6 +860,38 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
                          f"{v_span:.1%}, {V_MIN_SPAN:.0%} needed)")
     free.sort()
 
+    # closed-loop bias: each rotational axis by instrumental variables when its instruments
+    # are strong enough, else least squares with a note on what it touches
+    method: dict[str, str] = {}
+    first_stage: dict[str, float] = {}
+    bias_notes: dict[str, str] = {}
+    if p.rotational:
+        nominal = _clip(np.array([_GRID["tau_d"][1], _GRID["tau_m"][1], thr_mdl_fac, 0.0]))
+        first_stage = p.first_stage(nominal)
+        iv = []
+        for axis, ch in enumerate(CHANNELS[1:]):
+            name = "xyz"[axis]
+            if not INSTRUMENTS:
+                why = None
+            elif not p.instrumented:
+                why = NO_SETPOINTS
+            elif first_stage[ch] < IV_MIN_F:
+                why = (f"closed-loop bias possible: the rate setpoints are weak instruments on "
+                       f"this axis (first-stage F {first_stage[ch]:.1f}, {IV_MIN_F:g} needed)")
+            else:
+                why = None
+            iv.append(INSTRUMENTS and why is None)
+            method[ch] = "instruments" if iv[-1] else (why or "least squares")
+            if why:
+                bias_notes[f"eff_{name}"] = bias_notes[f"damp_{name}"] = why
+        p.iv = tuple(iv)
+        if not all(p.iv) and INSTRUMENTS:
+            lag_why = NO_SETPOINTS if not p.instrumented else (
+                "closed-loop bias possible: the lag is shared with an axis fitted without "
+                "instruments")
+            for key in ("tau_d", "tau_m", "lag_total"):
+                bias_notes[key] = lag_why
+
     x_star = _outer_fit(p, x0, free)
     sol = p.solve(x_star)
     linear = ["thrust_per_kg", "mu_z", *(ROTATIONAL if p.rotational else ())]
@@ -736,6 +930,8 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
         for key in linear if cut else ():
             notes[key] = (f"the bootstrap search's edge cut short {', '.join(sorted(cut))}; "
                           "this interval may be too narrow")
+    for key, why in bias_notes.items():
+        notes[key] = f"{notes[key]}; {why}" if key in notes else why
     # without resamples there is no evidence for the split
     split = bootstrap > 0 and p.rotational and all(
         intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
@@ -758,7 +954,7 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
                     curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes,
-                    fit_rate_hz=fit_rate_hz)
+                    fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage)
 
 
 def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float],
