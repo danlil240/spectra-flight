@@ -257,7 +257,9 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   filter is modelled the same way when its cutoff (`IMU_ACCEL_CUTOFF`) is in the log.
 - **Inner solve.** For given `(τ_d, τ_m, a, c)` every channel is linear in its coefficients:
   ordinary least squares per channel (`b` per flight, `T_max/m` shared by all flights).
-  Rotational channels are normalised by their residual spread so no axis dominates.
+  Rotational channels are normalised by their residual spread so no axis dominates. (Since
+  Task 9 the rotational channels are solved by instrumental variables: "Closed-loop bias"
+  below.)
 - **Outer search.** `(τ_d, τ_m, a, c)` minimise the summed normalised residual. Bounds:
   `τ_d ∈ [0, 0.1] s`, `τ_m ∈ [0, 0.3] s`, `a ∈ [0, 1]`, `c ∈ [0, 3]`. Bounded Nelder–Mead
   from a coarse grid's best, as the drag fit does. `a` is fitted only when the summed command
@@ -271,6 +273,32 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   the control effectiveness and damping are shared; trims and `V_ref` are per flight. A
   flight whose own fit disagrees with the joint one by more than its interval is a warning
   in the `model` command's output, not a silent average.
+- **Closed-loop bias: instrumental variables** (2026-11-22, Task 9; the plan's ruling R9, the
+  record's R-16). The rate loop turns gyro noise into motor commands, so the noise in the
+  measured angular acceleration is correlated with the torque regressor and the rate, and
+  ordinary least squares is biased (on SIH the effectiveness 4 to 15 % low, the damping up to
+  54 %, the lag up to 17 ms short, graded A or B; the record's R-8). Each rotational axis is
+  therefore solved by two-stage least squares. Its instruments are the logged rate setpoint
+  of that axis (`vehicle_rates_setpoint`, canonical `rate.{roll,pitch,yaw}.setpoint`, held
+  from sample to sample) at delays of 0.10, 0.15 and 0.20 s and its derivative at each (six),
+  through the measured rate's filters (`IMU_DGYRO_CUTOFF`, then `FIT_BAND_HZ`); the trim is the
+  per-flight mean, as before. They drive the loop, and the noise does not drive them, provided
+  they start past the band's window: a setpoint computed from the noisy attitude estimate (an
+  attitude loop, PX4's or an offboard one) carries the noise too, and with no delay that left
+  SIH's damping 20 to 36 % low. The outer criterion for an instrumented channel is its residual
+  projected on the instruments over its residual sum of squares (continuously updated GMM with
+  the channel's own variance) in place of `log(residual sum of squares)`; the body z channel
+  stays least squares (its bias on SIH, `μ_z` 10 to 14 % low, is the estimated velocity's
+  error, not feedback). The block bootstrap carries over through per-block sums of `ZᵀZ`,
+  `Zᵀ(A, B)`, `Zᵀω` and `Zᵀω̇`. An axis is instrumented only when every flight that fits it logs
+  the setpoints and the instruments' first-stage F (Cragg–Donald, on the band's effective
+  samples, `2·FIT_BAND_HZ` per second fitted) is at least 100 (an order above the usual
+  critical values, as that count is approximate; on the public logs F 23 and 43 gave fits worse
+  than the mean); otherwise it is least squares and its effectiveness and damping (and the
+  shared delay and lag) carry the note "closed-loop bias possible: no setpoints to use as
+  instruments" (or the weak-instrument reason with its F), and grade no better than C. A
+  negative damping is not physical and grades none, and so do the effectiveness and damping
+  of a rotational channel with R² below 0 (instruments can do worse than the mean).
 
 ### Grade
 

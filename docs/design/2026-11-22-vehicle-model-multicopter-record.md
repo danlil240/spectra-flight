@@ -3,7 +3,8 @@
 2026-11-22. What was built for the [vehicle model design](2026-11-22-vehicle-model-multicopter.md)
 (the plan: [docs/plans/2026-11-22-vehicle-model-multicopter.md](../plans/2026-11-22-vehicle-model-multicopter.md)),
 the numbers it gave on PX4 SIH and the public logs, and what moved on the way. Built in eight
-tasks on the branch `vehicle-model-multicopter`, each reviewed. The rulings taken while building
+tasks on the branch `vehicle-model-multicopter`, each reviewed, and a ninth added by the
+controller's ruling (R-16). The rulings taken while building
 are Claude's; those that change a reading of the design or the plan are R-n below, and the ones
 to look at again are under "Calls to review".
 
@@ -20,6 +21,11 @@ measurement noise is correlated with its regressor. The same samples with SIH's 
 ground truth in place of the logged rates and angular acceleration fit within the acceptance
 (effectiveness within 2 %, damping within 3 %). The controller ruled (R9 of the plan's ledger)
 that a follow-up task adds an instrumental-variables solve for it.
+
+**Task 9 (R-16).** With the roll, pitch and yaw fitted by instrumental variables on the logged
+rate setpoints, every acceptance check passes on both runs, in `analyze` and in the model
+file: effectiveness within 4 %, inertia within 4 %, damping within 8 %, delay plus lag within
+4 ms (the tables under R-16). The tables below are Task 8's, least squares.
 
 ## What was built
 
@@ -50,6 +56,9 @@ that a follow-up task adds an instrumental-variables solve for it.
   `model` block. Inside `analyze` it fits at most 240 s (the 20 s windows with the most motor
   activity) at 100 Hz, to stay within the per-log budget. R-7 (below): the input is the ESC
   command, `actuator_motors` undone through `THR_MDL_FAC`.
+- **Instrumental variables** (Task 9, R-16): the rotational axes solved by two-stage least
+  squares on the rate setpoints, with a first-stage strength test and a least squares fallback
+  graded C at best; the synthetic flight feeds its gyro noise back.
 - **The model file and `spectra-flight model`** (Task 7, `c107c8f`, `56a0beb`): all logs fitted
   together at the full rate, each log alone too (a disagreement beyond both intervals warns),
   the drag job's coefficients when a log graded A or B, YAML `format: spectra-flight-model`,
@@ -313,12 +322,225 @@ moves them; each is marked `raises=AssertionError`, so an error of another kind 
 for the expected miss: `analyze` on model-stock eff_x, eff_y, eff_z, inertia_yy, damp_x,
 damp_y; on model-changed eff_y, eff_z, damp_x, damp_y, damp_z, delay + lag; changed over stock
 eff_x, eff_y, damp_x, damp_y, damp_z; the model command on model-stock eff_y, inertia_yy,
-damp_x, and its intervals for eff_y and eff_z (22 in all). Thin margin: model-changed's
+damp_x, and its intervals for eff_y and eff_z (22 in all; all pass since R-16, and the
+markers are gone). Thin margin: model-changed's
 `analyze` inertia_yy passes by 0.5 %, so another machine's floating point could flip it.
 
 **What it means beyond SIH.** A real IMU's gyro noise is one to two orders smaller, but
 vibration in the gyro feeds back the same way, and the grade cannot see it: on SIH eff_y came
-out 11 % low at grade A. The README says so.
+out 11 % low at grade A. The README says so. (Answered by R-16: instruments where the log's
+setpoints are strong enough, else a "closed-loop bias possible" note and C at best.)
+
+## Instrumental variables against the closed-loop bias (R-16, Task 9)
+
+The plan's ruling R9 (Task 9; numbered R-16 here, as this record's R-9 is the thrust's grade).
+The rotational axes are now fitted by instrumental variables, and every acceptance check of
+Task 8 passes on both runs, in `analyze` and in the model file, at the spec's tolerances and
+with `FIT_BAND_HZ` still 8; the 22 strict expected failures are removed.
+
+**What it does.** Least squares (OLS) solves `ω̇ = eff·R − d·ω + b` per axis with the
+residual assumed uncorrelated with `R` (the filtered torque regressor) and `ω`. In closed loop
+it is not: the gyro's noise reaches the motor commands through the rate controller's P (on the
+noisy rate) and D (on the noisy derivative, the very `xyz_derivative` the fit uses), so `R`
+carries the noise that is also in `ω̇`. Two-stage least squares replaces the moment condition
+`Xᵀe = 0` by `Zᵀe = 0` for instruments `Z` that move with the regressors but not with the
+noise: `β = (XᵀP_Z X)⁻¹ XᵀP_Z y`, with `P_Z = Z(ZᵀZ)⁻¹Zᵀ`, per axis, the trim (the
+per-flight mean) as before. The outer search's part for an instrumented channel is the
+residual's projection on its instruments over its residual sum of squares, `n·e'P_Z e / e'e`
+(continuously updated GMM with the channel's own variance), in place of `log(e'e)`; the z
+channel keeps `log(e'e)`. The block bootstrap carries over: per block, `ZᵀZ`, `ZᵀA`, `ZᵀB`
+(so `ZᵀR` at any `a`), `Zᵀω`, `Zᵀω̇`, summed with the resample's block counts. `fit.INSTRUMENTS`
+False gives the old fit (it reproduces Task 8's tables to the digit).
+
+**The instruments**, per axis: the logged rate setpoint of that axis (`vehicle_rates_setpoint`,
+held from each sample to the next as the rate controller holds it) at delays of 0.10, 0.15
+and 0.20 s, and the derivative of each, through the measured rate's filters (the derivative
+filter, then the 8 Hz band): six, against two regressors. Why each part:
+
+- *The setpoint*: it drives the loop, so it moves the commands and the rates; in Offboard
+  rate mode (the SIH pattern's doublets) it is exogenous.
+- *The delays*: an attitude loop computes the rate setpoint from the estimated attitude, which
+  integrates the noisy gyro, so the setpoint near the sample carries noise correlated with
+  the noise in `ω̇` (fly.py's hold loop between the doublets does this on SIH; PX4's attitude
+  controller does in Stabilized and Position). Measured on SIH (the noise as logged minus the
+  ground truth's derivative, both through the fit's filters), the instruments' correlation
+  with it is up to 0.08 at no delay (the derivative) and 0.03 to 0.06 at 100 ms on the model
+  runs, and does not vanish within 300 ms (stock-1, mostly in Position mode: up to 0.22),
+  against 0.3 to 0.9 with the signal. Small, but what decides is the result: with the
+  instruments at 0, 50 and 100 ms the changed run's damping came out 20 to 36 % low (table
+  below; `test_sih_instruments_without_the_delay_bias_the_damping`); from 100 ms on it is
+  within the acceptance whatever the window (0.1 to 0.2, 0.1 to 0.3 and 0.15 to 0.25 s all
+  agree to a few per cent). Starting at 100 ms puts the instruments past most of the 8 Hz
+  zero-phase filter's window (about 80 ms either side) around the sample's noise.
+- *The derivative*: the torque follows the setpoint's change, the rate its level; with both
+  the two regressors are told apart.
+- *The filters*: the instruments pass the same derivative filter and band as the measured
+  rate, so their spectrum is the regressors' (any function of exogenous signals is a valid
+  instrument; the matched filtering only makes them strong).
+- *Not the motor lag*: the brief suggested passing the instruments through the effective
+  command lag. They are kept fixed instead (independent of `τ_d`, `τ_m`), so `ZᵀZ`, `Zᵀω`,
+  `Zᵀω̇` are computed once and the outer criterion compares the same moments at every lag;
+  three delays span the lag a regressor can have.
+
+**The first-stage strength test.** Per axis, at the coarse grid's middle point (`τ_d` 20 ms,
+`τ_m` 50 ms), the Cragg–Donald statistic: the smallest squared canonical correlation `ρ²`
+between the two regressors and the six instruments (per-flight means out), as
+`F = (N − k − 1)/k · ρ²/(1 − ρ²)` with `N = 2·FIT_BAND_HZ` per second fitted (the band's
+independent samples; the 250 Hz count would overstate it 15-fold). An axis is instrumented
+when every flight fitting it logs the setpoints and `F ≥ 100` (`IV_MIN_F`). The threshold is
+an order above the textbook weak-instrument critical values (about 10 to 20 for two regressors
+and six instruments), because the effective count is approximate, and is set on evidence: on
+the public logs, IV at `F` 23 (`34d336ff` roll) and 43 (`0e913883` pitch) gave fits worse
+than the channel's mean (R² −3.85 and −0.09; roll effectiveness ten times least squares'), at
+561 (`34d336ff` yaw) a sound one; SIH's and the synthetic flight's axes are at 680 to 6800.
+Otherwise the axis is least squares, and its effectiveness and damping, and the shared delay
+and lag, carry "closed-loop bias possible: no setpoints to use as instruments" or "... the rate
+setpoints are weak instruments on this axis (first-stage F 8.2, 100 needed)", and so grade C
+at best (a note caps the grade at C). Two grade rules came with it: a negative damping grades
+none, "negative damping is not physical" (`fe53b4ce`'s roll, −1.18 at C before); and the
+effectiveness and damping of a rotational channel with R² below 0 grade none, "the fit
+explains none of the motion" (instruments can do worse than the mean; least squares cannot;
+the shared lag keeps its grade from the weakest R², as before).
+
+**The evidence for the instrument set**, the same samples with `bootstrap=0` (relative errors
+against SIH; the lag in ms):
+
+| Fit | Run | eff_x | eff_y | eff_z | damp_x | damp_y | damp_z | delay + lag |
+|---|---|---|---|---|---|---|---|---|
+| OLS, ground-truth rates and derivative | stock | −1.6 % | −1.2 % | −0.3 % | +0.9 % | +0.3 % | −0.3 % | −2.2 |
+| OLS, ground-truth rates and derivative | changed | −1.2 % | −0.9 % | −0.4 % | +2.3 % | +0.6 % | −0.4 % | −2.4 |
+| OLS, logged (Task 8) | stock | −4.3 % | −11.3 % | −4.4 % | −53.6 % | −26.9 % | −13.7 % | −3.4 |
+| OLS, logged (Task 8) | changed | −4.1 % | −10.1 % | −6.3 % | −106 % | −87 % | −53 % | −16.5 |
+| IV at 0, 0.05, 0.1 s | stock | +0.3 % | −0.3 % | −0.4 % | −4.8 % | −5.0 % | −5.3 % | +1.4 |
+| IV at 0, 0.05, 0.1 s | changed | −1.1 % | −2.6 % | −1.6 % | −30.0 % | −35.5 % | −33.1 % | −1.9 |
+| **IV at 0.1, 0.15, 0.2 s** | stock | +1.4 % | +1.4 % | +0.6 % | −2.6 % | −3.3 % | −1.8 % | +2.1 |
+| **IV at 0.1, 0.15, 0.2 s** | changed | −0.6 % | −1.0 % | −0.2 % | +0.3 % | −4.2 % | +0.2 % | +2.5 |
+| IV at 0.1, 0.2, 0.3 s | stock | +1.1 % | +1.6 % | +0.5 % | −4.3 % | −5.2 % | −2.9 % | +1.6 |
+| IV at 0.1, 0.2, 0.3 s | changed | −2.5 % | −2.4 % | −0.8 % | +5.5 % | −0.1 % | −1.7 % | +2.6 |
+
+(All at the model command's settings: every sample, 250 Hz.) IV on the logged signals agrees
+with least squares on the ground truth to 3 % on the effectiveness, 5 % on the damping and
+5 ms on the lag (`test_sih_instruments_agree_with_the_ground_truth` holds 4 %, 10 % and 6 ms,
+and IV within the acceptance). A first version weighted each instrumented channel by
+`log(e'P_Z e)`: a channel's projected residual is small and noisy, so its weight was large and
+erratic, and the delay plus lag scattered by 4 ms over the synthetic flight's seeds (damping
+10 %); the criterion above brought that to 0.6 ms (damping 1.4 to 2 %).
+
+**The z channel is not instrumented.** Its bias on SIH is not feedback: with the ground-truth
+body z velocity (from `vehicle_local_position_groundtruth` and the ground-truth attitude) in
+place of the estimator's, the same fit gives `μ_z` −1.1 % and +2.8 % (logged: −13 % and
+−11 %) and the thrust per kg 0.0 % (−0.1 %): the estimator's velocity error (0.18 m/s rms,
+correlation 0.90 with the truth) attenuates `μ_z`. `μ_z` has no criterion; left as is (open).
+
+**The acceptance after** (the same runs and commands as above; `analyze` with the vehicle
+file, 240 s at 100 Hz; the model command on the run alone; first-stage F in `analyze`: stock
+899, 2954, 1244; changed 1437, 4757, 684):
+
+**model-stock**
+
+| Coefficient | Truth | `analyze` (90 %) | Grade | Pass | `model` (90 %) | Grade | Pass |
+|---|---|---|---|---|---|---|---|
+| thrust_per_kg | 5 | 5.003 (4.988 to 5.018) | C | yes (+0.1 %) | 4.993 (4.977 to 5.007) | C | yes (−0.1 %) |
+| eff_x | 200 | 208.0 (198.3 to 217.5) | C | yes (+4.0 %) | 202.8 (196.1 to 207.0) | C | yes (+1.4 %) |
+| eff_y | 200 | 203.9 (196.3 to 208.1) | B | yes (+2.0 %) | 202.7 (197.0 to 206.0) | B | yes (+1.4 %) |
+| eff_z | 3.333 | 3.365 (3.304 to 3.413) | A | yes (+0.9 %) | 3.352 (3.297 to 3.388) | A | yes (+0.6 %) |
+| inertia_xx | 0.025 | 0.02405 (0.02294 to 0.0253) | C | yes (−3.8 %) | 0.02461 (0.02404 to 0.02553) | C | yes (−1.5 %) |
+| inertia_yy | 0.025 | 0.02454 (0.02397 to 0.02556) | C | yes (−1.9 %) | 0.02463 (0.02416 to 0.02542) | C | yes (−1.5 %) |
+| inertia_zz | 0.03 | 0.02974 (0.02923 to 0.03037) | C | yes (−0.9 %) | 0.02979 (0.02938 to 0.03037) | C | yes (−0.7 %) |
+| damp_x | 1 | 0.924 (0.714 to 1.023) | C | yes (−7.6 %) | 0.974 (0.921 to 1.030) | C | yes (−2.6 %) |
+| damp_y | 1 | 0.984 (0.913 to 1.059) | B | yes (−1.6 %) | 0.967 (0.919 to 1.022) | B | yes (−3.3 %) |
+| damp_z | 0.8333 | 0.833 (0.771 to 0.882) | A | yes (−0.1 %) | 0.818 (0.760 to 0.865) | A | yes (−1.8 %) |
+| delay + lag | 47.97 ms | 51.7 ms (49.5 to 53.9) | C | yes (+3.7 ms) | 50.1 ms (48.4 to 51.7) | C | yes (+2.1 ms) |
+| mu_z (no criterion) | 1 | 0.900 (0.850 to 0.948) | C | −10 % | 0.869 (0.812 to 0.915) | C | −13 % |
+| a | 0 | 0, held at `THR_MDL_FAC` | none | held (not tested) | 0, held | none | held (not tested) |
+| c | 0 | 0 | C | yes | 0 | C | yes |
+
+**model-changed**
+
+| Coefficient | Truth | `analyze` (90 %) | Grade | Pass | `model` (90 %) | Grade | Pass |
+|---|---|---|---|---|---|---|---|
+| thrust_per_kg | 7 | 7.005 (6.984 to 7.025) | B | yes (+0.1 %) | 6.986 (6.965 to 7.004) | C | yes (−0.2 %) |
+| eff_x | 175 | 174.2 (168.5 to 182.0) | C | yes (−0.5 %) | 174.0 (169.0 to 178.6) | C | yes (−0.6 %) |
+| eff_y | 140 | 138.1 (134.4 to 142.7) | B | yes (−1.4 %) | 138.6 (134.5 to 142.2) | B | yes (−1.0 %) |
+| eff_z | 2.5 | 2.493 (2.455 to 2.549) | A | yes (−0.3 %) | 2.495 (2.450 to 2.534) | B | yes (−0.2 %) |
+| inertia_xx | 0.04 | 0.04022 (0.03838 to 0.0417) | C | yes (+0.5 %) | 0.04016 (0.03901 to 0.04145) | C | yes (+0.4 %) |
+| inertia_yy | 0.05 | 0.05073 (0.04893 to 0.05227) | B | yes (+1.5 %) | 0.05041 (0.04898 to 0.05206) | C | yes (+0.8 %) |
+| inertia_zz | 0.06 | 0.06021 (0.05871 to 0.06132) | B | yes (+0.4 %) | 0.06000 (0.05891 to 0.06126) | C | yes (0.0 %) |
+| damp_x | 0.625 | 0.610 (0.444 to 0.716) | C | yes (−2.5 %) | 0.627 (0.546 to 0.697) | C | yes (+0.3 %) |
+| damp_y | 0.5 | 0.473 (0.395 to 0.557) | B | yes (−5.5 %) | 0.479 (0.402 to 0.544) | B | yes (−4.2 %) |
+| damp_z | 0.4167 | 0.418 (0.349 to 0.496) | B | yes (+0.4 %) | 0.417 (0.339 to 0.484) | B | yes (+0.2 %) |
+| delay + lag | 77.98 ms | 81.6 ms (77.7 to 85.7) | C | yes (+3.6 ms) | 80.5 ms (76.8 to 83.9) | C | yes (+2.5 ms) |
+| mu_z (no criterion) | 1 | 0.943 (0.883 to 0.999) | B | −6 % | 0.892 (0.814 to 0.953) | C | −11 % |
+| a | 0 | 0, held at `THR_MDL_FAC` | none | held (not tested) | 0, held | none | held (not tested) |
+| c | 0 | 0 | B | yes | 0 (0 to 0.00005) | C | yes |
+
+The changed run against the stock run (`analyze`, changed/stock against SIH's): thrust per kg
+1.400 (1.400); eff_x 0.837 (0.875), eff_y 0.677 (0.700), eff_z 0.741 (0.750); damping 0.66,
+0.48, 0.50 (0.625, 0.5, 0.5); delay plus lag +29.9 ms (+30.0): every ratio within its
+coefficient's tolerance. The model command on each run alone: 5.7 and 5.8 s (4.4 and 3.8 s
+with least squares, measured together).
+
+The price is in the grades. An instrumented channel's residual keeps the noise least squares
+fitted away, so its R² is lower (the stock run's roll in `analyze` 0.66 to 0.50; B needs 0.6),
+and the yaw effectiveness' interval is 2.5 times wider; the roll and pitch intervals are about
+as wide as before, now around the truth. So eff_x grades C where least squares gave B at
+−5.6 %: honest, as least squares' A on eff_y at −11 % was the anti-goal. The delay plus lag now comes out 2 to
+4 ms long where the ground truth gives 2 ms short; both within the 10 ms. The changed run's
+`analyze` now grades the thrust per kg B (body z R² 0.61 against 0.60; the lag it shares moved)
+and so proposes `MPC_THR_HOVER` 0.35, SIH's hover command (`test_sih_hover_command_and_check`
+pins it per run; the stock run stays C, not proposed).
+
+**stock-1** (Position mode, no doublets; PX4's attitude loop makes the setpoints): eff_x
+198.3 (−0.9 %, A), eff_y 196.5 (−1.7 %, A), eff_z 3.334 (0.0 %, B), damping +8.4, +2.8,
++0.4 % (A, A, B), delay plus lag 52.6 ms (+4.7, B), first-stage F 2227, 4423, 1174; before,
+eff_x −9.2 % and eff_y −12.4 % at C. The re-pinned grades (R-15): thrust per kg C; delay plus
+lag B; eff_x, eff_y A; eff_z B; damp_x, damp_y A; damp_z B.
+
+**The synthetic reproduction.** `model_flight_log` gained `gyro_feedback_noise` (rad/s per
+axis, white per logged sample through a 40 Hz low-pass, `IMU_GYRO_CUTOFF`'s default): the
+logged rates carry it, `xyz_derivative` carries its differences through the derivative filter,
+and the synthetic rate loop flies on both (P on the rate, and a new D term of 2.5 on the
+filtered derivative, PX4's D, which feeds the noise back most directly; 3 makes the loop
+ring). The vehicle now logs `vehicle_rates_setpoint`. The default, 0.07, 0.07, 0.01 rad/s,
+biases least squares at SIH's size; seeds 1 to 5, `bootstrap=0`:
+
+| Fit | eff_x | eff_y | eff_z | damp_x | damp_y | damp_z | delay + lag |
+|---|---|---|---|---|---|---|---|
+| OLS, no feedback noise (seed 1) | +0.1 % | +0.2 % | +0.3 % | −0.2 % | +1.6 % | −8.9 % | 0.0 ms |
+| IV, no feedback noise (seed 1) | +0.7 % | +0.8 % | +0.5 % | +1.3 % | +2.9 % | −7.1 % | +0.5 ms |
+| OLS, default noise (seed 1) | −9.7 % | −7.7 % | +0.4 % | −14.8 % | −12.1 % | −6.3 % | +0.1 ms |
+| OLS, default noise (mean, sd of 5) | −7.7, 4.0 | −6.1, 3.2 | +0.3, 0.8 | −10.4, 7.3 | −7.7, 6.4 | +3.7, 7.5 | +1.2, 1.5 |
+| IV, default noise (seed 1) | +0.1 % | +0.2 % | +0.7 % | 0.0 % | +0.6 % | −6.8 % | −0.2 ms |
+| IV, default noise (mean, sd of 5) | 0.0, 0.2 | 0.0, 0.4 | +0.4, 0.7 | −0.1, 1.8 | +0.9, 1.4 | −0.5, 9.5 | −0.1, 0.6 |
+
+The slow Monte Carlo (`test_model_fit_calibration.py`, 20 seeds, the default flight now
+closed loop, IV) passes: every coefficient unbiased (bias under 0.6 of its spread), the
+intervals 0.73 to 1.67 times the estimates' spread, the truth inside 15 to 20 of 20; and the
+bootstrap's quadratic search matches Nelder–Mead on each resample. The default synthetic fit
+(200 resamples) takes 3.5 s.
+
+**The public logs** (`analyze`, no vehicle file; the model analyzer alone timed apart):
+
+| Log | Model job now | Instruments (first-stage F) | `analyze` | Model analyzer |
+|---|---|---|---|---|
+| `0e913883` | thrust 4.67 C; rotational parts, lag, drag not determined (as before) | none: roll 3.0, pitch 42.5, yaw 0.6, all least squares | 1.8 s | 0.29 s |
+| `34d336ff` | thrust 3.17 C; roll 4.14 C, pitch 1.77 C (least squares, noted), yaw 1.55 C (was 1.29 B), yaw damping 0.42 C (0.31 B), roll and pitch damping −0.50 and −0.11 none (not physical; not determined before); delay plus lag 35.8 ms C (28.4) | yaw (561); roll 22.8 and pitch 8.2 least squares | 11.0 s | 2.62 s |
+| `47d788e6` | thrust 4.40 C only (motors at 10 Hz: no rotational fit) | not asked | 1.4 s | 0.08 s |
+| `5bb11f24` | not applicable (as before) | | 0.4 s | 0.01 s |
+| `bf15f2d3` | not applicable (as before) | | 4.6 s | 0.02 s |
+| `e8a25ffb` | not applicable (as before) | | 0.6 s | 0.01 s |
+| `fe53b4ce` | thrust 5.64 C; delay plus lag 63.5 ms C (noted); roll damping −1.18 now none, "negative damping is not physical" | none: roll 4.0, pitch 8.5, yaw 11.6, all least squares | 4.2 s | 0.20 s |
+
+Every log logs `vehicle_rates_setpoint` (at 51 to 223 Hz). On the real logs the setpoints are
+weak instruments on most axes: these flights are gentle (Position mode, little stick), and the
+rotational fits were weak to start with (R² 0.04 to 0.6); only `34d336ff`'s yaw is
+instrumented. The model analyzer stays within the 5 s budget (2.62 s at most).
+
+**What still misses.** Nothing of the acceptance. Not tested, as before: the thrust curve's
+`a` (held), and a real log with known values. `μ_z` 6 to 13 % low on SIH (the velocity
+estimate; above). On real logs whose setpoints are weak the rotational parts remain least
+squares, noted and at C at best: the fix there is a flight with stick doublets (or Offboard
+rate doublets), which makes the setpoints strong.
 
 ## Other rulings (Task 8)
 
@@ -359,6 +581,8 @@ out 11 % low at grade A. The README says so.
 
 ## The public logs (Step 6)
 
+(Task 8's run, least squares; since R-16 the table under R-16.)
+
 `spectra-flight analyze` on the seven logs of `spike/logs` (no vehicle file), on a quiet
 machine; the model analyzer's own time measured apart (`run_analyzers` with it alone):
 
@@ -381,15 +605,14 @@ stretches).
 
 ## Calls to review
 
-- **R-8, the closed-loop bias** (above): the main open question of the milestone. Choices: a
-  lower `FIT_BAND_HZ` (2 to 3 Hz fixes SIH's point values; costs lag resolution; re-pins the
-  synthetic tests), instrumental variables (the rate setpoint, which the noise does not drive,
-  as the instrument; a design change to the inner solve), or output error (the validation
-  milestone's replay). And the synthetic flight should feed its noise back through its
-  controller, so the tests can see this at all.
-- **The grade does not see a bias.** eff_y graded A on the stock model file at −11 %, damp_z
-  B at −53 % on the changed run. A grade is the interval's width and R²; neither sees a
-  correlated error. Worth a line in the findings, or a check against a second method.
+- **R-8, the closed-loop bias**: answered by R-16 (instrumental variables; the synthetic flight
+  now feeds its noise back). To look at: the instrument set (the setpoint at 0.10 to 0.20 s
+  and its derivative) and `IV_MIN_F` 100 were chosen on SIH's two runs and three public axes;
+  the real logs here have weak setpoints on most axes, so on them the fit is still least
+  squares, noted.
+- **The grade does not see a bias.** It still cannot; what changed is that the fit names the
+  case where a bias is possible (no setpoints or weak ones) and caps it at C, and the
+  coefficients of a channel worse than its mean (R² below 0) or a negative damping grade none.
 - **R-9, thrust grade C from `vehicle_acceleration` at 20 Hz** on SIH; whether `sensor_combined`
   should feed the model's specific force.
 - **`mu_z` is 10 to 14 % low** on both runs (truth `SIH_KDV/SIH_MASS` = 1); not in the
@@ -409,10 +632,10 @@ stretches).
 
 ## Not done, and open
 
-- **An unbiased rotational fit in closed loop** (R-8): the acceptance on SIH is not met for the
-  pitch and yaw effectiveness, the roll effectiveness on the stock run's `analyze` (−5.6 %),
-  the stock run's I_yy (+18 % in `analyze`, +13 % in the model file), the damping and the
-  changed run's lag. A follow-up task adds an instrumental-variables solve (the plan's R9).
+- **An unbiased rotational fit in closed loop** (R-8): done by R-16 where the log's rate
+  setpoints are strong instruments; not on the public logs' gentle flights (least squares,
+  noted). `μ_z` stays 6 to 13 % low on SIH: the estimated velocity's error, not feedback (an
+  instrument for `w_z` would answer it).
 - **The thrust curve's `a` on SIH**: "`a` within 0.05 of 0" is not tested. The pattern's ±15 %
   thrust steps span 0.82 of the summed command against the 1.60 needed, so `a` is held at
   `THR_MDL_FAC` 0; a pattern with steps over the command's range would test it.
@@ -426,4 +649,7 @@ stretches).
   R-8 leaves in the residual.
 - **Small things seen**: the stock run's `analyze` lag interval (39.6 to 40.6 ms) does not hold
   its own value (39.5 ms; the interval is the resamples' sum of delay and lag); `c` at its bound
-  0 is written with no interval; `fe53b4ce`'s negative damping graded C.
+  0 is written with no interval; `fe53b4ce`'s negative damping graded C (now none, R-16). On
+  the closed-loop synthetic flight `analyze`'s thrust per kg comes out 1.4 % high (0.2 % with
+  every sample): its 240 s selection, by command variance, moves with the noise's command
+  jitter, and the thrust is at the selection's V_ref.

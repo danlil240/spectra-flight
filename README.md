@@ -72,9 +72,9 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 
 The drag power curve, vertical drag, hold-out validation and export of the vehicle model
 (SIH, Gazebo), crash investigation, fixed-wing and VTOL analyzers, and the HTML report. The
-vehicle model's control effectiveness, damping and motor lag come out biased low when sensor
-noise is fed back through the rate loop (on SIH the pitch effectiveness by up to 15 %; see its
-section). Logs from fixed-wing and
+vehicle model needs the rate setpoints in the log to fit the roll, pitch and yaw without the
+bias the rate loop's feedback of sensor noise gives; without them those parts grade C at best
+(see its section). Logs from fixed-wing and
 VTOL vehicles get the flight summary only; the tuning analyzers report themselves as not
 applicable.
 
@@ -328,7 +328,22 @@ almost never hold.
 
 Every coefficient has a 90 % interval (a block bootstrap), a grade (A, B, C from the
 interval's width and the channel's R²; none when not determined) and a source. A part the
-flight did not excite is "not determined" with what to fly for it.
+flight did not excite is "not determined" with what to fly for it. A negative damping is not
+physical and grades none.
+
+**Closed loop.** The rate controller turns gyro noise into motor commands, so the noise in the
+measured angular acceleration is correlated with the torque the commands predict, and a least
+squares fit comes out low on the effectiveness, the damping and the motor lag (on SIH up to
+15 %, 54 % and 17 ms, at grade A or B: an interval covers the fit's scatter, not a bias). The
+roll, pitch and yaw are therefore fitted by instrumental variables: the logged rate setpoints
+(`vehicle_rates_setpoint`), which drive the loop but which the noise does not, delayed 0.10 to
+0.20 s (a setpoint the attitude loop computed from the noisy attitude carries some noise of
+its own near the sample). The findings say so, with the instruments' first-stage F. Without
+the setpoints in the log, or with too weak a link to the motion (first-stage F under 100, as
+on most axes of gentle Position-mode flights: fly stick doublets), an axis falls back to least
+squares and its effectiveness and damping, and the motor delay and lag, say "closed-loop bias
+possible" and grade C at best. The effectiveness and damping of an axis the fit explains
+worse than its mean (R² below 0) grade none.
 
 What it needs:
 
@@ -393,19 +408,21 @@ coefficients:
 `SIH_*` values; the numbers are in the
 [record](docs/design/2026-11-22-vehicle-model-multicopter-record.md)). The limits it showed:
 
-- **Sensor noise fed back through the rate loop biases the rotational fit low.** The fit is an
-  equation-error regression: the logged angular acceleration against the torque the motor
-  commands predict. The rate controller turns gyro noise into motor commands, so the noise in
-  the measured acceleration is correlated with the regressor. SIH's gyro noise is large (0.14,
-  0.07, 0.03 rad/s per sample on x, y, z): the pitch effectiveness came out 9 to 15 % low, yaw
-  4 to 6 %, roll within 6 %, the damping 14 to 54 % low or not determined, and the motor
-  delay plus lag 3 to 17 ms short, several of them at grade A or B: an interval covers the
-  fit's scatter, not a bias. The same samples with SIH's noise-free ground truth in place of
-  the logged rates and angular acceleration come out within 2 %. Real IMUs are quieter, but vibration in the gyro feeds
-  back the same way. The thrust per kg is not affected (within 0.2 % on SIH).
-- **The thrust grades C on SIH**: `vehicle_acceleration` is logged at 20 Hz with SIH's large
-  accelerometer noise, so the body z channel's R² is 0.5 to 0.6, under B's 0.6, although the
-  thrust per kg is within 0.2 %. So nothing is proposed from SIH.
+- **Sensor noise fed back through the rate loop** biased the least squares fit low (SIH's
+  gyro noise is large, 0.14, 0.07, 0.03 rad/s per sample: pitch effectiveness 9 to 15 % low,
+  damping 14 to 54 %, delay plus lag 3 to 17 ms short). With the instrumental variables every
+  acceptance check passes on both runs, in `analyze` and in the model file: thrust per kg and
+  effectiveness within 4 %, inertia within 4 %, damping within 8 %, delay plus lag within
+  4 ms, as the same samples fitted on SIH's noise-free ground truth give. The price is lower
+  grades (mostly B and C on SIH where least squares gave A and B): the residual keeps the
+  noise least squares fitted away, so the R² is lower.
+- **`μ_z` comes out 6 to 14 % low on SIH**: the body z velocity is the estimator's, whose
+  error (0.18 m/s rms against SIH's ground truth) attenuates it; with the ground truth it is
+  within 3 %.
+- **The thrust grades C on SIH's stock run**: `vehicle_acceleration` is logged at 20 Hz with
+  SIH's large accelerometer noise, so the body z channel's R² is 0.5 to 0.6, about B's 0.6,
+  although the thrust per kg is within 0.2 %. The changed run's `analyze` reaches B (R² 0.61)
+  and proposes its `MPC_THR_HOVER`, SIH's own hover command.
 - **Not modelled**: rotor inertia, asymmetric motor response, inflow, ground effect, gyroscopic
   terms, products of inertia, the battery, rotor aerodynamics beyond the reduced form. The
   model file lists them.
