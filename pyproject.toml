@@ -35,6 +35,7 @@ markers = [
     "reallog: needs the public PX4 logs (SPECTRA_FLIGHT_TEST_LOGS, default spike/logs); skipped when absent",
     "gui: needs a display and the Spectra embed library; skipped when absent",
     "sitllog: needs the logs of examples/sitl-gate (SPECTRA_FLIGHT_SITL_LOGS, default spike/sitl-logs); skipped when absent",
+    "slow: minutes long (Monte Carlo, exact bootstrap); runs only with SPECTRA_FLIGHT_SLOW=1",
 ]
 qt_api = "pyside6"
 

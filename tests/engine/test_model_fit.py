@@ -1,13 +1,17 @@
 """The vehicle model's fit: coefficients, intervals and what is held, on synthetic flights whose
 dynamics are exactly the model with known coefficients."""
 
+import dataclasses
+
 import numpy as np
 import pytest
+from scipy.signal import butter, sosfilt
 
 from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.model import fit as fit_module
 from spectra_flight.engine.analyzers.model.fit import (
     BOOTSTRAP,
+    FIT_RATE_HZ,
     ModelFit,
     effective_command,
     fit_model,
@@ -174,14 +178,53 @@ def test_an_octorotor_with_coaxial_pairs_fits():
     assert_close(x8, truth(**knobs), truth(**knobs))
 
 
-def test_a_fast_log_is_fitted_at_a_fraction_of_its_rate():
-    knobs = {"rate_hz": 1000.0, "motor_rate_hz": 1000.0, "duration_s": 120.0}
-    samples, geometry = flight(**knobs)
+FAST = {"rate_hz": 1000.0, "motor_rate_hz": 1000.0, "duration_s": 120.0}
+
+
+@pytest.fixture(scope="module")
+def fast_log():
+    return model_flight_log(**FAST)
+
+
+def samples_of(log):
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    return model_samples(ctx), rotor_geometry(log.params, None)
+
+
+def vibrating(log, amplitude: float, hz: float):
+    """The log with a vibration of `amplitude` rad/s at `hz` on every body rate, and its
+    derivative through the logged derivative filter on xyz_derivative."""
+    topics = dict(log.topics)
+    rates = dict(topics[("vehicle_angular_velocity", 0)])
+    t = rates["timestamp"]
+    fs = FAST["rate_hz"]
+    sos = butter(2, MODEL_KNOBS["dgyro_cutoff_hz"], fs=fs, output="sos")
+    for i in range(3):
+        phase = 2 * np.pi * hz * t + i
+        rates[f"xyz[{i}]"] = rates[f"xyz[{i}]"] + amplitude * np.sin(phase)
+        rates[f"xyz_derivative[{i}]"] = rates[f"xyz_derivative[{i}]"] + sosfilt(
+            sos, amplitude * 2 * np.pi * hz * np.cos(phase))
+    topics[("vehicle_angular_velocity", 0)] = rates
+    return dataclasses.replace(log, topics=topics)
+
+
+def test_a_fast_log_is_fitted_at_a_fraction_of_its_rate(fast_log):
+    samples, geometry = samples_of(fast_log)
     assert samples.rate_hz == pytest.approx(1000.0, rel=0.01)
     fast = fit_model([(samples, geometry)], bootstrap=0)
     assert_close(fast, truth(), truth())
     t, _, _ = fast.curves["x"]
-    assert np.median(np.diff(t)) == pytest.approx(1.0 / 250.0, rel=0.01)
+    assert np.median(np.diff(t)) == pytest.approx(1.0 / FIT_RATE_HZ, rel=0.01)
+
+
+def test_vibration_near_the_fit_rate_does_not_fold_into_the_band(fast_log):
+    # 0.1 rad/s at 253 Hz would land at 3 Hz if the 1000 Hz signals were cut to every 4th
+    # sample before their filters
+    samples, geometry = samples_of(vibrating(fast_log, 0.1, FIT_RATE_HZ + 3.0))
+    shaken = fit_model([(samples, geometry)], bootstrap=0)
+    assert_close(shaken, truth(), truth())
+    for channel in ("x", "y"):
+        assert shaken.r2[channel] >= 0.95, channel
 
 
 def test_two_flights_share_coefficients_and_keep_their_trims():
@@ -200,10 +243,26 @@ def test_bootstrap_zero_and_a_fixed_seed(default_flight):
     plain = fit_model([default_flight], bootstrap=0)
     for key, value in plain.values.items():
         assert plain.intervals[key] == (value, value), key
+    assert not plain.lag_split  # zero-width intervals are no evidence for the split
+    assert plain.notes == {}
     first = fit_model([default_flight], bootstrap=20, seed=7)
     again = fit_model([default_flight], bootstrap=20, seed=7)
     assert first.values == again.values
     assert first.intervals == again.intervals
+
+
+def test_resamples_cut_short_by_the_search_widen_the_interval_to_the_bound(
+        default_flight, monkeypatch):
+    # a stencil a tenth of the delay's spread (0.1 ms), and no second pass to widen it
+    monkeypatch.setattr(fit_module, "_STENCIL_PASSES", 1)
+    monkeypatch.setitem(fit_module._STEP0, "tau_d", 2e-5)
+    monkeypatch.setitem(fit_module._STEP_MIN, "tau_d", 2e-5)
+    cut = fit_model([default_flight], bootstrap=20)
+    assert cut.intervals["tau_d"] == (0.0, 0.1)
+    assert "edge" in cut.notes["tau_d"] and "bound" in cut.notes["tau_d"]
+    assert cut.intervals["lag_total"][1] >= 0.1
+    assert "too narrow" in cut.notes["eff_x"]
+    assert not cut.lag_split
 
 
 def test_matched_filtering_matters(default_flight, default_fit, monkeypatch):

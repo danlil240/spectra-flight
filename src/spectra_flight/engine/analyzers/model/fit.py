@@ -18,10 +18,14 @@ Matched filtering: the predicted angular acceleration passes PX4's derivative fi
 MATCH_DERIVATIVE_FILTER), the predicted specific force passes vehicle_acceleration's filter
 (IMU_ACCEL_CUTOFF) when the log gives one, and then measurement and prediction both pass one
 zero-phase 2nd-order low-pass at FIT_BAND_HZ, per stretch. Causal filters start at rest at the
-stretch's first value. Filters are discretised at the rate the fit runs at: the angular-velocity
-topic's, or an integer fraction of it at most FIT_MAX_RATE_HZ for faster logs (every k-th
-sample; each motor command the mean over its k, so that holding it over the step keeps the lag
-exact to first order; the other signals are already low-passed by PX4 and by the fit's band).
+stretch's first value. A log at k times FIT_RATE_HZ or more (k an integer, 1 % jitter allowed)
+is fitted at 1/k of its rate, never below FIT_RATE_HZ, and never so low that a derivative or
+accel cutoff exceeds 1/_CUTOFF_MARGIN of it; which filters apply is decided at the log's rate.
+The measured signals, and the measured columns of the prediction (body rates for the damping,
+w_z), pass their filters at the log's rate and are only then cut to every k-th sample (the
+band is their anti-alias filter); the command-driven columns are built at the fit's rate, each
+motor command the mean over its k samples, so that holding it over the step keeps the lag
+exact to first order, and filtered there.
 Stretches shorter than MIN_STRETCH_S are left out.
 
 For given (tau_d, tau_m, a, c) every channel is linear in its coefficients: thrust per kg and
@@ -56,7 +60,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
@@ -73,7 +77,7 @@ V_MIN_SPAN = 0.02  # voltage span, a fraction of V_ref, needed to fit c
 LAG_SPLIT_MS = 10.0  # tau_d and tau_m are split when both intervals are narrower than this
 SPAN_PERCENTILES = (1.0, 99.0)  # what "spans" means for the command and the voltage
 MIN_STRETCH_S = 1.0  # shorter stretches are left out (their filters would only be edges)
-FIT_MAX_RATE_HZ = 250.0  # faster samples are fitted at an integer fraction of their rate
+FIT_RATE_HZ = 250.0  # a log k times as fast or more (1 % jitter) is fitted at 1/k of its rate
 INTERVAL_PERCENTILES = (5.0, 95.0)
 MATCH_DERIVATIVE_FILTER = True  # False: the prediction skips the IMU_DGYRO_CUTOFF filter
 
@@ -93,8 +97,10 @@ _FATOL = 1e-6  # summed log residual
 _STEP0 = {"tau_d": 5e-4, "tau_m": 1e-3, "a": 0.01, "c": 0.03}  # first bootstrap stencil
 _STEP_MIN = {"tau_d": 2e-4, "tau_m": 2e-4, "a": 0.003, "c": 0.01}
 _STENCIL_PASSES = 3
+_AT_REACH = 0.05  # a larger share of resample optima at the search's reach widens the stencil
 _LAG_LIMIT = 500.0  # the lag scan restarts its reference before exp() of this
 _NO_LAG = 40.0  # dt / tau_m beyond which the lag keeps nothing of its state (e^-40)
+_CUTOFF_MARGIN = 2.5  # the fit's rate stays at least this many times each filter's cutoff
 
 # Per-block sums. The parts vary with (tau_d, tau_m, c): products of the filtered linear (A)
 # and square (B) command sums with each other and with the fixed columns. For the specific
@@ -118,6 +124,7 @@ class ModelFit:
     v_ref: list[float | None]  # per flight, V
     lag_split: bool  # tau_d and tau_m determined apart, not only their sum
     curves: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]  # first flight, filtered
+    notes: dict[str, str] = field(default_factory=dict)  # coefficient -> caveat on its interval
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -231,16 +238,24 @@ class _Flight:
     def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int):
         if s.u.shape[1] != g.count:
             raise ValueError(f"{s.u.shape[1]} motor commands for {g.count} rotors")
-        # stretches of at least MIN_STRETCH_S, every `step`-th sample of them; each command the
-        # mean over its step, so that holding it over the step keeps the lag exact to first order
-        step = max(1, int(1.01 * s.rate_hz / FIT_MAX_RATE_HZ))  # 1 % for a rate's jitter
+        # The fit runs on every `step`-th sample of the stretches of at least MIN_STRETCH_S: the
+        # log's rate reduced by the largest integer that keeps it at or above FIT_RATE_HZ, and
+        # every applicable derivative or accel cutoff below 1/2.5 of it. Each command is the
+        # mean over its step, so that holding it over the step keeps the lag exact to first order.
+        fs_log = s.rate_hz
+        dgyro_hz = s.dgyro_cutoff_hz if MATCH_DERIVATIVE_FILTER else None
+        dgyro_log, accel_log = _lowpass(dgyro_hz, fs_log), _lowpass(s.accel_cutoff_hz, fs_log)
+        step = max(1, int(1.01 * fs_log / FIT_RATE_HZ))  # 1 % for a rate's jitter
+        for sos, hz in ((dgyro_log, dgyro_hz), (accel_log, s.accel_cutoff_hz)):
+            if sos is not None:
+                step = min(step, max(1, int(fs_log / (_CUTOFF_MARGIN * hz))))
+        full = [(i0, i1) for i0, i1 in _pieces(s.stretch) if s.t[i1 - 1] - s.t[i0] >= MIN_STRETCH_S]
         takes, means = [], []
-        for i0, i1 in _pieces(s.stretch):
-            if s.t[i1 - 1] - s.t[i0] >= MIN_STRETCH_S:
-                at = np.arange(i0, i1, step)
-                counts = np.diff(np.append(at, i1))[:, None]
-                takes.append(at)
-                means.append(np.add.reduceat(s.u[i0:i1], at - i0, axis=0) / counts)
+        for i0, i1 in full:
+            at = np.arange(i0, i1, step)
+            counts = np.diff(np.append(at, i1))[:, None]
+            takes.append(at)
+            means.append(np.add.reduceat(s.u[i0:i1], at - i0, axis=0) / counts)
         keep = np.concatenate(takes) if takes else np.zeros(0, dtype=np.int64)
         self.t = s.t[keep]
         self.u = np.concatenate(means) if means else s.u[keep]
@@ -260,16 +275,22 @@ class _Flight:
         if self.n == 0:
             return
 
-        fs = s.rate_hz / step
+        # the measured signals and the measured columns of the prediction (body rates, w_z)
+        # pass their filters at the log's rate, then are cut to the fit's samples: the band is
+        # their anti-alias filter; the command-driven columns are filtered at the fit's rate
+        fs = fs_log / step
+        band_log = _lowpass(min(FIT_BAND_HZ, 0.45 * fs_log), fs_log)
         self.band = _lowpass(min(FIT_BAND_HZ, 0.45 * fs), fs)
-        self.dgyro = _lowpass(s.dgyro_cutoff_hz, fs) if MATCH_DERIVATIVE_FILTER else None
-        self.accel = _lowpass(s.accel_cutoff_hz, fs)
-        p = self.pieces
-        self.f_z = _zero_phase(self.band, s.f_z[keep][None, :], p)[0]
-        self.w_z = _zero_phase(self.band, _causal(self.accel, s.w_z[keep][None, :], p), p)[0]
-        self.wdot = _zero_phase(self.band, np.ascontiguousarray(s.wdot[keep].T), p)
-        self.w = _zero_phase(self.band, _causal(self.dgyro, np.ascontiguousarray(s.w[keep].T),
-                                                p), p)
+        self.dgyro = None if dgyro_log is None else _lowpass(dgyro_hz, fs)
+        self.accel = None if accel_log is None else _lowpass(s.accel_cutoff_hz, fs)
+
+        def measured(x: np.ndarray, causal: np.ndarray | None = None) -> np.ndarray:
+            return _zero_phase(band_log, _causal(causal, x, full), full)[:, keep]
+
+        self.f_z = measured(s.f_z[None, :])[0]
+        self.w_z = measured(s.w_z[None, :], accel_log)[0]
+        self.wdot = measured(np.ascontiguousarray(s.wdot.T))
+        self.w = measured(np.ascontiguousarray(s.w.T), dgyro_log)
 
         # blocks of BLOCK_S within each stretch, numbered from block_offset
         block = np.empty(self.n, dtype=np.int64)
@@ -576,14 +597,15 @@ def _quadratic_minimum(coef: np.ndarray, d: int, lo: np.ndarray, hi: np.ndarray
 
 
 def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.ndarray,
-               keys: list[str]) -> dict[str, np.ndarray]:
+               keys: list[str]) -> tuple[dict[str, np.ndarray], dict[str, tuple[bool, bool]]]:
     """(count,) draws of the free outer parameters and the linear coefficients `keys`, one
-    per resample."""
+    per resample; and the outer parameters whose resample optima the search's reach cut short
+    (more than _AT_REACH of them on the low side, on the high side)."""
     d = len(free)
     if d == 0:
         parts, fixed = p.weighted(x_star, weights)
         sol = _solve([_combine(q, x_star[_A]) for q in parts], fixed, p.rot)
-        return {k: np.asarray(sol[k]) for k in keys}
+        return {k: np.asarray(sol[k]) for k in keys}, {}
     step = np.array([_STEP0[_OUTER[i]] for i in free])
     lower = np.array([BOUNDS[_OUTER[i]][0] for i in free])
     upper = np.array([BOUNDS[_OUTER[i]][1] for i in free])
@@ -606,13 +628,14 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
         lo, hi = np.maximum(first - 1.0, lo_b), np.minimum(first + 3.0, hi_b)
         ok = np.isfinite(costs).all(axis=1)  # a degenerate resample draws nothing
         if not ok.any():
-            return {k: np.full(len(weights), np.nan) for k in [*(_OUTER[i] for i in free), *keys]}
+            nothing = np.full(len(weights), np.nan)
+            return {k: nothing for k in [*(_OUTER[i] for i in free), *keys]}, {}
         opt = np.full((len(weights), d), np.nan)
         opt[ok] = [_quadratic_minimum(c, d, lo, hi) for c in costs[ok] @ pinv.T]
-        at_reach = np.mean(((opt[ok] <= lo + 1e-6) & (lo > lo_b))
-                           | ((opt[ok] >= hi - 1e-6) & (hi < hi_b)), axis=0)
+        low = np.mean((opt[ok] <= lo + 1e-6) & (lo > lo_b), axis=0) > _AT_REACH
+        high = np.mean((opt[ok] >= hi - 1e-6) & (hi < hi_b), axis=0) > _AT_REACH
         wanted = np.clip(2.0 * opt[ok].std(axis=0) * step, floor, (upper - lower) / 2.0)
-        wanted = np.where(at_reach > 0.05, np.maximum(wanted, 3.0 * step), wanted)
+        wanted = np.where(low | high, np.maximum(wanted, 3.0 * step), wanted)
         ratio = wanted / step
         if attempt == _STENCIL_PASSES - 1 or np.all((ratio > 1 / 3) & (ratio < 3)):
             break
@@ -622,7 +645,9 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
     for key in keys:
         exact = np.stack([np.asarray(sol[key]) for sol in sols], axis=1)  # (count, m)
         draws[key] = np.einsum("rq,rq->r", exact @ pinv.T, basis)
-    return draws
+    cut = {_OUTER[i]: (bool(low[j]), bool(high[j])) for j, i in enumerate(free)
+           if low[j] or high[j]}
+    return draws, cut
 
 
 # --- the fit -------------------------------------------------------------------------------
@@ -679,9 +704,10 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
     values.update({k: float(sol[k]) for k in linear})
 
     intervals = {k: (v, v) for k, v in values.items()}
+    notes: dict[str, str] = {}
     if bootstrap > 0:
         weights = _resample_weights(p, bootstrap, np.random.default_rng(seed))
-        draws = _bootstrap(p, x_star, free, weights, linear)
+        draws, cut = _bootstrap(p, x_star, free, weights, linear)
         if p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
         for key, column in draws.items():
@@ -691,8 +717,23 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
                 intervals[key] = (float(lo), float(hi))
             else:
                 intervals[key] = (math.nan, math.nan)
-    split = p.rotational and all(intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0
-                                 for k in ("tau_d", "tau_m"))
+        for key, (low, high) in cut.items():  # widened to the bound, not left cut short
+            lo, hi = intervals[key]
+            intervals[key] = (BOUNDS[key][0] if low else lo, BOUNDS[key][1] if high else hi)
+            notes[key] = (f"over {_AT_REACH:.0%} of the resamples' optima reached the bootstrap "
+                          "search's edge; the interval is widened to the parameter's bound")
+        if cut and p.rotational and {"tau_d", "tau_m"} & set(cut):
+            lo_d, hi_d = intervals["tau_d"]
+            lo_m, hi_m = intervals["tau_m"]
+            lo, hi = intervals["lag_total"]
+            intervals["lag_total"] = (min(lo, lo_d + lo_m), max(hi, hi_d + hi_m))
+            notes["lag_total"] = notes.get("tau_d") or notes["tau_m"]
+        for key in linear if cut else ():
+            notes[key] = (f"the bootstrap search's edge cut short {', '.join(sorted(cut))}; "
+                          "this interval may be too narrow")
+    # without resamples there is no evidence for the split
+    split = bootstrap > 0 and p.rotational and all(
+        intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
 
     r2 = dict.fromkeys(CHANNELS, math.nan)
     rms = dict.fromkeys(CHANNELS, math.nan)
@@ -711,7 +752,7 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
 
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
-                    curves=_curves(p.flights[0], x_star, values, trims[0]))
+                    curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes)
 
 
 def _curves(f: _Flight, x: np.ndarray, values: dict[str, float], trim: np.ndarray
