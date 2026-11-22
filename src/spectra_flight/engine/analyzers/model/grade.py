@@ -1,0 +1,181 @@
+"""Grades for the model's coefficients, what to fly for the parts that are not determined, and
+the two checks that need only the fit: the thrust model's hover command and the inertia that
+follows from the control effectiveness (docs/design/2026-11-22-vehicle-model-multicopter.md,
+"Grade" and "Outputs")."""
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from ...rotors import RotorGeometry
+from .fit import KEYS, ModelFit, excitation_signals
+from .samples import ModelSamples
+
+G = 9.80665  # m/s^2
+
+# (grade, interval half-width relative to the value, R^2 needed); C has no R^2 condition
+_GRADES = (("A", 0.10, 0.8), ("B", 0.25, 0.6), ("C", 0.50, -math.inf))
+
+LAG_SPLIT_REASON = "the flight fixes the total, not the split; sharp doublets would"
+NO_INTERVALS = "no intervals (bootstrap off)"
+
+WHAT_TO_FLY = {
+    "thrust_curve": "climb and descend hard: the summed command must span more of its range",
+    "roll": "doublets on each axis in Stabilized or Acro",
+    "pitch": "doublets on each axis in Stabilized or Acro",
+    "yaw": "doublets on each axis in Stabilized or Acro",
+    "lag_split": "short, sharp doublets",
+}
+
+_CHANNEL = {
+    "thrust_per_kg": "z", "a": "z", "c": "z", "mu_z": "z",
+    "eff_x": "x", "damp_x": "x", "eff_y": "y", "damp_y": "y", "eff_z": "yaw", "damp_z": "yaw",
+}
+_FLY = {
+    "thrust_per_kg": "thrust_curve", "a": "thrust_curve",
+    "eff_x": "roll", "damp_x": "roll", "eff_y": "pitch", "damp_y": "pitch",
+    "eff_z": "yaw", "damp_z": "yaw",
+}
+_ROTATIONAL = ("x", "y", "yaw")
+
+
+@dataclass(frozen=True)
+class CoefficientGrade:
+    grade: str  # "A", "B", "C" or "none"
+    reason: str | None
+
+
+def _none(key: str, why: str) -> CoefficientGrade:
+    fly = _FLY.get(key)
+    return CoefficientGrade("none", f"{why}; {WHAT_TO_FLY[fly]}" if fly else why)
+
+
+def _r2(fit: ModelFit, key: str) -> float:
+    if key in _CHANNEL:
+        return fit.r2.get(_CHANNEL[key], math.nan)
+    # the lag: the weakest rotational channel (the thrust balance alone when none was fitted)
+    rotational = [fit.r2.get(c, math.nan) for c in _ROTATIONAL]
+    rotational = [r for r in rotational if math.isfinite(r)]
+    return min(rotational) if rotational else fit.r2.get("z", math.nan)
+
+
+def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
+    value = fit.values[key]
+    lo, hi = fit.intervals[key]
+    if not (math.isfinite(value) and math.isfinite(lo) and math.isfinite(hi)):
+        return _none(key, "not determined")
+    if key == "c":
+        # c can be near 0, where a width relative to the value means nothing: its interval's
+        # absolute half-width is graded against 1, the exponent's natural scale
+        half = (hi - lo) / 2.0
+    else:
+        half = (hi - lo) / 2.0 / abs(value) if value != 0.0 else math.inf
+    r2 = _r2(fit, key)
+    for grade, width, r2_min in _GRADES:
+        if half <= width and (r2 >= r2_min if math.isfinite(r2) else grade == "C"):
+            note = fit.notes.get(key)
+            if note and grade != "C":  # an interval widened to a bound is not better than C
+                return CoefficientGrade("C", note)
+            return CoefficientGrade(grade, note)
+    if half > _GRADES[-1][1]:
+        return _none(key, f"the interval is {2 * half:.0%} of the value wide")
+    return _none(key, f"R² {r2:.2f} is too low")
+
+
+def grade_fit(fit: ModelFit) -> dict[str, CoefficientGrade]:
+    """Every coefficient's grade, from its 90 % interval and its channel's R²."""
+    if all(hi == lo for lo, hi in fit.intervals.values()):
+        return dict.fromkeys(KEYS, CoefficientGrade("none", NO_INTERVALS))
+    out: dict[str, CoefficientGrade] = {}
+    for key in KEYS:
+        if key in fit.held:
+            out[key] = CoefficientGrade("none", fit.held[key])
+        elif key in ("tau_d", "tau_m"):
+            out[key] = (_grade_one(fit, "lag_total") if fit.lag_split
+                        else CoefficientGrade("none", LAG_SPLIT_REASON))
+        else:
+            out[key] = _grade_one(fit, key)
+    return out
+
+
+def hover_command(thrust_per_kg: float, a: float, n_rotors: int) -> float:
+    """The motor command at which the thrust balances gravity: f^-1(g / (N thrust_per_kg)) for
+    f(u) = (1 - a) u + a u^2."""
+    y = G / (n_rotors * thrust_per_kg)
+    if abs(a) < 1e-9:
+        return y
+    disc = (1.0 - a) ** 2 + 4.0 * a * y
+    if disc < 0.0:
+        return math.nan
+    return (-(1.0 - a) + math.sqrt(disc)) / (2.0 * a)
+
+
+def hover_check(fit: ModelFit, samples: ModelSamples, n_rotors: int
+                ) -> tuple[float, float] | None:
+    """(the model's hover command, how far PX4's hover estimate is from it, in percent of it);
+    None without the estimate or a determined model."""
+    est = samples.hover_thrust
+    t, a = fit.values["thrust_per_kg"], fit.values["a"]
+    if est is None or not (math.isfinite(t) and math.isfinite(a)) or t <= 0.0:
+        return None
+    model = hover_command(t, a, n_rotors)
+    if not math.isfinite(model) or model <= 0.0:
+        return None
+    return model, 100.0 * (est - model) / model
+
+
+def inertia(fit: ModelFit, mass_kg: float | None, geometry: RotorGeometry, kappa: float | None
+            ) -> dict[str, tuple[float | None, str]]:
+    """The moments of inertia that follow from the control effectiveness: I = T_max / eff with
+    T_max = thrust_per_kg * mass for xx and yy, T_max kappa / eff_z for zz. Each is the value
+    or None, with the reason (how it follows, or why not)."""
+    out: dict[str, tuple[float | None, str]] = {}
+    t_per_kg = fit.values["thrust_per_kg"]
+    positions = ""
+    if geometry.source == "log_parameters":
+        positions = ("; the rotor positions come from the log's allocation parameters and "
+                     "may not be physical")
+    for axis in "xyz":
+        eff = fit.values[f"eff_{axis}"]
+        if mass_kg is None or mass_kg <= 0.0:
+            out[axis * 2] = (None, "needs the vehicle's mass (--mass-kg or the vehicle file)")
+        elif not (math.isfinite(t_per_kg) and math.isfinite(eff) and eff > 0.0):
+            out[axis * 2] = (None, f"eff_{axis} is not determined")
+        elif axis == "z" and (kappa is None or kappa <= 0.0):
+            out["zz"] = (None, "needs the vehicle file's torque_to_thrust_m")
+        elif axis == "z":
+            out["zz"] = (t_per_kg * mass_kg * kappa / eff,
+                         "thrust_max_n * torque_to_thrust_m / eff_z")
+        else:
+            out[axis * 2] = (t_per_kg * mass_kg / eff, f"thrust_max_n / eff_{axis}{positions}")
+    return out
+
+
+def excitation(fit: ModelFit, samples: Sequence[ModelSamples], geometry: RotorGeometry
+               ) -> dict[str, float]:
+    """How well the flights excited each part. `thrust`: the spread (5th to 95th percentile) of
+    the summed command over N. `roll`, `pitch`, `yaw`: the standard deviation of the axis's
+    torque term (its effectiveness times its filtered torque regressor, rad/s^2) over the RMS
+    of the axis's filtered angular-acceleration residual at the optimum; the signals of all
+    flights are pooled. nan where not computable."""
+    commands, torque = [], []
+    for s in samples:
+        per_rotor, reg = excitation_signals(s, geometry, fit.values)
+        commands.append(per_rotor)
+        if reg is not None:
+            torque.append(reg)
+    out = {"thrust": math.nan, "roll": math.nan, "pitch": math.nan, "yaw": math.nan}
+    command = np.concatenate(commands) if commands else np.zeros(0)
+    if len(command):
+        lo, hi = np.percentile(command, (5.0, 95.0))
+        out["thrust"] = float(hi - lo)
+    if torque:
+        reg = np.concatenate(torque, axis=1)
+        for i, (name, axis, ch) in enumerate((("roll", "x", "x"), ("pitch", "y", "y"),
+                                              ("yaw", "z", "yaw"))):
+            eff, rms = fit.values[f"eff_{axis}"], fit.residual_rms.get(ch, math.nan)
+            if math.isfinite(eff) and math.isfinite(rms) and rms > 0.0:
+                out[name] = abs(eff) * float(np.std(reg[i])) / rms
+    return out

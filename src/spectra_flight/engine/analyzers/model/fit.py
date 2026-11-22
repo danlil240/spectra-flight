@@ -755,6 +755,23 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
                     curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes)
 
 
+def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float]
+                       ) -> tuple[np.ndarray, np.ndarray | None]:
+    """One flight's kept samples as the fit saw them, at the fitted coefficients: the summed
+    command per rotor (n,), and the filtered torque regressors of roll, pitch and yaw
+    (3, n) (None when the flight is not dynamic): what grade.excitation measures."""
+    f = _Flight(s, g, 0)
+    if f.n == 0:
+        return np.zeros(0), None
+    per_rotor = f.command_sum / f.mix.shape[0]
+    if not f.dynamic:
+        return per_rotor, None
+    finite = {k: (v if math.isfinite(v) else 0.0) for k, v in values.items()}
+    a_part, b_part = f.filtered(finite["tau_d"], finite["tau_m"], finite["c"])
+    a = finite["a"]
+    return per_rotor, ((1.0 - a) * a_part + a * b_part)[1:]
+
+
 def _curves(f: _Flight, x: np.ndarray, values: dict[str, float], trim: np.ndarray
             ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Measured and predicted channels of one flight, filtered as the fit saw them."""
