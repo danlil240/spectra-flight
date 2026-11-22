@@ -11,10 +11,20 @@ between legs; the whole set at yaw 0, 90, 180 and 270 degrees, so that the legs 
 axes in both directions and the drag fit can tell the wind from the accelerometer biases;
 return and land. About 15 minutes.
 
+`--pattern model`: take off to 10 m and hover 10 s; then Offboard body-rate and thrust setpoints
+(`AttitudeRate`, 50 Hz) from a loop in this script that holds the height, the attitude and the
+position between the manoeuvres: 10 s of trim hover, then five doublets on each of roll, pitch
+and yaw rate (0.5 s at +A, then 0.5 s at -A, open loop on that axis; 40 deg/s on roll and
+pitch, which tilts the vehicle about 20 deg, 60 deg/s on yaw) and five vertical steps (the
+thrust at +15 % of the trim for 1 s, then at -15 %), each followed by 4 s of hold; the whole
+set twice. Then Position mode and land. About 5 minutes. It is the flight the model fit
+(`model`) needs: the rotational parts are graded on the doublets, the thrust on the summed
+command's spread.
+
 Centred sticks are sent at 20 Hz from before the first mode change to the landing, so that no
 mode sees manual control lost.
 
-    python3 fly.py [--pattern gate|drag] [ADDRESS]    # default udpin://0.0.0.0:14540
+    python3 fly.py [--pattern gate|drag|model] [ADDRESS]    # default udpin://0.0.0.0:14540
 
 Exits 0 when the vehicle landed and disarmed after the whole flight, 1 on any MAVSDK error or
 a step that did not finish in time.
@@ -31,7 +41,7 @@ import time
 
 from mavsdk import System
 from mavsdk.mission import MissionError, MissionItem, MissionPlan, MissionResult
-from mavsdk.offboard import VelocityNedYaw
+from mavsdk.offboard import AttitudeRate, VelocityNedYaw
 from mavsdk.telemetry import FlightMode
 
 ADDRESS = "udpin://0.0.0.0:14540"
@@ -56,6 +66,24 @@ DRAG_YAW_SETTLE_S = 5.0  # zero velocity after turning to the next yaw
 SETPOINT_HZ = 10.0
 ALTITUDE_GAIN = 0.5  # 1/s: the legs' down velocity holds DRAG_ALTITUDE_M
 ALTITUDE_RATE_MAX = 1.0  # m/s
+
+MODEL_ALTITUDE_M = 10.0
+MODEL_HOVER_S = 10.0  # in Hold after the takeoff, then the same in Offboard to settle the trim
+MODEL_HZ = 50.0  # body-rate setpoints, and the telemetry rate asked for
+MODEL_ROUNDS = 2  # the whole set of doublets and steps, flown this many times
+MODEL_DOUBLETS = 5  # per axis and round; also the vertical steps per round
+MODEL_HALF_S = 0.5  # each sign of a doublet
+MODEL_SETTLE_S = 4.0  # hold after each doublet and each half of a vertical step
+MODEL_RATE_DEG_S = {"roll": 40.0, "pitch": 40.0, "yaw": 60.0}  # 40 deg/s for 0.5 s: 20 deg
+MODEL_STEP = 0.15  # the vertical steps: the thrust at (1 +- this) times the trim
+MODEL_STEP_S = 1.0
+G = 9.81
+# The holding loop between manoeuvres: height (on accelerations, m/s^2 per m, per m/s, per m s),
+# position (m/s^2 per m and per m/s, as a tilt) and attitude (deg/s per deg).
+Z_KP, Z_KD, Z_KI = 1.0, 1.5, 0.3
+XY_KP, XY_KD, XY_ACCEL_MAX = 0.3, 0.8, 2.0  # at most about 11 deg of tilt to hold position
+ATT_KP = 3.0
+YAW_KP = 2.0
 
 
 def log(text: str) -> None:
@@ -262,7 +290,149 @@ async def fly_drag(drone: System, home) -> None:
     await return_and_land(drone)
 
 
-PATTERNS = {"gate": fly_gate, "drag": fly_drag}
+class Holder:
+    """Body-rate and thrust setpoints that hold the height, the attitude and the position of
+    the start, with an axis left open loop while it flies a manoeuvre."""
+
+    def __init__(self, drone: System, state: dict, trim: float, target_down: float,
+                 north: float, east: float, yaw_deg: float) -> None:
+        self.drone, self.state = drone, state
+        self.trim0, self.integral = trim, 0.0
+        self.target_down, self.north, self.east, self.yaw = target_down, north, east, yaw_deg
+
+    def trim(self) -> float:
+        """The thrust that holds the height, as the integrator has it now."""
+        return self.trim0 * (1.0 + self.integral / G)
+
+    def setpoint(self, dt: float, open_axes: dict, thrust: float | None) -> AttitudeRate:
+        """The setpoint for now: `open_axes` maps an axis to its open-loop rate (deg/s);
+        `thrust`, when given, replaces the height loop and holds its integrator."""
+        pv, att = self.state["pv"], self.state["att"]
+        up_error = pv.position.down_m - self.target_down
+        up_velocity = -pv.velocity.down_m_s
+        if thrust is None:
+            self.integral = max(-0.5 * G, min(0.5 * G, self.integral + Z_KI * up_error * dt))
+            accel = Z_KP * up_error - Z_KD * up_velocity + self.integral
+            tilt = max(0.5, math.cos(math.radians(att.roll_deg))
+                       * math.cos(math.radians(att.pitch_deg)))
+            thrust = self.trim0 * (1.0 + accel / G) / tilt
+        # The position hold, as a tilt: an acceleration north and east, in the heading's frame.
+        a_n = XY_KP * (self.north - pv.position.north_m) - XY_KD * pv.velocity.north_m_s
+        a_e = XY_KP * (self.east - pv.position.east_m) - XY_KD * pv.velocity.east_m_s
+        a_n = max(-XY_ACCEL_MAX, min(XY_ACCEL_MAX, a_n))
+        a_e = max(-XY_ACCEL_MAX, min(XY_ACCEL_MAX, a_e))
+        psi = math.radians(att.yaw_deg)
+        forward = math.cos(psi) * a_n + math.sin(psi) * a_e
+        right = -math.sin(psi) * a_n + math.cos(psi) * a_e
+        pitch_ref = -math.degrees(math.atan2(forward, G))
+        roll_ref = math.degrees(math.atan2(right, G))
+        yaw_error = (self.yaw - att.yaw_deg + 180.0) % 360.0 - 180.0
+        rates = {
+            "roll": ATT_KP * (roll_ref - att.roll_deg),
+            "pitch": ATT_KP * (pitch_ref - att.pitch_deg),
+            "yaw": YAW_KP * yaw_error,
+        }
+        rates.update(open_axes)
+        return AttitudeRate(rates["roll"], rates["pitch"], rates["yaw"],
+                            max(0.05, min(0.95, thrust)))
+
+    async def fly(self, seconds: float, open_axes: dict | None = None,
+                  thrust: float | None = None) -> None:
+        """Stream setpoints at MODEL_HZ for `seconds`."""
+        loop = asyncio.get_running_loop()
+        start = last = loop.time()
+        while True:
+            now = loop.time()
+            if now - start >= seconds:
+                return
+            await self.drone.offboard.set_attitude_rate(
+                self.setpoint(now - last, open_axes or {}, thrust))
+            last = now
+            await asyncio.sleep(1.0 / MODEL_HZ)
+
+
+async def track_attitude(drone: System, state: dict) -> None:
+    """The latest attitude (Euler angles, deg) in state["att"], until cancelled."""
+    async for att in drone.telemetry.attitude_euler():
+        state["att"] = att
+
+
+async def fly_model(drone: System, home) -> None:
+    """The model flight: doublets on each axis and vertical steps, in Offboard body-rate and
+    thrust mode."""
+    state: dict = {}
+    for name, setter in (("attitude", drone.telemetry.set_rate_attitude_euler),
+                         ("position", drone.telemetry.set_rate_position_velocity_ned)):
+        try:
+            await setter(MODEL_HZ)
+        except Exception as exc:  # the default rate holds too, if less tightly
+            log(f"{name} telemetry rate not set: {exc}")
+    tasks = [asyncio.create_task(track(drone, state)),
+             asyncio.create_task(track_attitude(drone, state))]
+    try:
+        for _ in range(100):  # one subscription each: wait for both trackers' first samples
+            if "pv" in state and "att" in state:
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise TimeoutError("local position and attitude: not within 10 s")
+        try:
+            trim = await drone.param.get_param_float("MPC_THR_HOVER")
+        except Exception as exc:
+            trim = 0.5
+            log(f"MPC_THR_HOVER not read ({exc}), trim {trim}")
+        await asyncio.sleep(1.0)
+        target_down = state["pv"].position.down_m - MODEL_ALTITUDE_M
+        await drone.action.set_takeoff_altitude(MODEL_ALTITUDE_M)
+        await drone.action.arm()
+        await drone.action.takeoff()
+        await first(
+            drone.telemetry.position(), lambda p: p.relative_altitude_m > MODEL_ALTITUDE_M - 0.5,
+            60, "takeoff",
+        )
+        log(f"took off, hover {MODEL_HOVER_S:.0f} s")
+        await asyncio.sleep(MODEL_HOVER_S)
+
+        pv, att = state["pv"], state["att"]
+        holder = Holder(drone, state, trim, target_down, pv.position.north_m,
+                        pv.position.east_m, att.yaw_deg)
+        await drone.offboard.set_attitude_rate(holder.setpoint(0.0, {}, None))
+        await drone.offboard.start()
+        await wait_mode(drone, FlightMode.OFFBOARD)
+        log(f"offboard body rates and thrust, trim from MPC_THR_HOVER {trim:.2f}")
+        await holder.fly(MODEL_HOVER_S)
+        for round_ in range(1, MODEL_ROUNDS + 1):
+            log(f"round {round_}: trim thrust {holder.trim():.3f}")
+            for axis, rate in MODEL_RATE_DEG_S.items():
+                log(f"round {round_}: {MODEL_DOUBLETS} {axis} doublets at {rate:.0f} deg/s")
+                for _ in range(MODEL_DOUBLETS):
+                    await holder.fly(MODEL_HALF_S, {axis: rate})
+                    await holder.fly(MODEL_HALF_S, {axis: -rate})
+                    await holder.fly(MODEL_SETTLE_S)
+            log(f"round {round_}: {MODEL_DOUBLETS} vertical steps of "
+                f"{100 * MODEL_STEP:.0f} % thrust")
+            for _ in range(MODEL_DOUBLETS):
+                for sign in (1.0, -1.0):
+                    step = holder.trim() * (1.0 + sign * MODEL_STEP)
+                    await holder.fly(MODEL_STEP_S, thrust=step)
+                    await holder.fly(MODEL_SETTLE_S)
+        log(f"manoeuvres done, trim thrust {holder.trim():.3f}")
+        await drone.offboard.stop()
+    finally:
+        for task in tasks:
+            task.cancel()
+
+    await drone.manual_control.start_position_control()
+    await wait_mode(drone, FlightMode.POSCTL)
+    log("Position mode")
+    await asyncio.sleep(5.0)
+    await drone.action.land()
+    await first(drone.telemetry.in_air(), lambda a: not a, 120, "landing")
+    await first(drone.telemetry.armed(), lambda a: not a, 30, "disarm")
+    log("landed and disarmed")
+
+
+PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model}
 
 
 async def fly(address: str, pattern: str) -> None:

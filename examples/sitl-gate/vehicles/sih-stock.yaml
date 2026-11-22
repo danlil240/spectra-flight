@@ -1,0 +1,12 @@
+# PX4 v1.15.4 SIH quadrotor (sihsim_quadx), stock SIH_* values: what the model fit needs that
+# the log does not hold. The rotor positions are SIH's physical arm, not the airframe's
+# allocation geometry (CA_ROTORn_PX/PY at +-1 m): SIH's roll and pitch moments are
+# SIH_L_ROLL * SIH_T_MAX and SIH_L_PITCH * SIH_T_MAX per unit command difference, in the
+# airframe's rotor order and signs (CA_ROTORn). torque_to_thrust_m = SIH_Q_MAX / SIH_T_MAX.
+vehicle: sih_quadx_stock
+type: multicopter
+mass_kg: 1.0                  # SIH_MASS
+propulsion:
+  rotor_count: 4
+  rotor_positions_m: [[0.2, 0.2], [-0.2, -0.2], [0.2, -0.2], [-0.2, 0.2]]  # SIH_L_ROLL, SIH_L_PITCH 0.2
+  torque_to_thrust_m: 0.02    # SIH_Q_MAX 0.1 / SIH_T_MAX 5

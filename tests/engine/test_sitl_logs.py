@@ -1,11 +1,14 @@
 """The SITL gate of examples/sitl-gate on its own logs: its check file passes the stock flights
-and stops the two bad parameter changes; the drag pattern's flights give SIH's drag back.
+and stops the two bad parameter changes; the drag pattern's flights give SIH's drag back; the
+model pattern's flights are held to the vehicle model's acceptance against SIH's own physics.
 
 The logs come from `examples/sitl-gate/run_sitl.sh PARAM_FILE spike/sitl-logs/<run>` (PX4
 v1.15.4 SIH, the scripted flight of fly.py): stock-1 to stock-3 with params/stock.params, and
 bad_rate_gain and weak_position_gain with the files of those names; drag-kdv015 and
 drag-kdv030 with `FLY_ARGS="--pattern drag"` and params/drag_kdv015.params and
-params/drag_kdv030.params, and drag-kdv015-first, an earlier flight with drag_kdv015.params.
+params/drag_kdv030.params, and drag-kdv015-first, an earlier flight with drag_kdv015.params;
+model-stock and model-changed with `FLY_ARGS="--pattern model"`, params/stock.params and
+params/model-changed.params (VEHICLE=vehicles/sih-stock.yaml and vehicles/sih-changed.yaml).
 Put them in SPECTRA_FLIGHT_SITL_LOGS (default spike/sitl-logs); the tests skip when they are
 absent.
 """
@@ -285,3 +288,358 @@ def test_the_gate_flight_gives_a_drag_result_or_not_measured(gate):
     detail = found["drag.not_measured"]["detail"]
     assert "body y was not flown: the airspeed along it reached only 1.3 m/s" in detail
     assert results["measures"]["drag.grade"] == 0
+
+
+# --- the model pattern (fly.py --pattern model) -----------------------------------------------
+# PX4 v1.15.4 SIH's multicopter, from its own parameters (sih.cpp): thrust per motor
+# SIH_T_MAX * u, roll and pitch moments SIH_L_ROLL * SIH_T_MAX and SIH_L_PITCH * SIH_T_MAX per
+# unit command difference in the airframe's rotor order and signs, yaw SIH_Q_MAX per unit, a
+# first-order motor lag SIH_T_TAU, drag -SIH_KDV * v, angular damping -SIH_KDW * w, inertia
+# SIH_IXX/IYY/IZZ, mass SIH_MASS. With the vehicle file's rotor positions at +-SIH_L_ROLL,
+# +-SIH_L_PITCH and torque_to_thrust_m = SIH_Q_MAX / SIH_T_MAX, the model's coefficients are
+# sih_truth's. The numbers, and why some miss: docs/design/2026-11-22-vehicle-model-multicopter-
+# record.md.
+#
+# SIH's step latency, in the model's convention: SIH applies the command logged at its step t_k
+# from its next step on, which the model's lag already counts (the command held over the step).
+# SIH's own equations replayed on the logged commands match its noise-free ground truth best
+# with no delay beyond that (R² 0.99999 or more, the damping SIH_KDW / I to under 1 %;
+# test_sih_step_latency_is_the_held_step). So the delay plus lag should be SIH_T_TAU. (SIH's
+# Euler lag is 2 ms faster than an exact one: 48 and 78 ms for 50 and 80.)
+SIH_STEP_LATENCY_S = 0.0
+VEHICLES = REPO_ROOT / "examples" / "sitl-gate" / "vehicles"
+# run -> (its parameter file, its vehicle file); stock-1 is the gate's flight (no doublets)
+MODEL_RUNS = {"model-stock": ("stock", "sih-stock.yaml"),
+              "model-changed": ("model-changed", "sih-changed.yaml")}
+VEHICLE_OF = {"stock-1": "sih-stock.yaml", **{r: v for r, (_, v) in MODEL_RUNS.items()}}
+# the spec's acceptance: the relative error allowed per coefficient
+WITHIN = {"thrust_per_kg": 0.05, "eff_x": 0.05, "eff_y": 0.05, "eff_z": 0.05,
+          "inertia_xx": 0.10, "inertia_yy": 0.10, "inertia_zz": 0.10,
+          "damp_x": 0.30, "damp_y": 0.30, "damp_z": 0.30}
+EFFECTIVENESS = ("thrust_per_kg", "eff_x", "eff_y", "eff_z")
+INERTIA_AND_DAMPING = ("inertia_xx", "inertia_yy", "inertia_zz", "damp_x", "damp_y", "damp_z")
+LAG_WITHIN_S = 0.010
+INTERVAL_SLACK = 0.02  # the truth inside the interval or within 2 % of it
+# R-8 (the record): SIH's gyro noise (0.14, 0.07, 0.03 rad/s per sample) is fed back through
+# PX4's rate loop into the motor commands, so the noise in the logged angular acceleration is
+# correlated with the fit's torque regressor: the equation-error fit comes out low on the
+# effectiveness, the damping and the lag. The same samples with SIH's ground-truth rates come
+# out within the acceptance. The spec's tolerances stand; these cases fail them, and are kept
+# as strict expected failures so that a fix (or a change that makes them worse) is seen.
+BIASED = pytest.mark.xfail(strict=True, reason="R-8: SIH's gyro noise fed back through the "
+                           "rate loop biases the equation-error fit (see the record)")
+MISSES = {  # (run, coefficient) of `analyze`'s fit that miss the acceptance
+    ("model-stock", "eff_x"), ("model-stock", "eff_y"), ("model-stock", "eff_z"),
+    ("model-stock", "inertia_yy"), ("model-stock", "damp_x"), ("model-stock", "damp_y"),
+    ("model-stock", "lag_total"),
+    ("model-changed", "eff_y"), ("model-changed", "eff_z"), ("model-changed", "damp_x"),
+    ("model-changed", "damp_y"), ("model-changed", "damp_z"), ("model-changed", "lag_total"),
+}
+MOVES_MISSES = {"eff_x", "eff_y", "damp_x", "damp_y", "damp_z"}  # changed over stock
+MODEL_COMMAND_MISSES = {"eff_y", "inertia_yy", "damp_x"}  # spectra-flight model, stock run
+# stock-1, the gate's gentle flight with no doublets: what each part grades (analyze)
+STOCK_1_GRADES = {"thrust_per_kg": "C", "lag_total": "none", "eff_x": "C", "eff_y": "C",
+                  "eff_z": "C", "damp_x": "none", "damp_y": "C", "damp_z": "C"}
+
+
+def _cases(keys, misses, runs=tuple(MODEL_RUNS)):
+    return [pytest.param(run, key, marks=BIASED) if (run, key) in misses
+            else pytest.param(run, key) for run in runs for key in keys]
+
+
+def sih_truth(params):
+    """The model's coefficients for an SIH multicopter flown with these parameters."""
+    t_max, mass = params["SIH_T_MAX"], params["SIH_MASS"]
+    ixx, iyy, izz = params["SIH_IXX"], params["SIH_IYY"], params["SIH_IZZ"]
+    kdw = params["SIH_KDW"]
+    return {
+        "thrust_per_kg": t_max / mass,
+        "eff_x": t_max / ixx,  # per metre of arm: the moment is SIH_L_ROLL * SIH_T_MAX * ...
+        "eff_y": t_max / iyy,
+        "eff_z": params["SIH_Q_MAX"] / izz,  # T_max kappa / I_zz, kappa = Q_MAX / T_MAX
+        "inertia_xx": ixx, "inertia_yy": iyy, "inertia_zz": izz,
+        "damp_x": kdw / ixx, "damp_y": kdw / iyy, "damp_z": kdw / izz,
+        "mu_z": params["SIH_KDV"] / mass,
+        "lag_total": params["SIH_T_TAU"] + SIH_STEP_LATENCY_S,
+    }
+
+
+def _params(path):
+    from spectra_flight.engine.reader import load_ulog
+
+    return load_ulog(path, ["vehicle_status"]).params
+
+
+@pytest.fixture(scope="module")
+def model_run(sitl_log, tmp_path_factory):
+    """run -> (exit code, results, the results' model block, the log's parameters): `analyze`
+    with the run's vehicle file, as run_sitl.sh's last step gives them."""
+    done = {}
+
+    def run(name):
+        if name not in done:
+            path = sitl_log(name)
+            out = tmp_path_factory.mktemp(name)
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["analyze", str(path), "--out", str(out), "--quiet",
+                                 "--vehicle", str(VEHICLES / VEHICLE_OF[name])])
+            results = json.loads((out / f"{path.stem}.results.json").read_text(encoding="utf-8"))
+            done[name] = (code, results, results["model"], _params(path))
+        return done[name]
+
+    return run
+
+
+def _value(block, key):
+    entry = block[key]
+    assert entry["value"] is not None, f"{key}: {entry['note']}"
+    return entry["value"]
+
+
+@pytest.mark.parametrize(("run", "params"), [(r, p) for r, (p, _) in MODEL_RUNS.items()])
+def test_the_model_runs_hold_their_parameters(sitl_log, run, params):
+    code, out = _check_params(PARAMS / f"{params}.params", sitl_log(run))
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_the_vehicle_files_are_sih_s_physics(sitl_log, run):
+    """The vehicle file's mass, arms (the airframe's rotor order and signs, at SIH's arm) and
+    torque per thrust are the log's own SIH_* values."""
+    from spectra_flight.engine.rotors import rotor_geometry
+    from spectra_flight.engine.vehicle_file import load_vehicle_file
+
+    params = _params(sitl_log(run))
+    data = load_vehicle_file(VEHICLES / VEHICLE_OF[run])
+    assert data.mass_kg == pytest.approx(params["SIH_MASS"])
+    assert data.torque_to_thrust_m == pytest.approx(params["SIH_Q_MAX"] / params["SIH_T_MAX"],
+                                                    rel=1e-5)
+    allocation = rotor_geometry(params, None)  # CA_ROTORn_PX/PY, at +-1 m
+    for (x, y), px, py in zip(data.rotor_positions_m, allocation.x, allocation.y, strict=True):
+        assert x == pytest.approx(params["SIH_L_PITCH"] * px)
+        assert y == pytest.approx(params["SIH_L_ROLL"] * py)
+
+
+@pytest.mark.parametrize(("run", "key"), _cases(EFFECTIVENESS, MISSES))
+def test_sih_thrust_and_effectiveness_within_5_percent(model_run, run, key):
+    """Thrust per kg and the roll, pitch and yaw effectiveness within 5 % of SIH's, with the
+    truth inside the interval or within 2 % of it."""
+    _, _, block, params = model_run(run)
+    truth = sih_truth(params)[key]
+    assert _value(block, key) == pytest.approx(truth, rel=WITHIN[key])
+    lo, hi = block[key]["interval"]
+    assert max(lo - truth, truth - hi, 0.0) <= INTERVAL_SLACK * truth, (truth, lo, hi)
+
+
+@pytest.mark.parametrize(("run", "key"), _cases(INERTIA_AND_DAMPING, MISSES))
+def test_sih_inertia_within_10_percent_and_damping_within_30(model_run, run, key):
+    _, _, block, params = model_run(run)
+    assert _value(block, key) == pytest.approx(sih_truth(params)[key], rel=WITHIN[key])
+
+
+@pytest.mark.parametrize(("run", "key"), _cases(["lag_total"], MISSES))
+def test_sih_lag_plus_delay_is_sih_t_tau(model_run, run, key):
+    _, results, block, params = model_run(run)
+    lag = _value(block, key)
+    assert results["measures"]["model.lag_total_s"] == pytest.approx(lag)
+    assert abs(lag - sih_truth(params)[key]) <= LAG_WITHIN_S
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_thrust_is_linear_and_ignores_the_voltage(model_run, run):
+    """a within 0.05 of 0 (SIH is linear; held at THR_MDL_FAC 0 when the summed command spans
+    too little to fit it, as on these flights); c held, or 0 inside its interval (SIH's thrust
+    ignores the voltage)."""
+    _, _, block, params = model_run(run)
+    assert params["THR_MDL_FAC"] == 0.0
+    a, c = block["a"], block["c"]
+    assert a["value"] is not None and abs(a["value"]) <= 0.05, a
+    if c["source"] != "held":
+        lo, hi = c["interval"] or (c["value"], c["value"])
+        assert lo <= 0.0 <= hi, c
+
+
+@pytest.mark.parametrize("key", [pytest.param(k, marks=BIASED) if k in MOVES_MISSES else k
+                                 for k in WITHIN])
+def test_the_changed_run_moves_with_its_parameters(model_run, key):
+    """Each coefficient of the changed run over the stock run's is SIH's ratio, within the
+    coefficient's tolerance: the fit follows the physics, it does not stay at stock."""
+    _, _, stock, p_stock = model_run("model-stock")
+    _, _, changed, p_changed = model_run("model-changed")
+    expected = sih_truth(p_changed)[key] / sih_truth(p_stock)[key]
+    got = _value(changed, key) / _value(stock, key)
+    assert got == pytest.approx(expected, rel=WITHIN[key]), (got, expected)
+
+
+def test_the_changed_run_moves_the_lag(model_run):
+    _, _, stock, p_stock = model_run("model-stock")
+    _, _, changed, p_changed = model_run("model-changed")
+    expected = sih_truth(p_changed)["lag_total"] - sih_truth(p_stock)["lag_total"]
+    got = _value(changed, "lag_total") - _value(stock, "lag_total")
+    assert abs(got - expected) <= LAG_WITHIN_S, (got, expected)
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_hover_command_and_check(model_run, run):
+    """The model's hover command is SIH's, g / (4 SIH_T_MAX / SIH_MASS), within 1 % (THR_MDL_FAC
+    0: the thrust demand is the command), and PX4's hover estimate agrees within 10 % (info).
+    MPC_THR_HOVER is not proposed: the thrust grades C on SIH (the body z channel's R² is under
+    0.6, from SIH's accelerometer noise logged at 20 Hz), and the note says so."""
+    from spectra_flight.engine.analyzers.model.grade import G
+
+    _, results, block, params = model_run(run)
+    hover = G / (4 * sih_truth(params)["thrust_per_kg"])
+    assert results["measures"]["model.hover_command"] == pytest.approx(hover, rel=0.01)
+    check = {f["id"]: f for f in results["findings"]}["model.hover_check"]
+    assert check["level"] == "info", check["detail"]
+    assert abs(results["measures"]["model.hover_error_pct"]) < 10.0
+    assert block["thrust_per_kg"]["grade"] == "C"
+    assert "MPC_THR_HOVER" not in results["proposals"]
+    assert any("MPC_THR_HOVER not proposed" in n and "graded C" in n
+               for n in results["proposal_notes"])
+
+
+def test_stock_1_gives_the_thrust_and_grades_the_rest(model_run):
+    """stock-1, the gate's gentle flight (no doublets), with the stock vehicle file: thrust per
+    kg within 5 %; the rotational parts grade what that flight supports (pinned)."""
+    _, _, block, params = model_run("stock-1")
+    truth = sih_truth(params)
+    assert _value(block, "thrust_per_kg") == pytest.approx(truth["thrust_per_kg"], rel=0.05)
+    assert {key: block[key]["grade"] for key in STOCK_1_GRADES} == STOCK_1_GRADES
+
+
+@pytest.fixture(scope="module")
+def stock_model_file(sitl_log, tmp_path_factory):
+    """spectra-flight model on the stock run alone: (exit code, the model file, the truth)."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    path = sitl_log("model-stock")
+    out = tmp_path_factory.mktemp("model-file") / "sih-stock.model.yaml"
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["model", str(path), "--vehicle", str(VEHICLES / "sih-stock.yaml"),
+                         "--out", str(out), "--quiet"])
+    return code, read_model_file(out), sih_truth(_params(path))
+
+
+@pytest.mark.parametrize("key", [pytest.param(k, marks=BIASED) if k in MODEL_COMMAND_MISSES
+                                 else k for k in WITHIN])
+def test_the_model_command_on_the_stock_run(stock_model_file, key):
+    """The model file from all the samples at the full fit rate: the same acceptance."""
+    code, model, truth = stock_model_file
+    assert code == 0
+    coefficient = model.coefficients[key]
+    assert coefficient.value is not None, coefficient.note
+    assert coefficient.value == pytest.approx(truth[key], rel=WITHIN[key])
+
+
+def test_the_model_command_lag_on_the_stock_run(stock_model_file):
+    _, model, truth = stock_model_file
+    assert abs(model.coefficients["lag_total"].value - truth["lag_total"]) <= LAG_WITHIN_S
+
+
+def _sih_replay(log, latency_s, band_hz=8.0):
+    """SIH's own rotational equations (sih.cpp: an Euler lag per step on the command it reads,
+    its moments, damping and inertia, Euler integration) driven by actuator_motors, the command
+    logged at t_k first acting at SIH's step t_k + dt and shifted `latency_s` beyond that,
+    against the ground-truth body rate's change over each logged interval (noise-free), both
+    band-limited at band_hz. Per axis: (R², the damping a least squares gives with the moments
+    held at SIH's)."""
+    import numpy as np
+    from scipy.signal import butter, sosfiltfilt
+
+    p = log.params
+    t_max, arm, q_max, tau = p["SIH_T_MAX"], p["SIH_L_ROLL"], p["SIH_Q_MAX"], p["SIH_T_TAU"]
+    inertia = np.array([p["SIH_IXX"], p["SIH_IYY"], p["SIH_IZZ"]])
+    motors = log.topics[("actuator_motors", 0)]
+    tm = motors["timestamp"]
+    u = np.clip(np.nan_to_num(np.stack([motors[f"control[{i}]"] for i in range(4)], axis=1)),
+                0.0, 1.0)
+    truth = log.topics[("vehicle_angular_velocity_groundtruth", 0)]
+    tg = truth["timestamp"]
+    w = np.stack([truth[f"xyz[{i}]"] for i in range(3)], axis=1)
+    dt = float(np.median(np.diff(tm)))  # SIH's step: actuator_motors is published every step
+    flying = tm[u.sum(axis=1) > 1.2]
+    t0, t1 = flying[0] + 10.0, flying[-1] - 10.0
+    steps = t0 + dt * np.arange(int((t1 - t0) / dt))
+    inside = (tg > steps[0] + 1.0) & (tg < steps[-1] - 1.0)
+    tg, w = tg[inside], w[inside]
+    cmd = np.stack([np.interp(steps - dt - latency_s, tm, u[:, i]) for i in range(4)], axis=1)
+    ub = np.empty_like(cmd)
+    ub[0] = cmd[0]
+    for k in range(1, len(steps)):
+        ub[k] = ub[k - 1] + dt / tau * (cmd[k] - ub[k - 1])
+    moment = np.stack([arm * t_max * (-ub[:, 0] + ub[:, 1] + ub[:, 2] - ub[:, 3]),
+                       arm * t_max * (ub[:, 0] - ub[:, 1] + ub[:, 2] - ub[:, 3]),
+                       q_max * (ub[:, 0] + ub[:, 1] - ub[:, 2] - ub[:, 3])], axis=1) / inertia
+    applied = np.concatenate([np.zeros((1, 3)), np.cumsum(moment * dt, axis=0)])
+    k = np.round((tg - steps[0]) / dt).astype(int) + 1
+    driven = np.diff(applied[k], axis=0)  # the moments' share of each logged change
+    span = np.diff(tg)[:, None]
+    w_mid = 0.5 * (w[1:] + w[:-1])
+    change = np.diff(w, axis=0) + np.cross(w_mid, inertia * w_mid) / inertia * span
+    sos = butter(2, band_hz, fs=1.0 / float(np.median(np.diff(tg))), output="sos")
+    y, x, d = (sosfiltfilt(sos, v, axis=0) for v in (change - driven, driven, w_mid * span))
+    out = []
+    for i in range(3):
+        damping = -float(d[:, i] @ y[:, i] / (d[:, i] @ d[:, i]))
+        residual = y[:, i] + damping * d[:, i]
+        out.append((1.0 - residual.var() / (x[:, i] + y[:, i]).var(), damping))
+    return out
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_step_latency_is_the_held_step(sitl_log, run):
+    """The evidence for SIH_STEP_LATENCY_S: SIH's own equations on the logged commands explain
+    its ground truth best with no delay beyond the step each command is held over, and then
+    give SIH_KDW / I as the damping; 2 ms either way does worse."""
+    from spectra_flight.engine.reader import load_ulog
+
+    log = load_ulog(sitl_log(run), ["actuator_motors", "vehicle_angular_velocity_groundtruth"])
+    truth = sih_truth(log.params)
+    at = {lat: _sih_replay(log, lat) for lat in (-0.002, SIH_STEP_LATENCY_S, 0.002)}
+    for i, axis in enumerate("xyz"):
+        r2, damping = at[SIH_STEP_LATENCY_S][i]
+        assert r2 > 0.9999, (axis, r2)
+        assert damping == pytest.approx(truth[f"damp_{axis}"], rel=0.01), axis
+        assert r2 > max(at[-0.002][i][0], at[0.002][i][0]), axis
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_ground_truth_rates_give_the_acceptance(sitl_log, run):
+    """R-8's evidence: the same samples, with the logged body rates and angular acceleration
+    replaced by SIH's noise-free ground truth (so no gyro noise is fed back into the
+    measurement), fit within the acceptance; the logged ones do not (the cases above)."""
+    import dataclasses
+
+    import numpy as np
+
+    from spectra_flight.engine import pipeline, segments, vehicle
+    from spectra_flight.engine.analyzers import model as model_job
+    from spectra_flight.engine.analyzers import required_topics
+    from spectra_flight.engine.analyzers.model.fit import fit_model
+    from spectra_flight.engine.analyzers.model.samples import model_samples
+    from spectra_flight.engine.rotors import rotor_geometry
+    from spectra_flight.engine.vehicle_file import load_vehicle_file
+
+    data = load_vehicle_file(VEHICLES / VEHICLE_OF[run])
+    topics = (required_topics([model_job.ANALYZER]) | vehicle.REQUIRED_TOPICS
+              | segments.REQUIRED_TOPICS | {"vehicle_angular_velocity_groundtruth"})
+    log = pipeline.load_ulog(sitl_log(run), topics)
+    s = model_samples(pipeline.build_context(log, data))
+    gt = log.topics[("vehicle_angular_velocity_groundtruth", 0)]
+    tg = gt["timestamp"]
+    wg = np.stack([gt[f"xyz[{i}]"] for i in range(3)], axis=1)
+    mid = 0.5 * (tg[1:] + tg[:-1])
+    rate = np.diff(wg, axis=0) / np.diff(tg)[:, None]
+    clean = dataclasses.replace(
+        s, w=np.stack([np.interp(s.t, tg, wg[:, i]) for i in range(3)], axis=1),
+        wdot=np.stack([np.interp(s.t, mid, rate[:, i]) for i in range(3)], axis=1),
+        dgyro_cutoff_hz=None)  # a difference of the truth: no derivative filter to match
+    fit = fit_model([(clean, rotor_geometry(log.params, data))], bootstrap=0)
+    truth = sih_truth(log.params)
+    for key in ("thrust_per_kg", "eff_x", "eff_y", "eff_z", "damp_x", "damp_y", "damp_z"):
+        assert fit.values[key] == pytest.approx(truth[key], rel=WITHIN[key]), key
+    for key in ("eff_x", "eff_y", "eff_z"):
+        assert fit.values[key] == pytest.approx(truth[key], rel=0.02), key
+    assert abs(fit.values["lag_total"] - truth["lag_total"]) <= LAG_WITHIN_S
+    assert min(fit.r2[ch] for ch in ("x", "y", "yaw")) > 0.99

@@ -61,11 +61,20 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
 - Drag, for multicopters: EKF2's drag coefficients (`EKF2_BCOEF_X`, `EKF2_BCOEF_Y`,
   `EKF2_MCOEF`) and the wind, fitted from a flight, graded, and proposed as `param set` lines.
   See "Drag (multicopter)" below.
+- Vehicle model, for multicopters: thrust per kg at full command, the thrust curve, the motor
+  delay and lag, the roll, pitch and yaw control effectiveness and damping, and with a mass
+  the thrust in newtons and the inertia, each with an interval and a grade; per log in
+  `analyze` (job `model`, with `THR_MDL_FAC` and `MPC_THR_HOVER` proposals), and as a model
+  file from one or more logs with `spectra-flight model`. Proven on PX4 SIH, with limits: see
+  "Vehicle model (multicopter)" below.
 
 ## What does not work yet
 
-The drag power curve, vertical drag, the identified vehicle model, crash
-investigation, fixed-wing and VTOL analyzers, and the HTML report. Logs from fixed-wing and
+The drag power curve, vertical drag, hold-out validation and export of the vehicle model
+(SIH, Gazebo), crash investigation, fixed-wing and VTOL analyzers, and the HTML report. The
+vehicle model's control effectiveness, damping and motor lag come out biased low when sensor
+noise is fed back through the rate loop (on SIH the pitch effectiveness by up to 15 %; see its
+section). Logs from fixed-wing and
 VTOL vehicles get the flight summary only; the tuning analyzers report themselves as not
 applicable.
 
@@ -85,7 +94,10 @@ the logger can drop data hundreds of times a flight, and the analyses need unbro
 ```
 spectra-flight analyze LOG [--checks FILE] [--out DIR] [--quiet | --progress-json]
 spectra-flight measures [LOG]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
 ```
+
+`model` is described under "Vehicle model (multicopter)".
 
 Reads the ULog `LOG`, runs the analyzers and prints a table of the summary and the findings.
 It writes `<log name>.results.json` (the findings, plots, measures, summary and timeline
@@ -288,6 +300,115 @@ on and a flown value is more than a factor of 2 from the proposal (an unresolved
 the flown value is under half the bound), since that skews the wind EKF2 estimates. At grade C
 nothing is proposed, and the finding says why. The proposals are also in the results file,
 under `proposals`.
+
+## Vehicle model (multicopter)
+
+```
+spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
+```
+
+Identifies what the vehicle is, physically, from its flight logs: the reduced-form model the
+[physics model](docs/design/physics-model.md) names for thin data
+([design](docs/design/2026-11-22-vehicle-model-multicopter.md)). The input is the ESC command
+(`actuator_motors`, undone through the logged `THR_MDL_FAC`), not rotor speed, which logs
+almost never hold.
+
+- **Thrust**: one rotor's thrust at full command per kg of the vehicle (`T_max/m`), the thrust
+  curve `f(u) = (1 − a)·u + a·u²` (PX4's `THR_MDL_FAC` form) and a battery voltage exponent
+  `c`; the body z drag, so the thrust is not biased. No thrust offset is fitted.
+- **Motor response**: a delay then a first-order lag; their sum always, the two apart only
+  when the flight fixes each to within 10 ms.
+- **Roll, pitch, yaw**: control effectiveness (`T_max/I_xx` and `T_max/I_yy` per metre of
+  arm, `T_max·κ/I_zz`), rate damping (1/s) and a per-flight trim.
+- **With a mass** (`mass_kg` in the vehicle file, or `--mass-kg`): `T_max` in newtons and
+  the roll and pitch inertia; **with `torque_to_thrust_m`** (κ, from a thrust stand) also the
+  yaw inertia. A measured inertia in the vehicle file (`inertia_kg_m2`) is checked against the
+  identified one instead (a warning over 20 % apart).
+
+Every coefficient has a 90 % interval (a block bootstrap), a grade (A, B, C from the
+interval's width and the channel's R²; none when not determined) and a source. A part the
+flight did not excite is "not determined" with what to fly for it.
+
+What it needs:
+
+- **High-rate logging**: `actuator_motors` and `vehicle_angular_velocity` at 100 Hz or more
+  (`SDLOG_PROFILE` bit 4, high rate, or bit 3, system identification). At the default 10 Hz
+  only the thrust balance is fitted; motor response, effectiveness and damping are not
+  determined.
+- **A flight that excites it**: doublets on each axis (Stabilized, Acro or Offboard rates) and
+  hard climbs and descents. A hover or a gentle mission gives the thrust and little else; the
+  thrust curve's `a` needs the summed command to span 0.4 of its range per rotor, else it is
+  held at the flown `THR_MDL_FAC`.
+- **The mass** for anything in newtons or kg·m².
+- **The rotor positions**: the log's `CA_ROTORn_PX/PY` (PX4's allocation geometry), unless
+  the vehicle file gives `propulsion.rotor_positions_m` (body FRD, metres, PX4's rotor order).
+  The allocation geometry is often not the physical one (SIH allocates with rotors at ±1 m
+  and flies 0.2 m arms), and the inertia scales with it; the findings say which was used.
+- **κ** (`propulsion.torque_to_thrust_m`) for the yaw inertia.
+
+```yaml
+vehicle: quad_x500
+type: multicopter
+mass_kg: 2.10
+propulsion:
+  rotor_count: 4
+  rotor_positions_m: [[0.175, 0.175], [-0.175, -0.175], [0.175, -0.175], [-0.175, 0.175]]
+  torque_to_thrust_m: 0.016
+inertia_kg_m2: {xx: 0.021, yy: 0.022, zz: 0.040}   # optional: measured, to check against
+```
+
+**In `analyze`** the job `model` gives the findings Thrust, Motor response, Roll, Pitch and
+Yaw model, and a hover cross-check: the model's hover command against PX4's own
+`hover_thrust_estimate` (a warning over 10 % apart), the one check of honesty a log without
+known truth allows. Plots of measured against predicted angular acceleration and body z
+specific force follow the timeline. To keep `analyze` quick it fits at most 240 s of the
+flight (the 20 s windows with the most motor activity) at 100 Hz; the finding says so. The
+results file holds every coefficient in its `model` block. At grade A or B it proposes
+`THR_MDL_FAC` (the thrust curve's `a`) and `MPC_THR_HOVER` (the hover thrust demand), with a
+note when the flown value differs.
+
+**`spectra-flight model`** fits all the logs together (shared coefficients, a trim per
+flight; one mass for all of them) at the full rate, with no time limit, and writes the model
+file: YAML, `format: spectra-flight-model`, `version: 1`, with each coefficient's value,
+interval, grade, source and note, the flights (with the SHA-256 of each log), the rotor
+geometry, the drag job's coefficients when a log graded A or B, and what is not modelled. With
+two or more logs it also fits each alone and warns when one disagrees with the joint fit
+beyond both intervals. Exit codes: 0 written (also when nothing could be determined; it says
+so), 2 a log, vehicle file or option that cannot be used, 3 an internal error.
+
+```yaml
+format: spectra-flight-model
+version: 1
+vehicle: sih_quadx_stock
+type: multicopter
+coefficients:
+  thrust_per_kg: {value: 4.99218, interval: [4.97658, 5.00614], unit: m/s^2, grade: C, source: identified}
+  lag_total: {value: 0.0445455, interval: [0.0439762, 0.0452116], unit: s, grade: B, source: identified}
+  eff_z: {value: 3.18712, interval: [3.17481, 3.21437], unit: rad/s^2, grade: A, source: identified}
+  # ...
+```
+
+**Proven on PX4 SIH** (`examples/sitl-gate`, `fly.py --pattern model`, stock and changed
+`SIH_*` values; the numbers are in the
+[record](docs/design/2026-11-22-vehicle-model-multicopter-record.md)). The limits it showed:
+
+- **Sensor noise fed back through the rate loop biases the rotational fit low.** The fit is an
+  equation-error regression: the logged angular acceleration against the torque the motor
+  commands predict. The rate controller turns gyro noise into motor commands, so the noise in
+  the measured acceleration is correlated with the regressor. SIH's gyro noise is large (0.14,
+  0.07, 0.03 rad/s per sample on x, y, z): the pitch effectiveness came out 9 to 15 % low, yaw
+  4 to 6 %, roll within 6 %, the damping 14 to 54 % low or not determined, and the motor
+  delay plus lag 6 to 19 ms short, several of them at grade A or B: an interval covers the
+  fit's scatter, not a bias. The same samples with SIH's noise-free ground truth in place of
+  the logged rates come out within 2 %. Real IMUs are quieter, but vibration in the gyro feeds
+  back the same way. The thrust per kg is not affected (within 0.2 % on SIH).
+- **The thrust grades C on SIH**: `vehicle_acceleration` is logged at 20 Hz with SIH's large
+  accelerometer noise, so the body z channel's R² is 0.5 to 0.6, under B's 0.6, although the
+  thrust per kg is within 0.2 %. So nothing is proposed from SIH.
+- **Not modelled**: rotor inertia, asymmetric motor response, inflow, ground effect, gyroscopic
+  terms, products of inertia, the battery, rotor aerodynamics beyond the reduced form. The
+  model file lists them.
 
 ## App
 

@@ -1,0 +1,10 @@
+# The model pattern on SIH (fly.py --pattern model) with the multicopter's physics changed from
+# stock, so that the model fit must move with them: thrust (5 N), inertia (0.025, 0.025,
+# 0.03 kg m^2), yaw torque (0.1 N m) and motor lag (0.05 s) changed; mass, arms, drag and
+# damping stock. vehicles/sih-changed.yaml is the matching vehicle file.
+SIH_T_MAX 7
+SIH_IXX 0.04
+SIH_IYY 0.05
+SIH_IZZ 0.06
+SIH_Q_MAX 0.15
+SIH_T_TAU 0.08

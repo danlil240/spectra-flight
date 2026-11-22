@@ -21,26 +21,31 @@ Files here:
   `spectra-flight` on the PATH (or `SPECTRA_FLIGHT` set to the command) and the Python it is
   installed in as `python3` or `python` (or `PYTHON` set to it, for pyulog); POSIX `sh`, so it
   runs on Linux, in WSL and in Git Bash on Windows. `FLY_ARGS` is passed to `fly.py`
-  (`FLY_ARGS="--pattern drag"` flies the drag pattern), `FLY_TIMEOUT` limits the flight
+  (`FLY_ARGS="--pattern drag"` flies the drag pattern, `"--pattern model"` the model
+  pattern), `FLY_TIMEOUT` limits the flight
   (900 s, 1800 s for the drag pattern) and `VEHICLE` gives the analysis a vehicle data file
   (`--vehicle`).
 - `check_params.py PARAM_FILE LOG`: exit 0 when the log starts with every `NAME VALUE` of the
   file, 2 naming each parameter it does not (a name PX4 does not know, a value it did not
   take).
-- `fly.py [--pattern gate|drag]`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`. The
+- `fly.py [--pattern gate|drag|model]`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`. The
   default, `gate`: arm, take off to 10 m, 30 s in
   Position mode with centred sticks (manual control input at 20 Hz, then
   `start_position_control`), a four-waypoint mission (an 80 m square) at 8 m/s, 20 s of
   offboard velocity setpoints (a 2 m/s square), return and land. The centred sticks go on until
   the landing, so that no mode sees manual control lost. Exits 1 on any MAVSDK error or a step
-  that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern).
+  that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern); `model`:
+  see [The model pattern](#the-model-pattern).
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
 - `checks.yaml`: the checks, with limits set from the runs below.
 - `params/*.params`: one `NAME VALUE` per line. `stock.params` states the PX4 defaults of the
   parameters the bad files change; `bad_rate_gain.params` triples `MC_ROLLRATE_P` and
   `MC_PITCHRATE_P`; `weak_position_gain.params` puts `MPC_XY_P` at a third;
   `drag_kdv015.params` and `drag_kdv030.params` set SIH's drag (`SIH_KDV` 0.15 and 0.30,
-  `SIH_MASS` 1.0) for the drag pattern.
+  `SIH_MASS` 1.0) for the drag pattern; `model-changed.params` changes SIH's thrust, inertia,
+  yaw torque and motor lag for the model pattern.
+- `vehicles/sih-stock.yaml`, `vehicles/sih-changed.yaml`: vehicle data files with SIH's own
+  physics (mass, arms, torque per thrust) for the model pattern's analysis (`VEHICLE`).
 - `github-workflow.yml`: the same as a GitHub Actions workflow, for a vehicle repository's
   `.github/workflows/`.
 
@@ -192,3 +197,68 @@ the same acceptance tests.
   under 1 point, so the 0.2 to 0.4 m/s solved wind is not the cause.
 
 The tests marked `sitllog` read `drag-kdv015-first`, `drag-kdv015` and `drag-kdv030` as well.
+
+## The model pattern
+
+`fly.py --pattern model` flies the flight the vehicle model (job `model`, and
+`spectra-flight model`) needs, so that the fit can be checked against SIH's own physics:
+
+```
+FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-stock.yaml     ./run_sitl.sh params/stock.params ../../spike/sitl-logs/model-stock
+FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-changed.yaml     ./run_sitl.sh params/model-changed.params ../../spike/sitl-logs/model-changed
+```
+
+- Take off to 10 m and hover 10 s in Hold, then Offboard body-rate and thrust setpoints
+  (`AttitudeRate`, 50 Hz) from a loop in `fly.py` that holds the height (thrust, from
+  `MPC_THR_HOVER` with an integrator), the attitude and the start position (as a tilt of at
+  most about 11°) between the manoeuvres: 10 s to settle the trim, then five doublets on each
+  of roll, pitch and yaw rate (0.5 s at +A, 0.5 s at −A, the axis open loop; A is 40°/s on
+  roll and pitch, which tilts the vehicle about 20°, and 60°/s on yaw) and five vertical steps
+  (the thrust 15 % above the trim for 1 s, then 15 % below), each followed by 4 s of hold; the
+  whole set twice. Then Position mode, 5 s, and land. About 5 minutes in the air and 8 minutes
+  for the whole run.
+- The checks of `checks.yaml` fail Hover hold and Mission tracking (this flight has neither),
+  so the run exits 1; the model findings are what it is for.
+- SIH v1.15.4's multicopter (`sih.cpp`) is the model's reduced form exactly: thrust per motor
+  `SIH_T_MAX·u` (linear, so `a` = 0), roll and pitch moments `SIH_L_ROLL·SIH_T_MAX` and
+  `SIH_L_PITCH·SIH_T_MAX` per unit command difference, yaw `SIH_Q_MAX` per unit, a first-order
+  motor lag `SIH_T_TAU` (Euler, per 4 ms step), drag `−SIH_KDV·v`, damping `−SIH_KDW·ω`,
+  inertia `SIH_IXX/IYY/IZZ`, mass `SIH_MASS`, and no voltage effect. The airframe allocates with
+  rotors at (±1, ±1) m (`CA_ROTORn_PX/PY`) but SIH's arms are 0.2 m, so the vehicle files give
+  the positions at ±`SIH_L_ROLL`, ±`SIH_L_PITCH` in the airframe's rotor order and signs, the
+  mass `SIH_MASS` and `torque_to_thrust_m = SIH_Q_MAX / SIH_T_MAX`. The truth is then
+  thrust per kg `SIH_T_MAX/SIH_MASS`, effectiveness `SIH_T_MAX/SIH_IXX`, `SIH_T_MAX/SIH_IYY`
+  (per metre of arm) and `SIH_Q_MAX/SIH_IZZ`, damping `SIH_KDW/I`, and delay plus lag
+  `SIH_T_TAU`: SIH applies a command from the step after the one it is logged at, which the
+  model's lag already counts.
+
+`analyze` with the vehicle file, against SIH (the spec's acceptance: 5 % on thrust and
+effectiveness, 10 % on inertia, 30 % on damping, 10 ms on the lag):
+
+| | Stock: truth | identified | Changed: truth | identified |
+|---|---|---|---|---|
+| Thrust per kg, m/s² | 5.0 | 5.002 (C) | 7.0 | 7.002 (C) |
+| Roll effectiveness, rad/s²/m | 200 | 188.9 (B), −5.6 % | 175 | 180.7 (C), +3.3 % |
+| Pitch effectiveness, rad/s²/m | 200 | 169.2 (B), −15.4 % | 140 | 127.9 (B), −8.6 % |
+| Yaw effectiveness, rad/s² | 3.33 | 3.14 (A), −5.9 % | 2.5 | 2.34 (A), −6.3 % |
+| Inertia xx, yy, zz, kg·m² | 0.025, 0.025, 0.03 | 0.0265, 0.0296, 0.0319 | 0.04, 0.05, 0.06 | 0.0387, 0.0547, 0.0641 |
+| Damping x, y, z, 1/s | 1.0, 1.0, 0.83 | none, 0.59, 0.67 | 0.63, 0.5, 0.42 | none, none, 0.19 |
+| Delay plus lag, ms | 50 | 39.5 | 80 | 62.4 |
+| Hover command (PX4's estimate) | 0.490 | 0.490 (+3.9 %) | 0.350 | 0.350 (+4.0 %) |
+
+- **The thrust is right to 0.05 %; the rotational parts mostly come out low.** SIH adds gyro
+  noise of 0.14, 0.07 and 0.03 rad/s per sample (x, y, z) and PX4's rate loop feeds it into the motor
+  commands, so the noise in the logged angular acceleration is correlated with the torque the
+  fit predicts from those commands: the effectiveness, the damping and the lag are biased low,
+  with grades of A and B (an interval covers the fit's scatter, not a bias). Replacing the
+  logged rates with SIH's noise-free ground truth on the same samples gives every coefficient
+  within the acceptance (effectiveness within 2 %, delay plus lag 46 and 76 ms). A known limit
+  of the fit (the record's R-8), kept in the tests as strict expected failures.
+- **The thrust grades C**: `vehicle_acceleration` is logged at 20 Hz, with SIH's accelerometer
+  noise (1.4 m/s² per sample on z), so the body z channel's R² is about 0.5 to 0.6. Nothing is
+  proposed.
+- The numbers, the method and the model file: the
+  [record](../../docs/design/2026-11-22-vehicle-model-multicopter-record.md).
+
+The tests marked `sitllog` read `model-stock` and `model-changed` as well, and `stock-1` with
+the stock vehicle file.
