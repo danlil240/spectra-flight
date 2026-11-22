@@ -41,6 +41,7 @@ from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
 from ...rotors import GeometryError, rotor_geometry
 from ...signals import Signal
+from ...vehicle_file import VehicleData
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .fit import BOOTSTRAP, KEYS, ModelFit, fit_model
 from .grade import (
@@ -328,8 +329,8 @@ def _motor(fit: ModelFit, grades: dict[str, CoefficientGrade], out: AnalyzerOutp
     return _sentences(parts), value
 
 
-def _identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass: float | None,
-                        geometry, kappa: float | None) -> dict[str, tuple[float | None, str]]:
+def identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass: float | None,
+                       geometry, kappa: float | None) -> dict[str, tuple[float | None, str]]:
     """grade.inertia, kept only where the thrust per kg and the axis's effectiveness are
     graded A, B or C."""
     out = inertia(fit, mass, geometry, kappa)
@@ -344,7 +345,7 @@ def _identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass
     return out
 
 
-def _measured_inertia(data) -> dict[str, float]:
+def measured_inertia(data) -> dict[str, float]:
     if data is None:
         return {}
     found = {axis: getattr(data, f"inertia_{axis}_kg_m2") for axis in ("xx", "yy", "zz")}
@@ -482,10 +483,14 @@ def _entry(value, interval, grade, source: str, unit: str, note: str | None) -> 
             "grade": grade, "source": source, "unit": unit, "note": note}
 
 
-def _block(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, CoefficientGrade],
-           identified: dict, measured: dict) -> dict[str, dict]:
-    """The results file's `model` block: every coefficient's value, interval, grade, source
-    ("identified", "held", "measured" or "not_determined"), unit and note."""
+def coefficient_block(data: VehicleData | None, fit: ModelFit,
+                      grades: dict[str, CoefficientGrade], identified: dict, measured: dict
+                      ) -> dict[str, dict]:
+    """The results file's `model` block (and the model file's coefficients, model.build): every
+    coefficient's value, interval, grade, source ("identified", "held", "measured" or
+    "not_determined"), unit and note. `data` is the vehicle file's content (one mass for all the
+    flights fitted), `identified` and `measured` the inertia (identified_inertia,
+    measured_inertia)."""
     block: dict[str, dict] = {}
     for key in KEYS:
         g, why = grades[key], _reason(fit, grades, key)
@@ -497,7 +502,6 @@ def _block(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, CoefficientGra
             lo, hi = fit.intervals[key]
             block[key] = _entry(fit.values[key], None if lo == hi else (lo, hi), g.grade,
                                 "identified", UNITS[key], why)
-    data = ctx.vehicle_data
     mass = data.mass_kg if data is not None else None
     thrust = block["thrust_per_kg"]
     if mass is None or thrust["value"] is None:
@@ -578,8 +582,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     data = ctx.vehicle_data
     mass = data.mass_kg if data is not None else None
     kappa = data.torque_to_thrust_m if data is not None else None
-    identified = _identified_inertia(fit, grades, mass, geometry, kappa)
-    measured = _measured_inertia(data)
+    identified = identified_inertia(fit, grades, mass, geometry, kappa)
+    measured = measured_inertia(data)
     n_rotors = geometry.count
     window = (float(samples.t[0]), float(samples.t[-1]))
 
@@ -624,7 +628,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         out.findings.append(check)
 
     _proposals(ctx, fit, grades, hover, out)
-    out.model = _block(ctx, fit, grades, identified, measured)
+    out.model = coefficient_block(data, fit, grades, identified, measured)
     return out
 
 

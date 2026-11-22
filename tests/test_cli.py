@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import json
 from dataclasses import replace
@@ -12,8 +13,10 @@ import pytest
 from spectra_flight import __version__, cli
 from spectra_flight.engine import pipeline
 from spectra_flight.engine.analyzers.base import Analyzer, AnalyzerOutput
+from spectra_flight.engine.analyzers.model import build as model_build
+from spectra_flight.engine.model_file import read_model_file
 from spectra_flight.engine.results import Finding, read_results
-from tests.synth import quad_hover_log
+from tests.synth import model_flight_log, quad_hover_log
 
 
 @pytest.fixture
@@ -408,3 +411,116 @@ def test_a_results_file_without_proposals_reads(log_file, tmp_path):
     results = read_results(path)
     assert results.proposals is None
     assert not any("Proposed" in line for line in cli.format_results(results, path))
+
+
+# --- spectra-flight model ---------------------------------------------------------------------
+@functools.cache
+def _model_log(name: str):
+    if name == "fixed_wing":
+        return quad_hover_log(vehicle_type=2)
+    knobs = {"a": {}, "b": {"seed": 2}, "heavy": {"seed": 3, "t_max_n": 6.0}}[name]
+    return model_flight_log(duration_s=150.0, **knobs)
+
+
+@pytest.fixture
+def model_logs(tmp_path, monkeypatch):
+    """Placeholder files whose stem names the synthetic flight pipeline.load_ulog returns."""
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: replace(
+        _model_log(Path(p).stem), path=Path(p)))
+
+    def make(*names: str) -> list[str]:
+        paths = []
+        for name in names:
+            path = tmp_path / f"{name}.ulg"
+            path.write_bytes(name.encode())
+            paths.append(str(path))
+        return paths
+
+    return make
+
+
+def test_model_writes_the_file_and_exits_0(model_logs, tmp_path, capsys):
+    out = tmp_path / "models" / "quad.model.yaml"
+    assert cli.main(["model", *model_logs("a", "b"), "--out", str(out), "--mass-kg", "1"]) == 0
+    assert read_model_file(out).coefficients["thrust_per_kg"].source == "identified"
+    captured = capsys.readouterr()
+    assert str(out) in captured.out and "thrust_per_kg" in captured.out
+    assert captured.err == ""
+
+
+def test_model_quiet_prints_only_the_path(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out), "--quiet"]) == 0
+    assert capsys.readouterr().out == f"{out}\n"
+
+
+def test_model_missing_log_exits_2_and_writes_nothing(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    missing = tmp_path / "nope.ulg"
+    assert cli.main(["model", *model_logs("a"), str(missing), "--out", str(out)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and str(missing) in captured.err
+    assert not out.exists()
+
+
+def test_model_of_a_fixed_wing_exits_2_naming_it(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    (plane,) = model_logs("fixed_wing")
+    assert cli.main(["model", plane, "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert plane in err and "not a multicopter" in err
+    assert not out.exists()
+
+
+def test_model_mass_without_a_vehicle_file_gives_newtons(model_logs, tmp_path):
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out), "--mass-kg", "2",
+                     "--quiet"]) == 0
+    model = read_model_file(out)
+    thrust = model.coefficients["thrust_max"]
+    assert thrust.unit == "N" and thrust.source == "identified"
+    # the file keeps 6 significant figures
+    assert thrust.value == pytest.approx(2.0 * model.coefficients["thrust_per_kg"].value,
+                                         rel=1e-5)
+    assert model.coefficients["mass"].source == "override"
+
+
+def test_model_vehicle_file_errors_exit_2(model_logs, tmp_path, capsys):
+    bad = tmp_path / "vehicle.yaml"
+    bad.write_text("mas_kg: 2\n", encoding="utf-8")
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out), "--vehicle", str(bad)]) == 2
+    assert "mas_kg" in capsys.readouterr().err and not out.exists()
+
+
+def test_model_out_is_required(capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["model", "a.ulg"])
+    assert exc.value.code == 2
+
+
+def test_model_warnings_go_to_stderr(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    first, heavy = model_logs("a", "heavy")
+    assert cli.main(["model", first, heavy, "--out", str(out), "--quiet"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{out}\n"
+    assert "warning" in captured.err and heavy in captured.err
+    assert "its own fit disagrees with the joint one" in captured.err
+
+
+def test_model_with_nothing_determined_is_written_and_says_so(model_logs, tmp_path, monkeypatch,
+                                                              capsys):
+    none = model_build.CoefficientGrade("none", "not determined: synthetic")
+    monkeypatch.setattr(model_build, "grade_fit", lambda fit: dict.fromkeys(model_build.KEYS, none))
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 0
+    assert out.exists()
+    assert "no coefficient" in capsys.readouterr().out.lower()
+
+
+def test_model_internal_error_exits_3(model_logs, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(model_build, "fit_model", _explode)
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 3
+    assert "internal error" in capsys.readouterr().err and not out.exists()

@@ -1,0 +1,418 @@
+"""The model command's engine: the vehicle model fitted to several logs together, as a model
+file (docs/design/2026-11-22-vehicle-model-multicopter.md, "The model file" and "Model and fit",
+"Several flights").
+
+Each log is loaded with the drag and model analyzers' topics, the drag job runs on it, and its
+model samples are collected: with the drag fit's wind (its measures drag.wind_north_ms and
+drag.wind_east_ms) for the body z air velocity when the drag job graded the flight A or B, else
+the ground velocity, as `analyze` does. All flights are then fitted together at fit.py's
+defaults (all the samples, at the full fit rate: unlike `analyze`, no time budget), graded, and
+every coefficient is filled in: the fit's, the thrust in newtons and the inertia (one mass for
+all the logs, the vehicle file's or --mass-kg), the vehicle file's torque per thrust, and the
+drag job's ballistic and momentum coefficients from the best flight graded A or B (otherwise not
+determined, with the drag job's reason).
+
+With two or more logs each log is also fitted alone; every shared coefficient graded A, B or C
+in both fits whose single-log interval does not overlap the joint one is a warning naming the
+log (the delay and the lag apart only when both fits split them).
+
+A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
+raises ModelBuildError naming the log and the reason.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime as _dt
+import hashlib
+import math
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import numpy as np
+
+from spectra_flight import __version__
+
+from ... import pipeline
+from ... import segments as segments_module
+from ... import vehicle as vehicle_module
+from ...model_file import Coefficient, ModelFile
+from ...rotors import GeometryError, RotorGeometry, rotor_geometry
+from ...vehicle_file import VehicleData
+from .. import drag as drag_job
+from .. import required_topics
+from ..base import NotApplicable
+from ..drag.grade import LETTERS as DRAG_LETTERS
+from . import ANALYZER as MODEL_ANALYZER
+from . import UNITS, coefficient_block, identified_inertia, measured_inertia
+from .fit import KEYS, ModelFit, fit_model
+from .grade import CoefficientGrade, excitation, grade_fit
+from .samples import ModelSamples, model_samples
+
+# The spec's non-goals: what the reduced-form model leaves in its residual.
+NOT_MODELLED = (
+    "rotor inertia",
+    "asymmetric motor response",
+    "inflow",
+    "ground effect",
+    "gyroscopic terms",
+    "products of inertia",
+    "battery model",
+    "rotor aerodynamics beyond the reduced form",
+)
+DRAG_USED = ("A", "B")  # the drag job's grades whose coefficients and wind the model takes
+# model file name, the drag measure, its unit, the drag finding that says why it is missing
+DRAG_COEFFICIENTS = (
+    ("bcoef_x", "drag.bcoef_x", "kg/m^2", "drag.body.x"),
+    ("bcoef_y", "drag.bcoef_y", "kg/m^2", "drag.body.y"),
+    ("mcoef", "drag.mcoef", "1/s", "drag.momentum"),
+)
+POSITION_TOLERANCE_M = 1e-3  # rotor positions further apart between logs warn
+SIGNIFICANT = 6  # significant figures of the numbers in the model file (far below the intervals)
+_GRADED = ("A", "B", "C")
+# The model file's coefficients after the fit's: the fit's KEYS, then these, in this order.
+_ORDER = ("thrust_per_kg", "thrust_max", *(k for k in KEYS if k != "thrust_per_kg"), "mass",
+          "inertia_xx", "inertia_yy", "inertia_zz", "torque_to_thrust")
+
+# Stages and the share of the progress each ends at.
+_LOAD_END = 0.5
+_FIT_END = 0.75
+
+
+class ModelBuildError(ValueError):
+    """A log, or the logs together, that cannot give a model; the message names the log and the
+    reason."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Drag:
+    letter: str  # the drag job's grade: A, B, C or none
+    measures: dict[str, float]
+    reasons: dict[str, str]  # drag finding id -> its detail
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _Flight:
+    path: Path
+    sha256: str
+    duration_s: float
+    geometry: RotorGeometry
+    samples: ModelSamples
+    drag: _Drag
+    airframe: str
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _named(path: Path, text: str) -> str:
+    return text if str(path) in text else f"{path}: {text}"
+
+
+def _drag(ctx) -> _Drag:
+    """The drag job on one log: its grade, measures and the details of its findings."""
+    try:
+        out = drag_job.run(ctx)
+    except NotApplicable as error:
+        return _Drag("none", {}, {"drag.not_measured": f"the drag job does not apply: {error}"})
+    score = out.measures.get("drag.grade")
+    letter = DRAG_LETTERS[int(score)] if score is not None and 0 <= score < len(
+        DRAG_LETTERS) else "none"
+    return _Drag(letter, dict(out.measures), {f.id: f.detail for f in out.findings})
+
+
+def _wind(d: _Drag) -> tuple[float, float] | None:
+    north, east = d.measures.get("drag.wind_north_ms"), d.measures.get("drag.wind_east_ms")
+    if d.letter not in DRAG_USED or north is None or east is None:
+        return None
+    return float(north), float(east)
+
+
+def _load(path: Path, topics: set[str], data: VehicleData | None) -> _Flight:
+    """One log, ready for the fit. Raises ModelBuildError naming the log."""
+    try:
+        digest = _sha256(path)
+    except OSError as error:
+        raise ModelBuildError(f"{path}: cannot read the log: {error.strerror or error}") from error
+    try:
+        log = pipeline.load_ulog(path, topics)
+    except (OSError, ValueError) as error:
+        raise ModelBuildError(_named(path, f"cannot read the log: {error}")) from error
+    ctx = pipeline.build_context(log, data)
+    kind = ctx.vehicle.vehicle_class
+    if kind != "multicopter":
+        raise ModelBuildError(f"{path}: not a multicopter (the log says {kind}); the vehicle "
+                              "model is for multicopters")
+    try:
+        geometry = rotor_geometry(log.params, data)
+    except GeometryError as error:
+        raise ModelBuildError(f"{path}: not usable for the model: {error}") from error
+    drag = _drag(ctx)
+    try:
+        samples = model_samples(ctx, _wind(drag))
+    except NotApplicable as error:
+        raise ModelBuildError(f"{path}: not usable for the model: {error}") from error
+    airframe = ctx.vehicle.sys_name or ""
+    if ctx.vehicle.airframe_id is not None:
+        airframe = f"airframe {ctx.vehicle.airframe_id}"
+    return _Flight(path, digest, float(log.duration_s), geometry, samples, drag, airframe)
+
+
+def _fit(flights: Sequence[_Flight], who: str) -> ModelFit:
+    try:
+        return fit_model([(f.samples, f.geometry) for f in flights])
+    except ValueError as error:
+        raise ModelBuildError(f"{who}: the model could not be fitted: {error}") from error
+
+
+# --- the coefficients ------------------------------------------------------------------------
+
+
+def _from_block(name: str, entry: dict, fit: ModelFit) -> Coefficient:
+    """A model-file coefficient from the results block's entry (coefficient_block): a value
+    held at the autopilot's (a: THR_MDL_FAC) or a default (c: 0) says so in its source."""
+    source, value, note = entry["source"], entry["value"], entry["note"] or ""
+    grade = entry["grade"] if entry["grade"] is not None else "n/a"
+    if source == "held":
+        source = "log_parameter" if name == "a" else "default"
+        if value is None:
+            source = "not_determined"
+    if source == "not_determined":
+        value, grade = None, "none"
+        note = note or fit.held.get(name, "") or "not determined"
+    interval = entry["interval"]
+    return Coefficient(value, entry["unit"], grade, source,
+                       None if interval is None else (interval[0], interval[1]), note)
+
+
+def _mass(data: VehicleData | None) -> Coefficient:
+    if data is None or data.mass_kg is None:
+        return Coefficient(None, "kg", "none", "not_determined", None,
+                           "needs the vehicle's mass (mass_kg in the vehicle file, or --mass-kg)")
+    if data.mass_source == "override":
+        return Coefficient(data.mass_kg, "kg", "n/a", "override", None, "from --mass-kg")
+    where = f" ({data.source})" if data.source else ""
+    return Coefficient(data.mass_kg, "kg", "n/a", "vehicle_file", None,
+                       f"from the vehicle file{where}")
+
+
+def _kappa(data: VehicleData | None) -> Coefficient:
+    kappa = data.torque_to_thrust_m if data is not None else None
+    if kappa is None:
+        return Coefficient(None, "m", "none", "not_determined", None,
+                           "needs torque_to_thrust_m in the vehicle file (from a thrust stand)")
+    return Coefficient(kappa, "m", "n/a", "measured", None,
+                       "the vehicle file's torque_to_thrust_m")
+
+
+def _drag_reason(flight: _Flight, finding: str) -> str:
+    """Why the drag job of this flight gives no value for the coefficient `finding` reports."""
+    d = flight.drag
+    if d.letter in DRAG_USED:  # graded, but this coefficient not resolved: its finding says why
+        return d.reasons.get(finding) or f"the drag fit, grade {d.letter}, did not give it"
+    if d.letter != "none":
+        return f"the drag fit is grade {d.letter} ({' or '.join(DRAG_USED)} needed)"
+    return d.reasons.get("drag.not_measured", "the drag job gave no grade")
+
+
+def _drag_coefficients(flights: Sequence[_Flight]) -> dict[str, Coefficient]:
+    """bcoef_x, bcoef_y and mcoef from the best flight the drag job graded A or B (the first of
+    the best); otherwise not determined with the drag job's reason for each log."""
+    used = [f for f in flights if f.drag.letter in DRAG_USED]
+    best = max(used, key=lambda f: DRAG_LETTERS.index(f.drag.letter), default=None)
+    out: dict[str, Coefficient] = {}
+    for name, measure, unit, finding in DRAG_COEFFICIENTS:
+        value = None if best is None else best.drag.measures.get(measure)
+        if value is not None and math.isfinite(value):
+            out[name] = Coefficient(float(value), unit, best.drag.letter, "identified", None,
+                                    f"from the drag fit of {best.path}, grade {best.drag.letter}")
+            continue
+        if best is not None:
+            note = _named(best.path, _drag_reason(best, finding))
+        elif len(flights) == 1:
+            note = _drag_reason(flights[0], finding)
+        else:  # each log's reason, and what to fly once
+            fly = f" {drag_job.WHAT_TO_FLY}"
+            reasons = [_drag_reason(f, finding) for f in flights]
+            note = "; ".join(_named(f.path, r.removesuffix(fly).rstrip("."))
+                             for f, r in zip(flights, reasons, strict=True))
+            note += "." + (fly if any(r.endswith(fly) for r in reasons) else "")
+        out[name] = Coefficient(None, unit, "none", "not_determined", None, note)
+    return out
+
+
+def _coefficients(fit: ModelFit, grades: dict[str, CoefficientGrade], data: VehicleData | None,
+                  geometry: RotorGeometry, flights: Sequence[_Flight]) -> dict[str, Coefficient]:
+    mass = data.mass_kg if data is not None else None
+    kappa = data.torque_to_thrust_m if data is not None else None
+    identified = identified_inertia(fit, grades, mass, geometry, kappa)
+    block = coefficient_block(data, fit, grades, identified, measured_inertia(data))
+    found = {name: _from_block(name, entry, fit) for name, entry in block.items()}
+    found["mass"] = _mass(data)
+    found["torque_to_thrust"] = _kappa(data)
+    ordered = {name: found[name] for name in _ORDER}
+    ordered.update({k: v for k, v in found.items() if k not in ordered})
+    ordered.update(_drag_coefficients(flights))
+    return {name: _rounded(c) for name, c in ordered.items()}
+
+
+# --- the flights and the geometry ------------------------------------------------------------
+
+
+def _number(value: float | None) -> float | None:
+    """A finite value to SIGNIFICANT significant figures (None for none)."""
+    if value is None or not math.isfinite(value):
+        return None
+    return float(f"{float(value):.{SIGNIFICANT}g}")
+
+
+def _rounded(c: Coefficient) -> Coefficient:
+    interval = None if c.interval is None else (_number(c.interval[0]), _number(c.interval[1]))
+    return dataclasses.replace(c, value=_number(c.value), interval=interval)
+
+
+def _flights(flights: Sequence[_Flight], fit: ModelFit, data: VehicleData | None) -> list[dict]:
+    mass = data.mass_kg if data is not None else None
+    out = []
+    for f, trim, v_ref in zip(flights, fit.trims, fit.v_ref, strict=True):
+        trims = [_number(v) for v in np.asarray(trim, dtype=np.float64)]
+        out.append({
+            "log": f.path.as_posix(),
+            "sha256": f.sha256,
+            "duration_s": _number(f.duration_s),
+            "mass_kg": mass,
+            "mass_source": None if mass is None else (data.mass_source or "file"),
+            "trim_rad_s2": None if all(v is None for v in trims) else trims,
+            "v_ref": _number(v_ref),
+            "w_z_source": f.samples.w_z_source,
+        })
+    return out
+
+
+def _geometry(g: RotorGeometry) -> dict:
+    return {
+        "source": g.source,
+        "rotor_count": g.count,
+        "rotors": [{"x": _number(x), "y": _number(y), "spin": int(s)}
+                   for x, y, s in zip(g.x, g.y, g.spin, strict=True)],
+    }
+
+
+def _same_rotors(flights: Sequence[_Flight]) -> list[str]:
+    """Raises ModelBuildError for a log whose rotor count or spins differ from the first log's
+    (one model is one vehicle); warnings for rotor positions that differ."""
+    first = flights[0]
+    warnings = []
+    for f in flights[1:]:
+        if f.geometry.count != first.geometry.count or not np.array_equal(
+                f.geometry.spin, first.geometry.spin):
+            raise ModelBuildError(
+                f"{f.path}: its rotors ({f.geometry.count}, spins "
+                f"{[int(s) for s in f.geometry.spin]}) are not those of {first.path} "
+                f"({first.geometry.count}, spins {[int(s) for s in first.geometry.spin]}): "
+                "one model is one vehicle")
+        apart = max(float(np.max(np.abs(f.geometry.x - first.geometry.x))),
+                    float(np.max(np.abs(f.geometry.y - first.geometry.y))))
+        if apart > POSITION_TOLERANCE_M:
+            warnings.append(f"{f.path}: its rotor positions (CA_ROTORn_PX/PY) differ from "
+                            f"{first.path}'s by up to {apart * 1000:.0f} mm; the fit uses each "
+                            "log's own, the model file the first log's")
+    return warnings
+
+
+# --- each log alone against the joint fit ----------------------------------------------------
+
+
+def _compared(joint: ModelFit, alone: ModelFit) -> tuple[str, ...]:
+    keys = [k for k in KEYS if k not in ("tau_d", "tau_m")]
+    if joint.lag_split and alone.lag_split:
+        keys += ["tau_d", "tau_m"]
+    return tuple(k for k in KEYS if k in keys)
+
+
+def _fmt(value: float) -> str:
+    return f"{value:.4g}"
+
+
+def disagreements(path: Path, joint: ModelFit, joint_grades: dict[str, CoefficientGrade],
+                  alone: ModelFit, alone_grades: dict[str, CoefficientGrade]) -> list[str]:
+    """A warning for each shared coefficient graded A, B or C in both fits whose interval from
+    this log alone does not overlap the joint one."""
+    warnings = []
+    for key in _compared(joint, alone):
+        if key in joint.held or key in alone.held:
+            continue
+        if joint_grades[key].grade not in _GRADED or alone_grades[key].grade not in _GRADED:
+            continue
+        lo, hi = joint.intervals[key]
+        lo_1, hi_1 = alone.intervals[key]
+        if not all(math.isfinite(v) for v in (lo, hi, lo_1, hi_1)):
+            continue
+        if hi_1 < lo or lo_1 > hi:
+            unit = f" {UNITS[key]}" if UNITS[key] else ""
+            warnings.append(
+                f"{path}: its own fit disagrees with the joint one on {key}: "
+                f"{_fmt(alone.values[key])}{unit} (90 %: {_fmt(lo_1)} to {_fmt(hi_1)}) alone, "
+                f"{_fmt(joint.values[key])}{unit} (90 %: {_fmt(lo)} to {_fmt(hi)}) jointly; "
+                "is it the same vehicle, mass and set-up?")
+    return warnings
+
+
+# --- the model -------------------------------------------------------------------------------
+
+
+def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
+                progress: Callable[[str, float], None] | None = None
+                ) -> tuple[ModelFile, list[str]]:
+    """The model fitted to all the logs together, and its warnings. One mass applies to all of
+    them (`vehicle_data`'s). Raises ModelBuildError naming a log that cannot be used."""
+
+    def report(stage: str, fraction: float) -> None:
+        if progress is not None:
+            progress(stage, fraction)
+
+    paths = [Path(p) for p in paths]
+    if not paths:
+        raise ModelBuildError("no logs to fit")
+    topics = required_topics([drag_job.ANALYZER, MODEL_ANALYZER])
+    topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
+
+    flights = []
+    for i, path in enumerate(paths):
+        report(f"load {path.name}", _LOAD_END * i / len(paths))
+        flights.append(_load(path, topics, vehicle_data))
+    warnings = _same_rotors(flights)
+
+    report("fit", _LOAD_END)
+    fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
+    grades = grade_fit(fit)
+    geometry = flights[0].geometry
+
+    if len(flights) > 1:
+        for i, f in enumerate(flights):
+            report(f"check {f.path.name}", _FIT_END + (1.0 - _FIT_END) * i / len(flights))
+            alone = _fit([f], str(f.path))
+            warnings += disagreements(f.path, fit, grades, alone, grade_fit(alone))
+
+    exc = excitation(fit, [f.samples for f in flights], geometry)
+    data = vehicle_data
+    name = data.vehicle if data is not None and data.vehicle else (
+        flights[0].airframe or flights[0].path.stem)
+    model = ModelFile(
+        vehicle=name,
+        type="multicopter",
+        engine_version=__version__,
+        created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        flights=_flights(flights, fit, data),
+        geometry=_geometry(geometry),
+        coefficients=_coefficients(fit, grades, data, geometry, flights),
+        not_modelled=list(NOT_MODELLED),
+        excitation={k: _number(v) for k, v in exc.items()},
+    )
+    report("done", 1.0)
+    return model, warnings

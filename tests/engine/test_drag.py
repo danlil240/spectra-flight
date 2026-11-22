@@ -25,8 +25,8 @@ from tests.synth import drag_flight_log
 
 MEASURES = {
     "drag.bcoef_x", "drag.bcoef_y", "drag.mcoef", "drag.cda_x_m2", "drag.cda_y_m2",
-    "drag.cd_x", "drag.cd_y", "drag.wind_speed_ms", "drag.airspeed_max_ms",
-    "drag.fit_rms_ms2", "drag.grade",
+    "drag.cd_x", "drag.cd_y", "drag.wind_speed_ms", "drag.wind_north_ms", "drag.wind_east_ms",
+    "drag.airspeed_max_ms", "drag.fit_rms_ms2", "drag.grade",
 }
 
 
@@ -101,11 +101,13 @@ def test_default_flight(default_out):
     assert out.measures["drag.grade"] == 3
     assert out.measures["drag.bcoef_x"] == pytest.approx(body_x.value)
     assert out.measures["drag.wind_speed_ms"] == pytest.approx(np.hypot(3.0, -2.0), abs=0.2)
+    assert out.measures["drag.wind_north_ms"] == pytest.approx(3.0, abs=0.2)
+    assert out.measures["drag.wind_east_ms"] == pytest.approx(-2.0, abs=0.2)
     assert out.measures["drag.airspeed_max_ms"] > 8.0
     # no mass, no areas: no CdA, no Cd
     assert _drag_measures(out) == {
-        "drag.bcoef_x", "drag.bcoef_y", "drag.mcoef", "drag.wind_speed_ms",
-        "drag.airspeed_max_ms", "drag.fit_rms_ms2", "drag.grade",
+        "drag.bcoef_x", "drag.bcoef_y", "drag.mcoef", "drag.wind_speed_ms", "drag.wind_north_ms",
+        "drag.wind_east_ms", "drag.airspeed_max_ms", "drag.fit_rms_ms2", "drag.grade",
     }
 
 

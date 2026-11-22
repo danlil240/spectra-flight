@@ -1,4 +1,5 @@
-"""The spectra-flight command: analyze a PX4 log and write the results file."""
+"""The spectra-flight command: analyze a PX4 log and write the results file; fit the vehicle
+model to logs and write the model file."""
 
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
+from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     CheckFileError,
@@ -23,6 +25,7 @@ from spectra_flight.engine.checks import (
     load_checks,
 )
 from spectra_flight.engine.formatting import entry_text, format_number, limit_text, value_text
+from spectra_flight.engine.model_file import ModelFile, ModelFileError, write_model_file
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 from spectra_flight.engine.vehicle_file import (
@@ -147,9 +150,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
         description="PX4 flight log analysis",
-        epilog="exit codes: 0 no failing finding; 1 at least one finding of level fail "
-        "(a check of level fail that does not hold); 2 usage or input error (missing or "
-        "unreadable log, invalid check or vehicle file); 3 internal error",
+        epilog="exit codes: 0 no failing finding (model: the file written); 1 at least one "
+        "finding of level fail (a check of level fail that does not hold); 2 usage or input "
+        "error (missing or unreadable log, invalid check or vehicle file, a log the model "
+        "cannot use); 3 internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -180,6 +184,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "measures", help="list the measures a check can name, with their values on a log"
     )
     listing.add_argument("log", type=Path, nargs="?", help="a .ulg file to take the values from")
+    fit = sub.add_parser(
+        "model",
+        help="fit the multicopter's vehicle model to one or more logs and write the model file",
+    )
+    fit.add_argument("logs", type=Path, nargs="+", metavar="LOG", help="the .ulg files to fit")
+    fit.add_argument("--out", type=Path, required=True, help="the model file to write (YAML)")
+    fit.add_argument(
+        "--vehicle",
+        type=Path,
+        help="vehicle data file (YAML): mass, rotor positions, torque per thrust, inertia",
+    )
+    fit.add_argument(
+        "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
+    )
+    fit.add_argument("--quiet", action="store_true", help="print only the model file's path")
     return parser
 
 
@@ -244,9 +263,53 @@ def _analyze(args: argparse.Namespace) -> int:
     return EXIT_FAIL if results.worst_level() == "fail" else EXIT_OK
 
 
+def format_model(model: ModelFile, path: Path) -> list[str]:
+    """The plain-text report of a model file: its flights and every coefficient."""
+    lines = [f"Model: {path}", f"Vehicle: {model.vehicle} ({model.type}), "
+             f"{len(model.flights)} flight{'s' if len(model.flights) != 1 else ''}"]
+    lines += [f"  {flight['log']}" for flight in model.flights]
+    lines.append("")
+    lines.append("Coefficients")
+    rows = [("coefficient", "value", "unit", "grade", "source")]
+    rows += [(name, format_number(c.value) or "-", c.unit, c.grade, c.source)
+             for name, c in model.coefficients.items()]
+    lines += ["  " + line for line in _table(rows)]
+    if not any(c.source == "identified" for c in model.coefficients.values()):
+        lines.append("")
+        lines.append("No coefficient was identified from these logs: every one is given, held "
+                     "or not determined (the notes in the file say why, and what to fly).")
+    return lines
+
+
+def _model(args: argparse.Namespace) -> int:
+    try:
+        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        if args.mass_kg is not None:
+            vehicle_data = with_mass(vehicle_data, args.mass_kg)
+        model, warnings = build_model(args.logs, vehicle_data)
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        write_model_file(model, args.out)
+    except (OSError, VehicleFileError, ModelBuildError, ModelFileError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    for warning in warnings:
+        _write(f"spectra-flight: warning: {warning}", sys.stderr)
+    if args.quiet:
+        _write(str(args.out))
+    else:
+        for line in format_model(model, args.out):
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    return _measures(args) if args.command == "measures" else _analyze(args)
+    commands = {"measures": _measures, "model": _model}
+    return commands.get(args.command, _analyze)(args)
 
 
 if __name__ == "__main__":

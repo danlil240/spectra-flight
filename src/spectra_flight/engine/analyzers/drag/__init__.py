@@ -492,6 +492,9 @@ def _measured(ctx: AnalysisContext, s: DragSamples, fit: DragFit, g: Grade) -> A
 
     if fit.wind_ne is not None:
         out.measures["drag.wind_speed_ms"] = float(math.hypot(*fit.wind_ne))
+        # the components, for the vehicle model's body z air velocity (spectra-flight model)
+        out.measures["drag.wind_north_ms"] = float(fit.wind_ne[0])
+        out.measures["drag.wind_east_ms"] = float(fit.wind_ne[1])
     out.measures["drag.airspeed_max_ms"] = float(max(fit.airspeed_p95))
     out.measures["drag.fit_rms_ms2"] = fit.residual_rms
     out.measures["drag.grade"] = float(g.score)
@@ -529,6 +532,10 @@ MEASURES = (
     _flight("drag.cd_x", "", "Drag coefficient along body x, on the front reference area"),
     _flight("drag.cd_y", "", "Drag coefficient along body y, on the side reference area"),
     _flight("drag.wind_speed_ms", "m/s", "Mean wind speed during the drag fit"),
+    _flight("drag.wind_north_ms", "m/s",
+            "Mean wind during the drag fit, north component (toward north)"),
+    _flight("drag.wind_east_ms", "m/s",
+            "Mean wind during the drag fit, east component (toward east)"),
     _flight("drag.airspeed_max_ms", "m/s",
             "Highest airspeed along a body axis in the drag fit (95th percentile)"),
     _flight("drag.fit_rms_ms2", "m/s^2", "RMS residual of the drag fit, per body axis"),

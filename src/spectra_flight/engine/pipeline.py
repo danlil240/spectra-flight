@@ -85,6 +85,13 @@ def _vehicle_file_findings(
     return found
 
 
+def build_context(log: FlightLog, vehicle_data: VehicleData | None = None) -> AnalysisContext:
+    """The analyzers' context for a loaded log: the vehicle detected, the flight segmented, and
+    what the vehicle file (and --mass-kg) gave."""
+    return AnalysisContext(log, detect_vehicle(log), segment_flight(log),
+                           vehicle_data=vehicle_data)
+
+
 def analyze_log(
     log: FlightLog,
     analyzers: Sequence[Analyzer] = ALL,
@@ -94,11 +101,9 @@ def analyze_log(
     """Run the whole engine on a loaded log; returns the results and the derived signals.
     `checks` set the findings' levels; None runs the built-in ones. `vehicle_data` is what the
     vehicle file gave, for the analyzers that need mass or areas."""
-    vehicle = detect_vehicle(log)
-    flight = segment_flight(log)
-    output, not_applicable = run_analyzers(
-        AnalysisContext(log, vehicle, flight, vehicle_data=vehicle_data), analyzers, checks
-    )
+    ctx = build_context(log, vehicle_data)
+    vehicle, flight = ctx.vehicle, ctx.segments
+    output, not_applicable = run_analyzers(ctx, analyzers, checks)
 
     findings = list(output.findings)
     if vehicle_data is not None:
