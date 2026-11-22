@@ -316,3 +316,32 @@ def test_a_file_from_before_checks_reads_with_the_new_fields_empty(tmp_path):
     back = read_results(p)
     assert back.checks is None
     assert all(f.measures == {} and f.check is None for f in back.findings)
+
+
+def test_a_model_block_round_trips(tmp_path):
+    r = full_results()
+    r.model = {
+        "eff_x": {"value": 200.0, "interval": [195.0, 205.0], "grade": "A",
+                  "source": "identified", "unit": "rad/s^2/m", "note": None},
+        "inertia_zz": {"value": None, "interval": None, "grade": "none",
+                       "source": "not_determined", "unit": "kg m^2",
+                       "note": "needs the vehicle file's torque_to_thrust_m"},
+    }
+    p = tmp_path / "x.results.json"
+    write_results(r, p)
+    assert read_results(p) == r
+
+
+def test_a_file_without_a_model_block_reads_with_none(tmp_path):
+    p = tmp_path / "x.results.json"
+    write_results(full_results(), p)
+    edit_json(p, lambda d: d.pop("model"))
+    assert read_results(p).model is None
+
+
+def test_a_model_block_that_is_not_a_mapping_is_rejected(tmp_path):
+    p = tmp_path / "r.json"
+    write_results(full_results(), p)
+    edit_json(p, lambda d: d.update(model=[1, 2]))
+    with pytest.raises(ValueError, match="r.json"):
+        read_results(p)

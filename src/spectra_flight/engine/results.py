@@ -15,7 +15,7 @@ from spectra_flight.engine.signals import Signal, parse_ref
 
 SCHEMA_VERSION = 1
 LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
-JOBS = ("summary", "tuning", "crash", "commands", "drag")
+JOBS = ("summary", "tuning", "crash", "commands", "drag", "model")
 # what a panel's x axis is: log time, step lag, Hz, or airspeed in m/s
 PANEL_X = ("time", "lag", "frequency", "airspeed")
 
@@ -78,7 +78,7 @@ class Results:
     into one event at the first occurrence that also carries `count` (int, at least 2) and
     `t_last` (float, time of the last occurrence); a single message has neither key. These
     two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks`, `vehicle_file`,
-    `proposals`, `proposal_notes` and a finding's `measures` and `check`.
+    `proposals`, `proposal_notes`, `model` and a finding's `measures` and `check`.
 
     NaN and infinity are written as null, so any float field can read back as None.
     """
@@ -104,6 +104,10 @@ class Results:
     # Sentences about the proposals, in order ([] when none); None in a file written before
     # they existed.
     proposal_notes: list[str] | None = None
+    # The vehicle model's coefficients, key -> {"value", "interval", "grade", "source", "unit",
+    # "note"} (see analyzers/model); None when the model job did not run (and in a file written
+    # before it existed).
+    model: dict[str, dict] | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""
@@ -247,6 +251,8 @@ def _parse(data: dict) -> Results:
             f"results file has schema version {version}, newer than the supported "
             f"version {SCHEMA_VERSION}; update spectra-flight"
         )
+    if data.get("model") is not None and not isinstance(data["model"], dict):
+        raise TypeError(f"model must be a mapping, not {type(data['model']).__name__}")
     findings = []
     for f in data["findings"]:
         _check("level", f["level"], LEVELS, f"finding {f['id']!r}")

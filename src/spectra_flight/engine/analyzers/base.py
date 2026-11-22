@@ -45,6 +45,9 @@ class AnalyzerOutput:
     # Plain sentences about the proposals (where they come from, and each value that is not
     # simply the measured one); the CLI prints them as comment lines above the `param set` ones.
     proposal_notes: list[str] = field(default_factory=list)
+    # The `model` block of the results file (coefficient -> its entry); None when no analyzer
+    # gives one.
+    model: dict[str, dict] | None = None
     # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
     checks: dict | None = None
 
@@ -100,6 +103,9 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     for name in part.proposals:
         if name in into.proposals:
             raise ValueError(f"duplicate proposed parameter {name!r}")
+    for name in part.model or {}:
+        if name in (into.model or {}):
+            raise ValueError(f"duplicate model coefficient {name!r}")
     into.findings.extend(part.findings)
     into.plots.extend(part.plots)
     into.measures.update(part.measures)
@@ -108,6 +114,8 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     into.derived.update(part.derived)
     into.proposals.update(part.proposals)
     into.proposal_notes.extend(part.proposal_notes)
+    if part.model is not None:
+        into.model = {**(into.model or {}), **part.model}
 
 
 def run_analyzers(

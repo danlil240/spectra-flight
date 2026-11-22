@@ -46,8 +46,8 @@ def samples(log):
     return model_samples(context(log))
 
 
-def test_package_holds_no_analyzers_yet():
-    assert ANALYZERS == []
+def test_package_holds_the_vehicle_model_analyzer():
+    assert [a.name for a in ANALYZERS] == ["vehicle_model"]
 
 
 def test_samples_lie_in_the_trimmed_air_above_the_minimum_height(log, samples):

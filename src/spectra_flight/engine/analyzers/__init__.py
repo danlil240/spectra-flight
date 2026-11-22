@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .. import topic_map
-from . import commands, drag, summary, tuning
+from . import commands, drag, model, summary, tuning
 from .base import Analyzer, MeasureInfo
 
 ALL: list[Analyzer] = [
-    summary.ANALYZER, *tuning.ANALYZERS, *commands.ANALYZERS, *drag.ANALYZERS
+    summary.ANALYZER, *tuning.ANALYZERS, *commands.ANALYZERS, *drag.ANALYZERS, *model.ANALYZERS
 ]
 
 

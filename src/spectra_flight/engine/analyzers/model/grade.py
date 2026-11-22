@@ -162,7 +162,7 @@ def excitation(fit: ModelFit, samples: Sequence[ModelSamples], geometry: RotorGe
     flights are pooled. nan where not computable."""
     commands, torque = [], []
     for s in samples:
-        per_rotor, reg = excitation_signals(s, geometry, fit.values)
+        per_rotor, reg = excitation_signals(s, geometry, fit.values, fit.fit_rate_hz)
         commands.append(per_rotor)
         if reg is not None:
             torque.append(reg)

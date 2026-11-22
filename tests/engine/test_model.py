@@ -1,0 +1,295 @@
+"""The model job: the vehicle model analyzer's findings, measures, plots, proposals and results
+block, on synthetic flights whose dynamics are the model with known coefficients."""
+
+import dataclasses
+import math
+import time
+
+import numpy as np
+import pytest
+
+from spectra_flight.engine import analyzers, segments, vehicle
+from spectra_flight.engine.analyzers import model
+from spectra_flight.engine.analyzers.base import AnalysisContext, run_analyzers
+from spectra_flight.engine.analyzers.model.grade import WHAT_TO_FLY, hover_command
+from spectra_flight.engine.pipeline import analyze_log
+from spectra_flight.engine.results import JOBS
+from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import detect_vehicle
+from spectra_flight.engine.vehicle_file import VehicleData
+from tests.synth import MODEL_KNOBS, model_flight_log, quad_hover_log
+
+FINDINGS = ("model.thrust", "model.motor", "model.roll", "model.pitch", "model.yaw",
+            "model.hover_check")
+INERTIA = dict(zip(("xx", "yy", "zz"), MODEL_KNOBS["inertia"], strict=True))
+TRUE_HOVER = hover_command(MODEL_KNOBS["t_max_n"] / MODEL_KNOBS["mass_kg"], MODEL_KNOBS["a"], 4)
+
+
+def vehicle_data(**kw) -> VehicleData:
+    base = dict(mass_kg=1.0, mass_source="file", rotor_positions_m=MODEL_KNOBS["positions"],
+                torque_to_thrust_m=MODEL_KNOBS["kappa"])
+    return VehicleData(**{**base, **kw})
+
+
+def by_id(results) -> dict:
+    return {f.id: f for f in results.findings}
+
+
+@pytest.fixture(scope="module")
+def default_log():
+    return model_flight_log()
+
+
+@pytest.fixture(scope="module")
+def with_file(default_log):
+    return analyze_log(default_log, vehicle_data=vehicle_data())
+
+
+@pytest.fixture(scope="module")
+def without_file(default_log):
+    return analyze_log(default_log)
+
+
+def test_jobs_have_model_after_drag():
+    assert JOBS.index("model") == JOBS.index("drag") + 1
+    assert model.ANALYZER in analyzers.ALL
+    assert analyzers.ALL.index(model.ANALYZER) == analyzers.ALL.index(analyzers.drag.ANALYZER) + 1
+    assert model.ANALYZER.name == "vehicle_model" and model.ANALYZER.job == "model"
+    assert model.ANALYZER.vehicle_classes == ("multicopter",)
+    assert all(info.selection == "flight" for info in model.MEASURES)
+
+
+def test_findings_are_info_in_job_model(with_file):
+    results, _ = with_file
+    found = {f.id: f for f in results.findings if f.job == "model"}
+    assert set(FINDINGS) <= set(found)
+    assert all(f.level == "info" for f in found.values()), {i: f.level for i, f in found.items()}
+    assert not [r for r in results.not_applicable if r["analyzer"] == "vehicle_model"]
+
+
+def test_thrust_finding_has_two_significant_figures_and_newtons(with_file, without_file):
+    results, _ = with_file
+    value = results.measures["model.thrust_per_kg"]
+    detail = by_id(results)["model.thrust"].detail
+    assert f"{value:.1f} m/s²" in detail  # 5.0: two significant figures
+    assert f"{value * 1.0:.1f} N" in detail
+    bare = by_id(without_file[0])["model.thrust"].detail
+    assert f"{value:.1f} m/s²" in bare and " N " not in bare and "mass" in bare
+
+
+def test_results_block(with_file):
+    results, _ = with_file
+    block = results.model
+    assert block["eff_x"]["grade"] == "A"
+    assert block["eff_x"]["source"] == "identified"
+    for entry in block.values():
+        assert set(entry) == {"value", "interval", "grade", "source", "unit", "note"}
+    assert block["thrust_max"]["value"] == pytest.approx(MODEL_KNOBS["t_max_n"], rel=0.05)
+    assert block["thrust_max"]["unit"] == "N"
+    assert block["a"]["source"] == "identified"
+
+
+def test_measures_within_five_percent(with_file, without_file):
+    measures = with_file[0].measures
+    assert measures["model.thrust_per_kg"] == pytest.approx(5.0, rel=0.05)
+    assert measures["model.thrust_max_n"] == pytest.approx(5.0, rel=0.05)
+    for axis, truth in INERTIA.items():
+        assert measures[f"model.inertia_{axis}"] == pytest.approx(truth, rel=0.05), axis
+    assert measures["model.hover_command"] == pytest.approx(TRUE_HOVER, rel=0.03)
+    bare = without_file[0].measures
+    assert "model.thrust_per_kg" in bare
+    assert not {"model.thrust_max_n", "model.inertia_xx", "model.inertia_yy",
+                "model.inertia_zz"} & set(bare)
+    known = {info.name for info in model.MEASURES}
+    assert {m for m in measures if m.startswith("model.")} <= known
+
+
+def test_findings_say_how_the_inertia_follows(with_file, without_file):
+    roll = by_id(with_file[0])["model.roll"].detail
+    assert "I_xx" in roll and "allocation parameters" not in roll  # positions from the file
+    bare = by_id(without_file[0])["model.roll"].detail
+    assert "mass" in bare
+    logged = analyze_log(model_flight_log(), analyzers=[model.ANALYZER],
+                         vehicle_data=VehicleData(mass_kg=1.0, mass_source="override"))[0]
+    assert "allocation parameters" in by_id(logged)["model.roll"].detail
+
+
+def test_proposals(with_file):
+    results, _ = with_file
+    assert results.proposals["THR_MDL_FAC"] == pytest.approx(0.3, abs=0.05)
+    hover = results.measures["model.hover_command"]
+    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(hover, abs=0.01)
+    assert any("THR_MDL_FAC" in note for note in results.proposal_notes)
+
+
+def test_no_thrust_curve_proposal_without_steps_or_doublets():
+    results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False),
+                             analyzers=[model.ANALYZER])
+    assert "THR_MDL_FAC" not in results.proposals
+    notes = [n for n in results.proposal_notes if "THR_MDL_FAC" in n]
+    assert notes and "not proposed" in notes[0]
+
+
+def test_no_doublets_says_what_to_fly_and_where_the_lag_comes_from():
+    results, _ = analyze_log(model_flight_log(doublets=False), analyzers=[model.ANALYZER])
+    found = by_id(results)
+    for fid in ("model.roll", "model.pitch", "model.yaw"):
+        assert WHAT_TO_FLY["roll"] in found[fid].detail, fid
+        assert found[fid].value is None, fid
+    assert "vertical steps only" in found["model.motor"].detail
+    assert not {"model.roll_effectiveness", "model.inertia_xx"} & set(results.measures)
+
+
+def test_hover_check_warns_when_px4_disagrees():
+    results, _ = analyze_log(model_flight_log(hover_thrust_error=0.2), analyzers=[model.ANALYZER])
+    finding = by_id(results)["model.hover_check"]
+    assert finding.level == "warning"
+    assert finding.value == pytest.approx(20.0, abs=3.0)
+    assert "disagree" in finding.detail
+    assert results.measures["model.hover_error_pct"] == pytest.approx(finding.value)
+
+
+def test_hover_check_says_when_the_model_cannot_hover():
+    weak = 9.80665 / (4 * 1.5)  # full command on 4 rotors lifts 1/1.5 of the weight
+    finding, measures = model.hover_finding(weak, 0.0, 4, 0.5, None)
+    assert finding.level == "warning" and "cannot hover" in finding.detail
+    assert "150" not in finding.detail and finding.value is None
+    assert measures == {}
+    finding, measures = model.hover_finding(5.0, 0.3, 4, None, None)
+    assert finding.level == "info" and "not in the log" in finding.detail
+    assert measures == {"model.hover_command": pytest.approx(TRUE_HOVER)}
+
+
+def test_inertia_check_warns_on_a_wrong_measured_inertia(default_log, with_file):
+    good = by_id(analyze_log(default_log, analyzers=[model.ANALYZER], vehicle_data=vehicle_data(
+        inertia_xx_kg_m2=INERTIA["xx"] * 1.02))[0])["model.inertia_check"]
+    assert good.level == "info"
+    wrong = by_id(analyze_log(default_log, analyzers=[model.ANALYZER], vehicle_data=vehicle_data(
+        inertia_xx_kg_m2=INERTIA["xx"] * 1.3))[0])["model.inertia_check"]
+    assert wrong.level == "warning"
+    assert "I_xx" in wrong.detail
+    assert "model.inertia_check" not in by_id(with_file[0])  # nothing measured to check
+
+
+def test_three_rotor_positions_is_not_applicable_and_the_rest_runs(default_log):
+    results, _ = analyze_log(default_log, vehicle_data=vehicle_data(
+        rotor_positions_m=MODEL_KNOBS["positions"][:3]))
+    reasons = [r["reason"] for r in results.not_applicable if r["analyzer"] == "vehicle_model"]
+    assert reasons and "rotor_positions_m" in reasons[0]
+    jobs = {f.job for f in results.findings}
+    assert {"drag", "tuning"} <= jobs and "model" not in jobs
+    assert results.model is None
+
+
+def test_an_unusable_fit_is_not_applicable(default_log, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("no stretch of at least 1 s to fit")
+
+    monkeypatch.setattr(model, "fit_model", broken)
+    ctx = AnalysisContext(default_log, detect_vehicle(default_log), segment_flight(default_log))
+    out, not_applicable = run_analyzers(ctx, [model.ANALYZER])
+    assert out.findings == []
+    assert not_applicable == [{"analyzer": "vehicle_model",
+                               "reason": "the model could not be fitted: no stretch of at "
+                                         "least 1 s to fit"}]
+
+
+def test_fixed_wing_is_not_applicable():
+    results, _ = analyze_log(quad_hover_log(vehicle_type=2), analyzers=[model.ANALYZER])
+    (entry,) = results.not_applicable
+    assert entry["analyzer"] == "vehicle_model" and "multicopter" in entry["reason"]
+
+
+def test_a_log_without_specific_force_is_not_applicable():
+    # quad_hover_log logs no vehicle_acceleration: the hover test of the brief runs on
+    # model_flight_log(doublets=False) above
+    results, _ = analyze_log(quad_hover_log(), analyzers=[model.ANALYZER])
+    (entry,) = results.not_applicable
+    assert "specific force" in entry["reason"]
+
+
+def test_plots_and_derived_signals(with_file):
+    results, derived = with_file
+    plots = {p.id: p for p in results.plots if p.job == "model"}
+    assert set(plots) == {"model.rates", "model.thrust"}
+    assert len(plots["model.rates"].panels) == 3
+    assert len(plots["model.thrust"].panels) == 2
+    for plot in plots.values():
+        for panel in plot.panels:
+            for ref in panel.signals:
+                assert ref.removeprefix("derived:") in derived, ref
+    for channel in ("x", "y", "yaw", "z"):
+        assert f"model.{channel}.measured" in derived
+        assert f"model.{channel}.predicted" in derived
+    # the fit runs at ANALYZE_FIT_RATE_HZ or the next rate up: every 2nd sample of 250 Hz
+    step = np.median(np.diff(derived["model.z.measured"].t))
+    assert step == pytest.approx(2.0 / MODEL_KNOBS["rate_hz"], rel=0.01)
+    assert model.ANALYZE_FIT_RATE_HZ == 100.0
+    found = by_id(results)
+    assert found["model.roll"].plot == "model.rates"
+    assert found["model.thrust"].plot == "model.thrust"
+
+
+def test_a_finding_value_is_its_measure(with_file):
+    results, _ = with_file
+    for f in results.findings:
+        if f.job != "model" or f.value is None or not f.measures:
+            continue
+        shown = [results.measures[m] * k for m, k in f.measures.items() if m in results.measures]
+        assert any(v == pytest.approx(f.value) for v in shown), f.id
+
+
+def test_fit_notes_reach_the_findings_and_the_block(default_log, monkeypatch):
+    real = model.fit_model
+
+    def noted(*args, **kwargs):
+        fit = real(*args, **kwargs)
+        return dataclasses.replace(fit, notes={"eff_y": "widened to the parameter's bound"})
+
+    monkeypatch.setattr(model, "fit_model", noted)
+    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER])
+    assert "widened to the parameter's bound" in by_id(results)["model.pitch"].detail
+    assert results.model["eff_y"]["note"] == "widened to the parameter's bound"
+
+
+def test_long_flights_fit_their_most_active_part():
+    from spectra_flight.engine.analyzers.model.samples import model_samples
+
+    log = model_flight_log()
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    samples = model_samples(ctx)
+    kept, fitted_s, total_s = model.limited(samples, max_s=60.0)
+    assert fitted_s == pytest.approx(60.0, abs=model.ANALYZE_WINDOW_S)
+    assert total_s > 200.0
+    assert len(kept.t) < len(samples.t)
+    assert (kept.t[1:] > kept.t[:-1]).all()
+    assert kept.stretch[0] == 0 and set(range(kept.stretch.max() + 1)) == set(kept.stretch)
+    same, fitted, total = model.limited(samples, max_s=1e6)
+    assert same is samples and fitted == total
+
+
+# --- the public logs --------------------------------------------------------------------------
+@pytest.mark.reallog
+def test_public_logs_run_in_the_time_budget(
+    quad_log_path, octo_log_path, fifo_clean_path, fifo_vibrating_path, fifo_unstable_path,
+    fifo_octo_path, fifo_octo_quiet_path,
+):
+    from spectra_flight.engine.reader import load_ulog
+
+    topics = (analyzers.required_topics([model.ANALYZER]) | vehicle.REQUIRED_TOPICS
+              | segments.REQUIRED_TOPICS)
+    for path in (quad_log_path, octo_log_path, fifo_clean_path, fifo_vibrating_path,
+                 fifo_unstable_path, fifo_octo_path, fifo_octo_quiet_path):
+        log = load_ulog(path, topics)
+        ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+        start = time.perf_counter()
+        out, not_applicable = run_analyzers(ctx, [model.ANALYZER])
+        assert time.perf_counter() - start < 5.0, path.name
+        assert not [f for f in out.findings if f.id.startswith("engine.")], path.name
+        assert out.findings or not_applicable, path.name
+        for f in out.findings:
+            assert f.level == "info" or f.id in ("model.hover_check", "model.inertia_check")
+            assert "nan" not in f.detail and "inf" not in f.detail.replace("info", ""), (
+                path.name, f.id)
+        for value in out.measures.values():
+            assert math.isfinite(value), path.name

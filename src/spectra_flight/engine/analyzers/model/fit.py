@@ -125,6 +125,7 @@ class ModelFit:
     lag_split: bool  # tau_d and tau_m determined apart, not only their sum
     curves: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]  # first flight, filtered
     notes: dict[str, str] = field(default_factory=dict)  # coefficient -> caveat on its interval
+    fit_rate_hz: float = FIT_RATE_HZ  # the floor of the fit's rate it was fitted with
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -235,17 +236,18 @@ def _span(values: np.ndarray) -> float:
 class _Flight:
     """One flight's kept samples, its fixed filtered signals and its per-block sums."""
 
-    def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int):
+    def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int,
+                 fit_rate_hz: float = FIT_RATE_HZ):
         if s.u.shape[1] != g.count:
             raise ValueError(f"{s.u.shape[1]} motor commands for {g.count} rotors")
         # The fit runs on every `step`-th sample of the stretches of at least MIN_STRETCH_S: the
-        # log's rate reduced by the largest integer that keeps it at or above FIT_RATE_HZ, and
+        # log's rate reduced by the largest integer that keeps it at or above fit_rate_hz, and
         # every applicable derivative or accel cutoff below 1/2.5 of it. Each command is the
         # mean over its step, so that holding it over the step keeps the lag exact to first order.
         fs_log = s.rate_hz
         dgyro_hz = s.dgyro_cutoff_hz if MATCH_DERIVATIVE_FILTER else None
         dgyro_log, accel_log = _lowpass(dgyro_hz, fs_log), _lowpass(s.accel_cutoff_hz, fs_log)
-        step = max(1, int(1.01 * fs_log / FIT_RATE_HZ))  # 1 % for a rate's jitter
+        step = max(1, int(1.01 * fs_log / fit_rate_hz))  # 1 % for a rate's jitter
         for sos, hz in ((dgyro_log, dgyro_hz), (accel_log, s.accel_cutoff_hz)):
             if sos is not None:
                 step = min(step, max(1, int(fs_log / (_CUTOFF_MARGIN * hz))))
@@ -436,11 +438,12 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool]) -> dic
 
 
 class _Problem:
-    def __init__(self, flights: Sequence[tuple[ModelSamples, RotorGeometry]]):
+    def __init__(self, flights: Sequence[tuple[ModelSamples, RotorGeometry]],
+                 fit_rate_hz: float = FIT_RATE_HZ):
         self.flights: list[_Flight] = []
         offset = 0
         for s, g in flights:
-            f = _Flight(s, g, offset)
+            f = _Flight(s, g, offset, fit_rate_hz)
             if f.n == 0:
                 raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to fit")
             self.flights.append(f)
@@ -654,11 +657,13 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
 
 
 def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
-              bootstrap: int = BOOTSTRAP, seed: int = 0) -> ModelFit:
-    """The model fitted jointly to the flights' samples, with block-bootstrap intervals."""
+              bootstrap: int = BOOTSTRAP, seed: int = 0,
+              fit_rate_hz: float = FIT_RATE_HZ) -> ModelFit:
+    """The model fitted jointly to the flights' samples, with block-bootstrap intervals.
+    `fit_rate_hz` is the floor of the rate the fit runs at (see FIT_RATE_HZ)."""
     if not flights:
         raise ValueError("no flights to fit")
-    p = _Problem(flights)
+    p = _Problem(flights, fit_rate_hz)
     held: dict[str, str] = {}
     thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
     x0 = np.array([0.0, 0.0, thr_mdl_fac, 0.0])
@@ -752,15 +757,17 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
 
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
-                    curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes)
+                    curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes,
+                    fit_rate_hz=fit_rate_hz)
 
 
-def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float]
+def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float],
+                       fit_rate_hz: float = FIT_RATE_HZ
                        ) -> tuple[np.ndarray, np.ndarray | None]:
     """One flight's kept samples as the fit saw them, at the fitted coefficients: the summed
     command per rotor (n,), and the filtered torque regressors of roll, pitch and yaw
     (3, n) (None when the flight is not dynamic): what grade.excitation measures."""
-    f = _Flight(s, g, 0)
+    f = _Flight(s, g, 0, fit_rate_hz)
     if f.n == 0:
         return np.zeros(0), None
     per_rotor = f.command_sum / f.mix.shape[0]

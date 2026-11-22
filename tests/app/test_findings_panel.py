@@ -58,6 +58,14 @@ def test_groups_follow_job_order_and_skip_empty_jobs(panel):
     assert [text(i) for i in top_rows(panel)] == ["Summary", "Tuning", "Drag"]
 
 
+def test_model_group_follows_drag(panel):
+    panel.set_results(
+        make_results([finding("m", "model", "info"), finding("d", "drag", "info"),
+                      finding("s", "summary", "info")])
+    )
+    assert [text(i) for i in top_rows(panel)] == ["Summary", "Drag", "Model"]
+
+
 def test_group_shows_worst_level_and_children_sort_failures_first(panel):
     panel.set_results(
         make_results(

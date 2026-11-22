@@ -128,6 +128,7 @@ def analyze_log(
         vehicle_file=None if vehicle_data is None else as_results_block(vehicle_data),
         proposals=dict(output.proposals),
         proposal_notes=list(output.proposal_notes),
+        model=output.model,
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects
