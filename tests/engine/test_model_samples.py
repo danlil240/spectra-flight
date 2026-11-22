@@ -1,0 +1,190 @@
+"""The vehicle model's samples: what model_samples keeps from a flight, and why it gives none."""
+
+import dataclasses
+
+import numpy as np
+import pytest
+
+from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
+from spectra_flight.engine.analyzers.drag.samples import EDGE_TRIM_S, min_height
+from spectra_flight.engine.analyzers.model import ANALYZERS
+from spectra_flight.engine.analyzers.model.samples import model_samples
+from spectra_flight.engine.segments import segment_flight
+from spectra_flight.engine.vehicle import detect_vehicle
+from tests.synth import quad_hover_log
+
+
+def with_force(log):
+    """quad_hover_log logs no specific force: add a vehicle_acceleration at 100 Hz."""
+    t = np.arange(0.0, log.duration_s, 0.01)
+    topics = dict(log.topics)
+    topics[("vehicle_acceleration", 0)] = {
+        "timestamp": t,
+        "xyz[0]": np.zeros_like(t), "xyz[1]": np.zeros_like(t),
+        "xyz[2]": -9.8 - 0.5 * np.sin(t),
+    }
+    return dataclasses.replace(log, topics=topics)
+
+
+def context(log):
+    return AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+
+
+def edit_topic(log, name, **fields):
+    topics = dict(log.topics)
+    topics[(name, 0)] = {**topics[(name, 0)], **fields}
+    return dataclasses.replace(log, topics=topics)
+
+
+@pytest.fixture(scope="module")
+def log():
+    return with_force(quad_hover_log())
+
+
+@pytest.fixture(scope="module")
+def samples(log):
+    return model_samples(context(log))
+
+
+def test_package_holds_no_analyzers_yet():
+    assert ANALYZERS == []
+
+
+def test_samples_lie_in_the_trimmed_air_above_the_minimum_height(log, samples):
+    ctx = context(log)
+    spans = [(s.t0 + EDGE_TRIM_S, s.t1 - EDGE_TRIM_S) for s in ctx.segments.in_air]
+    inside = np.zeros(len(samples.t), dtype=bool)
+    for t0, t1 in spans:
+        inside |= (samples.t >= t0) & (samples.t <= t1)
+    assert inside.all()
+    pos = log.signal("vehicle_local_position.z")
+    z0 = np.interp(ctx.segments.in_air[0].t0, pos.t, pos.y)
+    height = -(np.interp(samples.t, pos.t, pos.y) - z0)
+    assert (height >= min_height(ctx) - 1e-9).all()
+    assert len(samples.t) > 1000
+
+
+def test_shapes_and_metadata(samples):
+    n = len(samples.t)
+    assert samples.u.shape == (n, 4)  # 12 controls logged, 4 rotors
+    assert samples.w.shape == samples.wdot.shape == (n, 3)
+    assert samples.f_z.shape == samples.w_z.shape == samples.stretch.shape == (n,)
+    assert samples.voltage is not None and samples.voltage.shape == (n,)
+    assert np.isfinite(samples.u).all() and np.isfinite(samples.wdot).all()
+    assert samples.rate_hz == pytest.approx(250.0, rel=0.01)
+    assert samples.motor_rate_hz == pytest.approx(250.0, rel=0.01)
+    assert samples.dynamic is True
+    assert samples.dgyro_cutoff_hz == 20.0
+    assert samples.accel_cutoff_hz is None
+    assert samples.w_z_source == "ground velocity"
+    assert samples.thr_mdl_fac == 0.0
+    assert samples.hover_thrust is None
+    assert np.all(np.diff(samples.t) > 0)
+
+
+def test_wind_changes_the_source_and_w_z(log, samples):
+    windy = model_samples(context(log), wind_ne=(5.0, 0.0))
+    assert windy.w_z_source == "wind"
+    assert not np.allclose(windy.w_z, samples.w_z)
+
+
+def test_nan_in_a_used_control_drops_its_samples(log, samples):
+    t = log.topics[("actuator_motors", 0)]["timestamp"]
+    bad = (t >= 30.0) & (t < 31.0)
+    control = log.topics[("actuator_motors", 0)]["control[2]"].copy()
+    control[bad] = np.nan
+    found = model_samples(context(edit_topic(log, "actuator_motors", **{"control[2]": control})))
+    assert not ((found.t > 30.01) & (found.t < 30.99)).any()
+    assert np.isfinite(found.u).all()
+    assert len(found.t) < len(samples.t)
+
+
+def test_nan_in_an_unused_control_is_ignored(log, samples):
+    t = log.topics[("actuator_motors", 0)]["timestamp"]
+    nans = np.full(len(t), np.nan)
+    found = model_samples(context(edit_topic(log, "actuator_motors", **{"control[7]": nans})))
+    assert len(found.t) == len(samples.t)
+
+
+def test_hole_in_angular_velocity_splits_a_stretch(log, samples):
+    av = log.topics[("vehicle_angular_velocity", 0)]
+    keep = ~((av["timestamp"] >= 40.0) & (av["timestamp"] < 40.2))
+    holed = dataclasses.replace(log, topics={
+        **log.topics,
+        ("vehicle_angular_velocity", 0): {k: v[keep] for k, v in av.items()},
+    })
+    found = model_samples(context(holed))
+    assert len(np.unique(found.stretch)) == len(np.unique(samples.stretch)) + 1
+    before = found.stretch[found.t < 40.0]
+    after = found.stretch[found.t > 40.2]
+    assert before[-1] != after[0]
+    assert (np.diff(found.stretch) >= 0).all()
+
+
+def test_motors_pinned_at_one_drop_samples_when_long_only():
+    long_pin = model_samples(context(with_force(quad_hover_log(motor_saturation_s=0.1))))
+    short_pin = model_samples(context(with_force(quad_hover_log(motor_saturation_s=0.03))))
+    base = model_samples(context(with_force(quad_hover_log())))
+    assert not ((long_pin.t >= 30.0) & (long_pin.t < 30.1)).any()
+    window = (short_pin.t >= 30.0) & (short_pin.t < 30.03)
+    assert window.sum() == ((base.t >= 30.0) & (base.t < 30.03)).sum() > 0
+
+
+def test_low_rate_is_not_dynamic():
+    log = with_force(quad_hover_log(rate_hz=50.0))
+    found = model_samples(context(log))
+    assert found.dynamic is False
+    assert found.rate_hz == pytest.approx(50.0, rel=0.01)
+    assert found.motor_rate_hz == pytest.approx(50.0, rel=0.01)
+
+
+def test_no_actuator_motors_names_it(log):
+    bare = dataclasses.replace(
+        log, topics={k: v for k, v in log.topics.items() if k[0] != "actuator_motors"})
+    with pytest.raises(NotApplicable, match="actuator_motors"):
+        model_samples(context(bare))
+
+
+def test_pwm_fallback_is_not_a_model_input(log):
+    topics = dict(log.topics)
+    motors = topics.pop(("actuator_motors", 0))
+    topics[("actuator_outputs", 0)] = {k.replace("control", "output"): v for k, v in motors.items()}
+    with pytest.raises(NotApplicable, match="actuator_motors.*PWM|PWM.*actuator_motors"):
+        model_samples(context(dataclasses.replace(log, topics=topics)))
+
+
+def test_no_angular_velocity_or_derivative(log):
+    bare = dataclasses.replace(
+        log, topics={k: v for k, v in log.topics.items() if k[0] != "vehicle_angular_velocity"})
+    with pytest.raises(NotApplicable, match="angular velocity"):
+        model_samples(context(bare))
+    av = {k: v for k, v in log.topics[("vehicle_angular_velocity", 0)].items()
+          if "derivative" not in k}
+    nod = dataclasses.replace(log, topics={**log.topics, ("vehicle_angular_velocity", 0): av})
+    with pytest.raises(NotApplicable, match="angular acceleration"):
+        model_samples(context(nod))
+
+
+def test_geometry_error_is_not_applicable(log):
+    params = {**log.params, "CA_ROTOR0_AX": 0.3}
+    with pytest.raises(NotApplicable, match="tilted"):
+        model_samples(context(dataclasses.replace(log, params=params)))
+
+
+def test_hover_thrust_is_the_median_of_valid_estimates(log):
+    t = np.arange(0.0, log.duration_s, 0.1)
+    value = np.where(t < 15, 0.1, np.where(t < 70, 0.5, 0.9))  # 0.1 before it is valid
+    valid = (t > 15).astype(np.int8)
+    topics = {**log.topics, ("hover_thrust_estimate", 0): {
+        "timestamp": t, "hover_thrust": value, "valid": valid}}
+    found = model_samples(context(dataclasses.replace(log, topics=topics)))
+    assert found.hover_thrust == pytest.approx(0.5)
+
+
+def test_cutoffs_and_thr_mdl_fac_come_from_the_parameters(log):
+    params = {**log.params, "IMU_ACCEL_CUTOFF": 30.0, "THR_MDL_FAC": 0.3}
+    del params["IMU_DGYRO_CUTOFF"]
+    found = model_samples(context(dataclasses.replace(log, params=params)))
+    assert found.accel_cutoff_hz == 30.0
+    assert found.dgyro_cutoff_hz is None
+    assert found.thr_mdl_fac == 0.3

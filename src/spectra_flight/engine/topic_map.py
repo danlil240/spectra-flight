@@ -102,6 +102,11 @@ def _build() -> dict[str, list[str]]:
             f"vehicle_acceleration.xyz[{i}]",
             f"sensor_combined.accelerometer_m_s2[{i}]",
         ]
+    # PX4's own filtered derivative of the rate (IMU_DGYRO_CUTOFF), rad/s^2, body FRD
+    for i, axis in enumerate("xyz"):
+        table[f"angular_accel.{axis}"] = [f"vehicle_angular_velocity.xyz_derivative[{i}]"]
+    table["hover_thrust"] = ["hover_thrust_estimate.hover_thrust"]
+    table["hover_thrust.valid"] = ["hover_thrust_estimate.valid"]
     table["air.rho"] = ["vehicle_air_data.rho"]  # kg/m^3
     # The estimator's wind, m/s NED: msg/Wind.msg fields windspeed_north, windspeed_east, as
     # in the `wind` format of a v1.15.4 SITL log and of v1.16-era logs. EKF2 publishes it only

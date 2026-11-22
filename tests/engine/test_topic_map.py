@@ -37,8 +37,16 @@ def test_minimum_canonical_set_is_declared():
         required += [f"imu.accel_clipping{i}"]
     for i in range(12):
         required += [f"motors.output{i}"]
+    required += [f"angular_accel.{axis}" for axis in "xyz"]
+    required += ["hover_thrust", "hover_thrust.valid"]
     missing = [name for name in required if name not in CANONICAL]
     assert not missing
+
+
+def test_angular_acceleration_and_hover_thrust_references():
+    assert CANONICAL["angular_accel.y"] == ["vehicle_angular_velocity.xyz_derivative[1]"]
+    assert CANONICAL["hover_thrust"] == ["hover_thrust_estimate.hover_thrust"]
+    assert CANONICAL["hover_thrust.valid"] == ["hover_thrust_estimate.valid"]
 
 
 def test_every_canonical_name_resolves_on_the_synthetic_log():
@@ -51,8 +59,12 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
     # the drag fit's signals (specific force, air density, the estimator's wind, the airspeed
     # sensor's): a drag flight whose wind came from airspeed fusion
     drag = drag_flight_log(autopilot_wind="airspeed")
+    # the hover thrust estimator's topic, which no synthetic flight logs
+    hover = dataclasses.replace(log, topics={**log.topics, ("hover_thrust_estimate", 0): {
+        "timestamp": np.array([0.0, 1.0]), "hover_thrust": np.array([0.5, 0.5]),
+        "valid": np.array([1, 1], np.int8)}})
     unresolved = [name for name in CANONICAL if resolve(log, name) is None
-                  and resolve(drag, name) is None]
+                  and resolve(drag, name) is None and resolve(hover, name) is None]
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"
     assert resolve(log, "position_setpoint.x") == "vehicle_local_position_setpoint.x"

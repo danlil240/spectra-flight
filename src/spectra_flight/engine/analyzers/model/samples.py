@@ -1,0 +1,220 @@
+"""The vehicle model's samples: motor commands, body rates, angular acceleration, body z
+specific force and air velocity on the angular-velocity topic's own time base.
+
+Samples come from the in-air spans less EDGE_TRIM_S at each end, above the drag job's minimum
+height (ground effect). Motor commands are interpolated onto the angular-velocity times. A gap
+over GAP_S in either topic, or in the kept samples, starts a new stretch (filters restart there).
+Samples where a used motor is pinned at 0 or 1 for more than SATURATION_S are dropped, and so
+is any sample with a non-finite value: nothing is zero-filled. Whether the flight excited the
+model is the fit's business, not this module's.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ... import topic_map
+from ...rotors import GeometryError, rotor_geometry
+from ...signals import parse_ref
+from .._common import air, sig
+from ..base import AnalysisContext, NotApplicable
+from ..drag.samples import EDGE_TRIM_S, _dcm, _quaternion_at, _stacked, min_height
+
+MIN_DYNAMIC_RATE_HZ = 100.0
+GAP_S = 0.1  # a gap longer than this in a topic splits a stretch
+SATURATION_S = 0.05  # a motor pinned at 0 or 1 for longer than this drops its samples
+MAX_ROTORS = 12  # motors.output0..11
+
+_AXES = ("roll", "pitch", "yaw")
+
+
+@dataclass(frozen=True, eq=False)
+class ModelSamples:
+    """The kept samples, one row each, in time order. Body FRD."""
+
+    t: np.ndarray  # (n,) s, the angular-velocity topic's times
+    u: np.ndarray  # (n, N) normalised motor commands of the N rotors
+    w: np.ndarray  # (n, 3) rad/s, body rates
+    wdot: np.ndarray  # (n, 3) rad/s^2, PX4's filtered rate derivative
+    f_z: np.ndarray  # (n,) m/s^2, body z specific force
+    w_z: np.ndarray  # (n,) m/s, body z air velocity (see w_z_source)
+    voltage: np.ndarray | None  # (n,) V, the battery's
+    stretch: np.ndarray  # (n,) int, consecutive from 0: gap-free pieces
+    rate_hz: float  # the angular-velocity topic's rate
+    motor_rate_hz: float  # the motor topic's rate
+    dynamic: bool  # both rates reach MIN_DYNAMIC_RATE_HZ
+    dgyro_cutoff_hz: float | None  # IMU_DGYRO_CUTOFF
+    accel_cutoff_hz: float | None  # IMU_ACCEL_CUTOFF
+    w_z_source: str  # "ground velocity" | "wind"
+    thr_mdl_fac: float  # THR_MDL_FAC, the autopilot's thrust curve factor
+    hover_thrust: float | None  # median of the valid estimates within the kept stretches
+
+
+def _rate_hz(t: np.ndarray) -> float:
+    return float(1.0 / np.median(np.diff(t))) if len(t) > 1 else 0.0
+
+
+def _gaps(t: np.ndarray) -> list[tuple[float, float]]:
+    return [(float(t[i]), float(t[i + 1])) for i in np.nonzero(np.diff(t) > GAP_S)[0]]
+
+
+def _cutoff(params: dict[str, float], name: str) -> float | None:
+    value = params.get(name)
+    return float(value) if value is not None and np.isfinite(value) and value > 0 else None
+
+
+def _finite(s) -> tuple[np.ndarray, np.ndarray]:
+    t, y = np.asarray(s.t, dtype=np.float64), np.asarray(s.y, dtype=np.float64)
+    ok = np.isfinite(t) & np.isfinite(y)
+    return t[ok], y[ok]
+
+
+def _saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
+    """[start, end) of each run of motor samples with any command at 0 or 1 that lasts longer
+    than SATURATION_S."""
+    pinned = np.any((u >= 1.0) | (u <= 0.0), axis=1)
+    if not pinned.any():
+        return []
+    dt = float(np.median(np.diff(t)))
+    edges = np.diff(np.concatenate([[0], pinned.astype(np.int8), [0]]))
+    out = []
+    for i, j in zip(np.nonzero(edges == 1)[0], np.nonzero(edges == -1)[0] - 1, strict=True):
+        if t[j] - t[i] + dt > SATURATION_S:
+            out.append((float(t[i]), float(t[j] + dt)))
+    return out
+
+
+def model_samples(
+    ctx: AnalysisContext, wind_ne: tuple[float, float] | None = None
+) -> ModelSamples:
+    """The model's samples, or NotApplicable with the reason there are none."""
+    log = ctx.log
+    try:
+        geometry = rotor_geometry(log.params, ctx.vehicle_data)
+    except GeometryError as error:
+        raise NotApplicable(str(error)) from error
+    n_rotors = geometry.count
+    if n_rotors > MAX_ROTORS:
+        raise NotApplicable(f"{n_rotors} rotors: the log names at most {MAX_ROTORS} motor outputs")
+
+    # --- inputs -------------------------------------------------------------------------
+    ref = topic_map.resolve(log, "motors.output0")
+    if ref is None or parse_ref(ref)[1] != "actuator_motors":
+        fallback = "" if ref is None else (
+            f"; {parse_ref(ref)[1]} (PWM) is not usable, its units are not the command's")
+        raise NotApplicable(f"the log has no actuator_motors (normalised motor commands){fallback}")
+    motors = [topic_map.get(log, f"motors.output{i}") for i in range(n_rotors)]
+    if any(m is None for m in motors):
+        raise NotApplicable(f"actuator_motors does not log {n_rotors} motor channels")
+    tm = np.asarray(motors[0].t, dtype=np.float64)
+    um = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1)
+    if len(tm) < 2:
+        raise NotApplicable("actuator_motors holds too few samples")
+
+    rates = [sig(ctx, f"rate.{axis}.measured") for axis in _AXES]
+    if any(r is None for r in rates):
+        raise NotApplicable("the log has no angular velocity")
+    accels = [sig(ctx, f"angular_accel.{axis}") for axis in "xyz"]
+    if any(a is None for a in accels):
+        raise NotApplicable(
+            "the log has no angular acceleration (vehicle_angular_velocity.xyz_derivative)")
+    rate_stack = _stacked(ctx, [f"rate.{axis}.measured" for axis in _AXES]
+                          + [f"angular_accel.{axis}" for axis in "xyz"])
+    if rate_stack is None:
+        raise NotApplicable("the angular velocity holds no finite samples")
+    t_av, values = rate_stack
+    force_s = sig(ctx, "specific_force.z")
+    if force_s is None:
+        raise NotApplicable("the log has no specific force")
+    att = _stacked(ctx, [f"attitude.q{i}" for i in range(4)])
+    if att is None:
+        raise NotApplicable("the log has no attitude")
+    vel = _stacked(ctx, [f"velocity.{axis}" for axis in "xyz"])
+    height_ned = _stacked(ctx, ["position.z"])
+    if vel is None or height_ned is None:
+        raise NotApplicable("the log has no local position")
+
+    # --- the time base: trimmed in-air spans, above the minimum height ---------------------
+    h_min = min_height(ctx)
+    no_air = f"no in-air time above {h_min:g} m"
+    spans = air(ctx)
+    if not spans:
+        raise NotApplicable(no_air)
+    takeoff = ctx.segments.in_air[0].t0 if ctx.segments.in_air else spans[0][0]
+    z0 = float(np.interp(takeoff, height_ned[0], height_ned[1][:, 0]))
+    span_id = np.full(len(t_av), -1)
+    for k, (t0, t1) in enumerate(spans):
+        span_id[(t_av >= t0 + EDGE_TRIM_S) & (t_av <= t1 - EDGE_TRIM_S)] = k
+    height = -(np.interp(t_av, height_ned[0], height_ned[1][:, 0]) - z0)
+
+    u = np.stack([np.interp(t_av, tm, um[:, i]) for i in range(n_rotors)], axis=1)
+    keep = (span_id >= 0) & (height >= h_min) & (t_av >= tm[0]) & (t_av <= tm[-1])
+    keep &= np.isfinite(u).all(axis=1)  # a NaN command drops the samples it touches
+    for a, b in _gaps(t_av) + _gaps(tm):
+        keep &= ~((t_av > a) & (t_av < b))
+    for a, b in _saturated_spans(tm, um):
+        keep &= ~((t_av >= a) & (t_av < b))
+
+    tf, yf = _finite(force_s)
+    if len(tf) == 0:
+        raise NotApplicable("the specific force holds no finite samples")
+    f_z = np.interp(t_av, tf, yf)
+    keep &= np.isfinite(f_z)
+    if not keep.any():
+        raise NotApplicable(no_air + " with the motor commands in range and finite")
+
+    t = t_av[keep]
+    span_kept = span_id[keep]
+    new = np.concatenate([[True], (np.diff(t) > GAP_S) | (span_kept[1:] != span_kept[:-1])])
+    stretch = np.cumsum(new) - 1
+
+    # --- body z air velocity -------------------------------------------------------------
+    v = np.stack([np.interp(t, vel[0], vel[1][:, i]) for i in range(3)], axis=1)
+    if wind_ne is not None:
+        v[:, 0] -= wind_ne[0]
+        v[:, 1] -= wind_ne[1]
+    r_bn = _dcm(_quaternion_at(att[0], att[1], t))
+    w_z = np.einsum("ni,ni->n", r_bn[:, :, 2], v)  # body z component of R_bn^T v
+
+    volt = sig(ctx, "battery.voltage")
+    voltage = None
+    if volt is not None:
+        tv, yv = _finite(volt)
+        voltage = np.interp(t, tv, yv) if len(tv) else None
+
+    hover = None
+    estimate, valid = sig(ctx, "hover_thrust"), sig(ctx, "hover_thrust.valid")
+    if estimate is not None:
+        te, ye = np.asarray(estimate.t, np.float64), np.asarray(estimate.y, np.float64)
+        ok = np.isfinite(ye)
+        if valid is not None:
+            ok &= np.interp(te, valid.t, np.asarray(valid.y, np.float64)) > 0.5
+        starts = t[new]
+        ends = t[np.concatenate([new[1:], [True]])]
+        inside = np.zeros(len(te), dtype=bool)
+        for a, b in zip(starts, ends, strict=True):
+            inside |= (te >= a) & (te <= b)
+        picked = ye[ok & inside]
+        hover = float(np.median(picked)) if len(picked) else None
+
+    params = log.params
+    return ModelSamples(
+        t=t,
+        u=u[keep],
+        w=values[keep, :3],
+        wdot=values[keep, 3:],
+        f_z=f_z[keep],
+        w_z=w_z,
+        voltage=voltage,
+        stretch=stretch.astype(np.int64),
+        rate_hz=_rate_hz(t_av),
+        motor_rate_hz=_rate_hz(tm),
+        dynamic=min(_rate_hz(t_av), _rate_hz(tm)) >= MIN_DYNAMIC_RATE_HZ,
+        dgyro_cutoff_hz=_cutoff(params, "IMU_DGYRO_CUTOFF"),
+        accel_cutoff_hz=_cutoff(params, "IMU_ACCEL_CUTOFF"),
+        w_z_source="wind" if wind_ne is not None else "ground velocity",
+        thr_mdl_fac=float(params.get("THR_MDL_FAC", 0.0)),
+        hover_thrust=hover,
+    )

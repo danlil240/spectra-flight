@@ -12,7 +12,7 @@ import re
 from datetime import datetime
 
 import numpy as np
-from scipy.signal import cont2discrete, lfilter
+from scipy.signal import butter, cont2discrete, lfilter, sosfilt
 
 from spectra_flight.engine.signals import FlightLog, LogMessage
 
@@ -480,6 +480,14 @@ def quad_hover_log(
         controls[0][pinned] = 1.0
     mean_throttle = np.nanmean(controls[:4], axis=0)
 
+    # PX4's xyz_derivative: the rate's derivative through a 2nd-order low-pass at the logged
+    # IMU_DGYRO_CUTOFF (causal, as on the vehicle)
+    dgyro_cutoff = 20.0
+    # (a log slower than 2.2 x the cutoff filters at 0.9 x its Nyquist frequency instead)
+    rate_derivative = sosfilt(
+        butter(2, min(dgyro_cutoff, 0.45 * rate_hz), fs=rate_hz, output="sos"),
+        np.gradient(measured, dt, axis=1), axis=1)
+
     # --- local position (50 Hz) ----------------------------------------------------------
     t_pos = _grid(duration_s, 50.0)
     cruise_s = mission if hold_offset else 16.0
@@ -535,7 +543,8 @@ def quad_hover_log(
 
     topics: dict[tuple[str, int], dict[str, np.ndarray]] = {
         ("vehicle_angular_velocity", 0): _topic(
-            t, **{f"xyz[{i}]": measured[i] for i in range(3)}),
+            t, **{f"xyz[{i}]": measured[i] for i in range(3)},
+            **{f"xyz_derivative[{i}]": rate_derivative[i] for i in range(3)}),
         ("vehicle_rates_setpoint", 0): _topic(
             t, roll=setpoint[0], pitch=setpoint[1], yaw=setpoint[2]),
         ("vehicle_attitude", 0): _topic(
@@ -648,6 +657,8 @@ def quad_hover_log(
         params[f"CA_ROTOR{i}_PY"] = sy * _ARM_LENGTH
         params[f"CA_ROTOR{i}_PZ"] = 0.0
         params[f"CA_ROTOR{i}_KM"] = km
+        params.update({f"CA_ROTOR{i}_AX": 0.0, f"CA_ROTOR{i}_AY": 0.0, f"CA_ROTOR{i}_AZ": -1.0})
+    params.setdefault("IMU_DGYRO_CUTOFF", dgyro_cutoff)
 
     messages = [
         LogMessage(arm, "info", "[commander] Armed by RC switch"),
