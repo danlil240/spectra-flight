@@ -37,7 +37,8 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   same overshoot in %.
 - The app: open a log, see the summary and the findings grouped by job, click a finding to
   get its plots at the right time window, a timeline of modes, flights and messages, and a
-  signal browser for adding any logged signal to the plot.
+  signal browser for adding any logged signal to the plot. A form for the vehicle data file,
+  and a take-off mass per log.
 
 - Commands, for every vehicle: flight commands against their acknowledgements (accepted,
   refused, unanswered, how long the answer took), and the time in the air the vehicle was not
@@ -300,6 +301,16 @@ the app only displays what the results file holds.
 
 File > Checks file... chooses a check file; the app remembers it and analyses every log with
 it until File > Use default checks. Results are cached per check file.
+
+File > Vehicle file... chooses a vehicle data file the same way (File > No vehicle file
+stops using it). File > Edit vehicle file... opens a form with every field and its unit,
+checked as it is typed by the same rules as `--vehicle`; it opens an existing file or makes a
+new one, and saves YAML. A file saved from the form becomes the vehicle file and the open log
+is analysed again. The form does not keep comments in a hand-written file, and asks before
+overwriting one that has them. File > Mass for this log... gives the open log its own
+take-off mass, like `--mass-kg`, for a flight with a different payload or battery; the app
+remembers it per log file. Results are cached per vehicle file and per mass, and the status
+bar names the vehicle file and a mass given for the log.
 
 The app needs Spectra's Python package and embed library. Until a wheel with the embed
 library is published, point `SPECTRA_ROOT` at a Spectra source checkout that has been built

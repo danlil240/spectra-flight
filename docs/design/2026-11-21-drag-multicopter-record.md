@@ -254,12 +254,40 @@ a test that fails without the fix.
 - **The SIH acceptance reads the biases from a fit on the loaded log** (R-2): no measure holds
   them, and none was added.
 
+## Part 3, the app (2026-11-22)
+
+Built on `main` after the final review.
+
+- **The form** (`app/vehicle_form.py`, File > Edit vehicle file...): every field of the
+  vehicle file with its unit, grouped as the file is (vehicle, reference areas, propulsion
+  with a thrust-curve table, wing). Each field is checked as it is typed by parsing a vehicle
+  file that holds only that field with the engine's `parse_vehicle_file`, so the form and
+  `--vehicle` apply one set of rules; a wrong field is outlined in red with the engine's
+  message as its tooltip, and Save is off while anything is wrong. Several wrong fields are
+  marked at once. It opens an existing file (also one the engine refuses, so it can be fixed
+  there; keys the form cannot show are listed as dropped on save) or makes a new one, and
+  saves YAML in the documented key order. Overwriting a file with comments asks first, once
+  per file.
+- **Choosing the file** (File > Vehicle file..., File > No vehicle file): remembered like the
+  check file. A file saved from the form becomes the vehicle file, and the open log is
+  analysed again.
+- **Mass for this log** (File > Mass for this log...): a dialog that shows the vehicle file's
+  mass and takes an override, sent as `--mass-kg`. Claude's call: it is remembered per log
+  file (by its resolved path), not per vehicle file.
+- **Cache**: the results folder name gains `-v<digest>` for the vehicle file (path and
+  content) and `-m<digest>` for the mass. The check file is now keyed by its content too, not
+  its size and mtime: under load, an edit of the same size inside Windows' ~15 ms file-time
+  tick kept the old key (a test caught it). Each digest carries its role, so the check file
+  and the vehicle file never share a key; existing check-file caches are analysed once more.
+- The status bar names the vehicle file and a mass given for the log after the findings count.
+- Tests: `tests/app/test_vehicle_form.py`, `tests/app/test_main_window_vehicle.py` and three
+  in `test_worker.py`. Checked end to end on the SIH `drag-kdv030` log: a file made in the
+  form and a 2.5 kg override reach the results file (`mass_source: override`).
+
 ## Not done, and open
 
 - **Part 2, the power curve.** SIH logs no battery current (`current_a` is −1), so it needs a
   real flight or another simulator.
-- **Part 3, the app**: the vehicle data file form and the "mass for this log" field. The
-  engine takes `--vehicle` and `--mass-kg` today; the app has neither.
 - **A real flight.** Everything here is proven on synthetic logs and SIH, whose drag is linear
   with no quadratic term and no wind. BCOEF has never been resolved on anything but the
   synthetic flight, and the wind-steadiness check, the tilt check and the board-alignment hint

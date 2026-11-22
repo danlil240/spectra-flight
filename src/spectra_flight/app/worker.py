@@ -35,13 +35,22 @@ Command = Callable[[Path, Path], tuple[str, list[str]]]
 
 
 def cli_command(
-    log_path: Path, out_dir: Path, checks: Path | None = None
+    log_path: Path,
+    out_dir: Path,
+    checks: Path | None = None,
+    vehicle: Path | None = None,
+    mass_kg: float | None = None,
 ) -> tuple[str, list[str]]:
     """The real analysis command: the spectra-flight CLI in this interpreter, with the check
-    file when one is given (the built-in checks otherwise)."""
+    file when one is given (the built-in checks otherwise), the vehicle data file and the
+    take-off mass for this log when they are given."""
     args = ["-m", "spectra_flight.cli", "analyze", str(log_path)]
     if checks is not None:
         args += ["--checks", str(checks)]
+    if vehicle is not None:
+        args += ["--vehicle", str(vehicle)]
+    if mass_kg is not None:
+        args += ["--mass-kg", repr(float(mass_kg))]  # repr: the exact float, no rounding
     return sys.executable, [*args, "--out", str(out_dir), "--progress-json"]
 
 
@@ -76,12 +85,30 @@ def engine_fingerprint() -> str:
     return digest.hexdigest()[:12]
 
 
-def cache_dir_for(log_path: Path, cache_root: Path, checks: Path | None = None) -> Path:
-    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c<checks>]/`.
+def _file_digest(path: Path, kind: str) -> str:
+    """Names a small file by its path and content; `kind` keeps two roles of one path apart.
+    Content, not size and mtime: an edit to the same size within the file system's time tick
+    (about 15 ms on Windows) must still be a new analysis. A file that cannot be read still
+    gets a name, so the analysis runs and reports it."""
+    try:
+        state = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        state = "unreadable"
+    return hashlib.sha256(f"{kind}:{path.resolve()}:{state}".encode()).hexdigest()[:12]
 
-    Changes when the log file changes, (development versions only) when the engine does, and
-    with the check file: its path, size and mtime. A check file that cannot be read still
-    gets a folder of its own, so the analysis runs and reports the problem.
+
+def cache_dir_for(
+    log_path: Path,
+    cache_root: Path,
+    checks: Path | None = None,
+    vehicle: Path | None = None,
+    mass_kg: float | None = None,
+) -> Path:
+    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c…][-v…][-m…]/`.
+
+    Changes when the log file changes, (development versions only) when the engine does,
+    with the check file and with the vehicle data file (each by path and content), and with
+    the take-off mass given for this log.
     """
     stat = log_path.stat()
     name = f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
@@ -89,13 +116,11 @@ def cache_dir_for(log_path: Path, cache_root: Path, checks: Path | None = None) 
     if fingerprint:
         name += f"-{fingerprint}"
     if checks is not None:
-        try:
-            checks_stat = checks.stat()
-            state = f"{checks_stat.st_size}:{checks_stat.st_mtime_ns}"
-        except OSError:
-            state = "unreadable"
-        digest = hashlib.sha256(f"{checks.resolve()}:{state}".encode()).hexdigest()[:12]
-        name += f"-c{digest}"
+        name += f"-c{_file_digest(checks, 'checks')}"
+    if vehicle is not None:
+        name += f"-v{_file_digest(vehicle, 'vehicle')}"
+    if mass_kg is not None:
+        name += f"-m{hashlib.sha256(repr(float(mass_kg)).encode()).hexdigest()[:8]}"
     return Path(cache_root) / "results" / name
 
 
@@ -133,12 +158,19 @@ class AnalysisWorker(QObject):
         parent: QObject | None = None,
         command: Command | None = None,
         checks: Path | None = None,
+        vehicle: Path | None = None,
+        mass_kg: float | None = None,
     ) -> None:
         """`command(log, out_dir)` gives (program, arguments); default runs the real CLI,
-        with `checks` as its check file (None: the built-in checks)."""
+        with `checks` as its check file (None: the built-in checks), `vehicle` as its vehicle
+        data file and `mass_kg` as the take-off mass for this log (None: not given)."""
         super().__init__(parent)
         self._checks = Path(checks) if checks is not None else None
-        self._command = command or (lambda log, out: cli_command(log, out, self._checks))
+        self._vehicle = Path(vehicle) if vehicle is not None else None
+        self._mass_kg = mass_kg
+        self._command = command or (
+            lambda log, out: cli_command(log, out, self._checks, self._vehicle, self._mass_kg)
+        )
         self._directory: Path | None = None
         self._tmp: Path | None = None
         self._cache_root = Path(cache_root) if cache_root is not None else default_cache_root()
@@ -158,7 +190,9 @@ class AnalysisWorker(QObject):
         self._done_path = None
         self._out = self._err = b""
         try:
-            directory = cache_dir_for(log_path, self._cache_root, self._checks)
+            directory = cache_dir_for(
+                log_path, self._cache_root, self._checks, self._vehicle, self._mass_kg
+            )
         except OSError as exc:
             self._fail(f"cannot read the log file {log_path}: {exc}")
             return

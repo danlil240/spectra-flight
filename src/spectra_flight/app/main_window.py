@@ -23,6 +23,7 @@ from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.plot_panel import PlotView
 from spectra_flight.app.window_docks import DocksMixin
 from spectra_flight.app.window_tasks import TasksMixin
+from spectra_flight.app.window_vehicle import VehicleMixin, vehicle_status
 from spectra_flight.app.worker import AnalysisWorker
 from spectra_flight.engine.results import (
     Finding,
@@ -38,7 +39,7 @@ _CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the buil
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
-class MainWindow(DocksMixin, TasksMixin, QMainWindow):
+class MainWindow(DocksMixin, TasksMixin, VehicleMixin, QMainWindow):
     """Open a log, list its findings, show a finding's plots at its time window.
 
     Attributes for the docks and tools built on top of this window: `plot_view`,
@@ -59,6 +60,7 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self._log_path: Path | None = None
         stored = QSettings().value(_CHECKS_KEY, "", str)
         self._checks_path: Path | None = Path(stored) if stored else None
+        self._init_vehicle()
         self._tasks: dict[int, tuple] = {}  # tag -> (task, on_done, on_failed, on_finish)
         self._task_counter = 0
         self._open_generation = 0
@@ -119,6 +121,8 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self.default_checks_action.triggered.connect(lambda: self.set_checks_file(None))
         file_menu.addAction(self.default_checks_action)
         file_menu.addSeparator()
+        self._build_vehicle_menu(file_menu)
+        file_menu.addSeparator()
         quit_action = QAction("&Quit", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
         quit_action.triggered.connect(self.close)
@@ -172,6 +176,7 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         path = Path(path)
         self._log_path = path
         self.reanalyse_action.setEnabled(True)
+        self.mass_action.setEnabled(True)
         self._open_generation += 1
         generation = self._open_generation
         self._stop_worker()
@@ -181,7 +186,13 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
         self._progress.setValue(0)
         self._progress.show()
 
-        worker = AnalysisWorker(self._cache_root, self, checks=self._checks_path)
+        worker = AnalysisWorker(
+            self._cache_root,
+            self,
+            checks=self._checks_path,
+            vehicle=self._vehicle_path,
+            mass_kg=self.log_mass(path),
+        )
         self._worker = worker
         worker.progress.connect(self._on_progress)
         worker.finished.connect(lambda found, g=generation: self._on_analysed(g, path, found))
@@ -228,7 +239,9 @@ class MainWindow(DocksMixin, TasksMixin, QMainWindow):
             self.setWindowTitle(f"{name} - spectra-flight")
         checks = (results.checks or {}).get("file", "")
         with_checks = f", checks: {Path(checks).name}" if checks not in ("", "default") else ""
-        self.statusBar().showMessage(f"{len(results.findings)} findings{with_checks}")
+        self.statusBar().showMessage(
+            f"{len(results.findings)} findings{with_checks}{vehicle_status(results)}"
+        )
         self._show_message("Select a finding to see its plots.")
         self.results_loaded.emit(results)
         first = self.findings_panel.first_needing_attention()

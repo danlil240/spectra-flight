@@ -347,3 +347,63 @@ def test_a_worker_with_a_check_file_caches_apart_from_one_without(qtbot, tmp_pat
     (path,) = events["finished"]
     assert path.parent == cache_dir_for(log, tmp_path / "c", checks)
     assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is None
+
+
+def test_cache_dir_changes_with_the_vehicle_file_and_the_mass(tmp_path):
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    vehicle = tmp_path / "quad.yaml"
+    vehicle.write_text("mass_kg: 2.1\n")
+    root = tmp_path / "c"
+    plain = cache_dir_for(log, root)
+    with_vehicle = cache_dir_for(log, root, vehicle=vehicle)
+    assert with_vehicle != plain and with_vehicle.name.startswith(plain.name + "-v")
+    assert cache_dir_for(log, root, vehicle=vehicle) == with_vehicle
+    vehicle.write_text("mass_kg: 2.3\n")  # an edited vehicle file is a new analysis
+    assert cache_dir_for(log, root, vehicle=vehicle) != with_vehicle
+    heavy = cache_dir_for(log, root, mass_kg=2.5)
+    assert heavy != plain and heavy.name.startswith(plain.name + "-m")
+    assert cache_dir_for(log, root, mass_kg=2.5) == heavy
+    assert cache_dir_for(log, root, mass_kg=2.6) != heavy
+    # the check file and the vehicle file are told apart even when they are the same path
+    assert cache_dir_for(log, root, vehicle) != cache_dir_for(log, root, vehicle=vehicle)
+
+
+def test_the_cli_command_carries_the_vehicle_file_and_the_mass(tmp_path):
+    _, args = cli_command(
+        tmp_path / "a.ulg", tmp_path / "out", vehicle=tmp_path / "quad.yaml", mass_kg=0.1 + 0.2
+    )
+    assert args[args.index("--vehicle") + 1] == str(tmp_path / "quad.yaml")
+    assert float(args[args.index("--mass-kg") + 1]) == 0.1 + 0.2  # exactly, no rounding
+    plain = cli_command(tmp_path / "a.ulg", tmp_path / "out")[1]
+    assert "--vehicle" not in plain and "--mass-kg" not in plain
+
+
+def test_a_worker_passes_the_vehicle_file_and_the_mass_on(qtbot, tmp_path, log):
+    vehicle = tmp_path / "quad.yaml"
+    vehicle.write_text("mass_kg: 2.1\n")
+    w = AnalysisWorker(tmp_path / "c", vehicle=vehicle, mass_kg=2.4)
+    program, args = w._command(log, tmp_path / "out")
+    assert args[args.index("--vehicle") + 1] == str(vehicle)
+    assert float(args[args.index("--mass-kg") + 1]) == 2.4
+    body = "emit({'done': str(write())})"
+    w = AnalysisWorker(tmp_path / "c", command=fake(body), vehicle=vehicle, mass_kg=2.4)
+    events = collect(w)
+    run(qtbot, w, log, w.finished)
+    (path,) = events["finished"]
+    assert path.parent == cache_dir_for(log, tmp_path / "c", vehicle=vehicle, mass_kg=2.4)
+
+
+def test_an_edit_of_the_same_size_and_mtime_is_a_new_cache_dir(tmp_path):
+    import os
+
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    for role in ("checks", "vehicle"):
+        path = tmp_path / f"{role}.yaml"
+        path.write_text("mass_kg: 2.1\n")
+        stat = path.stat()
+        before = cache_dir_for(log, tmp_path / "c", **{role: path})
+        path.write_text("mass_kg: 2.3\n")
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # one file-time tick
+        assert cache_dir_for(log, tmp_path / "c", **{role: path}) != before
