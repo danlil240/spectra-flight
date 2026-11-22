@@ -869,6 +869,37 @@ def _dcm_to_quaternion(r: np.ndarray) -> np.ndarray:
     return q * np.where(q[0] < 0, -1.0, 1.0)
 
 
+def _offboard_state_topics(t10: np.ndarray, events: dict[str, float]) -> dict:
+    """vehicle_status (OFFBOARD throughout, a rotary wing, armed from events["arm"] to
+    events["disarm"]) and vehicle_land_detected (in the air from events["takeoff"] to
+    events["land"]) on the 10 Hz grid t10."""
+    n10 = len(t10)
+    armed = (t10 >= events["arm"]) & (t10 < events["disarm"])
+    landed = (t10 < events["takeoff"]) | (t10 >= events["land"])
+    return {
+        ("vehicle_status", 0): _topic(
+            t10, nav_state=np.full(n10, NAV_OFFBOARD, np.uint8),
+            nav_state_user_intention=np.full(n10, NAV_OFFBOARD, np.uint8),
+            arming_state=np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8),
+            vehicle_type=np.ones(n10, np.uint8), is_vtol=np.zeros(n10, np.int8),
+            failsafe=np.zeros(n10, np.int8), gcs_connection_lost=np.zeros(n10, np.int8),
+            failure_detector_status=np.zeros(n10, np.uint16),
+            system_type=np.full(n10, 2, np.uint8)),
+        ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
+    }
+
+
+def _local_position_topic(t: np.ndarray, pos: np.ndarray, vel: np.ndarray) -> dict:
+    """vehicle_local_position from NED positions and velocities (n, 3), valid throughout, the
+    ground at z = 0."""
+    n = len(t)
+    return _topic(
+        t, x=pos[:, 0], y=pos[:, 1], z=pos[:, 2], vx=vel[:, 0], vy=vel[:, 1], vz=vel[:, 2],
+        xy_valid=np.ones(n, np.int8), z_valid=np.ones(n, np.int8), dist_bottom=-pos[:, 2],
+        **{f"{name}_reset_counter": np.zeros(n, np.uint8)
+           for name in ("xy", "z", "vxy", "vz", "heading")})
+
+
 def drag_specific_force(u: np.ndarray, rho: float, k: np.ndarray, mu: float) -> np.ndarray:
     """EKF2's drag specific force (n, 2) on body x, y, from the body air velocity (n, 3), as
     Ekf::fuseDrag predicts it: |u| is the 3D norm, and k_i = 1/BCOEF_i (0 for a BCOEF of 1 or
@@ -968,29 +999,12 @@ def drag_flight_log(**overrides) -> FlightLog:
     # --- topics --------------------------------------------------------------------------
     t_pos = _grid(end, 50.0)
     at_pos = np.round(t_pos * DRAG_RATE_HZ).astype(int)
-    n_pos = len(t_pos)
     t10 = _grid(end, 10.0)
     at10 = np.round(t10 * DRAG_RATE_HZ).astype(int)
     n10 = len(t10)
-    armed = (t10 >= events["arm"]) & (t10 < events["disarm"])
-    landed = (t10 < takeoff) | (t10 >= land)
     topics: dict[tuple[str, int], dict[str, np.ndarray]] = {
-        ("vehicle_status", 0): _topic(
-            t10, nav_state=np.full(n10, NAV_OFFBOARD, np.uint8),
-            nav_state_user_intention=np.full(n10, NAV_OFFBOARD, np.uint8),
-            arming_state=np.where(armed, ARMING_ARMED, ARMING_DISARMED).astype(np.uint8),
-            vehicle_type=np.ones(n10, np.uint8), is_vtol=np.zeros(n10, np.int8),
-            failsafe=np.zeros(n10, np.int8), gcs_connection_lost=np.zeros(n10, np.int8),
-            failure_detector_status=np.zeros(n10, np.uint16),
-            system_type=np.full(n10, 2, np.uint8)),
-        ("vehicle_land_detected", 0): _topic(t10, landed=landed.astype(np.int8)),
-        ("vehicle_local_position", 0): _topic(
-            t_pos, x=pos[at_pos, 0], y=pos[at_pos, 1], z=pos[at_pos, 2],
-            vx=vel[at_pos, 0], vy=vel[at_pos, 1], vz=vel[at_pos, 2],
-            xy_valid=np.ones(n_pos, np.int8), z_valid=np.ones(n_pos, np.int8),
-            dist_bottom=-pos[at_pos, 2],
-            **{f"{name}_reset_counter": np.zeros(n_pos, np.uint8)
-               for name in ("xy", "z", "vxy", "vz", "heading")}),
+        **_offboard_state_topics(t10, events),
+        ("vehicle_local_position", 0): _local_position_topic(t_pos, pos[at_pos], vel[at_pos]),
         ("vehicle_attitude", 0): _topic(
             t, **{f"q[{i}]": q[i] for i in range(4)}, quat_reset_counter=np.zeros(n, np.uint8)),
         ("vehicle_angular_velocity", 0): _topic(t, **{f"xyz[{i}]": rates[i] for i in range(3)}),
@@ -1029,6 +1043,391 @@ def drag_flight_log(**overrides) -> FlightLog:
     ]
     return FlightLog(
         path=None, duration_s=float(end), start_time_utc=START_TIME_UTC, topics=topics,
+        logged_topics=sorted(topics), params=params, default_params={}, changed_params=[],
+        messages=messages,
+        info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
+        dropouts=[],
+    )
+
+
+# --- the model flight --------------------------------------------------------------------
+#
+# A multicopter whose rotational dynamics and vertical channel are exactly the vehicle model's
+# reduced form (docs/design/2026-11-22-vehicle-model-multicopter.md, "Model and fit"), simulated
+# at MODEL_SIM_HZ. Per rotor, a delay tau_d then a first-order lag tau_m on the command u:
+#     tau_m dub/dt = u(t - tau_d) - ub,   f = (1 - a) ub + a ub^2,   g = f (V / V_ref)^c
+# and thrust T_max g along body -z. In the air:
+#     f_z  = -(T_max/m) sum g - mu_z w_z            (w_z: body z ground velocity, no wind)
+#     wdot = (T_max/I_xx sum -y g, T_max/I_yy sum x g, T_max kappa/I_zz sum s g) - d w + b
+# with s the spin. Nothing else: no gyroscopic term, no body x/y force, no other torque.
+
+MODEL_SIM_HZ = 1000.0
+MODEL_CONTROL_HZ = 250.0  # the controller's rate; each command is held until the next
+MODEL_HEIGHT_M = 10.0
+MODEL_KM = 0.05  # |CA_ROTORn_KM| logged: PX4's allocation value, not kappa
+
+MODEL_KNOBS: dict[str, object] = {
+    "t_max_n": 5.0,  # N, one rotor's thrust at full command and V_ref
+    "mass_kg": 1.0,
+    "a": 0.3,  # thrust curve: f = (1 - a) ub + a ub^2
+    "thr_mdl_fac_param": 0.3,  # THR_MDL_FAC logged, and the controller's curve inversion
+    "volt_exp": 1.0,  # c in (V / V_ref)^c
+    "v_start": 16.8,  # V at the log's start, falling linearly to v_end at its end
+    "v_end": 14.8,
+    "voltage": True,  # False: thrust ignores the voltage and no battery_status is logged
+    "tau_m": 0.04,  # s, motor lag
+    "tau_d": 0.012,  # s, motor delay (rounded to the 1 ms simulation step)
+    "inertia": (0.025, 0.028, 0.045),  # kg m^2, xx yy zz
+    "kappa": 0.016,  # m, rotor torque per thrust
+    "damping": (0.8, 0.8, 0.5),  # 1/s, d per axis (D / I)
+    "mu_z": 0.6,  # 1/s, body z drag
+    "trim": (0.3, -0.2, 0.1),  # rad/s^2, b per axis
+    "positions": ((0.2, 0.2), (-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2)),  # m, body x y, CA order
+    "spins": (1, 1, -1, -1),  # the sign of CA_ROTORn_KM
+    "rate_hz": 250.0,  # vehicle_angular_velocity, vehicle_acceleration, vehicle_attitude
+    "motor_rate_hz": 250.0,  # actuator_motors
+    "duration_s": 300.0,
+    "doublets": True,  # rate doublets on roll, pitch, yaw in turn
+    "vertical_steps": True,  # altitude steps of +-2 m, every 20 s
+    "hover_thrust_error": 0.0,  # hover_thrust_estimate is the true hover command times 1 + this
+    "dgyro_cutoff_hz": 30.0,  # IMU_DGYRO_CUTOFF, the xyz_derivative filter
+    "wdot_noise": 0.5,  # rad/s^2, white, on the logged xyz_derivative
+    "fz_noise": 0.3,  # m/s^2, white, on the logged specific force
+    "seed": 1,
+}
+
+_MODEL_CLIMB_S = 6.0  # cosine climb to MODEL_HEIGHT_M
+_MODEL_DESCENT_S = 8.0  # cosine descent to 1 m below the ground, ending at the landing
+_MODEL_SETTLE_S = 2.0  # between the climb and the programme, and the programme and the descent
+_MODEL_IDLE = 0.1  # command while armed on the ground
+_MODEL_DOUBLET_EVERY_S = 6.0
+_MODEL_DOUBLET_HALF_S = 0.5
+_MODEL_DOUBLET_RATE = (1.0, 1.0, 0.4)  # rad/s, roll pitch yaw
+_MODEL_STEP_EVERY_S = 20.0
+_MODEL_STEPS_M = (2.0, -2.0)  # altitude offsets, in turn
+_MODEL_KP_XY, _MODEL_KD_XY = 0.8, 1.5  # position loop, 1/s^2 and 1/s
+_MODEL_KP_Z, _MODEL_KD_Z = 3.0, 2.5
+_MODEL_AZ_MAX = 5.0  # m/s^2, the altitude loop's acceleration limit
+_MODEL_TILT_MAX = 0.3  # rad, the position loop's tilt limit
+_MODEL_K_ATT = (5.0, 5.0, 3.0)  # 1/s, attitude error to rate setpoint
+_MODEL_K_RATE = (12.0, 12.0, 3.0)  # 1/s, rate error to angular acceleration demand
+
+
+def model_events(duration_s: float) -> dict[str, float]:
+    """The model flight's events (s): arm, takeoff, programme start and end, descent, land,
+    disarm."""
+    takeoff = 5.0
+    land = duration_s - 3.0
+    descent = land - _MODEL_DESCENT_S
+    return {"arm": 2.0, "takeoff": takeoff,
+            "programme": takeoff + _MODEL_CLIMB_S + _MODEL_SETTLE_S,
+            "programme_end": descent - _MODEL_SETTLE_S, "descent": descent, "land": land,
+            "disarm": land + 2.0}
+
+
+def _model_references(t: np.ndarray, ev: dict[str, float], doublets: bool, steps: bool):
+    """Height above the ground (m) and the rate doublets (3, n) at times t."""
+    height = (MODEL_HEIGHT_M * _cos_step((t - ev["takeoff"]) / _MODEL_CLIMB_S)
+              - (MODEL_HEIGHT_M + 1.0) * _cos_step((t - ev["descent"]) / _MODEL_DESCENT_S))
+    start, end = ev["programme"], ev["programme_end"]
+    inside = (t >= start) & (t < end)
+    if steps:
+        block = np.floor((t - start) / _MODEL_STEP_EVERY_S).astype(int) % len(_MODEL_STEPS_M)
+        height = height + np.where(inside, np.asarray(_MODEL_STEPS_M)[block], 0.0)
+    rates = np.zeros((3, len(t)))
+    k = 0
+    while doublets and start + _MODEL_DOUBLET_EVERY_S * k + 2 * _MODEL_DOUBLET_HALF_S <= end:
+        t0 = start + _MODEL_DOUBLET_EVERY_S * k
+        axis, sign = k % 3, (-1.0) ** (k // 3)
+        amplitude = sign * _MODEL_DOUBLET_RATE[axis]
+        rates[axis, (t >= t0) & (t < t0 + _MODEL_DOUBLET_HALF_S)] = amplitude
+        rates[axis, (t >= t0 + _MODEL_DOUBLET_HALF_S)
+              & (t < t0 + 2 * _MODEL_DOUBLET_HALF_S)] = -amplitude
+        k += 1
+    return height, rates
+
+
+def _curve_inverse(thrust: float, a: float) -> float:
+    """The command whose (1 - a) u + a u^2 is `thrust` (PX4's THR_MDL_FAC inversion)."""
+    if a <= 0.0:
+        return thrust
+    return (-(1.0 - a) + math.sqrt((1.0 - a) ** 2 + 4.0 * a * thrust)) / (2.0 * a)
+
+
+def model_flight_log(**overrides) -> FlightLog:
+    """A multicopter flight whose dynamics are exactly the vehicle model with known
+    coefficients (the knobs of MODEL_KNOBS; see the equations above this function).
+
+    Arms at 2 s, takes off at 5 s and climbs MODEL_HEIGHT_M in 6 s; after 2 s, the programme:
+    rate doublets (0.5 s each sign) on roll, pitch and yaw in turn every 6 s, and altitude
+    steps to 2 m above and 2 m below MODEL_HEIGHT_M in turn every 20 s (the summed command then
+    spans about 0.3 to 0.8); 2 s after it, it descends in 8 s, lands 3 s before the end and
+    disarms 2 s after landing (model_events). OFFBOARD throughout.
+
+    Simulated at MODEL_SIM_HZ (semi-implicit Euler; the lag exact for the held input; tau_d
+    rounded to the step); a controller at MODEL_CONTROL_HZ (position and altitude PD loops, a P
+    attitude loop, a P rate loop plus the doublets) asks for collective and angular
+    accelerations, allocated with the pseudo-inverse of the mixing matrix (rows: 1, -y, x, s)
+    and inverted through thr_mdl_fac_param, clipped to [0, 1] (a doublet during an altitude step
+    can pin a motor at 1 briefly: about 0.13 s once in the default flight). On the ground the
+    vehicle is held still (no rotation, specific force -g), so the equations hold in the air
+    only.
+
+    V_ref is the median of the logged 10 Hz battery voltage between takeoff and landing. The
+    logged xyz_derivative is the true wdot sampled at rate_hz through a causal 2nd-order
+    Butterworth at dgyro_cutoff_hz (at fs = rate_hz), plus wdot_noise; the specific force is
+    sampled at rate_hz plus fz_noise. Angular velocity, attitude and the 50 Hz local position
+    are logged without noise; actuator_motors holds the command in force at each instant
+    (NaN past the rotor count).
+    """
+    unknown = set(overrides) - set(MODEL_KNOBS)
+    if unknown:
+        raise TypeError(f"unknown override(s) {sorted(unknown)}; known: {sorted(MODEL_KNOBS)}")
+    o = {**MODEL_KNOBS, **overrides}
+    positions = np.asarray(o["positions"], dtype=np.float64)
+    spins = np.asarray(o["spins"], dtype=np.float64)
+    n_rot = len(spins)
+    if (positions.ndim != 2 or positions.shape != (n_rot, 2) or not 1 <= n_rot <= 12
+            or not np.all(np.abs(spins) == 1.0)):
+        raise ValueError("positions must be (x, y) pairs, one per spin, at most 12, spins +-1")
+    duration = float(o["duration_s"])
+    ev = model_events(duration)
+    if ev["programme_end"] <= ev["programme"]:
+        raise ValueError("duration_s is too short for the flight")
+    rng = np.random.default_rng(int(o["seed"]))
+    t_max, mass = float(o["t_max_n"]), float(o["mass_kg"])
+    a, c = float(o["a"]), float(o["volt_exp"])
+    a_ctrl = float(o["thr_mdl_fac_param"])
+    ixx, iyy, izz = (float(v) for v in o["inertia"])
+    kappa, mu_z = float(o["kappa"]), float(o["mu_z"])
+    d_x, d_y, d_z = (float(v) for v in o["damping"])
+    b_x, b_y, b_z = (float(v) for v in o["trim"])
+    tau_m = float(o["tau_m"])
+
+    # --- voltage ---------------------------------------------------------------------------
+    sim_dt = 1.0 / MODEL_SIM_HZ
+    n_steps = int(round(duration * MODEL_SIM_HZ))
+    t_sim = np.arange(n_steps) / MODEL_SIM_HZ
+    t10 = _grid(duration, 10.0)
+    v_start, v_end = float(o["v_start"]), float(o["v_end"])
+
+    def volts(t: np.ndarray) -> np.ndarray:
+        return v_start + (v_end - v_start) * t / duration
+
+    v10 = volts(t10)
+    if o["voltage"]:
+        v_ref = float(np.median(v10[(t10 >= ev["takeoff"]) & (t10 < ev["land"])]))
+        vfac = ((volts(t_sim) / v_ref) ** c).tolist()
+    else:
+        vfac = [1.0] * n_steps
+
+    # --- controller references, mixing ----------------------------------------------------
+    per = int(round(MODEL_SIM_HZ / MODEL_CONTROL_HZ))
+    t_ctrl = np.arange(0, n_steps, per) / MODEL_SIM_HZ
+    height_ref, doublet = _model_references(t_ctrl, ev, bool(o["doublets"]),
+                                            bool(o["vertical_steps"]))
+    z_ref = (-height_ref).tolist()
+    dbl_x, dbl_y, dbl_z = (row.tolist() for row in doublet)
+    xs, ys = positions[:, 0], positions[:, 1]
+    mixing = np.vstack([np.ones(n_rot), -ys, xs, spins])  # (collective, roll, pitch, yaw)
+    alloc = np.linalg.pinv(mixing).tolist()  # (n_rot, 4)
+    k_ax, k_ay, k_az = _MODEL_K_ATT
+    k_rx, k_ry, k_rz = _MODEL_K_RATE
+    rotors = list(zip((-ys).tolist(), xs.tolist(), spins.tolist(), strict=True))
+
+    # --- simulation -------------------------------------------------------------------------
+    nd = int(round(float(o["tau_d"]) * MODEL_SIM_HZ))
+    lag = math.exp(-sim_dt / tau_m) if tau_m > 0.0 else 0.0
+    c_lin, c_sq = 1.0 - a, a
+    tm_over_m = t_max / mass
+    k_x, k_y, k_z = t_max / ixx, t_max / iyy, t_max * kappa / izz
+    zero = [0.0] * n_rot
+    idle = [_MODEL_IDLE] * n_rot
+    cmds: list[list[float]] = []
+    ub = [0.0] * n_rot
+    rate_hz, motor_rate_hz = float(o["rate_hz"]), float(o["motor_rate_hz"])
+    i_rate = np.round(_grid(duration, rate_hz) * MODEL_SIM_HZ).astype(int)
+    i_pos = np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
+    need = np.zeros(n_steps, dtype=bool)
+    need[i_rate] = need[i_pos] = True
+    need = need.tolist()
+    rec_i: list[int] = []
+    rec: list[tuple] = []
+    takeoff, descent, land, arm, disarm = (ev[k] for k in
+                                           ("takeoff", "descent", "land", "arm", "disarm"))
+    qw, qx, qy, qz = 1.0, 0.0, 0.0, 0.0
+    wx = wy = wz = 0.0
+    px = py = pz = vx = vy = vz = 0.0
+    on_ground, done = True, False
+    for j in range(n_steps):
+        t = j * sim_dt
+        if j % per == 0:  # --- the controller ---
+            jc = j // per
+            if t < arm or t >= disarm:
+                cmd = zero
+            elif t < takeoff or t >= land or done:
+                cmd = idle
+            else:
+                ax = -_MODEL_KP_XY * px - _MODEL_KD_XY * vx
+                ay = -_MODEL_KP_XY * py - _MODEL_KD_XY * vy
+                az = _MODEL_KP_Z * (z_ref[jc] - pz) - _MODEL_KD_Z * vz
+                az = min(max(az, -_MODEL_AZ_MAX), _MODEL_AZ_MAX)
+                yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+                cy, sy = math.cos(yaw), math.sin(yaw)
+                pitch_d = min(max(-(cy * ax + sy * ay) / GRAVITY, -_MODEL_TILT_MAX),
+                              _MODEL_TILT_MAX)
+                roll_d = min(max((-sy * ax + cy * ay) / GRAVITY, -_MODEL_TILT_MAX),
+                             _MODEL_TILT_MAX)
+                cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
+                cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
+                dw, dx, dy, dz = cr * cp, sr * cp, cr * sp, -sr * sp  # yaw_d = 0
+                # error rotation, body frame: conj(q) * q_d
+                ew = qw * dw + qx * dx + qy * dy + qz * dz
+                ex = qw * dx - qx * dw - qy * dz + qz * dy
+                ey = qw * dy + qx * dz - qy * dw - qz * dx
+                ez = qw * dz - qx * dy + qy * dx - qz * dw
+                sgn = 2.0 if ew >= 0.0 else -2.0
+                alpha_x = k_rx * (k_ax * sgn * ex + dbl_x[jc] - wx)
+                alpha_y = k_ry * (k_ay * sgn * ey + dbl_y[jc] - wy)
+                alpha_z = k_rz * (k_az * sgn * ez + dbl_z[jc] - wz)
+                tilt_cos = max(1.0 - 2.0 * (qx * qx + qy * qy), 0.5)
+                collective = (GRAVITY - az) / tilt_cos / tm_over_m
+                m_x = ixx * alpha_x / t_max
+                m_y = iyy * alpha_y / t_max
+                m_z = izz * alpha_z / (t_max * kappa)
+                cmd = []
+                for p0, p1, p2, p3 in alloc:
+                    want = max(p0 * collective + p1 * m_x + p2 * m_y + p3 * m_z, 0.0)
+                    cmd.append(min(_curve_inverse(want, a_ctrl), 1.0))
+            cmds.append(cmd)
+
+        # --- motors: delay, lag, thrust curve, voltage ---
+        ud = cmds[(j - nd) // per] if j >= nd else zero
+        vf = vfac[j]
+        s_g = s_roll = s_pitch = s_yaw = 0.0
+        for i, (r_roll, r_pitch, r_yaw) in enumerate(rotors):
+            b = ub[i]
+            g = (c_lin * b + c_sq * b * b) * vf
+            s_g += g
+            s_roll += r_roll * g
+            s_pitch += r_pitch * g
+            s_yaw += r_yaw * g
+            ub[i] = ud[i] + (b - ud[i]) * lag
+
+        # --- the model ---
+        bzx = 2.0 * (qx * qz + qw * qy)  # body z axis in NED
+        bzy = 2.0 * (qy * qz - qw * qx)
+        bzz = 1.0 - 2.0 * (qx * qx + qy * qy)
+        f_z = -tm_over_m * s_g - mu_z * (bzx * vx + bzy * vy + bzz * vz)
+        an, ae, ad = bzx * f_z, bzy * f_z, bzz * f_z + GRAVITY
+        if on_ground and (done or t < takeoff or ad >= 0.0):  # held by the ground
+            wdx = wdy = wdz = 0.0
+            f_log = (-GRAVITY * 2.0 * (qx * qz - qw * qy), -GRAVITY * 2.0 * (qy * qz + qw * qx),
+                     -GRAVITY * bzz)
+            if need[j]:
+                rec_i.append(j)
+                rec.append((wx, wy, wz, wdx, wdy, wdz, *f_log, qw, qx, qy, qz,
+                            px, py, pz, vx, vy, vz))
+            continue
+        on_ground = False
+        wdx = k_x * s_roll - d_x * wx + b_x
+        wdy = k_y * s_pitch - d_y * wy + b_y
+        wdz = k_z * s_yaw - d_z * wz + b_z
+        if need[j]:
+            rec_i.append(j)
+            rec.append((wx, wy, wz, wdx, wdy, wdz, 0.0, 0.0, f_z, qw, qx, qy, qz,
+                        px, py, pz, vx, vy, vz))
+
+        # --- integration (semi-implicit Euler) ---
+        wx += sim_dt * wdx
+        wy += sim_dt * wdy
+        wz += sim_dt * wdz
+        h = 0.5 * sim_dt
+        qw, qx, qy, qz = (qw - h * (qx * wx + qy * wy + qz * wz),
+                          qx + h * (qw * wx + qy * wz - qz * wy),
+                          qy + h * (qw * wy - qx * wz + qz * wx),
+                          qz + h * (qw * wz + qx * wy - qy * wx))
+        norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+        qw, qx, qy, qz = qw / norm, qx / norm, qy / norm, qz / norm
+        vx += sim_dt * an
+        vy += sim_dt * ae
+        vz += sim_dt * ad
+        px += sim_dt * vx
+        py += sim_dt * vy
+        pz += sim_dt * vz
+        if pz > 0.0:  # touchdown: held level and still from here
+            on_ground, done = True, t >= descent
+            pz = vx = vy = vz = wx = wy = wz = 0.0
+            yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+            qw, qx, qy, qz = math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)
+
+    # --- logged topics -----------------------------------------------------------------------
+    recorded = np.asarray(rec)
+    at = np.searchsorted(np.asarray(rec_i), i_rate)
+    fast = recorded[at]
+    t_rate = i_rate / MODEL_SIM_HZ
+    sos = butter(2, min(float(o["dgyro_cutoff_hz"]), 0.45 * rate_hz), fs=rate_hz, output="sos")
+    wdot = sosfilt(sos, fast[:, 3:6], axis=0)
+    wdot += rng.normal(0.0, float(o["wdot_noise"]), wdot.shape)
+    force = fast[:, 6:9] + rng.normal(0.0, float(o["fz_noise"]), (len(fast), 3))
+    q = fast[:, 9:13].T
+    slow = recorded[np.searchsorted(np.asarray(rec_i), i_pos)]
+    t_pos = i_pos / MODEL_SIM_HZ
+
+    i_motor = np.round(_grid(duration, motor_rate_hz) * MODEL_SIM_HZ).astype(int)
+    commands = np.asarray(cmds)[i_motor // per]
+    controls = np.full((12, len(i_motor)), np.nan)
+    controls[:n_rot] = commands.T
+
+    hover = _curve_inverse(GRAVITY * mass / (n_rot * t_max), a)
+    in_air = (t10 >= takeoff) & (t10 < land)
+    mean_command = np.interp(t10, i_motor / MODEL_SIM_HZ, commands.mean(axis=1))
+    current = 1.0 + 40.0 * mean_command
+    discharged_mah = np.cumsum(current) * 0.1 / 3.6
+    capacity_mah = 5000.0
+
+    topics: dict[tuple[str, int], dict[str, np.ndarray]] = {
+        **_offboard_state_topics(t10, ev),
+        ("vehicle_local_position", 0): _local_position_topic(
+            t_pos, slow[:, 13:16], slow[:, 16:19]),
+        ("vehicle_attitude", 0): _topic(
+            t_rate, **{f"q[{i}]": q[i] for i in range(4)},
+            quat_reset_counter=np.zeros(len(t_rate), np.uint8)),
+        ("vehicle_angular_velocity", 0): _topic(
+            t_rate, **{f"xyz[{i}]": fast[:, i] for i in range(3)},
+            **{f"xyz_derivative[{i}]": wdot[:, i] for i in range(3)}),
+        ("vehicle_acceleration", 0): _topic(
+            t_rate, **{f"xyz[{i}]": force[:, i] for i in range(3)}),
+        ("actuator_motors", 0): _topic(
+            i_motor / MODEL_SIM_HZ, **{f"control[{i}]": controls[i] for i in range(12)}),
+        ("hover_thrust_estimate", 0): _topic(
+            t10, hover_thrust=np.full(len(t10), hover * (1.0 + float(o["hover_thrust_error"]))),
+            valid=in_air.astype(np.int8)),
+    }
+    if o["voltage"]:
+        topics[("battery_status", 0)] = _topic(
+            t10, voltage_v=v10, current_a=current, discharged_mah=discharged_mah,
+            remaining=np.clip(1.0 - discharged_mah / capacity_mah, 0.0, 1.0))
+
+    params = {
+        "SYS_AUTOSTART": 4001.0, "MAV_TYPE": float({6: 13, 8: 14}.get(n_rot, 2)),
+        "CA_ROTOR_COUNT": float(n_rot), "THR_MDL_FAC": a_ctrl,
+        "IMU_DGYRO_CUTOFF": float(o["dgyro_cutoff_hz"]), "MPC_THR_HOVER": 0.5,
+    }
+    for i in range(n_rot):
+        params.update({
+            f"CA_ROTOR{i}_PX": float(xs[i]), f"CA_ROTOR{i}_PY": float(ys[i]),
+            f"CA_ROTOR{i}_PZ": 0.0, f"CA_ROTOR{i}_AX": 0.0, f"CA_ROTOR{i}_AY": 0.0,
+            f"CA_ROTOR{i}_AZ": -1.0, f"CA_ROTOR{i}_KM": float(spins[i]) * MODEL_KM,
+        })
+    messages = [
+        LogMessage(arm, "info", "[commander] Armed by external command"),
+        LogMessage(takeoff, "info", "[commander] Takeoff detected"),
+        LogMessage(land, "info", "[commander] Landing detected"),
+        LogMessage(disarm, "info", "[commander] Disarmed by landing"),
+    ]
+    return FlightLog(
+        path=None, duration_s=duration, start_time_utc=START_TIME_UTC, topics=topics,
         logged_topics=sorted(topics), params=params, default_params={}, changed_params=[],
         messages=messages,
         info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},

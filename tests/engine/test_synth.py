@@ -1,14 +1,17 @@
 import numpy as np
 import pytest
-from scipy.signal import cont2discrete, correlate, lfilter
+from scipy.signal import butter, cont2discrete, correlate, lfilter, sosfilt
 
 from spectra_flight.engine.topic_map import get, resolve
 from tests.synth import (
     ACRO_RATE_SCALE,
     DRAG_EVENTS,
     EVENTS,
+    GRAVITY,
+    MODEL_KNOBS,
     TILT_SCALE,
     drag_flight_log,
+    model_flight_log,
     quad_hover_log,
 )
 
@@ -340,5 +343,240 @@ def test_drag_flight_runs_through_the_pipeline(drag_log):
     from spectra_flight.engine.pipeline import analyze_log
 
     results, _ = analyze_log(drag_log)
+    assert results.vehicle["vehicle_class"] == "multicopter"
+    assert not [f.id for f in results.findings if f.id.endswith(".error")]
+
+
+# --- the model flight --------------------------------------------------------------------
+#
+# The truth is rebuilt here from the logged commands, rates, attitude, velocity and voltage
+# with the model's equations, written out independently of the generator:
+#     tau_m dub/dt = u(t - tau_d) - ub,  f = (1 - a) ub + a ub^2,  g = f (V / V_ref)^c
+#     f_z = -(T_max/m) sum g - mu_z w_z
+#     wdot = (T_max/I) (sum -y g, sum x g, kappa sum s g) - d w + b
+
+
+def _in_air(log):
+    landed = get(log, "land.landed")
+    takeoff = first_time(landed, lambda y: y == 0)
+    land = first_time(landed, lambda y: (y == 1) & (landed.t > takeoff))
+    return takeoff, land
+
+
+def _hover_command(knobs):
+    a = knobs["a"]
+    need = GRAVITY * knobs["mass_kg"] / (len(knobs["positions"]) * knobs["t_max_n"])
+    return (-(1 - a) + np.sqrt((1 - a) ** 2 + 4 * a * need)) / (2 * a)
+
+
+def _model_truth(log, **overrides):
+    """True wdot (n, 3) and body z specific force (n,) at the angular-velocity times."""
+    k = {**MODEL_KNOBS, **overrides}
+    av = log.topics[("vehicle_angular_velocity", 0)]
+    t = av["timestamp"]
+    motors = log.topics[("actuator_motors", 0)]
+    assert np.array_equal(motors["timestamp"], t)
+    n = len(k["positions"])
+    u = np.stack([motors[f"control[{i}]"] for i in range(n)], axis=1)
+    dt = 1.0 / k["rate_hz"]
+    lag = int(round(k["tau_d"] / dt))
+    assert abs(lag * dt - k["tau_d"]) < 1e-12  # the commands are held on the log's grid
+    u_del = np.vstack([np.zeros((lag, n)), u[:len(u) - lag]])
+    e = np.exp(-dt / k["tau_m"])
+    ub = lfilter([0.0, 1.0 - e], [1.0, -e], u_del, axis=0)
+    g = (1 - k["a"]) * ub + k["a"] * ub ** 2
+    if k["voltage"]:
+        battery = log.topics[("battery_status", 0)]
+        takeoff, land = _in_air(log)
+        tb, vb = battery["timestamp"], battery["voltage_v"]
+        v_ref = np.median(vb[(tb >= takeoff) & (tb < land)])
+        g = g * ((np.interp(t, tb, vb) / v_ref) ** k["volt_exp"])[:, None]
+    x = np.array([p[0] for p in k["positions"]])
+    y = np.array([p[1] for p in k["positions"]])
+    s = np.array(k["spins"], dtype=float)
+    ixx, iyy, izz = k["inertia"]
+    w = np.stack([av[f"xyz[{i}]"] for i in range(3)], axis=1)
+    torque = np.stack([k["t_max_n"] / ixx * (g @ -y), k["t_max_n"] / iyy * (g @ x),
+                       k["t_max_n"] * k["kappa"] / izz * (g @ s)], axis=1)
+    wdot = torque - np.asarray(k["damping"]) * w + np.asarray(k["trim"])
+    att = log.topics[("vehicle_attitude", 0)]
+    assert np.array_equal(att["timestamp"], t)
+    r = _dcm(np.stack([att[f"q[{i}]"] for i in range(4)]))
+    pos = log.topics[("vehicle_local_position", 0)]
+    v = np.stack([np.interp(t, pos["timestamp"], pos[f"v{a}"]) for a in "xyz"], axis=1)
+    w_z = np.einsum("ni,ni->n", r[:, :, 2], v)
+    f_z = -k["t_max_n"] / k["mass_kg"] * g.sum(axis=1) - k["mu_z"] * w_z
+    return t, wdot, f_z
+
+
+def _window(log, t):
+    takeoff, land = _in_air(log)
+    return (t >= takeoff + 3.0) & (t <= land - 3.0)
+
+
+@pytest.fixture(scope="module")
+def model_log():
+    return model_flight_log()
+
+
+@pytest.fixture(scope="module")
+def clean_model_log():
+    return model_flight_log(wdot_noise=0.0, fz_noise=0.0)
+
+
+def _filtered(wdot, knobs):
+    sos = butter(2, knobs["dgyro_cutoff_hz"], fs=knobs["rate_hz"], output="sos")
+    return sosfilt(sos, wdot, axis=0)
+
+
+def test_model_flight_logs_the_true_angular_acceleration_through_the_dgyro_filter(
+        clean_model_log, model_log):
+    for log, noise in ((clean_model_log, 0.0), (model_log, MODEL_KNOBS["wdot_noise"])):
+        t, wdot, _ = _model_truth(log)
+        av = log.topics[("vehicle_angular_velocity", 0)]
+        logged = np.stack([av[f"xyz_derivative[{i}]"] for i in range(3)], axis=1)
+        inside = _window(log, t)
+        error = (logged - _filtered(wdot, MODEL_KNOBS))[inside]
+        rms = np.sqrt((error ** 2).mean(axis=0))
+        if noise == 0.0:
+            assert rms.max() < 1e-6, rms
+        else:
+            assert (rms < 4 * noise).all() and (rms > 0.5 * noise).all(), rms
+    # the doublets drive every axis well above the noise (yaw has the least authority)
+    assert (np.abs(wdot[inside]).max(axis=0) > 4 * MODEL_KNOBS["wdot_noise"]).all()
+    assert (np.abs(wdot[inside]).max(axis=0)[:2] > 20 * MODEL_KNOBS["wdot_noise"]).all()
+
+
+def test_model_flight_specific_force_is_the_vertical_model(clean_model_log):
+    t, _, f_z = _model_truth(clean_model_log)
+    acc = clean_model_log.topics[("vehicle_acceleration", 0)]
+    assert np.array_equal(acc["timestamp"], t)
+    inside = _window(clean_model_log, t)
+    assert np.abs(acc["xyz[2]"] - f_z)[inside].max() < 0.01
+
+
+def test_model_flight_hovers_at_the_true_hover_command(model_log):
+    motors = model_log.topics[("actuator_motors", 0)]
+    t = motors["timestamp"]
+    takeoff, land = _in_air(model_log)
+    inside = (t >= takeoff + 8.0) & (t <= land - 10.0)
+    summed = sum(motors[f"control[{i}]"] for i in range(4))[inside]
+    assert summed.mean() / 4 == pytest.approx(_hover_command(MODEL_KNOBS), rel=0.01)
+    assert np.isnan(motors["control[4]"]).all() and np.isnan(motors["control[11]"]).all()
+
+
+def test_model_flight_stays_level_and_high(model_log):
+    att = model_log.topics[("vehicle_attitude", 0)]
+    q = np.stack([att[f"q[{i}]"] for i in range(4)])
+    tilt = np.degrees(np.arccos(np.clip(_dcm(q)[:, 2, 2], -1.0, 1.0)))
+    assert tilt.max() < 30.0
+    assert tilt.max() > 5.0  # the doublets do tilt it
+    pos = model_log.topics[("vehicle_local_position", 0)]
+    takeoff, land = _in_air(model_log)
+    between = (pos["timestamp"] >= takeoff + 6.0) & (pos["timestamp"] <= land - 8.0)
+    assert (-pos["z"][between] > 3.0).all()
+    assert np.hypot(pos["x"], pos["y"]).max() < 5.0
+    assert land - takeoff > 200.0
+
+
+def test_model_flight_battery_sags_and_can_be_left_out(model_log):
+    battery = model_log.topics[("battery_status", 0)]
+    v = battery["voltage_v"]
+    assert v[0] == pytest.approx(MODEL_KNOBS["v_start"], abs=0.01)
+    assert v[-1] == pytest.approx(MODEL_KNOBS["v_end"], abs=0.01)
+    assert np.all(np.diff(v) < 0)
+    bare = model_flight_log(voltage=False, duration_s=60.0, wdot_noise=0.0)
+    assert ("battery_status", 0) not in bare.topics
+    t, wdot, _ = _model_truth(bare, voltage=False)
+    av = bare.topics[("vehicle_angular_velocity", 0)]
+    logged = np.stack([av[f"xyz_derivative[{i}]"] for i in range(3)], axis=1)
+    assert np.abs(logged - _filtered(wdot, MODEL_KNOBS))[_window(bare, t)].max() < 1e-6
+
+
+def test_model_flight_hover_thrust_estimate(model_log):
+    for log, error in ((model_log, 0.0),
+                       (model_flight_log(hover_thrust_error=0.2, duration_s=60.0), 0.2)):
+        est = log.topics[("hover_thrust_estimate", 0)]
+        valid = est["valid"] == 1
+        takeoff, land = _in_air(log)
+        assert np.array_equal(valid, (est["timestamp"] >= takeoff) & (est["timestamp"] < land))
+        assert est["hover_thrust"][valid] == pytest.approx(
+            _hover_command(MODEL_KNOBS) * (1 + error), rel=1e-12)
+
+
+def test_model_flight_parameters(model_log):
+    p = model_log.params
+    assert p["CA_ROTOR_COUNT"] == 4.0
+    for i, ((x, y), s) in enumerate(zip(MODEL_KNOBS["positions"], MODEL_KNOBS["spins"],
+                                        strict=True)):
+        assert (p[f"CA_ROTOR{i}_PX"], p[f"CA_ROTOR{i}_PY"], p[f"CA_ROTOR{i}_PZ"]) == (x, y, 0.0)
+        assert (p[f"CA_ROTOR{i}_AX"], p[f"CA_ROTOR{i}_AY"], p[f"CA_ROTOR{i}_AZ"]) == (0, 0, -1)
+        assert p[f"CA_ROTOR{i}_KM"] == s * 0.05
+    assert p["THR_MDL_FAC"] == MODEL_KNOBS["thr_mdl_fac_param"]
+    assert p["IMU_DGYRO_CUTOFF"] == MODEL_KNOBS["dgyro_cutoff_hz"]
+    assert p["MPC_THR_HOVER"] == 0.5
+    assert all(type(v) is float for v in p.values())
+    for key, data in model_log.topics.items():
+        assert np.all(np.diff(data["timestamp"]) > 0), key
+        assert {len(v) for v in data.values()} == {len(data["timestamp"])}, key
+
+
+def _samples(log):
+    from spectra_flight.engine.analyzers.base import AnalysisContext
+    from spectra_flight.engine.analyzers.model.samples import model_samples
+    from spectra_flight.engine.segments import segment_flight
+    from spectra_flight.engine.vehicle import detect_vehicle
+
+    return model_samples(AnalysisContext(log, detect_vehicle(log), segment_flight(log)))
+
+
+def test_model_flight_gives_dynamic_samples(model_log):
+    found = _samples(model_log)
+    assert found.dynamic is True
+    assert found.u.shape == (len(found.t), 4)
+    assert found.voltage is not None
+    assert found.hover_thrust == pytest.approx(_hover_command(MODEL_KNOBS))
+    assert found.thr_mdl_fac == MODEL_KNOBS["thr_mdl_fac_param"]
+    assert found.dgyro_cutoff_hz == MODEL_KNOBS["dgyro_cutoff_hz"]
+    assert found.t[-1] - found.t[0] > 200.0
+
+
+def test_model_flight_coaxial_x8():
+    quad = MODEL_KNOBS["positions"]
+    positions = tuple(p for p in quad for _ in range(2))
+    spins = tuple(s * sign for s in MODEL_KNOBS["spins"] for sign in (1, -1))
+    knobs = {"positions": positions, "spins": spins, "mass_kg": 2.0}
+    log = model_flight_log(**knobs, duration_s=60.0, wdot_noise=0.0)
+    assert log.params["CA_ROTOR_COUNT"] == 8.0
+    assert log.params["CA_ROTOR1_PX"] == log.params["CA_ROTOR0_PX"]
+    assert log.params["CA_ROTOR1_KM"] == -log.params["CA_ROTOR0_KM"]
+    found = _samples(log)
+    assert found.dynamic is True and found.u.shape[1] == 8
+    t, wdot, _ = _model_truth(log, **knobs)
+    av = log.topics[("vehicle_angular_velocity", 0)]
+    logged = np.stack([av[f"xyz_derivative[{i}]"] for i in range(3)], axis=1)
+    assert np.abs(logged - _filtered(wdot, MODEL_KNOBS))[_window(log, t)].max() < 1e-6
+
+
+def test_model_flight_knobs():
+    with pytest.raises(TypeError):
+        model_flight_log(no_such_knob=1)
+    with pytest.raises(ValueError):
+        model_flight_log(positions=((0.2, 0.2), (-0.2, -0.2)), spins=(1, 1, -1))
+    calm = model_flight_log(doublets=False, vertical_steps=False, duration_s=60.0,
+                            wdot_noise=0.0, rate_hz=125.0, motor_rate_hz=50.0)
+    av = calm.topics[("vehicle_angular_velocity", 0)]
+    assert np.median(np.diff(av["timestamp"])) == pytest.approx(1 / 125.0)
+    motors = calm.topics[("actuator_motors", 0)]
+    assert np.median(np.diff(motors["timestamp"])) == pytest.approx(1 / 50.0)
+    takeoff, land = _in_air(calm)
+    inside = (av["timestamp"] > takeoff + 8.0) & (av["timestamp"] < land - 10.0)
+    assert np.abs(av["xyz_derivative[0]"][inside]).max() < 1.0  # no doublets
+
+
+def test_model_flight_runs_through_the_pipeline(model_log):
+    from spectra_flight.engine.pipeline import analyze_log
+
+    results, _ = analyze_log(model_log)
     assert results.vehicle["vehicle_class"] == "multicopter"
     assert not [f.id for f in results.findings if f.id.endswith(".error")]
