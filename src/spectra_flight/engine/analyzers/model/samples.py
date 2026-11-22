@@ -23,7 +23,8 @@ from ..base import AnalysisContext, NotApplicable
 from ..drag.samples import EDGE_TRIM_S, _dcm, _quaternion_at, _stacked, min_height
 
 MIN_DYNAMIC_RATE_HZ = 100.0
-GAP_S = 0.1  # a gap longer than this in a topic splits a stretch
+GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stretch
+GAP_PERIODS = 2.5  # a topic's gap threshold is at least this many of its sample periods
 SATURATION_S = 0.05  # a motor pinned at 0 or 1 for longer than this drops its samples
 MAX_ROTORS = 12  # motors.output0..11
 
@@ -59,8 +60,16 @@ def _rate_hz(t: np.ndarray) -> float:
     return 1.0 / step if step > 0.0 else 0.0
 
 
+def _gap_s(t: np.ndarray) -> float:
+    """The step over which a topic counts as having a gap: GAP_S, or 2.5 of its own periods
+    when it is logged slower than that allows (a 10 Hz topic steps 0.1 s every sample)."""
+    return max(GAP_S, GAP_PERIODS * float(np.median(np.diff(t)))) if len(t) > 1 else GAP_S
+
+
 def _gaps(t: np.ndarray) -> list[tuple[float, float]]:
-    return [(float(t[i]), float(t[i + 1])) for i in np.nonzero(np.diff(t) > GAP_S)[0]]
+    return [
+        (float(t[i]), float(t[i + 1])) for i in np.nonzero(np.diff(t) > _gap_s(t))[0]
+    ]
 
 
 def _cutoff(params: dict[str, float], name: str) -> float | None:
@@ -169,7 +178,7 @@ def model_samples(
 
     t = t_av[keep]
     span_kept = span_id[keep]
-    new = np.concatenate([[True], (np.diff(t) > GAP_S) | (span_kept[1:] != span_kept[:-1])])
+    new = np.concatenate([[True], (np.diff(t) > _gap_s(t_av)) | (span_kept[1:] != span_kept[:-1])])
     stretch = np.cumsum(new) - 1
 
     # --- body z air velocity -------------------------------------------------------------

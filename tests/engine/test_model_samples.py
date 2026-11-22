@@ -130,6 +130,20 @@ def test_motors_pinned_at_one_drop_samples_when_long_only():
     assert window.sum() == ((base.t >= 30.0) & (base.t < 30.03)).sum() > 0
 
 
+def test_motors_at_10_hz_give_long_stretches(log):
+    motors = log.topics[("actuator_motors", 0)]
+    every = slice(None, None, 25)  # 250 Hz -> 10 Hz
+    slow = dataclasses.replace(log, topics={
+        **log.topics, ("actuator_motors", 0): {k: v[every] for k, v in motors.items()}})
+    found = model_samples(context(slow))
+    assert found.motor_rate_hz == pytest.approx(10.0, rel=0.01)
+    assert found.dynamic is False
+    lengths = np.bincount(found.stretch)
+    spans = len(context(slow).segments.in_air)
+    assert len(lengths) < 3 * spans
+    assert lengths.max() / found.rate_hz > 10.0
+
+
 def test_low_rate_is_not_dynamic():
     log = with_force(quad_hover_log(rate_hz=50.0))
     found = model_samples(context(log))
