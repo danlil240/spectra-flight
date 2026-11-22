@@ -15,11 +15,12 @@ return and land. About 15 minutes.
 (`AttitudeRate`, 50 Hz) from a loop in this script that holds the height, the attitude and the
 position between the manoeuvres: 10 s of trim hover, then five doublets on each of roll, pitch
 and yaw rate (0.5 s at +A, then 0.5 s at -A, open loop on that axis; 40 deg/s on roll and
-pitch, which tilts the vehicle about 20 deg, 60 deg/s on yaw) and five vertical steps (the
-thrust at +15 % of the trim for 1 s, then at -15 %), each followed by 4 s of hold; the whole
-set twice. Then Position mode and land. About 5 minutes. It is the flight the model fit
-(`model`) needs: the rotational parts are graded on the doublets, the thrust on the summed
-command's spread.
+pitch, which tilts the vehicle about 20 deg, each started once the tilt is under 5 deg or after
+10 s; 60 deg/s on yaw) and five vertical steps (the thrust at +15 % of the trim for 1 s, then
+at -15 %), each followed by 4 s of hold; the whole set twice. Then Position mode and land.
+About 5 minutes. A tilt over 28 deg stops the pattern: the vehicle lands and fly.py exits 1.
+It is the flight the model fit (`model`) needs: the rotational parts are graded on the
+doublets, the thrust on the summed command's spread.
 
 Centred sticks are sent at 20 Hz from before the first mode change to the landing, so that no
 mode sees manual control lost.
@@ -77,6 +78,9 @@ MODEL_SETTLE_S = 4.0  # hold after each doublet and each half of a vertical step
 MODEL_RATE_DEG_S = {"roll": 40.0, "pitch": 40.0, "yaw": 60.0}  # 40 deg/s for 0.5 s: 20 deg
 MODEL_STEP = 0.15  # the vertical steps: the thrust at (1 +- this) times the trim
 MODEL_STEP_S = 1.0
+MODEL_LEVEL_DEG = 5.0  # a roll or pitch doublet starts only once the tilt is under this ...
+MODEL_LEVEL_TIMEOUT_S = 10.0  # ... or after this long holding (then flown anyway, and logged)
+MODEL_TILT_ABORT_DEG = 28.0  # beyond this the pattern stops, and the vehicle lands (exit 1)
 G = 9.81
 # The holding loop between manoeuvres: height (on accelerations, m/s^2 per m, per m/s, per m s),
 # position (m/s^2 per m and per m/s, as a tilt) and attitude (deg/s per deg).
@@ -336,19 +340,42 @@ class Holder:
         return AttitudeRate(rates["roll"], rates["pitch"], rates["yaw"],
                             max(0.05, min(0.95, thrust)))
 
+    def tilt_deg(self) -> float:
+        att = self.state["att"]
+        return max(abs(att.roll_deg), abs(att.pitch_deg))
+
     async def fly(self, seconds: float, open_axes: dict | None = None,
                   thrust: float | None = None) -> None:
-        """Stream setpoints at MODEL_HZ for `seconds`."""
+        """Stream setpoints at MODEL_HZ for `seconds`. PatternAborted beyond
+        MODEL_TILT_ABORT_DEG of tilt."""
         loop = asyncio.get_running_loop()
         start = last = loop.time()
         while True:
             now = loop.time()
             if now - start >= seconds:
                 return
+            if self.tilt_deg() > MODEL_TILT_ABORT_DEG:
+                raise PatternAborted(f"tilt {self.tilt_deg():.0f} deg, over "
+                                     f"{MODEL_TILT_ABORT_DEG:.0f}")
             await self.drone.offboard.set_attitude_rate(
                 self.setpoint(now - last, open_axes or {}, thrust))
             last = now
             await asyncio.sleep(1.0 / MODEL_HZ)
+
+    async def level(self) -> None:
+        """Hold until the tilt is under MODEL_LEVEL_DEG, or MODEL_LEVEL_TIMEOUT_S has passed."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        while self.tilt_deg() >= MODEL_LEVEL_DEG:
+            if loop.time() - start > MODEL_LEVEL_TIMEOUT_S:
+                log(f"tilt {self.tilt_deg():.1f} deg after {MODEL_LEVEL_TIMEOUT_S:.0f} s of "
+                    "holding; the doublet is flown anyway")
+                return
+            await self.fly(0.1)
+
+
+class PatternAborted(Exception):
+    """The model pattern tilted too far; the vehicle is landed and the flight fails."""
 
 
 async def track_attitude(drone: System, state: dict) -> None:
@@ -400,23 +427,31 @@ async def fly_model(drone: System, home) -> None:
         await drone.offboard.start()
         await wait_mode(drone, FlightMode.OFFBOARD)
         log(f"offboard body rates and thrust, trim from MPC_THR_HOVER {trim:.2f}")
-        await holder.fly(MODEL_HOVER_S)
-        for round_ in range(1, MODEL_ROUNDS + 1):
-            log(f"round {round_}: trim thrust {holder.trim():.3f}")
-            for axis, rate in MODEL_RATE_DEG_S.items():
-                log(f"round {round_}: {MODEL_DOUBLETS} {axis} doublets at {rate:.0f} deg/s")
+        try:
+            await holder.fly(MODEL_HOVER_S)
+            for round_ in range(1, MODEL_ROUNDS + 1):
+                log(f"round {round_}: trim thrust {holder.trim():.3f}")
+                for axis, rate in MODEL_RATE_DEG_S.items():
+                    log(f"round {round_}: {MODEL_DOUBLETS} {axis} doublets at {rate:.0f} deg/s")
+                    for _ in range(MODEL_DOUBLETS):
+                        if axis in ("roll", "pitch"):
+                            await holder.level()
+                        await holder.fly(MODEL_HALF_S, {axis: rate})
+                        await holder.fly(MODEL_HALF_S, {axis: -rate})
+                        await holder.fly(MODEL_SETTLE_S)
+                log(f"round {round_}: {MODEL_DOUBLETS} vertical steps of "
+                    f"{100 * MODEL_STEP:.0f} % thrust")
                 for _ in range(MODEL_DOUBLETS):
-                    await holder.fly(MODEL_HALF_S, {axis: rate})
-                    await holder.fly(MODEL_HALF_S, {axis: -rate})
-                    await holder.fly(MODEL_SETTLE_S)
-            log(f"round {round_}: {MODEL_DOUBLETS} vertical steps of "
-                f"{100 * MODEL_STEP:.0f} % thrust")
-            for _ in range(MODEL_DOUBLETS):
-                for sign in (1.0, -1.0):
-                    step = holder.trim() * (1.0 + sign * MODEL_STEP)
-                    await holder.fly(MODEL_STEP_S, thrust=step)
-                    await holder.fly(MODEL_SETTLE_S)
-        log(f"manoeuvres done, trim thrust {holder.trim():.3f}")
+                    for sign in (1.0, -1.0):
+                        step = holder.trim() * (1.0 + sign * MODEL_STEP)
+                        await holder.fly(MODEL_STEP_S, thrust=step)
+                        await holder.fly(MODEL_SETTLE_S)
+            log(f"manoeuvres done, trim thrust {holder.trim():.3f}")
+        except PatternAborted as exc:
+            aborted = exc
+            log(f"pattern aborted: {exc}; landing")
+        else:
+            aborted = None
         await drone.offboard.stop()
     finally:
         for task in tasks:
@@ -430,6 +465,8 @@ async def fly_model(drone: System, home) -> None:
     await first(drone.telemetry.in_air(), lambda a: not a, 120, "landing")
     await first(drone.telemetry.armed(), lambda a: not a, 30, "disarm")
     log("landed and disarmed")
+    if aborted is not None:
+        raise aborted  # the flight is not the pattern: exit 1
 
 
 PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model}

@@ -8,14 +8,18 @@ are Claude's; those that change a reading of the design or the plan are R-n belo
 to look at again are under "Calls to review".
 
 **The headline.** On SIH the thrust per kg comes back within 0.2 % and moves with `SIH_T_MAX`
-(5 → 7 N: 5.002 → 7.002 m/s²), and the hover command matches SIH's to 0.1 %. The rotational
-parts do not meet the spec's acceptance: the pitch effectiveness is 9 to 15 % low, yaw 4 to 6 %,
-the damping 20 to 54 % low or not determined, and the delay plus lag 6 to 19 ms short, several
-of them graded A or B. The cause is found and is not in the code (R-8): SIH's gyro noise is
+(5 → 7 N: 5.002 → 7.002 m/s²), and the hover command matches SIH's to the third decimal (the
+tests hold it to 1 %). The rotational parts do not meet the spec's acceptance: the pitch
+effectiveness is 9 to 15 % low, yaw 4 to 6 %, roll −5.6 % on the stock run's `analyze` (within
+5 % elsewhere), the stock run's I_yy +13 to +18 %, the damping 14 to 54 % low or not determined,
+and the delay plus lag 3 to 17 ms short (beyond the 10 ms on the changed run), several of them
+graded A or B. The thrust curve's `a` was not tested: the flights' steps are too small to fit
+it, so it is held at `THR_MDL_FAC` 0. The cause is found and is not in the code (R-8): SIH's gyro noise is
 large and PX4's rate loop feeds it into the motor commands, so the equation-error fit's
 measurement noise is correlated with its regressor. The same samples with SIH's noise-free
-ground truth in place of the logged rates fit within the acceptance (effectiveness within 2 %).
-Fixing it is a design choice (a lower fit band, or instrumental variables), left open below.
+ground truth in place of the logged rates and angular acceleration fit within the acceptance
+(effectiveness within 2 %, damping within 3 %). The controller ruled (R9 of the plan's ledger)
+that a follow-up task adds an instrumental-variables solve for it.
 
 ## What was built
 
@@ -90,8 +94,8 @@ with `CA_ROTORn_PX/PY` at ±1 m in the order (1, 1), (−1, −1), (1, −1), (�
 ±0.2 m (`SIH_L_ROLL`, `SIH_L_PITCH`) in that order, `mass_kg` = `SIH_MASS` = 1, and
 `torque_to_thrust_m` = `SIH_Q_MAX/SIH_T_MAX` (0.02 and 0.0214286). So: thrust per kg
 `T_MAX/MASS`; `eff_x = T_MAX/IXX`, `eff_y = T_MAX/IYY` per metre of arm; `eff_z = Q_MAX/IZZ`;
-inertia `IXX/IYY/IZZ`; damping `KDW/I`; `mu_z = KDV/MASS`; delay plus lag `T_TAU` plus SIH's
-step latency.
+inertia `IXX/IYY/IZZ`; damping `KDW/I`; `mu_z = KDV/MASS`; no delay, and the lag
+`−dt/ln(1 − dt/T_TAU)` (below).
 
 **SIH's step latency** (R-12) is 0 in the model's convention. SIH reads the latest
 `actuator_outputs_sim` at each 4 ms step, so the command logged at step `t_k` acts from
@@ -101,18 +105,28 @@ latency L and compared with the change of the noise-free `vehicle_angular_veloci
 over each logged interval (both through one 8 Hz low-pass), give R² 0.99997 to 1.00000 on all
 three axes and the damping `SIH_KDW/I` to 0.4 % at L = 0, on both runs and on `stock-1`; 2 ms
 either way lowers R² (to 0.9992 to 0.9999) and moves the damping by 8 to 18 %
-(`test_sih_step_latency_is_the_held_step`). `actuator_motors` and the ground truth are on SIH's
-4 ms grid (`timestamp` = `timestamp_sample`). One refinement: SIH's Euler lag has the time
-constant of an exact lag of 48 ms for 50 and 78 ms for 80, 2 ms under `SIH_T_TAU`; the
-acceptance's 10 ms covers it, so the truth stays `SIH_T_TAU`.
+(`test_sih_step_latency_is_the_held_step` replays the two model runs at L = 0 and ±2 ms and
+holds R² over 0.9999, the damping within 1 % at 0, and 0 better than ±2 ms on every axis; the
+`stock-1` numbers come from the same replay run by hand). `actuator_motors` and the ground truth are on SIH's 4 ms
+grid (`timestamp` = `timestamp_sample`).
+
+**SIH's lag in the model's convention** (R-12, corrected in the review's fix round): SIH's
+per-step Euler lag, `u ← u + dt/T_TAU·(cmd − u)`, is the model's exact held-step lag
+`ub[k] = e·ub[k−1] + (1 − e)·x[k−1]` (`fit.py`) with `e = 1 − dt/T_TAU`, that is with
+`τ_m = −dt/ln(1 − dt/T_TAU)`: 47.97 ms for 50 and 77.98 ms for 80 at dt = 4 ms, and no delay.
+The tests compute it with dt read from each log (the median step of `actuator_motors`). The
+first version of this record and the tests took `SIH_T_TAU` itself; that put the stock run's
+`analyze` delay plus lag 0.5 ms outside the 10 ms, where it is 8.5 ms inside.
 
 ### The numbers
 
 `analyze` is what `run_sitl.sh` writes (240 s at 100 Hz); `model` is `spectra-flight model` on
 the run alone (all samples, 250 Hz). Interval: 90 %. Pass: the spec's acceptance (5 % on thrust
 and effectiveness, with the truth inside the interval or within 2 % of it; 10 % on inertia;
-30 % on damping; 10 ms on delay plus lag; `a` within 0.05 of 0; `c` held or its interval
-holding 0).
+30 % on damping; 10 ms on delay plus lag; `c` held or its interval holding 0). The spec's
+"`a` within 0.05 of 0" is not tested by these flights: the ±15 % steps span 0.82 of the summed
+command against the 1.60 needed, so `a` is held at `THR_MDL_FAC` 0 (the tests pin that it is
+held).
 
 **model-stock**
 
@@ -121,16 +135,16 @@ holding 0).
 | thrust_per_kg | 5 | 5.002 (4.987 to 5.017) | C | yes (+0.0 %) | 4.992 (4.977 to 5.006) | C | yes (−0.2 %) |
 | eff_x | 200 | 188.9 (180.8 to 204.3) | B | no (−5.6 %) | 191.3 (185.5 to 200.2) | B | yes (−4.3 %) |
 | eff_y | 200 | 169.2 (165.3 to 179.7) | B | no (−15.4 %) | 177.4 (174.5 to 183.6) | A | no (−11.3 %) |
-| eff_z | 3.333 | 3.137 (3.122 to 3.160) | A | no (−5.9 %) | 3.187 (3.175 to 3.214) | A | no (−4.4 %, interval) |
+| eff_z | 3.333 | 3.137 (3.122 to 3.160) | A | no (−5.9 %) | 3.187 (3.175 to 3.214) | A | value yes (−4.4 %), interval no |
 | inertia_xx | 0.025 | 0.02648 (0.02441 to 0.02774) | C | yes (+5.9 %) | 0.02609 (0.02485 to 0.02699) | C | yes (+4.4 %) |
 | inertia_yy | 0.025 | 0.02956 (0.02776 to 0.03035) | C | no (+18.2 %) | 0.02814 (0.02711 to 0.02869) | C | no (+12.6 %) |
 | inertia_zz | 0.03 | 0.03189 (0.03156 to 0.03214) | C | yes (+6.3 %) | 0.03133 (0.03096 to 0.03154) | C | yes (+4.4 %) |
 | damp_x | 1 | not determined | none | no | 0.464 (0.186 to 0.585) | C | no (−53.6 %) |
 | damp_y | 1 | 0.591 (0.464 to 0.633) | B | no (−40.9 %) | 0.731 (0.659 to 0.771) | A | yes (−26.9 %) |
 | damp_z | 0.8333 | 0.673 (0.641 to 0.695) | A | yes (−19.2 %) | 0.720 (0.703 to 0.738) | A | yes (−13.7 %) |
-| delay + lag | 50 ms | 39.5 ms (39.6 to 40.6) | B | no (−10.5 ms) | 44.5 ms (44.0 to 45.2) | B | yes (−5.5 ms) |
+| delay + lag | 47.97 ms | 39.5 ms (39.6 to 40.6) | B | yes (−8.5 ms) | 44.5 ms (44.0 to 45.2) | B | yes (−3.4 ms) |
 | mu_z (no criterion) | 1 | 0.887 (0.829 to 0.934) | C | −11 % | 0.862 (0.806 to 0.908) | C | −14 % |
-| a | 0 | 0, held at `THR_MDL_FAC` | none | yes | 0, held | none | yes |
+| a | 0 | 0, held at `THR_MDL_FAC` | none | held (not tested) | 0, held | none | held (not tested) |
 | c | 0 | 0 | C | yes | 0 | C | yes |
 
 **model-changed**
@@ -147,15 +161,15 @@ holding 0).
 | damp_x | 0.625 | not determined | none | no | not determined | none | no |
 | damp_y | 0.5 | not determined | none | no | not determined | none | no |
 | damp_z | 0.4167 | 0.194 (0.133 to 0.228) | B | no (−53.5 %) | 0.195 (0.153 to 0.233) | B | no (−53.2 %) |
-| delay + lag | 80 ms | 62.4 ms (57.4 to 65.1) | C | no (−17.6 ms) | 61.4 ms (58.5 to 63.8) | B | no (−18.6 ms) |
+| delay + lag | 77.98 ms | 62.4 ms (57.4 to 65.1) | C | no (−15.6 ms) | 61.4 ms (58.5 to 63.8) | B | no (−16.6 ms) |
 | mu_z (no criterion) | 1 | 0.904 (0.827 to 0.953) | C | −10 % | 0.857 (0.781 to 0.920) | C | −14 % |
-| a | 0 | 0, held | none | yes | 0, held | none | yes |
+| a | 0 | 0, held at `THR_MDL_FAC` | none | held (not tested) | 0, held | none | held (not tested) |
 | c | 0 | 0 | C | yes | 0 | C | yes |
 
 **The changed run against the stock run** (`analyze`, the ratio changed/stock against SIH's):
 thrust per kg 1.400 (1.400) yes; eff_x 0.957 (0.875) no, +9 %; eff_y 0.756 (0.700) no, +8 %;
 eff_z 0.747 (0.750) yes; inertia 1.46, 1.85, 2.01 (1.6, 2.0, 2.0) yes; damp_z 0.29 (0.50) no;
-damp_x, damp_y not determined; delay plus lag +22.9 ms (+30 ms) yes. The fit follows the
+damp_x, damp_y not determined; delay plus lag +22.9 ms (+30.0 ms) yes. The fit follows the
 thrust, the yaw and the inertia; the roll and pitch ratios carry the bias.
 
 **Hover**: the model's hover command 0.490 and 0.350 against SIH's `g/(4·T_MAX/MASS)` 0.490
@@ -245,8 +259,8 @@ The cause was found before any tolerance was touched (the design's Step 5):
    | model-stock | 196.8 (−1.6 %) | 197.6 (−1.2 %) | 3.323 (−0.3 %) | 1.009, 1.003, 0.831 | 45.7 ms (all lag) | 0.999, 0.999, 1.000 |
    | model-changed | 172.9 (−1.2 %) | 138.7 (−0.9 %) | 2.491 (−0.4 %) | 0.640, 0.503, 0.415 | 75.6 ms (all lag) | 0.999, 0.999, 1.000 |
 
-   (`test_sih_ground_truth_rates_give_the_acceptance`.) The truth's delay plus lag here is the
-   Euler-equivalent 48 and 78 ms.
+   (`test_sih_ground_truth_swaps`, "rates and derivative": effectiveness within 2 %, damping
+   within 3 %, delay plus lag within 5 ms of 47.97 and 77.98 ms.)
 2. **The difference is SIH's gyro noise.** `sih.cpp` adds `noiseGauss3f(0.14, 0.07, 0.03)`
    rad/s to the gyro at every 250 Hz step. The logged `xyz_derivative` is the true derivative
    (gain 1.00 to 1.09 against the ground truth through PX4's 30 Hz filter) plus a residual of
@@ -255,8 +269,12 @@ The cause was found before any tolerance was touched (the design's Step 5):
    (0.94 rad/s² rms on model-stock): SIH's roll gyro noise is about 8°/s per sample.
 3. **The noise is fed back, so it biases the fit.** Uncorrelated measurement noise would only
    widen the intervals. Keeping the ground-truth rates but the logged derivative reproduces the
-   logged fit (eff_x 192, eff_y 178, eff_z 3.20 on stock); keeping the logged rates with the
-   ground-truth derivative gives 194, 196, 3.31. So it is the noise in the measured
+   logged fit (eff_x 192, eff_y 178, eff_z 3.20 on stock; 168, 126, 2.35 on changed); keeping
+   the logged rates with the ground-truth derivative gives 194, 196, 3.31 and 171, 138, 2.48
+   (all within 3.2 %, damping within 2.6 %). Both swaps are tests
+   (`test_sih_ground_truth_swaps`: "rates only" keeps pitch over 8 % low and roll damping under
+   70 % of SIH's; "derivative only" within 4 % and 3 %), the baseline a closed-loop fix starts
+   from. So it is the noise in the measured
    acceleration, and it is correlated with the regressor: PX4's rate loop (P on the noisy rate,
    D on the same filtered derivative) turns that noise into motor commands, whose predicted
    torque is the regressor. Classic closed-loop equation-error bias; it pulls the effectiveness
@@ -291,12 +309,12 @@ The cause was found before any tolerance was touched (the design's Step 5):
 **R-8, the ruling.** The engine is unchanged; the spec's tolerances stand. The acceptance cases
 that miss are kept as strict expected failures (`xfail(strict=True)`) with this record as the
 reason, so a fix shows (a strict xfail that passes fails the suite) and so does a change that
-moves them: `analyze` on model-stock eff_x, eff_y, eff_z, inertia_yy, damp_x, damp_y, delay +
-lag; on model-changed eff_y, eff_z, damp_x, damp_y, damp_z, delay + lag; changed over stock
+moves them; each is marked `raises=AssertionError`, so an error of another kind is not taken
+for the expected miss: `analyze` on model-stock eff_x, eff_y, eff_z, inertia_yy, damp_x,
+damp_y; on model-changed eff_y, eff_z, damp_x, damp_y, damp_z, delay + lag; changed over stock
 eff_x, eff_y, damp_x, damp_y, damp_z; the model command on model-stock eff_y, inertia_yy,
-damp_x. Thin margins either way: model-stock's `analyze` lag misses by 0.5 ms and
-model-changed's inertia_yy passes by 0.5 %, so another machine's floating point could flip
-one.
+damp_x, and its intervals for eff_y and eff_z (22 in all). Thin margin: model-changed's
+`analyze` inertia_yy passes by 0.5 %, so another machine's floating point could flip it.
 
 **What it means beyond SIH.** A real IMU's gyro noise is one to two orders smaller, but
 vibration in the gyro feeds back the same way, and the grade cannot see it: on SIH eff_y came
@@ -316,16 +334,23 @@ out 11 % low at grade A. The README says so.
   `MPC_THR_HOVER` with an integrator, attitude P on rates, position as a tilt of at most 11°);
   the manoeuvring axis is open loop during a doublet; the thrust steps hold the integrator.
   The brief's five doublets per axis and five steps take about 2.5 minutes, so the set is
-  flown twice for its "about 5 minutes".
+  flown twice for its "about 5 minutes". Since the review's fix round each roll or pitch doublet
+  waits until the tilt is under 5° (at most 10 s), and a tilt over 28° stops the pattern and
+  lands (`fly.py` exits 1); the two runs here were flown before that change (their largest tilt
+  was 21.5°).
 - **R-11, the stock run's parameter file** is the existing `params/stock.params`, so stock
   means the airframe's `SIH_*` values (read back from the log in the tests).
 - **R-12, SIH's step latency is 0** in the model's convention (above), established from the
-  ground truth and pinned by a test; the lag criterion's truth is `SIH_T_TAU`.
+  ground truth and pinned by a test; the lag criterion's truth is SIH's Euler lag as the
+  model's exact lag, `−dt/ln(1 − dt/SIH_T_TAU)` (47.97 and 77.98 ms), with dt from the log
+  (corrected in the review's fix round; it was `SIH_T_TAU`).
 - **R-13, where acceptance is read.** On `analyze`'s results with the vehicle file (what
   `run_sitl.sh` writes; 240 s at 100 Hz), per run and coefficient; separately on the model
   file of the stock run (all samples, 250 Hz). The interval criterion is applied to
-  `analyze`'s thrust and effectiveness. `c` passes when held, or when 0 is inside its interval
-  or it has none because it sits at the bound 0.
+  `analyze`'s thrust and effectiveness and to the model file's. `c` passes when held, or when
+  0 is inside its interval or it has none because it sits at the bound 0. `a` is checked only
+  to be held at `THR_MDL_FAC` (source `held`, `log_parameter` in the model file): these flights
+  cannot test it.
 - **R-14, the hover test** checks the model's hover command against SIH's within 1 %, the
   hover check (info, under 10 %), and that `MPC_THR_HOVER` is not proposed with the "graded C"
   note, rather than a proposed value (R-9).
@@ -385,7 +410,12 @@ stretches).
 ## Not done, and open
 
 - **An unbiased rotational fit in closed loop** (R-8): the acceptance on SIH is not met for the
-  pitch and yaw effectiveness, the damping and the lag.
+  pitch and yaw effectiveness, the roll effectiveness on the stock run's `analyze` (−5.6 %),
+  the stock run's I_yy (+18 % in `analyze`, +13 % in the model file), the damping and the
+  changed run's lag. A follow-up task adds an instrumental-variables solve (the plan's R9).
+- **The thrust curve's `a` on SIH**: "`a` within 0.05 of 0" is not tested. The pattern's ±15 %
+  thrust steps span 0.82 of the summed command against the 1.60 needed, so `a` is held at
+  `THR_MDL_FAC` 0; a pattern with steps over the command's range would test it.
 - **A real flight with known values**: the model has met SIH and the public logs only; no log
   with a measured inertia, thrust stand κ or a `THR_MDL_FAC` other than 0.
 - **The thrust curve's `a` and the voltage exponent `c` on a log that fixes them**: every SIH

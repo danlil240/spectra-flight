@@ -399,9 +399,9 @@ coefficients:
   the measured acceleration is correlated with the regressor. SIH's gyro noise is large (0.14,
   0.07, 0.03 rad/s per sample on x, y, z): the pitch effectiveness came out 9 to 15 % low, yaw
   4 to 6 %, roll within 6 %, the damping 14 to 54 % low or not determined, and the motor
-  delay plus lag 6 to 19 ms short, several of them at grade A or B: an interval covers the
+  delay plus lag 3 to 17 ms short, several of them at grade A or B: an interval covers the
   fit's scatter, not a bias. The same samples with SIH's noise-free ground truth in place of
-  the logged rates come out within 2 %. Real IMUs are quieter, but vibration in the gyro feeds
+  the logged rates and angular acceleration come out within 2 %. Real IMUs are quieter, but vibration in the gyro feeds
   back the same way. The thrust per kg is not affected (within 0.2 % on SIH).
 - **The thrust grades C on SIH**: `vehicle_acceleration` is logged at 20 Hz with SIH's large
   accelerometer noise, so the body z channel's R² is 0.5 to 0.6, under B's 0.6, although the

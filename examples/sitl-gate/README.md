@@ -204,8 +204,10 @@ The tests marked `sitllog` read `drag-kdv015-first`, `drag-kdv015` and `drag-kdv
 `spectra-flight model`) needs, so that the fit can be checked against SIH's own physics:
 
 ```
-FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-stock.yaml     ./run_sitl.sh params/stock.params ../../spike/sitl-logs/model-stock
-FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-changed.yaml     ./run_sitl.sh params/model-changed.params ../../spike/sitl-logs/model-changed
+FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-stock.yaml \
+    ./run_sitl.sh params/stock.params ../../spike/sitl-logs/model-stock
+FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-changed.yaml \
+    ./run_sitl.sh params/model-changed.params ../../spike/sitl-logs/model-changed
 ```
 
 - Take off to 10 m and hover 10 s in Hold, then Offboard body-rate and thrust setpoints
@@ -228,9 +230,11 @@ FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-changed.yaml     ./run_sitl.sh p
   the positions at ±`SIH_L_ROLL`, ±`SIH_L_PITCH` in the airframe's rotor order and signs, the
   mass `SIH_MASS` and `torque_to_thrust_m = SIH_Q_MAX / SIH_T_MAX`. The truth is then
   thrust per kg `SIH_T_MAX/SIH_MASS`, effectiveness `SIH_T_MAX/SIH_IXX`, `SIH_T_MAX/SIH_IYY`
-  (per metre of arm) and `SIH_Q_MAX/SIH_IZZ`, damping `SIH_KDW/I`, and delay plus lag
-  `SIH_T_TAU`: SIH applies a command from the step after the one it is logged at, which the
-  model's lag already counts.
+  (per metre of arm) and `SIH_Q_MAX/SIH_IZZ`, damping `SIH_KDW/I`, and no delay with a lag of
+  `−dt/ln(1 − dt/SIH_T_TAU)` (47.97 and 77.98 ms for 50 and 80 at SIH's dt of 4 ms): SIH
+  applies a command from the step after the one it is logged at, which the model's lag already
+  counts, and SIH's per-step Euler lag is the model's exact held-step lag with that time
+  constant.
 
 `analyze` with the vehicle file, against SIH (the spec's acceptance: 5 % on thrust and
 effectiveness, 10 % on inertia, 30 % on damping, 10 ms on the lag):
@@ -243,8 +247,11 @@ effectiveness, 10 % on inertia, 30 % on damping, 10 ms on the lag):
 | Yaw effectiveness, rad/s² | 3.33 | 3.14 (A), −5.9 % | 2.5 | 2.34 (A), −6.3 % |
 | Inertia xx, yy, zz, kg·m² | 0.025, 0.025, 0.03 | 0.0265, 0.0296, 0.0319 | 0.04, 0.05, 0.06 | 0.0387, 0.0547, 0.0641 |
 | Damping x, y, z, 1/s | 1.0, 1.0, 0.83 | none, 0.59, 0.67 | 0.63, 0.5, 0.42 | none, none, 0.19 |
-| Delay plus lag, ms | 50 | 39.5 | 80 | 62.4 |
+| Delay plus lag, ms | 48.0 | 39.5 (−8.5) | 78.0 | 62.4 (−15.6) |
 | Hover command (PX4's estimate) | 0.490 | 0.490 (+3.9 %) | 0.350 | 0.350 (+4.0 %) |
+
+(The hover command agrees to the third decimal; the tests hold it to 1 %. The thrust curve's
+`a` is held at `THR_MDL_FAC` 0, not fitted: the ±15 % steps span too little of the command.)
 
 - **The thrust is right to 0.05 %; the rotational parts mostly come out low.** SIH adds gyro
   noise of 0.14, 0.07 and 0.03 rad/s per sample (x, y, z) and PX4's rate loop feeds it into the motor
@@ -252,7 +259,8 @@ effectiveness, 10 % on inertia, 30 % on damping, 10 ms on the lag):
   fit predicts from those commands: the effectiveness, the damping and the lag are biased low,
   with grades of A and B (an interval covers the fit's scatter, not a bias). Replacing the
   logged rates with SIH's noise-free ground truth on the same samples gives every coefficient
-  within the acceptance (effectiveness within 2 %, delay plus lag 46 and 76 ms). A known limit
+  within the acceptance (effectiveness within 2 %, delay plus lag 46 and 76 ms against 48 and
+  78). A known limit
   of the fit (the record's R-8), kept in the tests as strict expected failures.
 - **The thrust grades C**: `vehicle_acceleration` is logged at 20 Hz, with SIH's accelerometer
   noise (1.4 m/s² per sample on z), so the body z channel's R² is about 0.5 to 0.6. Nothing is
