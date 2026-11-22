@@ -10,8 +10,13 @@ propulsion:
   prop_diameter_m: 0.254
   thrust_curve:
     - {throttle: 0.5, thrust_n: 7.4}
+  rotor_positions_m: [[0.175, 0.175], [-0.175, -0.175], [0.175, -0.175], [-0.175, 0.175]]
+  torque_to_thrust_m: 0.016    # rotor torque per thrust, for the yaw model
+inertia_kg_m2: {xx: 0.021, yy: 0.022, zz: 0.040}
 wing: {area_m2: 0.42, span_m: 1.80}   # fixed-wing and VTOL only
 ```
+
+Rotor positions are in PX4's rotor order (CA_ROTORn), body FRD, metres: each entry is [x, y].
 
 Every field is optional. `load_vehicle_file` raises VehicleFileError, whose message names the
 file and the key, for anything it cannot use.
@@ -28,9 +33,14 @@ import yaml
 
 from .vehicle import VEHICLE_CLASSES
 
-_FILE_KEYS = {"vehicle", "type", "mass_kg", "reference_area_m2", "propulsion", "wing"}
+_FILE_KEYS = {
+    "vehicle", "type", "mass_kg", "inertia_kg_m2", "reference_area_m2", "propulsion", "wing"
+}
 _AREA_KEYS = {"front", "side", "top"}
-_PROPULSION_KEYS = {"rotor_count", "prop_diameter_m", "thrust_curve"}
+_PROPULSION_KEYS = {
+    "rotor_count", "prop_diameter_m", "thrust_curve", "rotor_positions_m", "torque_to_thrust_m",
+}
+_INERTIA_KEYS = {"xx", "yy", "zz"}
 _WING_KEYS = {"area_m2", "span_m"}
 _CURVE_KEYS = {"throttle", "thrust_n"}
 
@@ -51,6 +61,11 @@ class VehicleData:
     rotor_count: int | None = None
     prop_diameter_m: float | None = None
     thrust_curve: tuple[tuple[float, float], ...] = ()  # (throttle, thrust_n), as written
+    rotor_positions_m: tuple[tuple[float, float], ...] = ()  # [x, y] per rotor, PX4 order, FRD
+    torque_to_thrust_m: float | None = None
+    inertia_xx_kg_m2: float | None = None
+    inertia_yy_kg_m2: float | None = None
+    inertia_zz_kg_m2: float | None = None
     wing_area_m2: float | None = None
     wing_span_m: float | None = None
     source: str = ""  # the file's path; "" when there is none
@@ -106,6 +121,30 @@ def _curve(value: Any, where: str) -> tuple[tuple[float, float], ...]:
     return tuple(points)
 
 
+def _positions(value: Any, where: str) -> tuple[tuple[float, float], ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise VehicleFileError(f"{where}: rotor_positions_m must be a list, not {value!r}")
+    points = []
+    for item in value:
+        if not isinstance(item, list) or len(item) != 2:
+            raise VehicleFileError(
+                f"{where}: rotor_positions_m entries are [x, y] pairs, not {item!r}"
+            )
+        for coordinate in item:
+            if (
+                isinstance(coordinate, bool)
+                or not isinstance(coordinate, int | float)
+                or not math.isfinite(coordinate)
+            ):
+                raise VehicleFileError(
+                    f"{where}: rotor_positions_m entry {item!r} must hold two numbers"
+                )
+        points.append((float(item[0]), float(item[1])))
+    return tuple(points)
+
+
 def parse_vehicle_file(text: str, source: str) -> VehicleData:
     """Parse a vehicle file's text. Raises VehicleFileError."""
     try:
@@ -130,6 +169,8 @@ def parse_vehicle_file(text: str, source: str) -> VehicleData:
     _unknown(areas, _AREA_KEYS, f"{source}, reference_area_m2")
     prop = _mapping(data.get("propulsion"), source, "propulsion")
     _unknown(prop, _PROPULSION_KEYS, f"{source}, propulsion")
+    inertia = _mapping(data.get("inertia_kg_m2"), source, "inertia_kg_m2")
+    _unknown(inertia, _INERTIA_KEYS, f"{source}, inertia_kg_m2")
     wing = _mapping(data.get("wing"), source, "wing")
     _unknown(wing, _WING_KEYS, f"{source}, wing")
     rotors = prop.get("rotor_count")
@@ -137,6 +178,12 @@ def parse_vehicle_file(text: str, source: str) -> VehicleData:
         isinstance(rotors, bool) or not isinstance(rotors, int) or rotors < 1
     ):
         raise VehicleFileError(f"{source}: rotor_count must be a whole number of 1 or more")
+    positions = _positions(prop.get("rotor_positions_m"), source)
+    if positions and rotors is not None and len(positions) != rotors:
+        raise VehicleFileError(
+            f"{source}: rotor_positions_m has {len(positions)} positions "
+            f"but rotor_count is {rotors}"
+        )
     return VehicleData(
         vehicle=str(name).strip(),
         type=kind,
@@ -148,6 +195,13 @@ def parse_vehicle_file(text: str, source: str) -> VehicleData:
         rotor_count=rotors,
         prop_diameter_m=_positive(prop.get("prop_diameter_m"), source, "prop_diameter_m"),
         thrust_curve=_curve(prop.get("thrust_curve"), source),
+        rotor_positions_m=positions,
+        torque_to_thrust_m=_positive(
+            prop.get("torque_to_thrust_m"), source, "torque_to_thrust_m"
+        ),
+        inertia_xx_kg_m2=_positive(inertia.get("xx"), source, "xx"),
+        inertia_yy_kg_m2=_positive(inertia.get("yy"), source, "yy"),
+        inertia_zz_kg_m2=_positive(inertia.get("zz"), source, "zz"),
         wing_area_m2=_positive(wing.get("area_m2"), source, "area_m2"),
         wing_span_m=_positive(wing.get("span_m"), source, "span_m"),
         source=source,
@@ -180,7 +234,11 @@ def as_results_block(data: VehicleData) -> dict:
         value = getattr(data, f.name)
         if value is None or value == ():
             continue
-        values[f.name] = [list(p) for p in value] if f.name == "thrust_curve" else value
+        values[f.name] = (
+            [list(p) for p in value]
+            if f.name in ("thrust_curve", "rotor_positions_m")
+            else value
+        )
     return {
         "file": data.source,
         "vehicle": data.vehicle,

@@ -66,12 +66,25 @@ _FIELDS = (
     ),
     _Field("wing.area_m2", "Wing area", "m²", "Fixed-wing and VTOL only."),
     _Field("wing.span_m", "Wing span", "m", "Fixed-wing and VTOL only."),
+    _Field(
+        "propulsion.torque_to_thrust_m", "Torque per thrust", "m",
+        "Rotor torque divided by its thrust; gives the yaw model.",
+    ),
+    _Field("inertia_kg_m2.xx", "Inertia xx", "kg·m²", "About the forward axis, at the CoM."),
+    _Field("inertia_kg_m2.yy", "Inertia yy", "kg·m²", "About the right axis, at the CoM."),
+    _Field("inertia_kg_m2.zz", "Inertia zz", "kg·m²", "About the down axis, at the CoM."),
 )
-_ORDER = ("vehicle", "type", "mass_kg", "reference_area_m2", "propulsion", "wing")
+_ORDER = (
+    "vehicle", "type", "mass_kg", "inertia_kg_m2", "reference_area_m2", "propulsion", "wing"
+)
 _KNOWN = {
     "": set(_ORDER),
+    "inertia_kg_m2": {"xx", "yy", "zz"},
     "reference_area_m2": {"front", "side", "top"},
-    "propulsion": {"rotor_count", "prop_diameter_m", "thrust_curve"},
+    "propulsion": {
+        "rotor_count", "prop_diameter_m", "thrust_curve", "rotor_positions_m",
+        "torque_to_thrust_m",
+    },
     "wing": {"area_m2", "span_m"},
 }
 
@@ -134,7 +147,7 @@ class VehicleFileForm(QDialog):
     """Edit a vehicle data file. `saved(Path)` fires after every save.
 
     `path` is the file being edited, None for a new one. `problems()` maps a field's key (or
-    "thrust_curve", or "" for the file as a whole) to what is wrong with it.
+    "thrust_curve", "rotor_positions", or "" for the file as a whole) to what is wrong with it.
     """
 
     saved = QtSignal(object)  # Path
@@ -173,6 +186,12 @@ class VehicleFileForm(QDialog):
             self._add_edit(form, spec)
         layout.addWidget(areas)
 
+        inertia = QGroupBox("Inertia")
+        form = QFormLayout(inertia)
+        for spec in _FIELDS[10:13]:
+            self._add_edit(form, spec)
+        layout.addWidget(inertia)
+
         propulsion = QGroupBox("Propulsion")
         form = QFormLayout(propulsion)
         for spec in _FIELDS[5:7]:
@@ -196,6 +215,28 @@ class VehicleFileForm(QDialog):
         curve_box.addWidget(self.curve)
         curve_box.addLayout(buttons)
         form.addRow("Thrust curve", curve_box)
+        self._add_edit(form, _FIELDS[9])
+        self.positions = QTableWidget(0, 2)
+        self.positions.setHorizontalHeaderLabels(["x [m]", "y [m]"])
+        self.positions.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.positions.setMinimumHeight(110)
+        self.positions.setToolTip(
+            "One row per rotor, in PX4's rotor order (CA_ROTORn): x forward, y right, "
+            "from the centre of mass."
+        )
+        self.positions.itemChanged.connect(self._changed)
+        add_rotor = QPushButton("Add rotor")
+        add_rotor.clicked.connect(lambda: self.add_position())
+        self.remove_rotor = QPushButton("Remove rotor")
+        self.remove_rotor.clicked.connect(self._remove_position)
+        rotor_buttons = QHBoxLayout()
+        rotor_buttons.addWidget(add_rotor)
+        rotor_buttons.addWidget(self.remove_rotor)
+        rotor_buttons.addStretch(1)
+        positions_box = QVBoxLayout()
+        positions_box.addWidget(self.positions)
+        positions_box.addLayout(rotor_buttons)
+        form.addRow("Rotor positions", positions_box)
         layout.addWidget(propulsion)
 
         wing = QGroupBox("Wing")
@@ -259,6 +300,16 @@ class VehicleFileForm(QDialog):
             )
         return rows
 
+    def _position_rows(self) -> list[list]:
+        rows = []
+        for row in range(self.positions.rowCount()):
+            cells = [self.positions.item(row, col) for col in (0, 1)]
+            texts = [c.text().strip() if c is not None else "" for c in cells]
+            if not any(texts):
+                continue  # an empty row is not a rotor yet
+            rows.append([_value(t, "") if t else None for t in texts])
+        return rows
+
     def document(self) -> dict:
         """The vehicle file the form holds, as the mapping that will be written."""
         doc: dict = {}
@@ -271,6 +322,9 @@ class VehicleFileForm(QDialog):
         curve = self._curve_rows()
         if curve:
             doc.setdefault("propulsion", {})["thrust_curve"] = curve
+        positions = self._position_rows()
+        if positions:
+            doc.setdefault("propulsion", {})["rotor_positions_m"] = positions
         return {key: doc[key] for key in _ORDER if key in doc}
 
     def problems(self) -> dict[str, str]:
@@ -291,10 +345,16 @@ class VehicleFileForm(QDialog):
             problem = _engine_problem({"propulsion": {"thrust_curve": curve}})
             if problem:
                 found["thrust_curve"] = problem
+        positions = _get(doc, "propulsion.rotor_positions_m")
+        if positions:
+            problem = _engine_problem({"propulsion": {"rotor_positions_m": positions}})
+            if problem:
+                found["rotor_positions"] = problem
         if not found:
             problem = _engine_problem(doc)
             if problem:
-                found[""] = problem
+                # the one whole-file rule that belongs to a field: positions against rotors
+                found["rotor_positions" if "rotor_positions_m" in problem else ""] = problem
         return found
 
     def is_valid(self) -> bool:
@@ -307,10 +367,12 @@ class VehicleFileForm(QDialog):
             spec = next(f for f in _FIELDS if f.key == key)
             edit.setToolTip(problems.get(key, spec.hint))
         self.curve.setStyleSheet(_BAD if "thrust_curve" in problems else "")
+        self.positions.setStyleSheet(_BAD if "rotor_positions" in problems else "")
         self.problem.setText("\n".join(problems.values()))
         self.save_button.setEnabled(not problems)
         self.save_as_button.setEnabled(not problems)
         self.remove_point.setEnabled(self.curve.rowCount() > 0)
+        self.remove_rotor.setEnabled(self.positions.rowCount() > 0)
         if not self._loading:
             self.setWindowModified(True)
 
@@ -332,6 +394,26 @@ class VehicleFileForm(QDialog):
             row = self.curve.rowCount() - 1
         if row >= 0:
             self.curve.removeRow(row)
+            self._changed()
+
+    # ── Rotor position rows ──────────────────────────────────────────────
+
+    def add_position(self, x: str = "", y: str = "") -> None:
+        row = self.positions.rowCount()
+        self.positions.blockSignals(True)
+        self.positions.insertRow(row)
+        self.positions.setItem(row, 0, QTableWidgetItem(x))
+        self.positions.setItem(row, 1, QTableWidgetItem(y))
+        self.positions.blockSignals(False)
+        self.positions.setCurrentCell(row, 0)
+        self._changed()
+
+    def _remove_position(self) -> None:
+        row = self.positions.currentRow()
+        if row < 0:
+            row = self.positions.rowCount() - 1
+        if row >= 0:
+            self.positions.removeRow(row)
             self._changed()
 
     # ── Files ────────────────────────────────────────────────────────────
@@ -376,6 +458,11 @@ class VehicleFileForm(QDialog):
                     self.add_curve_point(
                         _shown(point.get("throttle")), _shown(point.get("thrust_n"))
                     )
+            self.positions.setRowCount(0)
+            rotors = _get(data, "propulsion.rotor_positions_m")
+            for point in rotors if isinstance(rotors, list) else []:
+                if isinstance(point, list):
+                    self.add_position(*[_shown(v) for v in point[:2]])
         finally:
             self._loading = False
         self.path = path
@@ -393,7 +480,7 @@ class VehicleFileForm(QDialog):
     def _not_kept(data: dict) -> list[str]:
         """The parts of a file the form cannot show: unknown keys, a type it does not offer."""
         dropped = [str(k) for k in data if k not in _KNOWN[""]]
-        for group in ("reference_area_m2", "propulsion", "wing"):
+        for group in ("inertia_kg_m2", "reference_area_m2", "propulsion", "wing"):
             part = data.get(group)
             if isinstance(part, dict):
                 dropped += [f"{group}.{k}" for k in part if k not in _KNOWN[group]]
@@ -407,6 +494,11 @@ class VehicleFileForm(QDialog):
             isinstance(curve, list) and all(isinstance(p, dict) for p in curve)
         ):
             dropped.append("thrust_curve entries that are not mappings")
+        rotors = _get(data, "propulsion.rotor_positions_m")
+        if rotors is not None and not (
+            isinstance(rotors, list) and all(isinstance(p, list) and len(p) <= 2 for p in rotors)
+        ):
+            dropped.append("rotor_positions_m entries that are not [x, y] pairs")
         return dropped
 
     def save(self) -> bool:

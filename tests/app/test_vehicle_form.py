@@ -33,6 +33,17 @@ wing:
 """
 
 
+MODEL = """vehicle: quad_x500
+type: multicopter
+mass_kg: 2.1
+inertia_kg_m2: {xx: 0.021, yy: 0.022, zz: 0.04}
+propulsion:
+  rotor_count: 4
+  rotor_positions_m: [[0.175, 0.175], [-0.175, -0.175], [0.175, -0.175], [-0.175, 0.175]]
+  torque_to_thrust_m: 0.016
+"""
+
+
 @pytest.fixture
 def form(qtbot):
     f = VehicleFileForm()
@@ -142,6 +153,60 @@ def test_the_thrust_curve_is_checked_by_the_engines_rules(form):
     form.curve.setCurrentCell(0, 0)
     form.remove_point.click()
     assert form.curve.rowCount() == 2
+
+
+def test_the_model_fields_are_in_the_form(form):
+    from PySide6.QtWidgets import QFormLayout
+
+    labels = []
+    for layout in form.findChildren(QFormLayout):
+        for row in range(layout.rowCount()):
+            item = layout.itemAt(row, QFormLayout.ItemRole.LabelRole)
+            if item is not None and item.widget() is not None:
+                labels.append(item.widget().text())
+    for label in (
+        "Torque per thrust [m]", "Inertia xx [kg·m²]", "Inertia yy [kg·m²]", "Inertia zz [kg·m²]"
+    ):
+        assert label in labels
+    assert [form.positions.horizontalHeaderItem(c).text() for c in (0, 1)] == ["x [m]", "y [m]"]
+
+
+def test_rotor_positions_round_trip(form, tmp_path, save_to):
+    source = tmp_path / "model.yaml"
+    source.write_text(MODEL)
+    assert form.load(source)
+    assert form.positions.rowCount() == 4 and form.is_valid()
+    assert form.edits["inertia_kg_m2.zz"].text() == "0.04"
+    assert form.edits["propulsion.torque_to_thrust_m"].text() == "0.016"
+    copy = tmp_path / "copy.yaml"
+    save_to(copy)
+    assert form.save_as()
+    expected = load_vehicle_file(source)
+    assert load_vehicle_file(copy) == expected.__class__(
+        **{**expected.__dict__, "source": str(copy)}
+    )
+    assert load_vehicle_file(copy).rotor_positions_m[1] == (-0.175, -0.175)
+
+
+def test_a_positions_count_that_differs_from_rotors_is_marked(form, tmp_path):
+    source = tmp_path / "model.yaml"
+    source.write_text(MODEL)
+    form.load(source)
+    form.positions.removeRow(3)
+    form._changed()
+    problems = form.problems()
+    assert "rotor_positions" in problems and "rotor_positions_m" in problems["rotor_positions"]
+    assert not form.save_button.isEnabled()
+    form.add_position("-0.175", "0.175")
+    assert form.is_valid() and form.save_button.isEnabled()
+
+
+def test_a_position_that_is_not_a_number_is_marked(form):
+    form.add_position("0.1", "a")
+    assert "rotor_positions_m" in form.problems()["rotor_positions"]
+    assert form.positions.styleSheet()
+    form.positions.item(0, 1).setText("-0.2")
+    assert form.is_valid() and form.document()["propulsion"]["rotor_positions_m"] == [[0.1, -0.2]]
 
 
 def test_a_new_file_asks_where_to_save(form, tmp_path, save_to):
