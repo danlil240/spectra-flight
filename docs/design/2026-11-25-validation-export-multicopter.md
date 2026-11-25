@@ -315,25 +315,30 @@ records the numbers. An axis whose measured signal is below its noise in every w
 with no rate) is "not excited", not graded.
 
 2026-11-25, Task 8 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-11
-and R-12): set from the SIH floors, per flight over all windows:
+and R-12, the controller's rulings): the builder does not set the limits between the SIH
+floors, which leave no room for it (the right model scores 0.041 to 0.151 per flight on the
+stock-gain flights, 0.262 with tripled rate gains, 0.442 on a hold-out with roll at 2.5 times
+its noise; the changed vehicle's model 0.300 to 0.418 over all windows, down to 0.242 per
+regime). Roll, pitch and yaw take a scale by meaning instead; the thrust keeps the values
+above; the drag keeps them too, not set from any measured floor (no SIH model has drag):
 
-| Grade | Normalised error (roll, pitch, yaw) | Thrust bias | Drag (unchanged) |
+| Grade | Normalised error (roll, pitch, yaw) | Thrust bias | Drag |
 |---|---|---|---|
-| A | ≤ 0.2 | ≤ 2.5 % | ≤ 0.2 |
-| B | ≤ 0.27 | ≤ 5 % | ≤ 0.4 |
-| C | ≤ 0.29 | ≤ 10 % | ≤ 0.7 |
+| A | ≤ 0.1 | ≤ 2 % | ≤ 0.2 |
+| B | ≤ 0.2 | ≤ 5 % | ≤ 0.4 |
+| C | ≤ 0.3 | ≤ 10 % | ≤ 0.7 |
 | none | above, or not scored | above | above |
 
-The model of the vehicle that flew scores roll, pitch and yaw 0.041 to 0.151 on the gate's
-stock flights (A) and up to 0.262 on the flight with tripled rate gains (B); the changed
-vehicle's model scores 0.300 to 0.419 on the same flights (none). The gap between the two is
-narrow on roll, whose effectiveness changed least (12.5 %), and per regime the two overlap on
-roll and on the tripled gains' hover. The thrust bias of the vehicle that flew is +1.0 to
-+2.3 % per flight (its `mu_z` 13 % under SIH's), +3.7 % at most in aggressive windows; the
-changed vehicle's +44 to +45 %. The drag keeps the starting values: the SIH model runs have no
-drag, so no floor was measured for it. "Not excited", as built (Task 4): the rate's pooled RMS
-about its window starts under 0.05 rad/s; it is not relative to the log's noise, and a set
-excited 2.5 times SIH's roll noise grades the right model none (R-13).
+The level 2 normalised error is about the relative error of the model's gain (synthetic: 20 %
+wrong 0.185, 60 % wrong 0.50), so A, B, C read "about 10, 20, 30 % off", and none is worse
+than a B-graded coefficient's interval promises. In-sample scores are capped at C as before,
+so an in-sample error over 0.3 (or bias over 10 %) grades none. On SIH, over all windows of
+each flight, the right model grades A or B on the stock-gain flights and C on roll and pitch
+with the tripled gains, its thrust A or B (+1.0 to +2.3 %: its `mu_z` 13 % under SIH's); the
+changed vehicle's model none on every axis but `stock-1`'s roll, 0.2998, on the C limit, and C
+in eight regime sets. "Not excited", as built (Task 4): the rate's pooled RMS about its window
+starts under 0.05 rad/s; it is not relative to the log's noise, and a set excited 2.5 times
+SIH's roll noise grades the right model none (R-13).
 
 **Outputs.**
 

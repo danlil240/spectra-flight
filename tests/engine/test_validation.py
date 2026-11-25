@@ -197,16 +197,16 @@ def test_thrust_with_no_mean_specific_force_is_not_scored():
 
 
 def test_grades():
-    # the limits set from the SIH floors (the record): roll, pitch, yaw 0.2, 0.27, 0.29; thrust
-    # 2.5, 5, 10 %; the drag keeps the spec's starting values (no SIH floor for it)
-    for error, expected in ((0.2, "A"), (0.21, "B"), (0.27, "B"), (0.28, "C"), (0.29, "C"),
-                            (0.291, "none")):
+    # the record's R-11 and R-12: roll, pitch, yaw a scale by meaning, 0.1, 0.2, 0.3; thrust the
+    # spec's 2, 5, 10 %; the drag the spec's starting values (not set from a measured floor)
+    for error, expected in ((0.1, "A"), (0.11, "B"), (0.2, "B"), (0.3, "C"), (0.31, "none")):
         assert grade(error, validation.GRADE_ERROR) == expected, error
-    for bias, expected in ((2.5, "A"), (-2.6, "B"), (-4.9, "B"), (10.0, "C"), (-10.1, "none")):
+    for bias, expected in ((2.0, "A"), (-2.3, "B"), (-4.9, "B"), (10.0, "C"), (-10.1, "none")):
         assert grade(bias, validation.GRADE_BIAS_PCT) == expected, bias
     for error, expected in ((0.2, "A"), (0.4, "B"), (0.7, "C"), (0.71, "none")):
         assert grade(error, validation.GRADE_DRAG_ERROR) == expected, error
-    for error, expected in ((0.1, "C"), (0.25, "C"), (0.29, "C"), (0.3, "none")):
+    # in-sample: A and B capped to C, so an error above C's limit is none
+    for error, expected in ((0.05, "C"), (0.2, "C"), (0.3, "C"), (0.31, "none")):
         assert grade(error, validation.GRADE_ERROR, in_sample=True) == expected, error
     assert grade(-3.0, validation.GRADE_BIAS_PCT, in_sample=True) == "C"
     assert grade(math.nan, validation.GRADE_ERROR) == "none"
@@ -226,10 +226,10 @@ def test_the_true_model_scores_at_the_floor(true_score):
 
 
 def test_a_wrong_effectiveness_shows_on_its_axis(ctx, holdout_model, true_score):
-    # roll's error: 0.046 true, 0.185 at 20 % high (still A, under 0.2), 0.228 at 25 % (B), 0.272
-    # at 30 % (C); pitch and yaw do not move
+    # roll's error: 0.046 true (A), 0.185 at 20 % high (B), 0.228 at 25 %, 0.272 at 30 % (C);
+    # pitch and yaw do not move
     eff_x = holdout_model.coefficients["eff_x"].value
-    wrong = score_log(ctx, changed(holdout_model, eff_x=1.3 * eff_x), SHA)
+    wrong = score_log(ctx, changed(holdout_model, eff_x=1.2 * eff_x), SHA)
     true = true_score.axes
     assert wrong.axes["roll"].error >= 2.0 * true["roll"].error, wrong.axes["roll"]
     assert "ABC none".index(wrong.axes["roll"].grade) > "ABC none".index(true["roll"].grade)

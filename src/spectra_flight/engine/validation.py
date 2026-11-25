@@ -64,15 +64,18 @@ from .vehicle_file import VehicleData
 WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
 REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
 AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # channels x, y, yaw, z, and Task 5's
-# The grades, set from the SIH floors (docs/design/2026-11-25-validation-export-multicopter-
-# record.md): per flight over all windows, the model of the vehicle that flew scores roll, pitch
-# and yaw 0.04 to 0.15 on the gate's stock flights and up to 0.262 on the tripled rate gains (B);
-# the changed vehicle's model 0.300 to 0.419 (none). Its thrust bias is 1.0 to 2.3 % per flight
-# (A), up to 3.7 % in aggressive windows (B); the changed vehicle's +44 to +45 % (none).
-GRADE_ERROR = (("A", 0.2), ("B", 0.27), ("C", 0.29))  # roll, pitch, yaw: level 2
-GRADE_BIAS_PCT = (("A", 2.5), ("B", 5.0), ("C", 10.0))
-GRADE_DRAG_ERROR = (("A", 0.2), ("B", 0.4), ("C", 0.7))  # the spec's starting values: no SIH
-# floor was measured for the drag (the SIH model runs have none)
+# The grades (docs/design/2026-11-25-validation-export-multicopter-record.md, R-11, R-12).
+# Roll, pitch, yaw: a scale by meaning, not limits fitted between measured values. The level 2
+# normalised error is about the relative error of the model's gain (synthetic: 20 % wrong
+# 0.185, 60 % wrong 0.50), so A, B, C read "about 10, 20, 30 % off", and none is worse than a
+# B-graded coefficient's interval promises. On SIH, per flight over all windows, the model of
+# the vehicle that flew scores 0.041 to 0.151 on the stock-gain flights and 0.262 on the
+# tripled rate gains; the changed vehicle's model 0.300 to 0.418 (stock-1's roll, 0.2998, on
+# the line).
+GRADE_ERROR = (("A", 0.1), ("B", 0.2), ("C", 0.3))  # roll, pitch, yaw: level 2
+GRADE_BIAS_PCT = (("A", 2.0), ("B", 5.0), ("C", 10.0))  # the spec's values (R-12)
+GRADE_DRAG_ERROR = (("A", 0.2), ("B", 0.4), ("C", 0.7))  # the spec's starting values, not set
+# from any measured floor (the SIH model runs have no drag)
 EXCITED_RATE_RAD_S = 0.05  # pooled RMS of the rate about its window start below this: "not excited"
 EXCITED_COMMAND_SPAN = 0.1  # summed command per rotor, 1st to 99th percentile
 

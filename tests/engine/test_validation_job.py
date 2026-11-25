@@ -22,7 +22,7 @@ FINDINGS = ("validation.scope", "validation.roll", "validation.pitch", "validati
             "validation.thrust", "validation.drag")
 DOES_NOT_PREDICT = "the model does not predict this flight"
 # roll's level 2 error on the model flight (a new flight to the model): 0.051 with the true
-# eff_x, 0.504 at 60 % high (grade C), 0.836 at 100 % high (grade none)
+# eff_x (grade A), 0.504 at 60 % high and 0.836 at 100 % high (both grade none)
 WRONG_EFF_X = 2.0
 
 

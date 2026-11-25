@@ -480,9 +480,14 @@ level 1 with the wind solved on the scored samples.
 
 | Grade | roll, pitch, yaw | thrust bias | drag |
 |---|---|---|---|
-| A | ≤ 0.2 | ≤ 2.5 % | ≤ 0.2 |
-| B | ≤ 0.27 | ≤ 5 % | ≤ 0.4 |
-| C | ≤ 0.29 | ≤ 10 % | ≤ 0.7 |
+| A | ≤ 0.1 | ≤ 2 % | ≤ 0.2 |
+| B | ≤ 0.2 | ≤ 5 % | ≤ 0.4 |
+| C | ≤ 0.3 | ≤ 10 % | ≤ 0.7 |
+
+The roll, pitch and yaw error is about the relative error of the model's gain (a 20 % wrong
+effectiveness scores about 0.19), so A, B and C read "about 10, 20, 30 % off". A log the model
+was fitted on, with nothing held out, is capped at C, so there an error over 0.3 grades none.
+The drag's limits are the design's starting values, not yet checked against a flight.
 
 A regime with fewer than 10 windows is "too few windows", and an axis whose rate barely moves
 "not excited": neither is graded. A coefficient the model lacks is taken as 0 and the axis says
@@ -498,7 +503,7 @@ Validation: spike/sitl-logs/stock.model.validation.json
 Scope: holdout (2 logs; the pooled scores are on data the fit did not see)
 
   axis    regime         windows  error   level 1  grade  note
-  roll    all            561      0.147   0.444    A
+  roll    all            561      0.147   0.444    B
   roll    climb descent  24       0.328   0.611    none
   roll    forward        1        0.437   0.614    none   too few windows (1)
   ...
@@ -515,21 +520,24 @@ same `--vehicle` as for the fit: the rotor positions must match the model's.
 
 **Proven on PX4 SIH** (the numbers are in the
 [record](docs/design/2026-11-25-validation-export-multicopter-record.md)). The model of the
-stock vehicle grades A on roll, pitch, yaw and thrust on the gate's three stock flights and the
-weak-position-gain flight (B on roll and pitch with tripled rate gains), and the model of a
-vehicle with 40 % more thrust, 12 to 30 % less effectiveness and a 30 ms longer lag grades none
-on all four on the same flights; the thresholds above were set from those two. The limits it
-showed:
+stock vehicle grades A or B on roll, pitch and yaw on the gate's three stock flights and the
+weak-position-gain flight, C on roll and pitch with tripled rate gains, and its thrust A or B
+(its fitted vertical drag is 13 % low). The model of a vehicle with 40 % more thrust, 12 to 30 %
+less effectiveness and a 30 ms longer lag grades none on all four over all windows of the same
+flights, one case on the C limit (roll, 0.2998). The limits it showed:
 
-- **Sensor noise sets the floor.** SIH's gyro noise, through the fit's 8 Hz band, is 0.035,
-  0.019 and 0.007 rad/s on roll, pitch and yaw; a right model's level 2 error is that noise
-  over how much the rate moves. Where the rate moves little (the stock model's hold-out holds
-  roll at 2.5 times its noise) the right model grades none: 0.44, against 0.05 with SIH's
-  noise-free rates. Level 1's error is 0.3 to 0.8 for the right model on SIH: the noise in the
-  measured angular acceleration.
-- **Roll separates narrowly** (the right model 0.26 at worst per flight, the changed one 0.30
-  at best): its effectiveness changed least. Per regime the two overlap on roll, and on pitch
-  in the tripled gains' hover.
+- **Sensor noise sets most of the floor.** SIH's gyro noise, through the fit's 8 Hz band, is
+  0.035, 0.019 and 0.007 rad/s on roll, pitch and yaw. On the stock-gain flights a right
+  model's level 2 error (0.04 to 0.15) is that noise over how much the rate moves: 0.02 to
+  0.06 with SIH's noise-free rates. With tripled rate gains it is 0.26 logged and still 0.15 to
+  0.18 noise-free: a model miss there, not explained yet. Where the rate moves little (the
+  stock model's hold-out holds roll at 2.5 times its noise) the right model grades none: 0.44,
+  against 0.05 noise-free. Level 1's error is 0.3 to 0.8 for the right model on SIH: the noise
+  in the measured angular acceleration.
+- **One table for every axis and regime.** Roll separates narrowly (the right model 0.26 at
+  worst per flight, the changed one 0.30 at best): its effectiveness changed least. Per regime
+  the changed model still grades C in some sets (roll in "other", yaw in hover), and on roll
+  its regimes overlap the right model's.
 - **A model without its lag scores badly**, and says "lag taken as 0": fitted with
   `--holdout-every 4`, the stock SIH run's lag came out not determined (fitted every 5th block,
   it is 50 ms, SIH's).
