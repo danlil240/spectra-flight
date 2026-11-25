@@ -760,3 +760,157 @@ def test_sih_instruments_without_the_delay_bias_the_damping(truth_swaps, monkeyp
     early = fit_model([(s, geometry)], bootstrap=0)
     for axis in "xyz":
         assert early.values[f"damp_{axis}"] < 0.8 * truth[f"damp_{axis}"], axis
+
+
+# --- validation on SIH (docs/design/2026-11-25-validation-export-multicopter-record.md) --------
+#
+# The model of the vehicle that flew (model-stock) and of the changed vehicle (model-changed),
+# each fitted with a hold-out, scored with `spectra-flight validate` on its own hold-out and on
+# the five gate flights of the stock vehicle (each with the stock vehicle file: the vehicle file
+# is the flight's). model-stock is fitted with --holdout-every 5, not 4: at 4 the bootstrap of
+# its delay reaches the search's edge and the lag comes out not determined (the record's R-10),
+# and a model with no lag gives a floor of the missing lag, not of the method.
+# model -> (its run, its vehicle file, --holdout-every)
+SIH_MODELS = {"stock": ("model-stock", "sih-stock.yaml", "5"),
+              "changed": ("model-changed", "sih-changed.yaml", "4")}
+GATE_FLIGHTS = ("stock-1", "stock-2", "stock-3", "bad_rate_gain", "weak_position_gain")
+VALIDATED = ("roll", "pitch", "yaw", "thrust")
+GRADE_ORDER = ("A", "B", "C", "none")
+# the stock model on the gate flights, over all windows (the record's table: roll, pitch, yaw
+# level 2 errors 0.041 to 0.151, the tripled rate gains' roll and pitch 0.262 and 0.259; the
+# thrust bias +1.50 to +2.34 %)
+STOCK_ON_GATE = {run: dict.fromkeys(VALIDATED, "A") for run in GATE_FLIGHTS}
+STOCK_ON_GATE["bad_rate_gain"].update(roll="B", pitch="B")
+STOCK_THRUST_BIAS_PCT = (1.0, 3.0)
+CHANGED_THRUST_BIAS_PCT = (40.0, 50.0)  # measured +43.8 to +45.4 %: 7 N against 5 N per rotor
+
+
+@pytest.fixture(scope="module")
+def sih_validation(sitl_log, tmp_path_factory):
+    """(model, run) -> the validation file of that model on that log alone; .model_file(model)
+    -> the model file's path. The model files are fitted here, in a temporary folder."""
+    out = tmp_path_factory.mktemp("validation")
+    done = {}
+
+    def model_file(name):
+        key = f"model:{name}"
+        if key not in done:
+            run, vehicle, every = SIH_MODELS[name]
+            path = out / f"{name}.model.yaml"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["model", str(sitl_log(run)), "--vehicle", str(VEHICLES / vehicle),
+                                 "--holdout-every", every, "--out", str(path), "--quiet"])
+            assert code == 0
+            done[key] = path
+        return done[key]
+
+    def get(name, run):
+        if (name, run) not in done:
+            vehicle = SIH_MODELS[name][1] if run == SIH_MODELS[name][0] else "sih-stock.yaml"
+            path = out / f"{name}__{run}.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["validate", str(model_file(name)), str(sitl_log(run)),
+                                 "--vehicle", str(VEHICLES / vehicle), "--out", str(path),
+                                 "--quiet"])
+            assert code == 0
+            done[(name, run)] = json.loads(path.read_text(encoding="utf-8"))
+        return done[(name, run)]
+
+    get.model_file = model_file
+    return get
+
+
+def _graded(score):
+    return score["windows"] >= 10 and not score["note"].startswith(
+        ("not excited", "too few windows", "not scored"))
+
+
+def _sets(report):
+    """(set name, axis -> score): all windows, then each regime."""
+    return [("all", report["axes"]), *report["regimes"].items()]
+
+
+@pytest.mark.parametrize("name", sorted(SIH_MODELS))
+def test_the_model_validates_on_its_holdout(sih_validation, name):
+    """Each model on its own run's hold-out spans: every scored axis C or better (the thrust A),
+    except the stock model's roll. Its hold-out spans hold little roll (the rate's RMS about its
+    window start 0.082 rad/s against SIH's roll gyro noise of 0.033 rad/s through the fit's
+    band), so the right model's level 2 error is the noise's, 0.442 (0.053 with SIH's
+    noise-free rates in its place): a limit of the method the record states (R-13), not hidden
+    by a threshold."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    lag = read_model_file(sih_validation.model_file(name)).coefficients["lag_total"]
+    assert lag.value is not None, lag.note  # the floors rest on a model with its lag (R-10)
+    report = sih_validation(name, SIH_MODELS[name][0])
+    assert report["logs"][0]["scope"] == "holdout" and report["scope"] == "holdout"
+    for axis in VALIDATED:
+        score = report["axes"][axis]
+        assert score["windows"] >= 97, (axis, score)
+        if name == "stock" and axis == "roll":
+            assert score["grade"] == "none" and 0.35 < score["error"] < 0.55, score
+            continue
+        assert _graded(score), (axis, score)
+        assert score["grade"] in ("A", "B", "C"), (axis, score)
+    assert report["axes"]["thrust"]["grade"] == "A"
+
+
+@pytest.mark.parametrize("run", GATE_FLIGHTS)
+def test_the_stock_model_validates_on_the_stock_flights(sih_validation, run):
+    """The model of the vehicle that flew, on a flight it never saw: the grades of the record's
+    table (they set the thresholds: R-11), and the thrust bias in its band (positive: the model's
+    mu_z is 13 % under SIH's, so it predicts too little drag in fast windows; R-12)."""
+    report = sih_validation("stock", run)
+    assert report["logs"][0]["scope"] == "new_flight"
+    assert {axis: report["axes"][axis]["grade"] for axis in VALIDATED} == STOCK_ON_GATE[run]
+    low, high = STOCK_THRUST_BIAS_PCT
+    assert low < report["axes"]["thrust"]["bias_pct"] < high
+    assert report["axes"]["drag"]["note"] == "not scored: the model has no drag"
+
+
+@pytest.mark.parametrize("run", GATE_FLIGHTS)
+def test_the_changed_model_does_not_validate_on_the_stock_flights(sih_validation, run):
+    """The changed vehicle's model on the stock flights: the thrust graded none (+44 %), and
+    roll, pitch and yaw none over all windows. In every set where both models are graded the
+    changed one's error is the larger, and a grade lower wherever the stock model has a grade to
+    lose; where the stock model already grades none (roll climbing or descending, roll and pitch
+    hovering on the tripled rate gains) the two overlap: the record's R-11."""
+    stock, wrong = sih_validation("stock", run), sih_validation("changed", run)
+    thrust = wrong["axes"]["thrust"]
+    assert thrust["grade"] == "none"
+    low, high = CHANGED_THRUST_BIAS_PCT
+    assert low < thrust["bias_pct"] < high, thrust
+    for axis in ("roll", "pitch", "yaw"):
+        assert wrong["axes"][axis]["grade"] == "none", (axis, wrong["axes"][axis])
+    compared = 0
+    for (name, right), (_, changed) in zip(_sets(stock), _sets(wrong), strict=True):
+        for axis in ("roll", "pitch", "yaw"):
+            a, b = right[axis], changed[axis]
+            if not (_graded(a) and _graded(b)):
+                continue
+            compared += 1
+            assert b["error"] > a["error"], (name, axis, a, b)
+            if a["grade"] != "none":
+                assert GRADE_ORDER.index(b["grade"]) > GRADE_ORDER.index(a["grade"]), (
+                    name, axis, a, b)
+    assert compared >= 12
+
+
+def test_validation_stays_in_budget(sih_validation, sitl_log, tmp_path):
+    """`analyze stock-1 --model` takes under 5 s more than `analyze stock-1` (measured: 0.1 to
+    0.25 s more, of about 10 s)."""
+    import time
+
+    path, vehicle = sitl_log("stock-1"), str(VEHICLES / "sih-stock.yaml")
+    model = str(sih_validation.model_file("stock"))
+    took = {}
+    for label, extra in (("without", []), ("with", ["--model", model])):
+        start = time.perf_counter()
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["analyze", str(path), "--vehicle", vehicle, "--out",
+                             str(tmp_path / label), "--quiet", *extra])
+        took[label] = time.perf_counter() - start
+        assert code == 0
+    results = json.loads((tmp_path / "with" / f"{path.stem}.results.json").read_text("utf-8"))
+    assert results["validation"] is not None
+    assert took["with"] - took["without"] < 5.0, took

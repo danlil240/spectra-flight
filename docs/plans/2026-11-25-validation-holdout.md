@@ -49,6 +49,9 @@ flight is needed: Task 8 reads the logs already in `spike/sitl-logs`.
 - **Grades** (starting values; Task 8 may move them and records it): roll, pitch, yaw and drag
   on the normalised error, A ≤ 0.2, B ≤ 0.4, C ≤ 0.7, else none; thrust on |bias|, A ≤ 2 %,
   B ≤ 5 %, C ≤ 10 %, else none. In-sample scores are capped at C.
+  2026-11-25, Task 8 (the record's R-11, R-12): set from the SIH floors: roll, pitch, yaw
+  A ≤ 0.2, B ≤ 0.27, C ≤ 0.29; thrust A ≤ 2.5 %, B ≤ 5 %, C ≤ 10 %; drag keeps A ≤ 0.2,
+  B ≤ 0.4, C ≤ 0.7 (`GRADE_DRAG_ERROR`; no SIH floor for it).
 - **Findings:** job `validation`; `info`, except a **warning** when an axis grades none while
   the model's coefficient for it is graded A or B. No default checks. Every measure has
   `selection="flight"`.

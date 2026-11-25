@@ -64,8 +64,15 @@ from .vehicle_file import VehicleData
 WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
 REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
 AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # channels x, y, yaw, z, and Task 5's
-GRADE_ERROR = (("A", 0.2), ("B", 0.4), ("C", 0.7))
-GRADE_BIAS_PCT = (("A", 2.0), ("B", 5.0), ("C", 10.0))
+# The grades, set from the SIH floors (docs/design/2026-11-25-validation-export-multicopter-
+# record.md): per flight over all windows, the model of the vehicle that flew scores roll, pitch
+# and yaw 0.04 to 0.15 on the gate's stock flights and up to 0.262 on the tripled rate gains (B);
+# the changed vehicle's model 0.300 to 0.419 (none). Its thrust bias is 1.0 to 2.3 % per flight
+# (A), up to 3.7 % in aggressive windows (B); the changed vehicle's +44 to +45 % (none).
+GRADE_ERROR = (("A", 0.2), ("B", 0.27), ("C", 0.29))  # roll, pitch, yaw: level 2
+GRADE_BIAS_PCT = (("A", 2.5), ("B", 5.0), ("C", 10.0))
+GRADE_DRAG_ERROR = (("A", 0.2), ("B", 0.4), ("C", 0.7))  # the spec's starting values: no SIH
+# floor was measured for the drag (the SIH model runs have none)
 EXCITED_RATE_RAD_S = 0.05  # pooled RMS of the rate about its window start below this: "not excited"
 EXCITED_COMMAND_SPAN = 0.1  # summed command per rotor, 1st to 99th percentile
 
@@ -87,6 +94,7 @@ _DRAG_IN_SAMPLE = "in-sample: the drag job fits the whole log"
 _DRAG_NO_REGIMES = "not scored: drag is scored over the whole flight"
 _HELD_OUT_WHOLE_S = 1e-6  # in-air seconds outside a flight's hold-out spans: held out whole
 _NO_DAMPING = "damping taken as 0: the model has none"
+_NO_LAG = "lag taken as 0: the model has none"
 _NO_MEAN_FORCE = "not scored: no mean specific force"
 _W_Z = "w_z from the ground velocity (no wind)"
 _SOURCE = {"model file": "the model file", "this flight": "this flight"}
@@ -261,6 +269,23 @@ def _undamped(values: Mapping[str, float]) -> set[str]:
             and not math.isfinite(_value(values, f"damp_{_AXIS_KEY[axis]}"))}
 
 
+def _lagless(values: Mapping[str, float]) -> bool:
+    """The model has neither the delay and lag apart nor their total: fit.predict takes no lag."""
+    split = all(math.isfinite(_value(values, key)) for key in ("tau_d", "tau_m"))
+    return not split and not math.isfinite(_value(values, "lag_total"))
+
+
+def _assumed(values: Mapping[str, float]) -> dict[str, str]:
+    """axis -> what the prediction took for a coefficient the model does not have, said in the
+    axis's note: a missing damping as 0 (that axis), a missing lag as 0 (every axis the commands
+    drive)."""
+    out = {axis: _NO_DAMPING for axis in _undamped(values)}
+    if _lagless(values):
+        for axis in (*_ROTATIONAL, "thrust"):
+            out[axis] = _with_note(out.get(axis, ""), _NO_LAG)
+    return out
+
+
 def _with_note(note: str, extra: str) -> str:
     return f"{note}; {extra}" if note and extra else note or extra
 
@@ -271,15 +296,15 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
     """The windows of one prediction and their scores: (Windows, axis -> AxisScore over all
     windows, regime -> axis -> AxisScore). `values` are the model's coefficients (fit.KEYS, nan
     where not determined; an axis with an effectiveness and no damping is scored with the
-    damping taken as 0, and says so); `trim` the rotational trims the prediction was made with
-    (level 2 adds them to the drive; None: zeros); `rate_hz` the log's rate, named when it is
-    too slow for the rotational axes."""
+    damping taken as 0, a model with no lag with no lag, and each says so); `trim` the
+    rotational trims the prediction was made with (level 2 adds them to the drive; None:
+    zeros); `rate_hz` the log's rate, named when it is too slow for the rotational axes."""
     trim = np.zeros(3) if trim is None else np.asarray(trim, dtype=np.float64)
     bounds = _windows(p.t, p.stretch)
     w = len(bounds)
     t0 = np.array([b[2] for b in bounds], dtype=np.float64)
     skip = _not_scored(p, values, rate_hz)
-    undamped = _undamped(values)
+    assumed = _assumed(values)
 
     regime = [regime_of(float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
                         float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])))
@@ -317,28 +342,29 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
                       rate_ref=rate_ref,
                       bounds=np.array([b[:2] for b in bounds], dtype=np.int64).reshape(-1, 2),
                       not_scored=skip)
-    every, per_regime = _all_scores([(p, windows)], undamped, in_sample)
+    every, per_regime = _all_scores([(p, windows)], assumed, in_sample)
     return windows, every, per_regime
 
 
 _Part = tuple[Prediction, Windows]  # one log's prediction and its windows
 
 
-def _all_scores(parts: Sequence[_Part], undamped: set[str], in_sample: bool
+def _all_scores(parts: Sequence[_Part], assumed: Mapping[str, str], in_sample: bool
                 ) -> tuple[dict[str, AxisScore], dict[str, dict[str, AxisScore]]]:
     """(axis -> AxisScore over all the parts' windows, regime -> axis -> AxisScore over the
-    windows of that regime), the windows of every part scored as one set."""
-    every = _set_scores([(p, w, np.arange(len(w.t0))) for p, w in parts], undamped, in_sample)
+    windows of that regime), the windows of every part scored as one set; `assumed` (_assumed)
+    is added to the axes' notes."""
+    every = _set_scores([(p, w, np.arange(len(w.t0))) for p, w in parts], assumed, in_sample)
     per_regime = {}
     for r in REGIMES:
         chosen = [(p, w, np.flatnonzero(np.asarray(w.regime, dtype=object) == r))
                   for p, w in parts]
-        per_regime[r] = _set_scores(chosen, undamped, in_sample)
+        per_regime[r] = _set_scores(chosen, assumed, in_sample)
     return every, per_regime
 
 
-def _set_scores(chosen: Sequence[tuple[Prediction, Windows, np.ndarray]], undamped: set[str],
-                in_sample: bool) -> dict[str, AxisScore]:
+def _set_scores(chosen: Sequence[tuple[Prediction, Windows, np.ndarray]],
+                assumed: Mapping[str, str], in_sample: bool) -> dict[str, AxisScore]:
     """Each axis over one set of windows: the windows `chosen` (indices) of each prediction. A
     prediction whose log does not score an axis takes no part in it; when none does, the first's
     reason is the axis's note."""
@@ -372,7 +398,7 @@ def _set_scores(chosen: Sequence[tuple[Prediction, Windows, np.ndarray]], undamp
         else:
             limits = GRADE_BIAS_PCT if axis == "thrust" else GRADE_ERROR
             name = grade(size, limits, in_sample) if size is not None else "none"
-        note = _with_note(note, _NO_DAMPING if axis in undamped else "")
+        note = _with_note(note, assumed.get(axis, ""))
         out[axis] = AxisScore(n, accel, error, bias, name, note)
     return out
 
@@ -538,7 +564,7 @@ def _drag_graded(n: int, sums: tuple[float, float], drag: Mapping[str, float | N
         return AxisScore(n, None, None, None, "none",
                          _with_note("not scored: no spread in the measured drag", note))
     error = math.sqrt(squared_error / squared_spread)
-    return AxisScore(n, error, error, None, grade(error, GRADE_ERROR, in_sample), note)
+    return AxisScore(n, error, error, None, grade(error, GRADE_DRAG_ERROR, in_sample), note)
 
 
 def pooled_drag(scores: Sequence[Score], drag: Mapping[str, float | None]) -> AxisScore:
@@ -806,7 +832,7 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     scope = "in_sample" if all(s.scope == "in_sample" for s in pooled) else "holdout"
     parts = [(s.prediction, s.windows) for s in pooled if s.prediction is not None]
     if parts:
-        axes, regimes = _all_scores(parts, _undamped(_coefficient_values(model)),
+        axes, regimes = _all_scores(parts, _assumed(_coefficient_values(model)),
                                     scope == "in_sample")
     else:  # no log has model samples: the first one's reason
         axes = dict(pooled[0].axes)

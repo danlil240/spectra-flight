@@ -67,11 +67,15 @@ physics model: [docs/design/physics-model.md](docs/design/physics-model.md).
   `analyze` (job `model`, with `THR_MDL_FAC` and `MPC_THR_HOVER` proposals), and as a model
   file from one or more logs with `spectra-flight model`. Proven on PX4 SIH, with limits: see
   "Vehicle model (multicopter)" below.
+- Validation of a vehicle model on flights or parts of flights it was not fitted on: the
+  `model` command leaves spans or whole logs out of the fit, and `spectra-flight validate` (or
+  `analyze --model`) scores the model on them per axis and kind of flying, graded A to none.
+  See "Validation (multicopter)" below.
 
 ## What does not work yet
 
-The drag power curve, vertical drag, hold-out validation and export of the vehicle model
-(SIH, Gazebo), crash investigation, fixed-wing and VTOL analyzers, and the HTML report. The
+The drag power curve, vertical drag, export of the vehicle model (SIH, Gazebo) and a
+closed-loop comparison of real and simulated flights, crash investigation, fixed-wing and VTOL analyzers, and the HTML report. The
 vehicle model needs the rate setpoints in the log to fit the roll, pitch and yaw without the
 bias the rate loop's feedback of sensor noise gives; without them those parts grade C at best
 (see its section). Logs from fixed-wing and
@@ -92,12 +96,16 @@ the logger can drop data hundreds of times a flight, and the analyses need unbro
 ## Command line
 
 ```
-spectra-flight analyze LOG [--checks FILE] [--out DIR] [--quiet | --progress-json]
+spectra-flight analyze LOG [--checks FILE] [--out DIR] [--vehicle FILE] [--mass-kg KG]
+                       [--model FILE] [--quiet | --progress-json]
 spectra-flight measures [LOG]
-spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG] [--quiet]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
+                     [--holdout-every N] [--holdout-log LOG ...] [--quiet]
+spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--mass-kg KG] [--out FILE] [--quiet]
 ```
 
-`model` is described under "Vehicle model (multicopter)".
+`model` is described under "Vehicle model (multicopter)", `validate` and `--model` under
+"Validation (multicopter)".
 
 Reads the ULog `LOG`, runs the analyzers and prints a table of the summary and the findings.
 It writes `<log name>.results.json` (the findings, plots, measures, summary and timeline
@@ -305,7 +313,8 @@ under `proposals`.
 
 ```
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
-spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG] [--quiet]
+spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
+                     [--holdout-every N] [--holdout-log LOG ...] [--quiet]
 ```
 
 Identifies what the vehicle is, physically, from its flight logs: the reduced-form model the
@@ -387,8 +396,9 @@ note when the flown value differs.
 
 **`spectra-flight model`** fits all the logs together (shared coefficients, a trim per
 flight; one mass for all of them) at the full rate, with no time limit, and writes the model
-file: YAML, `format: spectra-flight-model`, `version: 1`, with each coefficient's value,
-interval, grade, source and note, the flights (with the SHA-256 of each log), the rotor
+file: YAML, `format: spectra-flight-model`, `version: 2` (version 1 files still read), with
+each coefficient's value, interval, grade, source and note, the flights (with the SHA-256 of
+each log, its `THR_MDL_FAC` and the spans held out of the fit), the rotor
 geometry, the drag job's coefficients when a log graded A or B, and what is not modelled. With
 two or more logs it also fits each alone and warns when one disagrees with the joint fit
 beyond both intervals. It prints its progress (each log loaded and fitted) on stderr unless
@@ -398,7 +408,7 @@ could be determined; it says so), 2 a log, vehicle file or option that cannot be
 
 ```yaml
 format: spectra-flight-model
-version: 1
+version: 2
 vehicle: sih_quadx_stock
 type: multicopter
 coefficients:
@@ -430,6 +440,99 @@ coefficients:
 - **Not modelled**: rotor inertia, asymmetric motor response, inflow, ground effect, gyroscopic
   terms, products of inertia, the battery, rotor aerodynamics beyond the reduced form. The
   model file lists them.
+
+## Validation (multicopter)
+
+```
+spectra-flight model LOG [LOG ...] --out MODEL [--vehicle FILE] [--holdout-every N] [--holdout-log LOG ...]
+spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--mass-kg KG] [--out FILE] [--quiet]
+spectra-flight analyze LOG --model MODEL [--vehicle FILE]
+```
+
+How well does a vehicle model predict a flight it was not fitted on? Measured per axis and per
+kind of flying, before the model is used anywhere
+([design](docs/design/2026-11-25-validation-export-multicopter.md)).
+
+**Holding data out of the fit.** Most vehicles have one log, so the hold-out can be inside it:
+`--holdout-every N` (N of 2 or more) cuts each log's in-air time into consecutive 20 s blocks
+and leaves every Nth out of the fit (the Nth, 2Nth, and so on: interleaved, so the held-out
+data spans the same battery and the same kinds of flying as the rest), with 0.1 s more on each
+side. `--holdout-log LOG` (repeatable) keeps a whole log out; it need not be among the fitted
+LOGs. The model file records both under each flight's `holdout_s`.
+
+**`spectra-flight validate`** scores every LOG against the model file: the held-out spans of a
+log the model was fitted on (matched by SHA-256), the whole of a log it never saw, and the
+whole of a log it was fitted on with nothing held out, marked **in-sample** and graded C at
+best. A new flight's trims and battery reference voltage are taken from that flight, and the
+output says so. The scored samples are cut into 1 s windows, each labelled aggressive, climb or
+descent, forward, hover or other, and scored at two levels:
+
+- **level 1**: the angular acceleration and body z specific force the model predicts from the
+  motor commands, against the measured;
+- **level 2**: the model integrated over the window from the measured rate at its start,
+  against the measured rate (roll, pitch, yaw), and the vertical velocity error (thrust).
+
+Roll, pitch and yaw are graded on the level 2 error over the RMS of the measured rate's change
+in its windows (0 is perfect, 1 no better than standing still); thrust on its **bias**, the mean
+predicted minus measured specific force over the mean measured (positive: the model has more
+thrust than was flown), which a simulator's hover depends on; drag (when the model has it) on
+level 1 with the wind solved on the scored samples.
+
+| Grade | roll, pitch, yaw | thrust bias | drag |
+|---|---|---|---|
+| A | ≤ 0.2 | ≤ 2.5 % | ≤ 0.2 |
+| B | ≤ 0.27 | ≤ 5 % | ≤ 0.4 |
+| C | ≤ 0.29 | ≤ 10 % | ≤ 0.7 |
+
+A regime with fewer than 10 windows is "too few windows", and an axis whose rate barely moves
+"not excited": neither is graded. A coefficient the model lacks is taken as 0 and the axis says
+so ("damping taken as 0", "lag taken as 0"). The windows of all the logs are pooled into one
+table (axis by regime), printed and written to `MODEL.validation.json` beside the model (or
+`--out`) with each log's own scores and scope; in-sample logs stay out of the pool when another
+log is not. A log of another vehicle (other rotor positions) is refused, and so is the same log
+given twice. Exit codes: 0 written (a bad score is not an exit code: check files are for that),
+2 a log, model file, vehicle file or option that cannot be used, 3 an internal error.
+
+```
+Validation: spike/sitl-logs/stock.model.validation.json
+Scope: holdout (2 logs; the pooled scores are on data the fit did not see)
+
+  axis    regime         windows  error   level 1  grade  note
+  roll    all            561      0.147   0.444    A
+  roll    climb descent  24       0.328   0.611    none
+  roll    forward        1        0.437   0.614    none   too few windows (1)
+  ...
+```
+
+**`analyze LOG --model MODEL`** runs the same scoring on the one log as the job `validation`:
+the findings Roll, Pitch, Yaw, Thrust and Drag prediction (a warning when an axis grades none
+while the model's own coefficient for it graded A or B) and What was scored; plots of measured
+against predicted over time with the scored spans shaded; the measures
+`validation.{roll,pitch,yaw}_error`, `validation.{roll,pitch,yaw}_accel_error`,
+`validation.thrust_bias_pct`, `validation.thrust_error`, `validation.drag_error` and
+`validation.windows` for check files; and a `validation` block in the results file. Give the
+same `--vehicle` as for the fit: the rotor positions must match the model's.
+
+**Proven on PX4 SIH** (the numbers are in the
+[record](docs/design/2026-11-25-validation-export-multicopter-record.md)). The model of the
+stock vehicle grades A on roll, pitch, yaw and thrust on the gate's three stock flights and the
+weak-position-gain flight (B on roll and pitch with tripled rate gains), and the model of a
+vehicle with 40 % more thrust, 12 to 30 % less effectiveness and a 30 ms longer lag grades none
+on all four on the same flights; the thresholds above were set from those two. The limits it
+showed:
+
+- **Sensor noise sets the floor.** SIH's gyro noise, through the fit's 8 Hz band, is 0.035,
+  0.019 and 0.007 rad/s on roll, pitch and yaw; a right model's level 2 error is that noise
+  over how much the rate moves. Where the rate moves little (the stock model's hold-out holds
+  roll at 2.5 times its noise) the right model grades none: 0.44, against 0.05 with SIH's
+  noise-free rates. Level 1's error is 0.3 to 0.8 for the right model on SIH: the noise in the
+  measured angular acceleration.
+- **Roll separates narrowly** (the right model 0.26 at worst per flight, the changed one 0.30
+  at best): its effectiveness changed least. Per regime the two overlap on roll, and on pitch
+  in the tripled gains' hover.
+- **A model without its lag scores badly**, and says "lag taken as 0": fitted with
+  `--holdout-every 4`, the stock SIH run's lag came out not determined (fitted every 5th block,
+  it is 50 ms, SIH's).
 
 ## App
 

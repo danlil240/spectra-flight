@@ -203,6 +203,10 @@ flights:
   Interleaved blocks, not the flight's last part, so that the held-out data spans the same
   battery state and the same kinds of flying as the fitted data (Claude's call). A stretch of
   samples ends at a block edge, so no filter runs across one.
+  2026-11-25, Task 2 (the [record](2026-11-25-validation-export-multicopter-record.md)'s
+  R-1): the fit also leaves out 0.1 s (`HOLDOUT_GUARD_S`) on each side of every span, so that no fitted sample is interpolated from
+  a held-out sample of a slower topic; the file records the spans unwidened, and validation
+  scores strictly inside them.
 - `--holdout-log LOG` (repeatable) names a whole log to keep out; it is listed in `flights`
   with `holdout_s` covering its whole in-air time and contributes nothing to the fit.
 - A version 1 file reads as one with neither key. The contract otherwise stays as the model
@@ -220,6 +224,14 @@ air, above the minimum height, unsaturated, split at gaps), restricted to:
 - the whole flight when it is not;
 - when the log is in `flights` with no `holdout_s`, the whole flight, marked **in-sample**: the
   findings and the table say so and the grade is capped at C.
+
+2026-11-25, Task 4 (the record's R-3): the samples take the ground velocity for `w_z` (no wind),
+whatever the model's flights had: a held-out flight has no drag fit of its own to give a wind.
+The scope note says so. Task 5 (R-6): a log without model samples still has its drag scored;
+roll, pitch, yaw and thrust are then "not scored" with the reason. Task 8 (R-10): an axis whose
+effectiveness the model has without its damping is scored with the damping as 0 (Task 4, R-4),
+and a model with no lag (neither the delay and lag apart nor their total) is predicted with no
+lag; the axis's note says which was taken.
 
 **Per-flight terms.** The model's trims and `V_ref` are per flight. For a flight in the model
 file they are the file's. For a new flight the trim is the mean residual of each rotational
@@ -243,9 +255,19 @@ low-pass. Per window: the rate error at 1 s and its RMS over the window, rad/s. 
 the integral of predicted minus measured specific force over the window, m/s (a velocity
 error along body z; it needs no attitude). This level shows what the fit's own criterion does
 not: a lag or delay that is wrong, and the closed-loop bias the record's R-8 left.
+2026-11-25, Task 8 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-9):
+measured, a lag 30 ms too long raises both levels by about the same absolute amount (synthetic: level 1 +0.057, level 2 +0.051; SIH, the
+stock model with the changed vehicle's 80 ms on `stock-1`: pitch level 1 +0.077, level 2 +0.111);
+level 2 shows it against a far lower floor (synthetic 2.1 times its floor against level 1's
+1.18; SIH 1.45 to 2.5 times against 1.0 to 1.3, the hold-out's barely excited roll not at
+all), because level 1's floor is the noise in the measured angular acceleration; with SIH's
+noise-free rates in place of the logged ones both rise 4 to 6 times. Neither level is blind to
+a wrong lag; level 2 is the one that tells it from the noise.
 
 **Thrust.** Level 1 on body-z specific force, and a bias: the mean of predicted minus measured
-specific force over the mean measured, in per cent. The bias is what a simulator's hover
+specific force over the mean measured, in per cent (2026-11-25, Task 4, the record's R-2: over
+the signed mean, so the bias is positive when the model predicts more thrust than was flown;
+body-z specific force is negative in flight). The bias is what a simulator's hover
 depends on, and in a hover the specific force barely varies, so the normalised error alone
 would say little.
 
@@ -255,7 +277,9 @@ coefficients held, then score predicted against measured body x and y specific f
 level 1. Otherwise "not scored", with the drag job's reason. The drag job fits a whole log
 (`build._drag`), hold-out spans included, so the drag score of a flight that is in the model
 file is always marked in-sample; only a flight the model never saw gives a hold-out drag
-score. The wind the drag job hands the fit for `w_z` is two numbers from the whole flight
+score (2026-11-25, Task 5, the record's R-5: a flight in the model's `flights` that was held
+out whole, `--holdout-log`, gave nothing to the drag coefficients either, so its drag score is
+a hold-out). The wind the drag job hands the fit for `w_z` is two numbers from the whole flight
 too; that is stated, not changed (Claude's call: restricting the drag job to spans is a change
 to the drag job for a small gain).
 
@@ -290,6 +314,27 @@ vehicle that flew, and the model of the changed vehicle scored on the stock flig
 records the numbers. An axis whose measured signal is below its noise in every window (a hover
 with no rate) is "not excited", not graded.
 
+2026-11-25, Task 8 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-11
+and R-12): set from the SIH floors, per flight over all windows:
+
+| Grade | Normalised error (roll, pitch, yaw) | Thrust bias | Drag (unchanged) |
+|---|---|---|---|
+| A | ≤ 0.2 | ≤ 2.5 % | ≤ 0.2 |
+| B | ≤ 0.27 | ≤ 5 % | ≤ 0.4 |
+| C | ≤ 0.29 | ≤ 10 % | ≤ 0.7 |
+| none | above, or not scored | above | above |
+
+The model of the vehicle that flew scores roll, pitch and yaw 0.041 to 0.151 on the gate's
+stock flights (A) and up to 0.262 on the flight with tripled rate gains (B); the changed
+vehicle's model scores 0.300 to 0.419 on the same flights (none). The gap between the two is
+narrow on roll, whose effectiveness changed least (12.5 %), and per regime the two overlap on
+roll and on the tripled gains' hover. The thrust bias of the vehicle that flew is +1.0 to
++2.3 % per flight (its `mu_z` 13 % under SIH's), +3.7 % at most in aggressive windows; the
+changed vehicle's +44 to +45 %. The drag keeps the starting values: the SIH model runs have no
+drag, so no floor was measured for it. "Not excited", as built (Task 4): the rate's pooled RMS
+about its window starts under 0.05 rad/s; it is not relative to the log's noise, and a set
+excited 2.5 times SIH's roll noise grades the right model none (R-13).
+
 **Outputs.**
 
 - Job `validation` (after `model` in `JOBS`; runs only when a model file is given): findings
@@ -310,6 +355,9 @@ with no rate) is "not excited", not graded.
   `MODEL.validation.json` beside the model (or `--out`): the model's `sha256`, each log's
   `sha256` and scope, the pooled and per-log scores. Exit 0 written, 2 for a file or option
   that cannot be used, 3 internal error. A bad score is not an exit code; checks are for that.
+  2026-11-25, Task 7 (the record's R-7, R-8): in-sample logs stay out of the pool when any log
+  is not, and the report's scope is "in_sample" only when every pooled log is; the same log
+  given twice (one `sha256`) exits 2 naming both paths.
 - App: "Model file…" beside "Vehicle file…" picks a model file; the open log is analyzed
   again with it and the validation findings appear with the others.
 
@@ -531,6 +579,8 @@ and aggressive parts):
 1. Fit `model-stock` with `--holdout-every 4`; validate on its hold-out, on `stock-1` to
    `stock-3` and the gate flights. Fit `model-changed`; validate it on the stock flights: it
    must grade worse on the axes whose physics changed. These two set the grade thresholds.
+   2026-11-25, Task 8 (the record's R-10): `model-stock` with `--holdout-every 5`; at 4 its lag
+   comes out not determined (a bootstrap artefact), and a model without its lag is no floor.
 2. Export both fits to SIH; the parameters land within the model milestone's acceptance of
    the truth (5 % thrust and effectiveness, 10 % inertia), which is the fit's accuracy, not
    the mapping's.

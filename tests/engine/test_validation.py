@@ -197,11 +197,16 @@ def test_thrust_with_no_mean_specific_force_is_not_scored():
 
 
 def test_grades():
-    for error, expected in ((0.2, "A"), (0.21, "B"), (0.4, "B"), (0.7, "C"), (0.71, "none")):
+    # the limits set from the SIH floors (the record): roll, pitch, yaw 0.2, 0.27, 0.29; thrust
+    # 2.5, 5, 10 %; the drag keeps the spec's starting values (no SIH floor for it)
+    for error, expected in ((0.2, "A"), (0.21, "B"), (0.27, "B"), (0.28, "C"), (0.29, "C"),
+                            (0.291, "none")):
         assert grade(error, validation.GRADE_ERROR) == expected, error
-    for bias, expected in ((2.0, "A"), (-4.9, "B"), (10.0, "C"), (-10.1, "none")):
+    for bias, expected in ((2.5, "A"), (-2.6, "B"), (-4.9, "B"), (10.0, "C"), (-10.1, "none")):
         assert grade(bias, validation.GRADE_BIAS_PCT) == expected, bias
-    for error, expected in ((0.1, "C"), (0.3, "C"), (0.5, "C"), (0.8, "none")):
+    for error, expected in ((0.2, "A"), (0.4, "B"), (0.7, "C"), (0.71, "none")):
+        assert grade(error, validation.GRADE_DRAG_ERROR) == expected, error
+    for error, expected in ((0.1, "C"), (0.25, "C"), (0.29, "C"), (0.3, "none")):
         assert grade(error, validation.GRADE_ERROR, in_sample=True) == expected, error
     assert grade(-3.0, validation.GRADE_BIAS_PCT, in_sample=True) == "C"
     assert grade(math.nan, validation.GRADE_ERROR) == "none"
@@ -221,8 +226,8 @@ def test_the_true_model_scores_at_the_floor(true_score):
 
 
 def test_a_wrong_effectiveness_shows_on_its_axis(ctx, holdout_model, true_score):
-    # roll's error: 0.046 true, 0.185 at 20 % high (still A, under 0.2), 0.228 at 25 %, 0.272
-    # at 30 % (B); pitch and yaw do not move
+    # roll's error: 0.046 true, 0.185 at 20 % high (still A, under 0.2), 0.228 at 25 % (B), 0.272
+    # at 30 % (C); pitch and yaw do not move
     eff_x = holdout_model.coefficients["eff_x"].value
     wrong = score_log(ctx, changed(holdout_model, eff_x=1.3 * eff_x), SHA)
     true = true_score.axes
@@ -297,6 +302,24 @@ def test_a_missing_damping_is_taken_as_zero(ctx, new_flight_score):
     assert score.trim[0] == pytest.approx(MODEL_KNOBS["trim"][0], abs=0.05)
     assert true.error < roll.error < 0.35, (roll, true)
     assert score.axes["pitch"] == new_flight_score.axes["pitch"]
+
+
+def test_a_missing_lag_is_taken_as_zero_and_said(ctx, new_flight_score):
+    """A model with neither the delay and lag apart nor their total is predicted with no lag (as
+    fit.predict takes it), and every axis driven by the commands says so. Found on SIH (the
+    record's R-10): model-stock fitted with --holdout-every 4 left its lag not determined, and
+    its roll and pitch then scored worse than the changed vehicle's model with no word why."""
+    score = score_log(ctx, changed(true_model(), tau_d=None, tau_m=None, lag_total=None),
+                      OTHER_SHA)
+    for axis in (*ROTATIONAL, "thrust"):
+        assert score.axes[axis].note == "lag taken as 0: the model has none", axis
+        for regime in REGIMES:
+            assert "lag taken as 0: the model has none" in score.regimes[regime][axis].note
+    roll, true = score.axes["roll"], new_flight_score.axes["roll"]
+    assert roll.windows == true.windows and roll.error > 1.5 * true.error, (roll, true)
+    # the total alone is a lag: nothing to say
+    total = score_log(ctx, changed(true_model(), tau_d=None, tau_m=None), OTHER_SHA)
+    assert all(total.axes[axis].note == "" for axis in (*ROTATIONAL, "thrust"))
 
 
 @pytest.fixture(scope="module")
