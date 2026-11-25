@@ -86,6 +86,26 @@ def test_either_module_imports_first(module):
     assert done.returncode == 0, done.stderr
 
 
+def test_the_validation_file_imports_nothing_of_the_scoring():
+    """The validation file's I/O (validation_file.py) imports neither the analyzers nor the
+    pipeline: the export reads a validation file without the scoring stack. engine.validation
+    re-exports its names."""
+    code = ("import sys, spectra_flight.engine.validation_file\n"
+            "bad = sorted(m for m in sys.modules if m.startswith("
+            "('spectra_flight.engine.analyzers', 'spectra_flight.engine.pipeline', "
+            "'spectra_flight.engine.validation.')) or m == 'spectra_flight.engine.validation')\n"
+            "assert not bad, bad\n")
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                          check=False)
+    assert done.returncode == 0, done.stderr
+    from spectra_flight.engine import validation_file
+
+    for name in ("AxisScore", "Report", "ValidationError", "VALIDATION_FORMAT",
+                 "VALIDATION_VERSION", "read_validation", "write_validation", "validation_path",
+                 "AXES", "REGIMES", "SCOPES"):
+        assert getattr(scoring, name) is getattr(validation_file, name), name
+
+
 def test_without_a_model_nothing_changes(without_model):
     results, derived = without_model
     assert validation_findings(results) == []
