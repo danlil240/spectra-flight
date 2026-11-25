@@ -227,11 +227,12 @@ def test_a_wrong_lag_shows_in_level_2(ctx, holdout_model, true_score):
 
 def test_a_wrong_thrust_is_a_bias(ctx, holdout_model):
     value = holdout_model.coefficients["thrust_per_kg"].value
-    wrong = score_log(ctx, changed(holdout_model, thrust_per_kg=1.06 * value), SHA)
-    thrust = wrong.axes["thrust"]
-    # predicted minus measured: a thrust 6 % high predicts a specific force 6 % more negative
-    assert -7.0 < thrust.bias_pct < -5.0, thrust
-    assert thrust.grade == "C"
+    # positive: the model predicts more thrust than the flight shows
+    for factor, low, high in ((1.06, 5.0, 7.0), (0.94, -7.0, -5.0)):
+        wrong = score_log(ctx, changed(holdout_model, thrust_per_kg=factor * value), SHA)
+        thrust = wrong.axes["thrust"]
+        assert low < thrust.bias_pct < high, (factor, thrust)
+        assert thrust.grade == "C", (factor, thrust)
 
 
 def test_holdout_scope(ctx, spans, true_score, new_flight_score):

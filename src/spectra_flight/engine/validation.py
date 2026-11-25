@@ -91,7 +91,7 @@ class AxisScore:
     # what the grade is taken from (level 2 normalised for roll, pitch, yaw; level 1 for drag;
     # None for thrust)
     error: float | None
-    bias_pct: float | None  # thrust only
+    bias_pct: float | None  # thrust only; positive: the model predicts more thrust than flown
     grade: str  # "A" | "B" | "C" | "none"
     note: str  # "", "not excited", "too few windows (n)", "not scored: ..."
 
@@ -312,10 +312,12 @@ def _level_2(errors: np.ndarray, refs: np.ndarray) -> float | None:
 def _thrust(p: Prediction, mask: np.ndarray, accel: float | None
             ) -> tuple[float | None, float | None]:
     """(level 1 normalised error when the summed command was excited, bias in per cent; None
-    when the mean measured specific force is 0)."""
+    when the mean measured specific force is 0). The bias is the mean of predicted minus
+    measured over the signed mean measured: the body z specific force is negative in flight, so
+    a positive bias means the model predicts more thrust than the flight shows."""
     measured = p.measured["z"][mask]
-    mean = abs(float(measured.mean()))
-    bias = 100.0 * float(np.mean(p.predicted["z"][mask] - measured)) / mean if mean > 0 else None
+    mean = float(measured.mean())
+    bias = 100.0 * float(np.mean(p.predicted["z"][mask] - measured)) / mean if mean else None
     lo, hi = np.percentile(p.command_sum[mask], _SPAN_PERCENTILES)
     return (accel if hi - lo >= EXCITED_COMMAND_SPAN else None), bias
 
