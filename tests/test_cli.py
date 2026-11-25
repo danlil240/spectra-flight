@@ -547,8 +547,53 @@ def test_model_an_invalid_model_from_the_engine_exits_3(model_logs, tmp_path, mo
     bug, not the user's input."""
     bad = ModelFile("v", "multicopter", "0", "2026-11-22T10:00:00Z", [], {}, {
         "x": Coefficient(None, "kg", "A", "identified")}, [])
-    monkeypatch.setattr(cli, "build_model", lambda paths, data, progress=None: (bad, []))
+    monkeypatch.setattr(cli, "build_model", lambda paths, data, progress=None, **kw: (bad, []))
     out = tmp_path / "model.yaml"
     assert cli.main(["model", *model_logs("a"), "--out", str(out)]) == 3
     err = capsys.readouterr().err
     assert "internal error: ModelFileError" in err and not out.exists()
+
+
+def test_model_holdout_every_below_2_is_a_usage_error(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    for value in ("1", "0", "-3", "x"):
+        with pytest.raises(SystemExit) as stop:
+            cli.main(["model", *model_logs("a"), "--out", str(out), "--holdout-every", value])
+        assert stop.value.code == 2
+    assert not out.exists()
+
+
+def test_model_holdout_every_records_the_spans(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out), "--holdout-every", "4"]) == 0
+    (flight,) = read_model_file(out).flights
+    assert flight["holdout_s"]
+    seconds = sum(t1 - t0 for t0, t1 in flight["holdout_s"])
+    said = f"held out: {seconds:.0f} s in {len(flight['holdout_s'])} span"
+    assert said in capsys.readouterr().out
+
+
+def test_model_holdout_log_is_held_out(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    first, second = model_logs("a", "b")
+    assert cli.main(["model", first, "--out", str(out), "--holdout-log", second]) == 0
+    flights = read_model_file(out).flights
+    assert [f["holdout_s"] != [] for f in flights] == [False, True]
+    assert flights[1]["trim_rad_s2"] is None
+    assert "held out:" in capsys.readouterr().out
+
+
+def test_model_holdout_log_that_does_not_exist_exits_2_naming_it(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    missing = tmp_path / "nowhere.ulg"
+    assert cli.main(["model", *model_logs("a"), "--out", str(out),
+                     "--holdout-log", str(missing)]) == 2
+    assert str(missing) in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_model_every_log_held_out_exits_2(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    (first,) = model_logs("a")
+    assert cli.main(["model", first, "--out", str(out), "--holdout-log", first]) == 2
+    assert "no log is left to fit" in capsys.readouterr().err

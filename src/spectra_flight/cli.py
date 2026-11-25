@@ -147,6 +147,17 @@ def _check_lines(results: Results) -> list[str]:
     return lines
 
 
+def _holdout_every(text: str) -> int:
+    """--holdout-every's value: an integer of at least 2 (1 would hold out everything)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 2:
+        raise argparse.ArgumentTypeError(f"{value}: must be at least 2 (1 holds out every block)")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
@@ -198,6 +209,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     fit.add_argument(
         "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
+    )
+    fit.add_argument(
+        "--holdout-every", type=_holdout_every, metavar="N",
+        help="leave every Nth 20 s block of each log's in-air time out of the fit (N >= 2) and "
+        "record the spans in the model file, for validation",
+    )
+    fit.add_argument(
+        "--holdout-log", type=Path, action="append", default=[], metavar="LOG",
+        help="leave this whole log out of the fit and record it in the model file (repeatable; "
+        "it need not be among the LOGs)",
     )
     fit.add_argument(
         "--quiet", action="store_true",
@@ -271,7 +292,13 @@ def format_model(model: ModelFile, path: Path) -> list[str]:
     """The plain-text report of a model file: its flights and every coefficient."""
     lines = [f"Model: {path}", f"Vehicle: {model.vehicle} ({model.type}), "
              f"{len(model.flights)} flight{'s' if len(model.flights) != 1 else ''}"]
-    lines += [f"  {flight['log']}" for flight in model.flights]
+    for flight in model.flights:
+        lines.append(f"  {flight['log']}")
+        spans = flight.get("holdout_s") or []
+        if spans:
+            seconds = sum(t1 - t0 for t0, t1 in spans)
+            lines.append(f"    held out: {seconds:.0f} s in {len(spans)} "
+                         f"span{'s' if len(spans) != 1 else ''}")
     lines.append("")
     lines.append("Coefficients")
     rows = [("coefficient", "value", "unit", "grade", "source")]
@@ -300,7 +327,8 @@ def _model(args: argparse.Namespace) -> int:
         if not args.quiet and stage != "done":
             _write(f"spectra-flight: {stage}", sys.stderr)
 
-    clash = next((log for log in args.logs if _same_file(args.out, log)), None)
+    clash = next((log for log in [*args.logs, *args.holdout_log] if _same_file(args.out, log)),
+                 None)
     if clash is not None:
         _write(f"spectra-flight: error: --out {args.out} is one of the logs ({clash}); the "
                "model file would overwrite it", sys.stderr)
@@ -309,7 +337,9 @@ def _model(args: argparse.Namespace) -> int:
         vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
-        model, warnings = build_model(args.logs, vehicle_data, progress)
+        model, warnings = build_model(
+            args.logs, vehicle_data, progress, holdout_every=args.holdout_every,
+            holdout_logs=args.holdout_log)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         write_model_file(model, args.out)
     except (OSError, VehicleFileError, ModelBuildError) as exc:

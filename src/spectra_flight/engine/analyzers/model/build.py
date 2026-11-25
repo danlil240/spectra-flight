@@ -22,6 +22,13 @@ flying different THR_MDL_FAC warn too: a thrust curve that is held is held at th
 When some of the logs have no rate setpoints (so no axis has instruments), the bias note names
 them. Paths in the model file (the flights' logs, the notes) are POSIX paths.
 
+Hold-out (validation's data): `holdout_every` leaves every Nth block of 20 s of each fitted
+log's in-air time out of the fit (samples.holdout_spans), and `holdout_logs` leave whole logs
+out: such a log is loaded and checked like the others (a multicopter, one vehicle's rotors) but
+takes no part in the fits, the coefficients or the excitation. The model file records the spans
+(`holdout_s`; a held-out log's are all its in-air spans, with no trim or v_ref). The drag job
+still runs on every whole log.
+
 A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
 raises ModelBuildError naming the log and the reason.
 """
@@ -31,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import math
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -52,7 +60,7 @@ from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
 from .fit import KEYS, NO_SETPOINTS, ModelFit, fit_model
 from .grade import CoefficientGrade, excitation, grade_fit
-from .samples import ModelSamples, model_samples
+from .samples import ModelSamples, holdout_spans, model_samples, without
 
 # The spec's non-goals: what the reduced-form model leaves in its residual.
 NOT_MODELLED = (
@@ -106,6 +114,7 @@ class _Flight:
     drag: _Drag
     airframe: str
     thr_mdl_fac_logged: bool  # the log has THR_MDL_FAC (else the samples took 0)
+    in_air: list[tuple[float, float]]  # the flight segmentation's in-air spans
 
 
 def _named(path: Path, text: str) -> str:
@@ -169,7 +178,8 @@ def _load(path: Path, topics: set[str], data: VehicleData | None) -> _Flight:
     if ctx.vehicle.airframe_id is not None:
         airframe = f"airframe {ctx.vehicle.airframe_id}"
     return _Flight(path, digest, float(log.duration_s), geometry, samples, drag, airframe,
-                   "THR_MDL_FAC" in log.params)
+                   "THR_MDL_FAC" in log.params,
+                   [(float(s.t0), float(s.t1)) for s in ctx.segments.in_air])
 
 
 def _fit(flights: Sequence[_Flight], who: str) -> ModelFit:
@@ -301,22 +311,31 @@ def _rounded(c: Coefficient) -> Coefficient:
     return dataclasses.replace(c, value=_number(c.value), interval=interval)
 
 
-def _flights(flights: Sequence[_Flight], fit: ModelFit, data: VehicleData | None) -> list[dict]:
+def _flights(entries: Sequence[tuple[_Flight, bool, list[tuple[float, float]]]], fit: ModelFit,
+             data: VehicleData | None) -> list[dict]:
+    """The model file's flights, one per (flight, held out, spans left out of the fit). The
+    fitted ones, in order, take the fit's trims and v_ref; a held-out log has none."""
     mass = data.mass_kg if data is not None else None
+    fitted = iter(zip(fit.trims, fit.v_ref, strict=True))
     out = []
-    for f, trim, v_ref in zip(flights, fit.trims, fit.v_ref, strict=True):
-        trims = [_number(v) for v in np.asarray(trim, dtype=np.float64)]
+    for f, held, spans in entries:
+        if held:
+            trims, v_ref = None, None
+        else:
+            trim, v_ref = next(fitted)
+            trims = [_number(v) for v in np.asarray(trim, dtype=np.float64)]
+            trims = None if all(v is None for v in trims) else trims
         out.append({
             "log": f.path.as_posix(),
             "sha256": f.sha256,
             "duration_s": _number(f.duration_s),
             "mass_kg": mass,
             "mass_source": None if mass is None else (data.mass_source or "file"),
-            "trim_rad_s2": None if all(v is None for v in trims) else trims,
+            "trim_rad_s2": trims,
             "v_ref": _number(v_ref),
             "w_z_source": f.samples.w_z_source,
             "thr_mdl_fac": _number(f.samples.thr_mdl_fac),
-            "holdout_s": [],
+            "holdout_s": spans,
         })
     return out
 
@@ -404,29 +423,66 @@ def disagreements(path: Path, joint: ModelFit, joint_grades: dict[str, Coefficie
 # --- the model -------------------------------------------------------------------------------
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    """a and b name one file (also through another spelling, or a link to it)."""
+    try:
+        if a.exists() and b.exists() and os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
+
+
 def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
-                progress: Callable[[str, float], None] | None = None
+                progress: Callable[[str, float], None] | None = None, *,
+                holdout_every: int | None = None, holdout_logs: Sequence[Path] = ()
                 ) -> tuple[ModelFile, list[str]]:
     """The model fitted to all the logs together, and its warnings. One mass applies to all of
-    them (`vehicle_data`'s). Raises ModelBuildError naming a log that cannot be used."""
+    them (`vehicle_data`'s). `holdout_every` (at least 2) leaves every Nth block of each fitted
+    log's in-air time out of the fit; `holdout_logs` leave whole logs out (one also among
+    `paths` is held out; one that is not is added after them). Raises ModelBuildError naming a
+    log that cannot be used."""
 
     def report(stage: str, fraction: float) -> None:
         if progress is not None:
             progress(stage, fraction)
 
     paths = [Path(p) for p in paths]
-    if not paths:
+    held_paths = [Path(p) for p in holdout_logs]
+    if not paths and not held_paths:
         raise ModelBuildError("no logs to fit")
+    if holdout_every is not None and holdout_every < 2:
+        raise ModelBuildError(f"hold out every {holdout_every}th block: needs at least 2")
+    held_among = [any(_same_path(p, h) for h in held_paths) for p in paths]
+    added = [h for i, h in enumerate(held_paths)
+             if not any(_same_path(h, p) for p in [*paths, *held_paths[:i]])]
+    if all(held_among):
+        raise ModelBuildError("no log is left to fit: every log is held out")
     topics = required_topics([drag_job.ANALYZER, MODEL_ANALYZER])
     topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
 
-    flights = []
-    for i, path in enumerate(paths):
-        report(f"loading {path.name}", _LOAD_END * i / len(paths))
-        flights.append(_load(path, topics, vehicle_data))
-    warnings = _same_rotors(flights)
+    everything = [*paths, *added]
+    held_flag = [*held_among, *[True] * len(added)]
+    loaded = []
+    for i, path in enumerate(everything):
+        report(f"loading {path.name}", _LOAD_END * i / len(everything))
+        loaded.append(_load(path, topics, vehicle_data))
+    # the held-out logs are checked against the fitted logs' rotors (those come first)
+    fitted_logs = [f for f, held in zip(loaded, held_flag, strict=True) if not held]
+    held_logs = [f for f, held in zip(loaded, held_flag, strict=True) if held]
+    warnings = _same_rotors([*fitted_logs, *held_logs])
+    warnings += _same_thr_mdl_fac(fitted_logs)
 
-    warnings += _same_thr_mdl_fac(flights)
+    # what each fitted log is fitted on: its samples less the hold-out spans
+    spans_of = {id(f): holdout_spans(f.in_air, holdout_every) if holdout_every else []
+                for f in fitted_logs}
+    flights = []
+    for f in fitted_logs:
+        kept = without(f.samples, spans_of[id(f)])
+        if len(kept.t) == 0:
+            raise ModelBuildError(f"{f.path}: nothing is left of it to fit after the hold-out")
+        flights.append(dataclasses.replace(f, samples=kept))
+    paths = [f.path for f in flights]
 
     # Each log alone first (with two or more): a flight the fit cannot use fails here, named,
     # rather than inside the joint fit.
@@ -454,7 +510,8 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
         type="multicopter",
         engine_version=__version__,
         created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        flights=_flights(flights, fit, data),
+        flights=_flights([(f, held, list(f.in_air) if held else spans_of[id(f)])
+                          for f, held in zip(loaded, held_flag, strict=True)], fit, data),
         geometry=_geometry(geometry),
         coefficients=_coefficients(fit, grades, data, geometry, flights),
         not_modelled=list(NOT_MODELLED),

@@ -8,7 +8,13 @@ import pytest
 from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
 from spectra_flight.engine.analyzers.drag.samples import EDGE_TRIM_S, min_height
 from spectra_flight.engine.analyzers.model import ANALYZERS
-from spectra_flight.engine.analyzers.model.samples import esc_command, model_samples
+from spectra_flight.engine.analyzers.model.samples import (
+    esc_command,
+    holdout_spans,
+    model_samples,
+    within,
+    without,
+)
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests.synth import quad_hover_log
@@ -279,3 +285,46 @@ def test_cutoffs_and_thr_mdl_fac_come_from_the_parameters(log):
     assert found.accel_cutoff_hz == 30.0
     assert found.dgyro_cutoff_hz is None
     assert found.thr_mdl_fac == 0.3
+
+
+# --- hold-out ---------------------------------------------------------------------------------
+
+
+def test_holdout_spans_every_fourth():
+    assert holdout_spans([(10.0, 110.0)], 4) == [(70.0, 90.0)]
+    assert holdout_spans([(10.0, 50.0), (100.0, 190.0)], 2) == [
+        (30.0, 50.0), (120.0, 140.0), (160.0, 180.0)]
+    with pytest.raises(ValueError):
+        holdout_spans([(10.0, 110.0)], 1)
+
+
+def test_holdout_block_ends_early_at_the_end_of_a_span():
+    # blocks: (0,20) 1, (20,30) 2 (cut by the span's end), (50,70) 3, (70,80) 4
+    assert holdout_spans([(0.0, 30.0), (50.0, 80.0)], 2) == [(20.0, 30.0), (70.0, 80.0)]
+
+
+def test_within_and_without_partition():
+    from tests.synth import model_flight_log
+
+    s = model_samples(context(model_flight_log(duration_s=150.0)))
+    spans = holdout_spans([(float(s.t[0]), float(s.t[-1]))], 3)
+    assert spans
+    inside, outside = within(s, spans), without(s, spans)
+    assert len(inside.t) + len(outside.t) == len(s.t)
+    assert 0 < len(inside.t) < len(s.t)
+    assert all(any(a <= t < b for a, b in spans) for t in inside.t)
+    assert not any(any(a <= t < b for a, b in spans) for t in outside.t)
+    position = {float(t): i for i, t in enumerate(s.t)}
+    for part in (inside, outside):
+        assert part.stretch[0] == 0 and (np.diff(part.stretch) >= 0).all()
+        assert len(part.u) == len(part.w) == len(part.wdot) == len(part.f_z) == len(part.t)
+        assert len(part.w_z) == len(part.stretch) == len(part.t)
+        if part.w_sp is not None:
+            assert len(part.w_sp) == len(part.t)
+        index = np.array([position[float(t)] for t in part.t])
+        for k in np.unique(part.stretch):
+            run = index[part.stretch == k]
+            assert (np.diff(run) == 1).all()  # consecutive in s
+        # a stretch ends wherever the kept samples are not consecutive in s
+        assert (part.stretch[1:] != part.stretch[:-1])[np.diff(index) != 1].all()
+    assert outside.thr_mdl_fac == s.thr_mdl_fac and outside.rate_hz == s.rate_hz

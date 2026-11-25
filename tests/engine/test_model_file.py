@@ -21,6 +21,7 @@ from spectra_flight.engine.analyzers.base import AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED, ModelBuildError, build_model
 from spectra_flight.engine.analyzers.model.fit import KEYS, NO_SETPOINTS
+from spectra_flight.engine.analyzers.model.samples import holdout_spans
 from spectra_flight.engine.model_file import (
     COEFFICIENTS,
     GRADES_BY_SOURCE,
@@ -656,3 +657,105 @@ def test_a_held_thrust_curve_says_where_its_value_comes_from(logged, source):
     c = build._from_block("a", entry, fit, a_logged=logged)
     assert c.source == source and c.grade == "none" and c.value == entry["value"]
     assert build._from_block("c", {**entry, "value": 0.0}, fit).source == "default"
+
+
+# --- hold-out -----------------------------------------------------------------------------------
+
+
+def _in_air(path: Path) -> list[tuple[float, float]]:
+    ctx = pipeline.build_context(_synthetic(path.stem))
+    return [(s.t0, s.t1) for s in ctx.segments.in_air]
+
+
+def _close(a, b) -> bool:
+    return a is b or (a is not None and b is not None and a == pytest.approx(b, rel=1e-9))
+
+
+def _same_coefficients(first: ModelFile, second: ModelFile) -> None:
+    assert first.coefficients.keys() == second.coefficients.keys()
+    for name, c in first.coefficients.items():
+        other = second.coefficients[name]
+        assert _close(c.value, other.value), name
+        assert (c.interval is None) == (other.interval is None), name
+        if c.interval is not None:
+            assert all(_close(x, y) for x, y in zip(c.interval, other.interval, strict=True))
+
+
+def test_holdout_every_is_recorded(logs):
+    (path,) = logs("a")
+    model, _ = build_model([path], None, holdout_every=4)
+    spans = holdout_spans(_in_air(path), 4)
+    assert spans
+    assert model.flights[0]["holdout_s"] == [pytest.approx(s) for s in spans]
+    plain, _ = build_model([path], None)
+    assert plain.flights[0]["holdout_s"] == []
+
+
+def test_the_fit_does_not_see_the_holdout(logs, monkeypatch):
+    (path,) = logs("a")
+    spans = holdout_spans(_in_air(path), 4)
+    log = _synthetic("a")
+    rng = np.random.default_rng(7)
+    topics = dict(log.topics)
+    for key, columns in ((("vehicle_angular_velocity", 0),
+                          [f"xyz_derivative[{i}]" for i in range(3)]),
+                         (("vehicle_acceleration", 0), ["xyz[2]"])):
+        table = dict(topics[key])
+        inside = np.zeros(len(table["timestamp"]), dtype=bool)
+        for t0, t1 in spans:
+            inside |= (table["timestamp"] >= t0) & (table["timestamp"] < t1)
+        for column in columns:
+            values = np.array(table[column], dtype=np.float64)
+            values[inside] = 50.0 * rng.standard_normal(int(inside.sum()))
+            table[column] = values
+        topics[key] = table
+    corrupt = dataclasses.replace(log, topics=topics)
+    base = pipeline.load_ulog  # the fixture's: by stem
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: (
+        dataclasses.replace(corrupt, path=Path(p)) if Path(p).stem == "bad"
+        else base(p, topics)))
+    bad = path.with_name("bad.ulg")
+    bad.write_bytes(b"placeholder bad")
+    clean, _ = build_model([path], None, holdout_every=4)
+    dirty, _ = build_model([bad], None, holdout_every=4)
+    assert dirty.flights[0]["holdout_s"] == clean.flights[0]["holdout_s"]
+    _same_coefficients(clean, dirty)
+
+
+def test_a_held_out_log(logs):
+    a, b = logs("a", "b")
+    model, _ = build_model([a, b], None, holdout_logs=[b])
+    alone, _ = build_model([a], None)
+    held = model.flight(file_sha256(b))
+    assert held is not None
+    assert held["holdout_s"] == [pytest.approx(s) for s in _in_air(b)]
+    assert held["trim_rad_s2"] is None and held["v_ref"] is None
+    assert held["thr_mdl_fac"] == pytest.approx(_synthetic("b").params["THR_MDL_FAC"])
+    fitted = model.flight(file_sha256(a))
+    assert fitted["holdout_s"] == [] and fitted["trim_rad_s2"] is not None
+    assert [f["log"] for f in model.flights] == [a.as_posix(), b.as_posix()]
+    _same_coefficients(model, alone)
+
+
+def test_a_held_out_log_need_not_be_among_the_logs(logs):
+    a, b = logs("a", "b")
+    model, _ = build_model([a], None, holdout_logs=[b])
+    assert [f["log"] for f in model.flights] == [a.as_posix(), b.as_posix()]
+    assert model.flight(file_sha256(b))["holdout_s"]
+
+
+def test_nothing_left_to_fit(logs):
+    a, b = logs("a", "b")
+    with pytest.raises(ModelBuildError, match="no log is left to fit: every log is held out"):
+        build_model([a, b], None, holdout_logs=[a, b])
+    with pytest.raises(ModelBuildError, match="no log is left to fit"):
+        build_model([], None, holdout_logs=[a])
+
+
+def test_a_held_out_log_is_checked_against_the_fitted_ones(logs):
+    a, wide = logs("a", "wide")
+    _, warnings = build_model([a], None, holdout_logs=[wide])
+    assert any(str(wide) in w and "rotor positions" in w for w in warnings)
+    (plane,) = logs("fixed_wing")
+    with pytest.raises(ModelBuildError, match="not a multicopter"):
+        build_model([a], None, holdout_logs=[plane])

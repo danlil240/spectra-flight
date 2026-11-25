@@ -22,7 +22,9 @@ times; None when the log has none.
 
 from __future__ import annotations
 
+import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -39,6 +41,7 @@ GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stre
 GAP_PERIODS = 2.5  # a topic's gap threshold is at least this many of its sample periods
 SATURATION_S = 0.05  # a motor pinned at 0 or 1 for longer than this drops its samples
 MAX_ROTORS = 12  # motors.output0..11
+HOLDOUT_BLOCK_S = 20.0  # the hold-out is cut from the in-air time in blocks of this length
 
 _AXES = ("roll", "pitch", "yaw")
 
@@ -64,6 +67,54 @@ class ModelSamples:
     thr_mdl_fac: float  # THR_MDL_FAC, the autopilot's thrust curve factor
     hover_thrust: float | None  # median of the valid estimates within the kept stretches
     w_sp: np.ndarray | None = None  # (n, 3) rad/s, the rate setpoints held; None: not logged
+
+
+def holdout_spans(
+    in_air: Sequence[tuple[float, float]], every: int, block_s: float = HOLDOUT_BLOCK_S
+) -> list[tuple[float, float]]:
+    """The hold-out: the in-air time, span after span, cut into consecutive blocks of block_s
+    (a block ends early at the end of an in-air span; the last may be short), numbered from 1;
+    the blocks whose number is a multiple of `every`, in log time."""
+    if every < 2:
+        raise ValueError(f"hold out every {every}th block: needs at least 2 (1 holds out all)")
+    out = []
+    number = 0
+    for t0, t1 in in_air:
+        k = 0
+        while t0 + k * block_s < t1:
+            number += 1
+            if number % every == 0:
+                out.append((float(t0 + k * block_s), float(min(t0 + (k + 1) * block_s, t1))))
+            k += 1
+    return out
+
+
+def _pick(s: ModelSamples, keep: np.ndarray) -> ModelSamples:
+    """The samples where `keep`; a new stretch starts wherever the kept samples are not
+    consecutive in s (or were in different stretches)."""
+    index = np.flatnonzero(keep)
+    new = np.concatenate([[True], (np.diff(index) > 1) | (np.diff(s.stretch[index]) != 0)])[
+        : len(index)]
+    pick = {name: None if getattr(s, name) is None else getattr(s, name)[keep]
+            for name in ("t", "u", "w", "wdot", "f_z", "w_z", "voltage", "w_sp")}
+    return dataclasses.replace(s, **pick, stretch=(np.cumsum(new) - 1).astype(np.int64))
+
+
+def _in_spans(t: np.ndarray, spans: Sequence[tuple[float, float]]) -> np.ndarray:
+    inside = np.zeros(len(t), dtype=bool)
+    for t0, t1 in spans:
+        inside |= (t >= t0) & (t < t1)
+    return inside
+
+
+def within(s: ModelSamples, spans: Sequence[tuple[float, float]]) -> ModelSamples:
+    """The samples with t0 <= t < t1 for some span."""
+    return _pick(s, _in_spans(s.t, spans))
+
+
+def without(s: ModelSamples, spans: Sequence[tuple[float, float]]) -> ModelSamples:
+    """The samples with t0 <= t < t1 for no span."""
+    return _pick(s, ~_in_spans(s.t, spans))
 
 
 def esc_command(u: np.ndarray, thr_mdl_fac: float) -> np.ndarray:
