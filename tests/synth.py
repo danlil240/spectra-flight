@@ -549,7 +549,11 @@ def quad_hover_log(
             t, roll=setpoint[0], pitch=setpoint[1], yaw=setpoint[2]),
         ("vehicle_attitude", 0): _topic(
             t, **{f"q[{i}]": q[i] for i in range(4)}, quat_reset_counter=zeros(len(t), np.uint8)),
-        ("vehicle_attitude_setpoint", 0): _topic(t, **{f"q_d[{i}]": q_d[i] for i in range(4)}),
+        # the collective thrust (body z, negative up) is the hover throttle profile while armed
+        ("vehicle_attitude_setpoint", 0): _topic(
+            t, **{f"q_d[{i}]": q_d[i] for i in range(4)},
+            **{"thrust_body[0]": np.zeros(len(t)), "thrust_body[1]": np.zeros(len(t)),
+               "thrust_body[2]": -np.where(armed_fast, profile, 0.0)}),
         ("actuator_motors", 0): _topic(t, **{f"control[{i}]": controls[i] for i in range(12)}),
         ("vehicle_local_position", 0): _topic(
             t_pos, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz,
@@ -1095,6 +1099,10 @@ MODEL_KNOBS: dict[str, object] = {
     "motor_rate_hz": 250.0,  # actuator_motors
     "duration_s": 300.0,
     "doublets": True,  # rate doublets on roll, pitch, yaw in turn
+    # None: the doublets are of the rate setpoint. Three amplitudes in rad (roll, pitch, yaw; 0
+    # for an axis with none): the doublets are steps of the attitude setpoint instead, with the
+    # same timing, so they are in the logged q_d (what a replay of the attitude setpoint flies)
+    "angle_doublets": None,
     "vertical_steps": True,  # altitude steps of +-2 m, every 20 s
     # hover_thrust_estimate is the true hover thrust demand (the hover ESC command through
     # THR_MDL_FAC, in actuator_motors' units, as PX4 estimates it) times 1 + this
@@ -1144,8 +1152,12 @@ def model_events(duration_s: float) -> dict[str, float]:
             "disarm": land + 2.0}
 
 
-def _model_references(t: np.ndarray, ev: dict[str, float], doublets: bool, steps: bool):
-    """Height above the ground (m) and the rate doublets (3, n) at times t."""
+def _model_references(t: np.ndarray, ev: dict[str, float], doublets: bool, steps: bool,
+                      amplitudes=None):
+    """Height above the ground (m) and the doublets (3, n) at times t, of the amplitudes per
+    axis (None: _MODEL_DOUBLET_RATE, read at the call, so a test may patch it)."""
+    if amplitudes is None:
+        amplitudes = _MODEL_DOUBLET_RATE
     height = (MODEL_HEIGHT_M * _cos_step((t - ev["takeoff"]) / _MODEL_CLIMB_S)
               - (MODEL_HEIGHT_M + 1.0) * _cos_step((t - ev["descent"]) / _MODEL_DESCENT_S))
     start, end = ev["programme"], ev["programme_end"]
@@ -1158,7 +1170,7 @@ def _model_references(t: np.ndarray, ev: dict[str, float], doublets: bool, steps
     while doublets and start + _MODEL_DOUBLET_EVERY_S * k + 2 * _MODEL_DOUBLET_HALF_S <= end:
         t0 = start + _MODEL_DOUBLET_EVERY_S * k
         axis, sign = k % 3, (-1.0) ** (k // 3)
-        amplitude = sign * _MODEL_DOUBLET_RATE[axis]
+        amplitude = sign * amplitudes[axis]
         rates[axis, (t >= t0) & (t < t0 + _MODEL_DOUBLET_HALF_S)] = amplitude
         rates[axis, (t >= t0 + _MODEL_DOUBLET_HALF_S)
               & (t < t0 + 2 * _MODEL_DOUBLET_HALF_S)] = -amplitude
@@ -1201,7 +1213,12 @@ def model_flight_log(**overrides) -> FlightLog:
     true wdot plus the noise's differences, sampled at rate_hz through a causal 2nd-order
     Butterworth at dgyro_cutoff_hz (at fs = rate_hz), plus wdot_noise (not fed back); the
     controller reads the latest of both. The rate setpoint (attitude loop plus doublet) is logged
-    in vehicle_rates_setpoint at MODEL_CONTROL_HZ. The specific force is sampled at rate_hz
+    in vehicle_rates_setpoint at MODEL_CONTROL_HZ, and so is vehicle_attitude_setpoint: q_d the
+    attitude the attitude loop tracks (yaw 0, but for angle_doublets' yaw), thrust_body (0, 0,
+    -collective), the collective the mean thrust demand over the rotors before the
+    thr_mdl_fac_param inversion (0 to 1, as PX4's); level and 0 on the ground. With
+    angle_doublets the doublets are steps of that attitude instead of the rate setpoint's (same
+    timing). The specific force is sampled at rate_hz
     plus fz_noise. Attitude and the 50 Hz local position are logged without noise;
     actuator_motors holds the thrust demand in force at each instant:
     the ESC command c that drives the motors, logged as (1 - f) c + f c^2 with f =
@@ -1254,6 +1271,14 @@ def model_flight_log(**overrides) -> FlightLog:
     t_ctrl = np.arange(0, n_steps, per) / MODEL_SIM_HZ
     height_ref, doublet = _model_references(t_ctrl, ev, bool(o["doublets"]),
                                             bool(o["vertical_steps"]))
+    angle_dbl = None  # the attitude doublets (rad, per axis), in place of the rate doublets
+    if o["angle_doublets"] is not None:
+        amplitudes = tuple(float(v) for v in o["angle_doublets"])
+        if len(amplitudes) != 3:
+            raise ValueError("angle_doublets must be three amplitudes in rad: roll, pitch, yaw")
+        angle_dbl = [row.tolist() for row in _model_references(
+            t_ctrl, ev, bool(o["doublets"]), False, amplitudes)[1]]
+        doublet = np.zeros_like(doublet)
     z_ref = (-height_ref).tolist()
     dbl_x, dbl_y, dbl_z = (row.tolist() for row in doublet)
     xs, ys = positions[:, 0], positions[:, 1]
@@ -1308,7 +1333,10 @@ def model_flight_log(**overrides) -> FlightLog:
 
     k_dx, k_dy, k_dz = _MODEL_K_D
     rate_sp: list[tuple[float, float, float]] = []
-    i_pos = np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
+    # per controller tick: the attitude the attitude loop tracks (q_d) and the collective, the
+    # mean thrust demand over the rotors before the THR_MDL_FAC inversion
+    att_sp: list[tuple[float, float, float, float, float]] = []
+    i_pos =np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
     need = np.zeros(n_steps, dtype=bool)
     need[i_rate] = need[i_pos] = True
     need = need.tolist()
@@ -1325,6 +1353,7 @@ def model_flight_log(**overrides) -> FlightLog:
         if j % per == 0:  # --- the controller ---
             jc = j // per
             sp_rates = (0.0, 0.0, 0.0)
+            setpoint = (1.0, 0.0, 0.0, 0.0, 0.0)  # level, yaw 0, no thrust: on the ground
             if t < arm or t >= disarm:
                 cmd = zero
             elif t < takeoff or t >= land or done:
@@ -1341,9 +1370,20 @@ def model_flight_log(**overrides) -> FlightLog:
                               _MODEL_TILT_MAX)
                 roll_d = min(max((-sy * ax + cy * ay) / GRAVITY, -_MODEL_TILT_MAX),
                              _MODEL_TILT_MAX)
-                cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
-                cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
-                dw, dx, dy, dz = cr * cp, sr * cp, cr * sp, -sr * sp  # yaw_d = 0
+                if angle_dbl is None:
+                    cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
+                    cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
+                    dw, dx, dy, dz = cr * cp, sr * cp, cr * sp, -sr * sp  # yaw_d = 0
+                else:  # the attitude doublets on top, yaw_d the yaw doublet (ZYX Euler angles)
+                    roll_d += angle_dbl[0][jc]
+                    pitch_d += angle_dbl[1][jc]
+                    cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
+                    cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
+                    cyw, syw = math.cos(angle_dbl[2][jc] / 2), math.sin(angle_dbl[2][jc] / 2)
+                    dw = cr * cp * cyw + sr * sp * syw
+                    dx = sr * cp * cyw - cr * sp * syw
+                    dy = cr * sp * cyw + sr * cp * syw
+                    dz = cr * cp * syw - sr * sp * cyw
                 # error rotation, body frame: conj(q) * q_d
                 ew = qw * dw + qx * dx + qy * dy + qz * dz
                 ex = qw * dx - qx * dw - qy * dz + qz * dy
@@ -1362,11 +1402,15 @@ def model_flight_log(**overrides) -> FlightLog:
                 m_y = iyy * alpha_y / t_max
                 m_z = izz * alpha_z / (t_max * kappa)
                 cmd = []
+                s_want = 0.0
                 for p0, p1, p2, p3 in alloc:
                     want = max(p0 * collective + p1 * m_x + p2 * m_y + p3 * m_z, 0.0)
+                    s_want += want
                     cmd.append(min(_curve_inverse(want, a_ctrl), 1.0))
+                setpoint = (dw, dx, dy, dz, s_want / n_rot)
             cmds.append(cmd)
             rate_sp.append(sp_rates)
+            att_sp.append(setpoint)
 
         # --- motors: delay, lag, thrust curve, voltage ---
         ud = cmds[(j - nd) // per] if j >= nd else zero
@@ -1446,6 +1490,7 @@ def model_flight_log(**overrides) -> FlightLog:
     q = fast[:, 9:13].T
     slow = recorded[np.searchsorted(np.asarray(rec_i), i_pos)]
     t_pos = i_pos / MODEL_SIM_HZ
+    attitude_sp = np.asarray(att_sp).T  # (5, n): q_d and the collective
 
     i_motor = np.round(_grid(duration, motor_rate_hz) * MODEL_SIM_HZ).astype(int)
     commands = np.asarray(cmds)[i_motor // per]
@@ -1472,6 +1517,10 @@ def model_flight_log(**overrides) -> FlightLog:
             **{f"xyz_derivative[{i}]": wdot[:, i] for i in range(3)}),
         ("vehicle_rates_setpoint", 0): _topic(
             t_ctrl, **dict(zip(("roll", "pitch", "yaw"), np.asarray(rate_sp).T, strict=True))),
+        ("vehicle_attitude_setpoint", 0): _topic(
+            t_ctrl, **{f"q_d[{i}]": attitude_sp[i] for i in range(4)},
+            **{"thrust_body[0]": np.zeros(len(t_ctrl)), "thrust_body[1]": np.zeros(len(t_ctrl)),
+               "thrust_body[2]": -attitude_sp[4]}),
         ("vehicle_acceleration", 0): _topic(
             t_rate, **{f"xyz[{i}]": force[:, i] for i in range(3)}),
         ("actuator_motors", 0): _topic(

@@ -1,0 +1,315 @@
+"""The replay plan: a log's attitude and thrust setpoint segments and its controller
+parameters (engine/replay.py)."""
+
+from __future__ import annotations
+
+import dataclasses
+import fnmatch
+import json
+import math
+
+import numpy as np
+import pytest
+
+from spectra_flight.engine.pipeline import build_context
+from spectra_flight.engine.replay import (
+    ALLOW,
+    IN_TARGET,
+    MAX_S,
+    MIN_SEGMENT_S,
+    REPLAY_FORMAT,
+    REPLAY_HZ,
+    REPLAY_VERSION,
+    SEGMENT_S,
+    Plan,
+    ReplayError,
+    controller_params,
+    plan_replay,
+    read_plan,
+    write_plan,
+)
+from spectra_flight.engine.rotors import rotor_geometry
+from tests.synth import model_flight_log, quad_hover_log
+
+SHA = "ab" * 32
+ANGLE_DOUBLETS = (0.15, 0.1, 0.3)  # rad: roll, pitch, yaw
+
+
+@pytest.fixture(scope="module")
+def model_log():
+    return model_flight_log()
+
+
+@pytest.fixture(scope="module")
+def doublet_log():
+    return model_flight_log(angle_doublets=ANGLE_DOUBLETS)
+
+
+@pytest.fixture(scope="module")
+def hover_log():
+    return quad_hover_log()
+
+
+def _plan(log, **kw) -> Plan:
+    return plan_replay(build_context(log), "flight.ulg", SHA, "sih", **kw)
+
+
+def _sig(x: float) -> float:
+    return float(f"{x:.6g}") + 0.0
+
+
+def _euler_deg(q: np.ndarray) -> tuple[float, float, float]:
+    w, x, y, z = q / np.linalg.norm(q)
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    pitch = math.asin(max(-1.0, min(1.0, 2 * (w * y - z * x))))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    return math.degrees(roll), math.degrees(pitch), math.degrees(yaw)
+
+
+def _activity(seg) -> float:
+    yaw = np.degrees(np.unwrap(np.radians(seg.yaw_deg)))
+    return float(np.var(seg.roll_deg) + np.var(seg.pitch_deg) + np.var(yaw))
+
+
+@pytest.mark.parametrize("which", ["model_log", "hover_log"])
+def test_segments_are_cut_from_the_setpoints(which, request):
+    log = request.getfixturevalue(which)
+    plan = _plan(log)
+    assert plan.segments
+    ctx = build_context(log)
+    in_air = [(s.t0, s.t1) for s in ctx.segments.in_air]
+    sp = log.topics[("vehicle_attitude_setpoint", 0)]
+    t_sp = sp["timestamp"]
+    q_d = np.stack([sp[f"q_d[{i}]"] for i in range(4)])
+    full = int(round(SEGMENT_S * REPLAY_HZ))
+    for seg in plan.segments:
+        n = len(seg.roll_deg)
+        assert len(seg.pitch_deg) == len(seg.yaw_deg) == len(seg.thrust) == n
+        assert n == full or MIN_SEGMENT_S * REPLAY_HZ <= n < full
+        assert seg.t1 == pytest.approx(seg.t0 + n / REPLAY_HZ, abs=1e-3)
+        assert any(a <= seg.t0 and seg.t1 <= b for a, b in in_air), (seg.t0, seg.t1)
+        assert all(0.0 <= u <= 1.0 for u in seg.thrust)
+        for k in range(0, n, 7):
+            i = np.searchsorted(t_sp, seg.t0 + k / REPLAY_HZ, side="right") - 1
+            roll, pitch, yaw = _euler_deg(q_d[:, i])
+            assert abs(seg.roll_deg[k] - _sig(roll)) <= 1e-6
+            assert abs(seg.pitch_deg[k] - _sig(pitch)) <= 1e-6
+            wrapped = _sig(yaw)
+            assert abs(seg.yaw_deg[k] - (360.0 + wrapped if wrapped <= -180.0 else wrapped)) <= 1e-6
+            assert seg.thrust[k] == _sig(min(max(-sp["thrust_body[2]"][i], 0.0), 1.0))
+        assert all(-180.0 < y <= 180.0 for y in seg.yaw_deg)
+    # the segments of a stretch follow each other; the first starts at the stretch's start
+    assert plan.segments[0].t0 == pytest.approx(in_air[0][0], abs=1e-3)
+    assert [s.t0 for s in plan.segments] == sorted(s.t0 for s in plan.segments)
+
+
+def test_the_hover_flight_gives_six_full_segments_and_its_remnant(hover_log):
+    """In the air from 8 to 110 s: six 15 s segments and a 12 s remnant; the ground time
+    around it is skipped."""
+    plan = _plan(hover_log)
+    lengths = [len(s.roll_deg) / REPLAY_HZ for s in plan.segments]
+    assert lengths == pytest.approx([15.0] * 6 + [12.0])
+    assert plan.segments[-1].thrust[0] == pytest.approx(0.5)  # the hover throttle
+    assert [(s["t0"], s["t1"], s["reason"]) for s in plan.skipped] == [
+        (5.0, 8.0, "on the ground"), (110.0, 112.0, "on the ground")]
+    heading = plan.segments[0].heading_deg
+    att = hover_log.topics[("vehicle_attitude", 0)]
+    i = np.searchsorted(att["timestamp"], plan.segments[0].t0, side="right") - 1
+    assert heading == pytest.approx(
+        _euler_deg(np.array([att[f"q[{k}]"][i] for k in range(4)]))[2], abs=1e-4)
+
+
+def test_max_s_keeps_the_most_active(doublet_log):
+    every = _plan(doublet_log)
+    assert sum(len(s.roll_deg) for s in every.segments) / REPLAY_HZ <= MAX_S
+    kept = _plan(doublet_log, max_s=45.0)
+    assert len(kept.segments) == 3
+    assert [s.t0 for s in kept.segments] == sorted(s.t0 for s in kept.segments)
+    ranked = sorted(every.segments, key=_activity, reverse=True)
+    assert {s.t0 for s in kept.segments} == {s.t0 for s in ranked[:3]}
+    assert _activity(ranked[2]) > _activity(ranked[3])  # the choice is not a tie
+    dropped = [s for s in kept.skipped if "activity" in s["reason"]]
+    assert len(dropped) == len(every.segments) - 3
+
+
+def test_the_angle_doublets_are_in_the_setpoints(doublet_log):
+    plan = _plan(doublet_log)
+    roll = np.concatenate([s.roll_deg for s in plan.segments])
+    yaw = np.concatenate([s.yaw_deg for s in plan.segments])
+    assert np.abs(roll).max() > 0.9 * math.degrees(ANGLE_DOUBLETS[0])
+    assert np.abs(yaw).max() == pytest.approx(math.degrees(ANGLE_DOUBLETS[2]), rel=0.05)
+
+
+def test_segment_and_max_s_options_are_checked(hover_log):
+    with pytest.raises(ReplayError, match="segment"):
+        _plan(hover_log, segment_s=2.0)
+    with pytest.raises(ReplayError, match="max"):
+        _plan(hover_log, max_s=0.0)
+    with pytest.raises(ReplayError, match="max"):  # not even one segment would fit
+        _plan(hover_log, max_s=10.0)
+    # 102 s in the air: ten 10 s segments and a 2 s remnant, too short to fly
+    short = _plan(hover_log, segment_s=10.0)
+    assert [len(s.roll_deg) for s in short.segments] == [500] * 10
+    assert short.skipped[1]["reason"] == "shorter than 4 s"
+
+
+def _params(**extra):
+    params = dict(quad_hover_log().params)
+    params.update(extra)
+    return params
+
+
+def test_controller_params_come_from_the_log(tmp_path, hover_log):
+    params = _params(MC_BAT_SCALE_EN=1.0, MC_ROLLRATE_XYZ=3.0, SIH_MASS=1.2, SIM_GZ_EN=1.0,
+                     THR_MDL_FAC=0.3, MC_AIRMODE=1.0)
+    values, notes = controller_params(params, rotor_geometry(params, None), "sih")
+    assert values["MC_ROLLRATE_P"] == 0.15
+    assert values["MC_AIRMODE"] == 1.0
+    assert not [n for n in values if n.startswith(("SIH_", "SIM_")) or n == "THR_MDL_FAC"]
+    assert values["MC_BAT_SCALE_EN"] == 0.0
+    assert any(n.startswith("MC_BAT_SCALE_EN") for n in notes)
+    assert "MC_ROLLRATE_XYZ" not in values
+    assert "MC_ROLLRATE_XYZ: not a parameter of PX4 v1.15.4" in notes
+    # with the battery scaling off and no dynamic notch, nothing is said about them
+    quiet = _params(MC_BAT_SCALE_EN=0.0, IMU_GYRO_DNF_EN=0.0)
+    values, notes = controller_params(quiet, rotor_geometry(quiet, None), "sih")
+    assert values["MC_BAT_SCALE_EN"] == 0.0 and values["IMU_GYRO_DNF_EN"] == 0.0
+    assert not [n for n in notes if n.startswith(("MC_BAT_SCALE_EN", "IMU_GYRO_DNF_EN"))]
+    notch = _params(IMU_GYRO_DNF_EN=3.0)
+    values, notes = controller_params(notch, rotor_geometry(notch, None), "sih")
+    assert values["IMU_GYRO_DNF_EN"] == 0.0
+    assert any(n.startswith("IMU_GYRO_DNF_EN") for n in notes)
+
+    values, notes = controller_params(params, rotor_geometry(params, None), "sih")
+    write_plan(_plan(hover_log), values, notes, tmp_path / "out")
+    text = (tmp_path / "out" / "controller.params").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    assert "MC_ROLLRATE_P 0.15" in lines
+    comments = [line for line in lines if line.startswith("#")]
+    assert lines[:len(comments)] == comments  # the notes are at the top
+    assert all(f"# {note}" in comments for note in notes)
+    assert not [line for line in lines if line.split()[0].startswith(("SIH_", "SIM_"))]
+    assert b"\r" not in (tmp_path / "out" / "controller.params").read_bytes()
+
+
+def test_the_allow_list_is_resolved_against_v1_15_4():
+    """IN_TARGET is the allow-list resolved against the v1.15.4 build's parameter names (the
+    names file is not in the repository; this pins the constant's shape)."""
+    assert list(IN_TARGET) == sorted(set(IN_TARGET))
+    for name in IN_TARGET:
+        assert any(fnmatch.fnmatchcase(name, pattern) for pattern in ALLOW), name
+    for pattern in ALLOW:
+        assert any(fnmatch.fnmatchcase(name, pattern) for name in IN_TARGET), pattern
+    for name in ("MC_ROLL_P", "MC_PITCH_P", "MC_YAW_P", "MC_YAW_WEIGHT", "MC_ROLLRATE_P",
+                 "MC_ROLLRATE_K", "MC_YAWRATE_MAX", "MC_RR_INT_LIM", "MC_AIRMODE",
+                 "IMU_GYRO_CUTOFF", "IMU_DGYRO_CUTOFF", "IMU_GYRO_NF0_FRQ", "IMU_GYRO_NF1_BW",
+                 "MC_BAT_SCALE_EN", "IMU_GYRO_DNF_EN"):
+        assert name in IN_TARGET, name
+    assert not [n for n in IN_TARGET if n.startswith(("SIH_", "SIM_", "CA_"))]
+    assert "THR_MDL_FAC" not in IN_TARGET
+
+
+def _rotor_params(rotors):
+    params = _params()
+    for i, (x, y, km) in enumerate(rotors):
+        params.update({f"CA_ROTOR{i}_PX": x, f"CA_ROTOR{i}_PY": y, f"CA_ROTOR{i}_KM": km})
+    return params
+
+
+def test_allocation_geometry_for_sih():
+    # in an order other than SIH's: rear left, front left, rear right, front right
+    params = _rotor_params([(-0.13, -0.22, 0.05), (0.13, -0.22, -0.05), (-0.13, 0.22, -0.05),
+                            (0.13, 0.22, 0.05)])
+    values, _ = controller_params(params, rotor_geometry(params, None), "sih")
+    rotors = {k: v for k, v in values.items() if k.startswith("CA_")}
+    assert rotors == {
+        "CA_ROTOR0_PX": 0.13, "CA_ROTOR0_PY": 0.22, "CA_ROTOR1_PX": -0.13, "CA_ROTOR1_PY": -0.22,
+        "CA_ROTOR2_PX": 0.13, "CA_ROTOR2_PY": -0.22, "CA_ROTOR3_PX": -0.13, "CA_ROTOR3_PY": 0.22,
+    }
+    assert list(rotors) == sorted(rotors)  # slot by slot
+    # another target: the log's own order, with KM
+    values, _ = controller_params(params, rotor_geometry(params, None), "gazebo")
+    assert (values["CA_ROTOR0_PX"], values["CA_ROTOR0_PY"], values["CA_ROTOR0_KM"]) == (
+        -0.13, -0.22, 0.05)
+    assert values["CA_ROTOR3_KM"] == 0.05 and values["CA_ROTOR1_KM"] == -0.05
+
+
+def test_a_plus_layout_cannot_go_to_sih():
+    params = _rotor_params([(0.2, 0.0, 0.05), (-0.2, 0.0, 0.05), (0.0, 0.2, -0.05),
+                            (0.0, -0.2, -0.05)])
+    with pytest.raises(ReplayError, match="one rotor in each quadrant"):
+        controller_params(params, rotor_geometry(params, None), "sih")
+    values, _ = controller_params(params, rotor_geometry(params, None), "gazebo")
+    assert values["CA_ROTOR2_PY"] == 0.2
+
+
+def test_plan_round_trip(tmp_path, hover_log):
+    plan = _plan(hover_log)
+    out = tmp_path / "plan"
+    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, [], out)
+    path = out / "plan.json"
+    assert read_plan(path) == plan
+    raw = path.read_bytes()
+    assert b"\r" not in raw
+    data = json.loads(raw.decode("utf-8"))
+    assert list(data) == ["format", "version", "log", "sha256", "target", "segments", "skipped"]
+    assert (data["format"], data["version"]) == (REPLAY_FORMAT, REPLAY_VERSION)
+    assert list(data["segments"][0]) == ["t0", "t1", "heading_deg", "roll_deg", "pitch_deg",
+                                         "yaw_deg", "thrust"]
+    for key, value in (("format", "spectra-flight-export"), ("version", 2)):
+        bad = tmp_path / f"bad-{key}.json"
+        bad.write_text(json.dumps({**data, key: value}), encoding="utf-8")
+        with pytest.raises(ReplayError, match=key):
+            read_plan(bad)
+    # a second plan may go over the first; a folder of something else is refused
+    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, [], out)
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    (busy / "notes.txt").write_text("mine", encoding="utf-8")
+    with pytest.raises(ReplayError, match="busy"):
+        write_plan(plan, {}, [], busy)
+    assert [p.name for p in busy.iterdir()] == ["notes.txt"]
+
+
+def test_nothing_to_replay():
+    """Review Focus 3: ACRO throughout gives no segment; the error names every reason."""
+    with pytest.raises(ReplayError) as caught:
+        _plan(quad_hover_log(acro=True))
+    text = str(caught.value)
+    assert "ACRO" in text and "on the ground" in text
+
+
+def _without_setpoints(log, t0, t1):
+    sp = log.topics[("vehicle_attitude_setpoint", 0)]
+    keep = (sp["timestamp"] < t0) | (sp["timestamp"] >= t1)
+    return dataclasses.replace(log, topics={
+        **log.topics, ("vehicle_attitude_setpoint", 0): {k: v[keep] for k, v in sp.items()}})
+
+
+def test_skipped_stretches_say_why(hover_log):
+    gap = _plan(_without_setpoints(hover_log, 40.0, 43.2))
+    reasons = {s["reason"] for s in gap.skipped}
+    assert "no attitude setpoint for 3.2 s" in reasons
+    assert not [s for s in gap.segments if s.t0 < 43.2 and s.t1 > 40.0]
+
+    saturated = _plan(quad_hover_log(motor_saturation_s=2.0))
+    found = [s for s in saturated.skipped if s["reason"] == "a motor was saturated"]
+    assert len(found) == 1 and found[0]["t0"] == pytest.approx(30.0, abs=0.01)
+    assert found[0]["t1"] == pytest.approx(32.0, abs=0.01)
+    # 32 to 110 s: five segments and a 3 s remnant, too short to fly
+    assert any(s["reason"] == "shorter than 4 s" for s in saturated.skipped)
+    assert [s["t0"] for s in saturated.skipped] == sorted(s["t0"] for s in saturated.skipped)
+
+
+def test_a_setpoint_without_thrust_is_not_replayable(hover_log):
+    sp = hover_log.topics[("vehicle_attitude_setpoint", 0)]
+    bare = dataclasses.replace(hover_log, topics={
+        **hover_log.topics,
+        ("vehicle_attitude_setpoint", 0): {k: v for k, v in sp.items()
+                                           if not k.startswith("thrust_body")}})
+    with pytest.raises(ReplayError, match="no thrust setpoint"):
+        _plan(bare)
+    nothing = dataclasses.replace(hover_log, topics={
+        k: v for k, v in hover_log.topics.items() if k[0] != "vehicle_attitude_setpoint"})
+    with pytest.raises(ReplayError, match="no attitude setpoint"):
+        _plan(nothing)

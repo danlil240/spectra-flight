@@ -11,6 +11,7 @@ from tests.synth import (
     MODEL_KNOBS,
     TILT_SCALE,
     drag_flight_log,
+    model_events,
     model_flight_log,
     quad_hover_log,
 )
@@ -653,3 +654,45 @@ def test_model_flight_runs_through_the_pipeline(model_log):
     results, _ = analyze_log(model_log)
     assert results.vehicle["vehicle_class"] == "multicopter"
     assert not [f.id for f in results.findings if f.id.endswith(".error")]
+
+
+def test_model_flight_logs_its_attitude_setpoint(model_log):
+    """vehicle_attitude_setpoint at the controller's rate: q_d the attitude the attitude loop
+    tracks (yaw 0) and thrust_body (0, 0, -collective), the collective the mean thrust demand
+    before the THR_MDL_FAC inversion: at the hover, the hover thrust per rotor."""
+    sp = model_log.topics[("vehicle_attitude_setpoint", 0)]
+    assert np.median(np.diff(sp["timestamp"])) == pytest.approx(1.0 / 250.0)
+    q_d = np.stack([sp[f"q_d[{i}]"] for i in range(4)])
+    assert np.allclose(np.linalg.norm(q_d, axis=0), 1.0)
+    takeoff, land = _in_air(model_log)
+    flying = (sp["timestamp"] > takeoff + 8.0) & (sp["timestamp"] < land - 10.0)
+    assert (sp["thrust_body[0]"] == 0.0).all() and (sp["thrust_body[1]"] == 0.0).all()
+    hover = GRAVITY * MODEL_KNOBS["mass_kg"] / (4 * MODEL_KNOBS["t_max_n"])
+    assert -np.median(sp["thrust_body[2]"][flying]) == pytest.approx(hover, rel=0.02)
+    # the position loop's tilt, within its limit, yaw 0; level on the ground
+    w, x, y, z = q_d
+    roll_sp = np.arctan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y))
+    assert np.abs(roll_sp[flying]).max() < 0.3 + 1e-9
+    assert np.abs(z[flying]).max() < 0.05  # yaw 0: only the roll-pitch product
+    ground = sp["timestamp"] < takeoff
+    assert (w[ground] == 1.0).all() and (sp["thrust_body[2]"][ground] == 0.0).all()
+
+
+def test_model_flight_angle_doublets():
+    """angle_doublets: steps of the attitude setpoint in place of the rate doublets, with the
+    same timing; they are in the logged q_d and the rate setpoint carries no doublet."""
+    log = model_flight_log(duration_s=60.0, angle_doublets=(0.2, 0.0, 0.3))
+    sp = log.topics[("vehicle_attitude_setpoint", 0)]
+    t = sp["timestamp"]
+    q = np.stack([sp[f"q_d[{i}]"] for i in range(4)])
+    roll = np.arctan2(2 * (q[0] * q[1] + q[2] * q[3]), 1 - 2 * (q[1] ** 2 + q[2] ** 2))
+    yaw = np.arctan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] ** 2 + q[3] ** 2))
+    start = model_events(60.0)["programme"]
+    # the first doublet, on roll: steps of +0.2, -0.4 and +0.2 rad at its edges, on top of the
+    # position loop's own (slowly moving) roll command
+    for edge, step in ((0.0, 0.2), (0.5, -0.4), (1.0, 0.2)):
+        i = np.searchsorted(t, start + edge - 1e-9)
+        assert roll[i] - roll[i - 1] == pytest.approx(step, abs=0.01), edge
+    third = (t >= start + 12.05) & (t < start + 12.45)  # the third: yaw
+    assert np.median(yaw[third]) == pytest.approx(0.3, abs=1e-9)
+    assert np.abs(yaw[t < start]).max() < 1e-12  # yaw 0 outside the doublets

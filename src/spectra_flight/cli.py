@@ -1,6 +1,6 @@
 """The spectra-flight command: analyze a PX4 log and write the results file; fit the vehicle
 model to logs and write the model file; score a model file on logs and write its validation
-file; write a model file to a simulator."""
+file; write a model file to a simulator; write a log's replay plan."""
 
 from __future__ import annotations
 
@@ -41,8 +41,20 @@ from spectra_flight.engine.model_file import (
     read_model_file,
     write_model_file,
 )
-from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
+from spectra_flight.engine.pipeline import InputError, analyze, analyze_log, build_context
+from spectra_flight.engine.replay import (
+    MAX_S,
+    REPLAY_HZ,
+    SEGMENT_S,
+    Plan,
+    ReplayError,
+    controller_params,
+    plan_replay,
+    write_plan,
+)
+from spectra_flight.engine.replay import REQUIRED_TOPICS as REPLAY_TOPICS
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
+from spectra_flight.engine.rotors import GeometryError, rotor_geometry
 from spectra_flight.engine.validation import AXES as VALIDATION_AXES
 from spectra_flight.engine.validation import (
     REGIMES,
@@ -288,6 +300,26 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--name", help="the exported vehicle's name; default: the model's")
     export.add_argument("--list", action="store_true", help="print the registered targets")
     export.add_argument("--quiet", action="store_true", help="print only the folder written")
+    replay = sub.add_parser(
+        "replay-plan",
+        help="write a log's attitude and thrust setpoint segments and its controller parameters, "
+        "to fly in a simulator (plan.json, controller.params)",
+    )
+    replay.add_argument("log", type=Path, help="path to the .ulg file")
+    replay.add_argument("--to", metavar="NAME", required=True,
+                        help="the target the plan is flown on (see export --list): it decides "
+                        "the rotor order of the allocation geometry")
+    replay.add_argument("--out", type=Path, required=True, help="the folder to write: it must "
+                        "not exist, be empty or hold an earlier plan")
+    replay.add_argument("--segment-s", type=float, default=SEGMENT_S, metavar="S",
+                        help=f"the length of a segment (default {SEGMENT_S:g} s)")
+    replay.add_argument("--max-s", type=float, default=MAX_S, metavar="S",
+                        help=f"the most time to keep, the most active segments first (default "
+                        f"{MAX_S:g} s)")
+    replay.add_argument("--vehicle", type=Path,
+                        help="vehicle data file (YAML), read as the other commands read it; the "
+                        "allocation geometry written is always the log's")
+    replay.add_argument("--quiet", action="store_true", help="print only the folder written")
     return parser
 
 
@@ -553,10 +585,64 @@ def _export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def format_replay(plan: Plan, notes: list[str], out_dir: Path) -> list[str]:
+    """The plain-text report of a replay plan: the files written, the segments (start, length),
+    the skipped stretches and the notes on the controller parameters."""
+    seconds = sum(len(s.roll_deg) for s in plan.segments) / REPLAY_HZ
+    count = f"{len(plan.segments)} segment{'s' if len(plan.segments) != 1 else ''}"
+    lines = [f"Replay plan: {out_dir} ({count}, {seconds:.1f} s, from {plan.log}, for "
+             f"{plan.target})", "Files", f"  {out_dir / 'plan.json'}",
+             f"  {out_dir / 'controller.params'}", "", "Segments"]
+    rows = [("start", "length")]
+    rows += [(f"{s.t0:.1f} s", f"{len(s.roll_deg) / REPLAY_HZ:.1f} s") for s in plan.segments]
+    lines += ["  " + line for line in _table(rows)]
+    lines += ["", "Skipped"]
+    lines += [f"  {s['t0']:.1f}-{s['t1']:.1f} s  {s['reason']}" for s in plan.skipped] or [
+        "  nothing"]
+    lines += ["", "Notes"]
+    lines += [f"  {note}" for note in notes] or ["  nothing"]
+    return lines
+
+
+def _replay_plan(args: argparse.Namespace) -> int:
+    registered = export_module.exporters()
+    if args.to not in registered:
+        _write(f"spectra-flight: error: no target named {args.to!r}; registered: "
+               f"{', '.join(sorted(registered)) or 'none'}", sys.stderr)
+        return EXIT_USAGE
+    try:
+        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        try:
+            log = pipeline_module.load_ulog(args.log, REPLAY_TOPICS | _ALWAYS_TOPICS)
+        except ValueError as exc:  # not a readable ULog
+            raise InputError(str(exc)) from exc
+        sha256 = file_sha256(args.log)
+        plan = plan_replay(build_context(log, vehicle_data), args.log.name, sha256, args.to,
+                           args.segment_s, args.max_s)
+        # the log's own allocation geometry: the simulated PX4 splits the torque as the real
+        # one did (the physical arms belong to the export)
+        controller, notes = controller_params(log.params, rotor_geometry(log.params, None),
+                                              args.to)
+        write_plan(plan, controller, notes, args.out)
+    except (OSError, InputError, VehicleFileError, GeometryError, ReplayError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(args.out))
+    else:
+        for line in format_replay(plan, notes, args.out):
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
-                "export": _export}
+                "export": _export, "replay-plan": _replay_plan}
     return commands.get(args.command, _analyze)(args)
 
 

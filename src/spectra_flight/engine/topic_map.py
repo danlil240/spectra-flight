@@ -29,6 +29,9 @@ def _build() -> dict[str, list[str]]:
     for i in range(4):
         table[f"attitude.q{i}"] = [f"vehicle_attitude.q[{i}]"]
         table[f"attitude_setpoint.q{i}"] = [f"vehicle_attitude_setpoint.q_d[{i}]"]
+    # The collective thrust demand that goes with q_d: body z, normalised, negative up (-1..0);
+    # what an Offboard attitude setpoint sets
+    table["attitude_setpoint.thrust_z"] = ["vehicle_attitude_setpoint.thrust_body[2]"]
 
     # vehicle_local_position, NED frame
     for axis in "xyz":

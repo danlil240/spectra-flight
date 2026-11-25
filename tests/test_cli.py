@@ -985,3 +985,116 @@ def test_export_to_sih_refuses_a_plus_layout_and_writes_nothing(tmp_path, capsys
     assert cli.main(["export", str(model), "--to", "sih", "--out", str(out)]) == 2
     assert "SIH needs one rotor in each quadrant" in capsys.readouterr().err
     assert not out.exists()
+
+
+# --- replay-plan ----------------------------------------------------------------------------
+
+
+def _plus_layout_log():
+    log = quad_hover_log()
+    params = dict(log.params)
+    for i, (x, y) in enumerate(((0.2, 0.0), (-0.2, 0.0), (0.0, 0.2), (0.0, -0.2))):
+        params[f"CA_ROTOR{i}_PX"], params[f"CA_ROTOR{i}_PY"] = x, y
+    return replace(log, params=params)
+
+
+@functools.cache
+def _replay_log(name: str):
+    return {"hover": quad_hover_log, "acro": lambda: quad_hover_log(acro=True),
+            "plus": _plus_layout_log}[name]()
+
+
+@pytest.fixture
+def replay_logs(tmp_path, monkeypatch):
+    """Placeholder files whose stem names the synthetic flight pipeline.load_ulog returns."""
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: replace(
+        _replay_log(Path(p).stem), path=Path(p)))
+
+    def make(name: str) -> str:
+        path = tmp_path / f"{name}.ulg"
+        path.write_bytes(name.encode())
+        return str(path)
+
+    return make
+
+
+def test_replay_plan_writes_the_plan_and_the_parameters(replay_logs, tmp_path, capsys):
+    from spectra_flight.engine.model_file import file_sha256
+    from spectra_flight.engine.replay import read_plan
+
+    log = replay_logs("hover")
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", log, "--to", "sih", "--out", str(out)]) == 0
+    assert sorted(p.name for p in out.iterdir()) == ["controller.params", "plan.json"]
+    plan = read_plan(out / "plan.json")
+    assert (plan.log, plan.sha256, plan.target) == ("hover.ulg", file_sha256(Path(log)), "sih")
+    assert len(plan.segments) == 7
+    params = (out / "controller.params").read_text(encoding="utf-8").splitlines()
+    assert "MC_ROLLRATE_P 0.15" in params and "CA_ROTOR0_PX 0.15" in params
+    text = capsys.readouterr().out
+    assert text.isascii()
+    assert "plan.json" in text and "controller.params" in text
+    assert "8.0 s" in text and "15.0 s" in text  # the first segment: its start and length
+    assert "on the ground" in text  # a skipped stretch
+    assert "CA_ROTOR" in text  # the notes
+
+
+def test_replay_plan_options(replay_logs, tmp_path, capsys):
+    log = replay_logs("hover")
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", log, "--to", "sih", "--out", str(out), "--segment-s", "10",
+                     "--max-s", "30", "--quiet"]) == 0
+    assert capsys.readouterr().out.strip() == str(out)
+    from spectra_flight.engine.replay import read_plan
+
+    assert [len(s.roll_deg) for s in read_plan(out / "plan.json").segments] == [500] * 3
+
+
+def test_replay_plan_of_an_acro_flight_exits_2_and_writes_nothing(replay_logs, tmp_path, capsys):
+    """Review Focus 3."""
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", replay_logs("acro"), "--to", "sih", "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "ACRO" in err and "on the ground" in err
+    assert not out.exists()
+
+
+def test_replay_plan_to_sih_refuses_a_plus_layout(replay_logs, tmp_path, capsys):
+    """Review Focus 2."""
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", replay_logs("plus"), "--to", "sih", "--out", str(out)]) == 2
+    assert "SIH needs one rotor in each quadrant" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_replay_plan_unknown_target_exits_2_listing_the_targets(replay_logs, tmp_path, capsys):
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", replay_logs("hover"), "--to", "nope", "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "nope" in err and "sih" in err
+    assert not out.exists()
+
+
+def test_replay_plan_into_a_folder_that_is_not_its_own_exits_2(replay_logs, tmp_path, capsys):
+    out = tmp_path / "busy"
+    out.mkdir()
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    assert cli.main(["replay-plan", replay_logs("hover"), "--to", "sih", "--out", str(out)]) == 2
+    assert str(out) in capsys.readouterr().err
+    assert [p.name for p in out.iterdir()] == ["notes.txt"]
+
+
+def test_replay_plan_missing_log_exits_2(tmp_path, capsys):
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", str(tmp_path / "missing.ulg"), "--to", "sih",
+                     "--out", str(out)]) == 2
+    assert "missing.ulg" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_replay_plan_internal_error_exits_3(replay_logs, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "plan_replay", _explode)
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", replay_logs("hover"), "--to", "sih", "--out", str(out)]) == 3
+    assert "internal error" in capsys.readouterr().err
+    assert not out.exists()
