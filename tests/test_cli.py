@@ -953,3 +953,35 @@ def test_export_needs_a_model_a_target_and_a_folder(export_files, tmp_path, caps
     assert cli.main(["export", str(tmp_path / "missing.yaml"), "--to", "fake",
                      "--out", str(tmp_path / "o")]) == 2
     assert not (tmp_path / "o").exists()
+
+
+def _sih_model(tmp_path, rotors):
+    import dataclasses
+
+    from tests.engine.test_export_physical import _model
+
+    model = _model()
+    geometry = dict(model.geometry)
+    geometry["rotors"] = [{"x": x, "y": y, "spin": s} for x, y, s in rotors]
+    path = tmp_path / "S.yaml"
+    write_model_file(dataclasses.replace(model, geometry=geometry), path)
+    return path
+
+
+def test_export_to_sih_writes_the_parameters_and_the_manifest(tmp_path, capsys):
+    model = _sih_model(tmp_path, [(0.2, 0.2, 1), (-0.2, -0.2, 1), (0.2, -0.2, -1),
+                                  (-0.2, 0.2, -1)])
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "sih", "--out", str(out)]) == 0
+    assert sorted(p.name for p in out.iterdir()) == ["MANIFEST.md", "manifest.json",
+                                                    "vehicle.params"]
+    assert "SIH_T_MAX 5" in (out / "vehicle.params").read_text(encoding="utf-8")
+    assert "vehicle.params" in capsys.readouterr().out
+
+
+def test_export_to_sih_refuses_a_plus_layout_and_writes_nothing(tmp_path, capsys):
+    model = _sih_model(tmp_path, [(0.2, 0, 1), (-0.2, 0, 1), (0, 0.2, -1), (0, -0.2, -1)])
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "sih", "--out", str(out)]) == 2
+    assert "SIH needs one rotor in each quadrant" in capsys.readouterr().err
+    assert not out.exists()

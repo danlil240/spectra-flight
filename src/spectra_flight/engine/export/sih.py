@@ -1,0 +1,198 @@
+"""The PX4 SIH exporter (docs/design/2026-11-25-validation-export-multicopter.md, "Export",
+"SIH"): a model file as `vehicle.params`, the parameters of PX4 v1.15.4's SIH quadrotor.
+
+SIH has one rotor in each quadrant, in an order and with spin directions fixed in its code
+(`SIH_SLOTS`), one lag, one rotational damping constant, one drag constant and a linear rotor.
+The values come from `physical()`; what the simulator cannot hold is listed under `dropped`,
+each with its size where it has one. `sih_slots` is shared with the replay plan.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+from ..model_file import ModelFile
+from . import Export, Exported, ExportError, ExportOptions, Note
+from .curve import flown_factor, sim_thr_mdl_fac
+from .physical import Physical, physical, worst_grade
+
+SIH_DT_S = 0.004  # SIH's step: its lag is a per-step Euler update
+SIH_SLOTS = ((1, 1), (-1, -1), (1, -1), (-1, 1))  # signs of (x, y), slots 0 to 3
+TARGET_VERSION = "PX4 v1.15.4 SIH"
+CURVE_NOTED = 0.005  # the thrust curve is named under dropped above this difference
+SPREAD_NOTED = 0.01  # a rotor distance that varies by more than this share is named
+DAMPING_NOTED = 0.01  # per-axis damping is named when one axis is off by more than this share
+_TINY_LAG_S = 1e-4
+
+
+def sih_slots(rotors: Sequence[Sequence[float]]) -> list[int]:
+    """For each SIH slot, the index of the model's rotor (x, y, ...) in that quadrant."""
+    if len(rotors) != 4:
+        raise ExportError(f"SIH needs one rotor in each quadrant (four rotors): the model has "
+                          f"{len(rotors)} rotors")
+    slots: list[int] = []
+    for sx, sy in SIH_SLOTS:
+        found = [i for i, r in enumerate(rotors)
+                 if r[0] * sx > 0.0 and r[1] * sy > 0.0]
+        if len(found) != 1:
+            raise ExportError(
+                "SIH needs one rotor in each quadrant: none or more than one is in the "
+                f"quadrant x {'+' if sx > 0 else '-'}, y {'+' if sy > 0 else '-'} (rotors on an "
+                "axis belong to none)")
+        slots.append(found[0])
+    return slots
+
+
+def _fmt(value: float) -> str:
+    """A number at 6 significant figures; never -0."""
+    if not math.isfinite(value):
+        raise ExportError(f"{value} cannot be written to a parameter file: not a finite number")
+    text = f"{value:.6g}"
+    return "0" if float(text) == 0.0 else text
+
+
+def _lag_to_tau(lag_s: float) -> float:
+    """SIH_T_TAU: SIH's lag is `x += dt / T_TAU (u - x)` per step, whose exact time constant is
+    `-dt / ln(1 - dt / T_TAU)`; this is its inverse."""
+    if lag_s < _TINY_LAG_S:
+        return SIH_DT_S
+    return SIH_DT_S / (1.0 - math.exp(-SIH_DT_S / lag_s))
+
+
+def _spread(values: list[float]) -> float:
+    """(max - min) as a share of the mean."""
+    mean = sum(values) / len(values)
+    return (max(values) - min(values)) / mean if mean > 0.0 else 0.0
+
+
+def export(model: ModelFile, options: ExportOptions) -> Export:
+    p, provenance, notes = physical(model, options.mass_kg)
+    sih_slots(p.rotors)  # refuses a layout SIH cannot hold; the arms below are order-free
+    co = model.coefficients
+    by_name = {e.name: e for e in provenance}
+
+    def det(name: str) -> float | None:
+        c = co.get(name)
+        return None if c is None or c.value is None else float(c.value)
+
+    values: list[Exported] = []
+
+    def put(name: str, value: float, unit: str, *names: str, source: str | None = None,
+            extra: Sequence[str] = ()) -> float:
+        """Record a parameter with the provenance entries `names` it came from."""
+        parts = [by_name[n] for n in names]
+        tokens: list[str] = []
+        for text in (*(e.source for e in parts), *extra):
+            for token in text.split(", "):
+                if token not in tokens:
+                    tokens.append(token)
+        values.append(Exported(name, value, unit, source or ", ".join(tokens),
+                               worst_grade([e.grade for e in parts]) if parts else "n/a"))
+        return value
+
+    assumed = list(notes)
+    dropped: list[Note] = []
+
+    put("SIH_MASS", p.mass_kg, "kg", "mass")
+    put("SIH_T_MAX", p.t_max_n, "N", "t_max")
+    put("SIH_Q_MAX", p.t_max_n * p.kappa_m, "N m", "t_max", "kappa")
+
+    xs = [abs(r[0]) for r in p.rotors]
+    ys = [abs(r[1]) for r in p.rotors]
+    l_pitch = sum(xs) / 4.0
+    l_roll = sum(ys) / 4.0
+    values.append(Exported("SIH_L_ROLL", l_roll, "m", "rotor positions (geometry)", "n/a"))
+    values.append(Exported("SIH_L_PITCH", l_pitch, "m", "rotor positions (geometry)", "n/a"))
+    if _spread(xs) > SPREAD_NOTED or _spread(ys) > SPREAD_NOTED:
+        dropped.append(Note("rotors off the rectangle", (
+            "SIH's rotors are at the corners of a rectangle: the arms are written as their mean "
+            f"distances; the distances from the y axis spread by {100 * _spread(xs):.2g} %, "
+            f"those from the x axis by {100 * _spread(ys):.2g} %")))
+
+    put("SIH_IXX", p.inertia[0], "kg m^2", "inertia_xx")
+    put("SIH_IYY", p.inertia[1], "kg m^2", "inertia_yy")
+    put("SIH_IZZ", p.inertia[2], "kg m^2", "inertia_zz")
+    put("SIH_T_TAU", _lag_to_tau(p.lag_s), "s", "lag")
+
+    _drag(p, put, assumed, dropped)
+    _damping(p, det, put, dropped)
+
+    flown = flown_factor(p, options.thr_mdl_fac)
+    fac, diff = sim_thr_mdl_fac(p.a, flown, lambda u: u)
+    extra = ["--thr-mdl-fac"] if options.thr_mdl_fac is not None else (
+        ["the fitted flights' thr_mdl_fac"] if p.flown_thr_mdl_fac is not None else [])
+    put("THR_MDL_FAC", fac, "", "a", extra=extra)
+    if diff > CURVE_NOTED:
+        dropped.append(Note("thrust curve", (
+            f"SIH's rotor is linear in the command: with THR_MDL_FAC {fac:.3g} the thrust "
+            f"against the demand differs from the vehicle's (curve {p.a:.3g} flown at "
+            f"THR_MDL_FAC {flown:.3g}) by up to {100 * diff:.2g} % of full thrust")))
+
+    # SIH's own rotor order: slot k is in its quadrant, at the mean arms
+    for k, (sx, sy) in enumerate(SIH_SLOTS):
+        values.append(Exported(f"CA_ROTOR{k}_PX", sx * l_pitch, "m", "rotor positions (geometry)",
+                               "n/a"))
+        values.append(Exported(f"CA_ROTOR{k}_PY", sy * l_roll, "m", "rotor positions (geometry)",
+                               "n/a"))
+
+    tau_d = det("tau_d")
+    dropped.insert(0, Note("transport delay", (
+        f"folded into the lag: SIH_T_TAU carries lag_total {p.lag_s:.3g} s"
+        + (f" (the fit split it: tau_d {tau_d:.3g} s and the motor's own)" if tau_d is not None
+           else ""))))
+    bcoefs = [f"{n} {v:.3g}" for n, v in zip(("bcoef_x", "bcoef_y"), p.bcoef, strict=True)
+              if v is not None]
+    dropped.insert(1, Note("speed-squared drag", (
+        f"SIH has only drag linear in the velocity: {', '.join(bcoefs)} kg/m^2 not written"
+        if bcoefs else "SIH has only drag linear in the velocity; the model has none squared")))
+    c = det("c")
+    dropped.insert(2, Note("voltage effect", (
+        "thrust is exported at the reference voltage; SIH has no battery voltage effect"
+        + (f" (c {c:.3g})" if c is not None else ""))))
+
+    name = options.name or model.vehicle
+    lines = [f"# {TARGET_VERSION} parameters of {name}, exported by spectra-flight",
+             "# Rotors are in SIH's own order and signs; see MANIFEST.md for what was assumed "
+             "and dropped."]
+    lines += [f"{v.name} {_fmt(v.value)}" for v in values]
+    return Export(TARGET_VERSION, {"vehicle.params": "\n".join(lines) + "\n"}, values, assumed,
+                  dropped)
+
+
+def _drag(p: Physical, put, assumed: list[Note], dropped: list[Note]) -> None:
+    """SIH_KDV: one constant for all directions, from mcoef, else mu_z, else 0."""
+    if p.mcoef is not None:
+        put("SIH_KDV", p.mass_kg * p.mcoef, "kg/s", "mass", "mcoef")
+        text = "SIH's drag is one constant for all directions: SIH_KDV is mass * mcoef"
+        if p.mu_z is not None:
+            gap = 100.0 * abs(p.mu_z - p.mcoef) / p.mcoef if p.mcoef else math.inf
+            text += (f"; mu_z {p.mu_z:.3g} 1/s is not written (it differs from mcoef by "
+                     f"{gap:.3g} %)")
+        dropped.append(Note("drag", text))
+    elif p.mu_z is not None:
+        put("SIH_KDV", p.mass_kg * p.mu_z, "kg/s", "mass", "mu_z")
+        dropped.append(Note("drag", "body-z drag written for all directions: SIH_KDV is mass "
+                            "* mu_z, as mcoef (the horizontal drag) is not determined"))
+    else:
+        put("SIH_KDV", 0.0, "kg/s", source="assumed")
+        assumed.append(Note("drag", "neither mcoef nor mu_z is determined: SIH_KDV is written "
+                            "as 0 (no linear drag)"))
+
+
+def _damping(p: Physical, det, put, dropped: list[Note]) -> None:
+    """SIH_KDW: the mean of the determined damp_i * I_i; 0 when none."""
+    axes = [i for i, axis in enumerate("xyz") if det(f"damp_{axis}") is not None]
+    if not axes:
+        put("SIH_KDW", 0.0, "N m s/rad", source="assumed")
+        return
+    kdw = sum(p.damping[i] for i in axes) / len(axes)
+    put("SIH_KDW", kdw, "N m s/rad", *(f"damping_{'xyz'[i]}" for i in axes))
+    had = {i: float(det(f"damp_{'xyz'[i]}")) for i in axes}
+    got = {i: kdw / p.inertia[i] for i in axes}
+    off = [abs(got[i] - had[i]) > DAMPING_NOTED * abs(had[i]) for i in axes]
+    if any(off):
+        parts = [f"{'xyz'[i]} {got[i]:.4g} against {had[i]:.4g}" for i in axes]
+        dropped.append(Note("per-axis damping", (
+            f"SIH has one rotational damping constant (SIH_KDW {kdw:.4g} N m s/rad): KDW / I "
+            f"in 1/s is {'; '.join(parts)} (the model's)")))
