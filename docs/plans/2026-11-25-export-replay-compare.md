@@ -110,7 +110,7 @@ class Physical:
     mcoef: float | None; mu_z: float | None     # 1/s
     bcoef: tuple[float | None, float | None]    # kg/m^2
     a: float                                    # the vehicle's thrust curve shape
-    flown_thr_mdl_fac: float | None             # the flights' value when they agree to 0.01
+    flown_thr_mdl_fac: float | None             # the fitted flights' value when they agree to 0.01
 
 def physical(model: ModelFile, mass_kg: float | None = None
              ) -> tuple[Physical, list[Exported], list[Note]]   # values, their provenance, assumed
@@ -125,9 +125,15 @@ def physical(model: ModelFile, mass_kg: float | None = None
   raises `ExportError` with its name and the model file's own note. A coefficient graded C
   adds a `Note("grade C", …)` naming it. Geometry with source `log_parameters` adds a note
   that nobody vouched for the rotor positions. `a`: the model's `a` value (when its source is
-  `log_parameter` that is the flown `THR_MDL_FAC`).
+  `log_parameter` that is the flown `THR_MDL_FAC`). `flown_thr_mdl_fac`: over the flights
+  with `fitted: true` only (plan 1's final review added the key; a log held out whole did not
+  shape the model, and its vehicle setting may differ); `None` when they disagree by more
+  than 0.01 or none carries a value.
 
 - [ ] **Step 1: Failing tests.**
+  - `test_flown_factor_is_the_fitted_flights`: two fitted flights at 0.30 and 0.305 and a
+    held-out one (`fitted: false`) at 0.0: `flown_thr_mdl_fac` 0.30 (to 0.01); with the
+    fitted ones at 0.30 and 0.0: `None`.
   - `test_sih_truth_to_physical`: a model with `thrust_per_kg` 5.0, `mass` 1.0, `eff_x` and
     `eff_y` 200.0, `eff_z` 3.33333, `torque_to_thrust` 0.02, `lag_total` 0.047972, `damp_*`
     (1.0, 1.0, 0.833333), `mu_z` 1.0: `t_max_n` 5.0, inertia (0.025, 0.025, 0.03), damping
@@ -156,7 +162,9 @@ def physical(model: ModelFile, mass_kg: float | None = None
 
 **Interfaces:**
 - Consumes: `physical`, `Exported`, `Note`, `ExportError` (Task 1); plan 1's
-  `file_sha256`, `validation_path`, `read_validation`.
+  `file_sha256` (`engine/model_file`) and `validation_path`, `read_validation`
+  (`engine/validation_file`, which imports nothing of the scoring: import them from there,
+  not from `engine/validation`).
 - Produces:
 
 ```python
@@ -204,7 +212,10 @@ def sim_thr_mdl_fac(a: float, flown: float, rotor_curve: Callable[[np.ndarray], 
   Manifest (`manifest.json`, and `MANIFEST.md` with the same content as headed lists):
   `format`, `version`, `created`, `engine_version`, `model` (the file name), `model_sha256`,
   `target`, `target_version`, `values`, `assumed`, `dropped`, `validation`. `validation` is
-  `{"scope", "axes": {axis: {"grade", "error", "bias_pct", "windows"}}}` when
+  `{"scope", "axes": {axis: {"grade", "error", "bias_pct", "windows", "note",
+  "in_sample"}}}` (the pooled scores; `note` and `in_sample` as plan 1's final review made
+  them, so a grade that is in-sample, capped or taken with a missing coefficient as 0 reads
+  as that in the manifest, and `MANIFEST.md` prints "in-sample" beside such an axis) when
   `validation_path(model_path)` exists, reads, and names this model's `sha256`; otherwise
   `null`, and `MANIFEST.md` and stdout carry the line "not validated: no hold-out score for
   this model" (also when the file is of another `sha256`: "…: the validation file is of
@@ -226,8 +237,9 @@ def sim_thr_mdl_fac(a: float, flown: float, rotor_curve: Callable[[np.ndarray], 
     has the keys in the order above, `model_sha256` is the model file's, and `MANIFEST.md`
     names every assumed and dropped note.
   - `test_manifest_validation`: with `M.validation.json` of this model the manifest holds its
-    grades; with one of another `sha256`, and with none, `validation` is null and the "not
-    validated" line is printed.
+    grades, and an axis written with `in_sample: true` and a note keeps both (and reads
+    "in-sample" in `MANIFEST.md`); with one of another `sha256`, and with none, `validation`
+    is null and the "not validated" line is printed.
   - CLI: `--list` prints `sih`; an unknown `--to` exits 2 listing the targets; `--out` at a
     non-empty folder without a manifest exits 2; an `ExportError` exits 2 with its text.
 - [ ] **Step 2: Run**; fail. **Step 3: Implement**; then
@@ -559,7 +571,9 @@ def format_comparison(c: Comparison) -> list[str]
 
 **Interfaces:**
 - Consumes: every command of this plan; `stock.model.yaml` and `changed.model.yaml` of plan
-  1's Task 8; `spike/sitl-logs/stock-1`.
+  1's Task 8 (regenerated at plan 1's final review, so each flight has `fitted`; their
+  `stock.model.validation.json` and `changed.model.validation.json` lie beside them);
+  `spike/sitl-logs/stock-1`.
 
 - [ ] **Step 1: Export and check the mapping on the fits.** `export stock.model.yaml --to sih`
   and `export changed.model.yaml --to sih`; record each `SIH_*` value against SIH's truth
