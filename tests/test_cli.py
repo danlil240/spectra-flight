@@ -1034,7 +1034,8 @@ def test_replay_plan_writes_the_plan_and_the_parameters(replay_logs, tmp_path, c
     text = capsys.readouterr().out
     assert text.isascii()
     assert "plan.json" in text and "controller.params" in text
-    assert "8.0 s" in text and "15.0 s" in text  # the first segment: its start and length
+    assert "10.5 s" in text and "15.0 s" in text  # the first segment: its start and length
+    assert "below 3 m: taking off or landing" in text
     assert "on the ground" in text  # a skipped stretch
     assert "CA_ROTOR" in text  # the notes
 
@@ -1097,4 +1098,17 @@ def test_replay_plan_internal_error_exits_3(replay_logs, tmp_path, monkeypatch, 
     out = tmp_path / "plan"
     assert cli.main(["replay-plan", replay_logs("hover"), "--to", "sih", "--out", str(out)]) == 3
     assert "internal error" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_replay_plan_has_no_vehicle_option(replay_logs, tmp_path, capsys):
+    """The spec's command has no --vehicle: the allocation geometry written is the log's own,
+    so a vehicle file has nothing to drive. A usage error."""
+    vehicle = tmp_path / "v.yaml"
+    vehicle.write_text("mass_kg: 1.0\n", encoding="utf-8")
+    out = tmp_path / "plan"
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["replay-plan", replay_logs("hover"), "--to", "sih", "--out", str(out),
+                  "--vehicle", str(vehicle)])
+    assert stop.value.code == 2 and "--vehicle" in capsys.readouterr().err
     assert not out.exists()

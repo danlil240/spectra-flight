@@ -98,20 +98,25 @@ def test_segments_are_cut_from_the_setpoints(which, request):
             assert abs(seg.yaw_deg[k] - (360.0 + wrapped if wrapped <= -180.0 else wrapped)) <= 1e-6
             assert seg.thrust[k] == _sig(min(max(-sp["thrust_body[2]"][i], 0.0), 1.0))
         assert all(-180.0 < y <= 180.0 for y in seg.yaw_deg)
-    # the segments of a stretch follow each other; the first starts at the stretch's start
-    assert plan.segments[0].t0 == pytest.approx(in_air[0][0], abs=1e-3)
     assert [s.t0 for s in plan.segments] == sorted(s.t0 for s in plan.segments)
 
 
 def test_the_hover_flight_gives_six_full_segments_and_its_remnant(hover_log):
-    """In the air from 8 to 110 s: six 15 s segments and a 12 s remnant; the ground time
-    around it is skipped."""
+    """In the air from 8 to 110 s, above 3 m from 10.5 s (the climb: 0.75 m in its 1 s ramp,
+    then 1.5 m/s) to 107.5 s (the descent from 10.5 m at 102 s, the same way down); the logged
+    height is a 50 Hz running sum, its last sample above 3 m at 107.48 s. Six 15 s segments and
+    a 6.98 s remnant; the ground time and the climb and descent are skipped."""
     plan = _plan(hover_log)
     lengths = [len(s.roll_deg) / REPLAY_HZ for s in plan.segments]
-    assert lengths == pytest.approx([15.0] * 6 + [12.0])
+    assert lengths == pytest.approx([15.0] * 6 + [6.98])
+    assert plan.segments[0].t0 == pytest.approx(10.5, abs=0.03)
     assert plan.segments[-1].thrust[0] == pytest.approx(0.5)  # the hover throttle
-    assert [(s["t0"], s["t1"], s["reason"]) for s in plan.skipped] == [
-        (5.0, 8.0, "on the ground"), (110.0, 112.0, "on the ground")]
+    below = "below 3 m: taking off or landing"
+    assert [s["reason"] for s in plan.skipped] == [
+        "on the ground", below, below, "on the ground"]
+    assert [t for s in plan.skipped for t in (s["t0"], s["t1"])] == pytest.approx(
+        [5.0, 8.0, 8.0, 10.5, 107.48, 110.0, 110.0, 112.0])
+    assert plan.notes == []
     heading = plan.segments[0].heading_deg
     att = hover_log.topics[("vehicle_attitude", 0)]
     i = np.searchsorted(att["timestamp"], plan.segments[0].t0, side="right") - 1
@@ -147,10 +152,10 @@ def test_segment_and_max_s_options_are_checked(hover_log):
         _plan(hover_log, max_s=0.0)
     with pytest.raises(ReplayError, match="max"):  # not even one segment would fit
         _plan(hover_log, max_s=10.0)
-    # 102 s in the air: ten 10 s segments and a 2 s remnant, too short to fly
+    # 96.98 s above 3 m (10.5 to 107.48 s): nine 10 s segments and a 6.98 s remnant
     short = _plan(hover_log, segment_s=10.0)
-    assert [len(s.roll_deg) for s in short.segments] == [500] * 10
-    assert short.skipped[1]["reason"] == "shorter than 4 s"
+    assert [len(s.roll_deg) for s in short.segments] == [500] * 9 + [349]
+    assert not [s for s in short.skipped if s["reason"] == "shorter than 4 s"]
 
 
 def _params(**extra):
@@ -252,7 +257,8 @@ def test_plan_round_trip(tmp_path, hover_log):
     raw = path.read_bytes()
     assert b"\r" not in raw
     data = json.loads(raw.decode("utf-8"))
-    assert list(data) == ["format", "version", "log", "sha256", "target", "segments", "skipped"]
+    assert list(data) == ["format", "version", "log", "sha256", "target", "segments", "skipped",
+                          "notes"]
     assert (data["format"], data["version"]) == (REPLAY_FORMAT, REPLAY_VERSION)
     assert list(data["segments"][0]) == ["t0", "t1", "heading_deg", "roll_deg", "pitch_deg",
                                          "yaw_deg", "thrust"]
@@ -313,3 +319,40 @@ def test_a_setpoint_without_thrust_is_not_replayable(hover_log):
         k: v for k, v in hover_log.topics.items() if k[0] != "vehicle_attitude_setpoint"})
     with pytest.raises(ReplayError, match="no attitude setpoint"):
         _plan(nothing)
+
+
+def _height(log, t):
+    """Height above the first takeoff, m, from the logged local position."""
+    pos = log.topics[("vehicle_local_position", 0)]
+    z0 = np.interp(build_context(log).segments.in_air[0].t0, pos["timestamp"], pos["z"])
+    return -(np.interp(t, pos["timestamp"], pos["z"]) - z0)
+
+
+@pytest.mark.parametrize("which", ["model_log", "hover_log"])
+def test_segments_stay_above_the_minimum_height(which, request):
+    """The land detector says "in the air" while the ground still holds the vehicle: a takeoff's
+    thrust ramp and a touchdown are not replayed. No segment starts before the vehicle is above
+    the model fit's minimum height (3 m without a vehicle file) or ends after it sinks below."""
+    log = request.getfixturevalue(which)
+    plan = _plan(log)
+    for seg in plan.segments:
+        t = seg.t0 + np.arange(len(seg.roll_deg) + 1) / REPLAY_HZ
+        assert _height(log, t).min() >= 3.0 - 1e-9, (seg.t0, seg.t1)
+    below = [s for s in plan.skipped if s["reason"] == "below 3 m: taking off or landing"]
+    assert len(below) == 2  # the climb and the descent
+    # the first segment starts with the first height sample above the limit
+    pos = log.topics[("vehicle_local_position", 0)]
+    above = pos["timestamp"][_height(log, pos["timestamp"]) >= 3.0]
+    first = above[above > build_context(log).segments.in_air[0].t0][0]
+    assert plan.segments[0].t0 == pytest.approx(first, abs=1e-3)
+    assert below[0]["t1"] == pytest.approx(first, abs=1e-3)
+
+
+def test_without_a_height_the_in_air_rule_stands_and_is_noted(hover_log):
+    bare = dataclasses.replace(hover_log, topics={
+        k: v for k, v in hover_log.topics.items() if k[0] != "vehicle_local_position"})
+    plan = _plan(bare)
+    assert plan.segments[0].t0 == pytest.approx(8.0)  # the land detector's takeoff
+    assert not [s for s in plan.skipped if s["reason"].startswith("below")]
+    assert len(plan.notes) == 1 and "no height above takeoff" in plan.notes[0]
+    assert "3 m" in plan.notes[0]

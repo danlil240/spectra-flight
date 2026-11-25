@@ -316,9 +316,6 @@ def _build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--max-s", type=float, default=MAX_S, metavar="S",
                         help=f"the most time to keep, the most active segments first (default "
                         f"{MAX_S:g} s)")
-    replay.add_argument("--vehicle", type=Path,
-                        help="vehicle data file (YAML), read as the other commands read it; the "
-                        "allocation geometry written is always the log's")
     replay.add_argument("--quiet", action="store_true", help="print only the folder written")
     return parser
 
@@ -587,7 +584,7 @@ def _export(args: argparse.Namespace) -> int:
 
 def format_replay(plan: Plan, notes: list[str], out_dir: Path) -> list[str]:
     """The plain-text report of a replay plan: the files written, the segments (start, length),
-    the skipped stretches and the notes on the controller parameters."""
+    the skipped stretches, and the plan's notes and those on the controller parameters."""
     seconds = sum(len(s.roll_deg) for s in plan.segments) / REPLAY_HZ
     count = f"{len(plan.segments)} segment{'s' if len(plan.segments) != 1 else ''}"
     lines = [f"Replay plan: {out_dir} ({count}, {seconds:.1f} s, from {plan.log}, for "
@@ -600,7 +597,7 @@ def format_replay(plan: Plan, notes: list[str], out_dir: Path) -> list[str]:
     lines += [f"  {s['t0']:.1f}-{s['t1']:.1f} s  {s['reason']}" for s in plan.skipped] or [
         "  nothing"]
     lines += ["", "Notes"]
-    lines += [f"  {note}" for note in notes] or ["  nothing"]
+    lines += [f"  {note}" for note in [*plan.notes, *notes]] or ["  nothing"]
     return lines
 
 
@@ -611,20 +608,19 @@ def _replay_plan(args: argparse.Namespace) -> int:
                f"{', '.join(sorted(registered)) or 'none'}", sys.stderr)
         return EXIT_USAGE
     try:
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
         try:
             log = pipeline_module.load_ulog(args.log, REPLAY_TOPICS | _ALWAYS_TOPICS)
         except ValueError as exc:  # not a readable ULog
             raise InputError(str(exc)) from exc
         sha256 = file_sha256(args.log)
-        plan = plan_replay(build_context(log, vehicle_data), args.log.name, sha256, args.to,
+        plan = plan_replay(build_context(log), args.log.name, sha256, args.to,
                            args.segment_s, args.max_s)
         # the log's own allocation geometry: the simulated PX4 splits the torque as the real
         # one did (the physical arms belong to the export)
         controller, notes = controller_params(log.params, rotor_geometry(log.params, None),
                                               args.to)
         write_plan(plan, controller, notes, args.out)
-    except (OSError, InputError, VehicleFileError, GeometryError, ReplayError) as exc:
+    except (OSError, InputError, GeometryError, ReplayError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
     except Exception as exc:  # anything else is a bug

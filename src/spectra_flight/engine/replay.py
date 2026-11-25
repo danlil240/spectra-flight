@@ -4,9 +4,11 @@ and the log's own controller parameters, so that the simulated attitude and rate
 real vehicle's.
 
 A plan belongs to a log, never to a model: the same plan is flown against the stock simulator
-and against an export. Replayable time is in the air, with the attitude setpoint logged (no gap
-over SETPOINT_GAP_S), not in ACRO (a rate-controlled stretch has no attitude setpoint to replay)
-and with no motor saturated; every other stretch is skipped with its reason. The setpoints are
+and against an export. Replayable time is in the air and above the model fit's minimum height
+(the land detector calls a takeoff's thrust ramp and a touchdown "in the air", while the ground
+still holds the vehicle), with the attitude setpoint logged (no gap over SETPOINT_GAP_S), not in
+ACRO (a rate-controlled stretch has no attitude setpoint to replay) and with no motor saturated;
+every other stretch is skipped with its reason. The setpoints are
 held onto a REPLAY_HZ grid as the controller holds them; the angles are the ZYX Euler angles of
 `q_d` in degrees and the thrust is the collective of `thrust_body`, as flown (the anti-goal:
 no height controller hides a thrust error).
@@ -20,13 +22,14 @@ import fnmatch
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
 from . import topic_map
 from .analyzers.base import AnalysisContext
+from .analyzers.drag.samples import _stacked, min_height
 from .analyzers.model.samples import _saturated_spans
 from .export import ExportError
 from .export.sih import SIH_SLOTS, sih_slots
@@ -44,6 +47,7 @@ _MAX_ROTORS = 12  # motors.output0..11
 REQUIRED_TOPICS: set[str] = topic_map.topics_for([
     *(f"attitude_setpoint.q{i}" for i in range(4)), "attitude_setpoint.thrust_z",
     *(f"attitude.q{i}" for i in range(4)), *(f"motors.output{i}" for i in range(_MAX_ROTORS)),
+    "position.z",
 ])
 
 # The parameters that shape the attitude and rate loops, as exact names and fnmatch patterns.
@@ -75,7 +79,7 @@ IN_TARGET = (
 )
 
 # Why a stretch is skipped, in order of precedence where several apply
-_GROUND, _ACRO, _NO_SETPOINT, _NO_THRUST, _SATURATED = range(5)
+_GROUND, _LOW, _ACRO, _NO_SETPOINT, _NO_THRUST, _SATURATED = range(6)
 _REASONS = {
     _GROUND: "on the ground",
     _ACRO: "ACRO: rate controlled, no attitude setpoint to replay",
@@ -109,6 +113,7 @@ class Plan:
     target: str
     segments: list[Segment]
     skipped: list[dict]  # {"t0", "t1", "reason"}
+    notes: list[str] = field(default_factory=list)  # what the reader of the plan should know
 
 
 def _sig(value: float) -> float:
@@ -231,7 +236,28 @@ def _partition(timeline: Sequence[Span], bad: list[tuple[int, list[Span]]]
     return pieces
 
 
-def _reason(kind: int, t0: float, t1: float) -> str:
+def _low(ctx: AnalysisContext, h_min: float) -> list[Span] | None:
+    """The spans below h_min above the takeoff point (as the model's samples apply it: the
+    logged local position's height against its value at the first takeoff), each from the last
+    sample above to the next sample above; None when the log has no height to apply it to."""
+    height_ned = _stacked(ctx, ["position.z"])
+    if height_ned is None or not ctx.segments.in_air:
+        return None
+    t, z = height_ned[0], height_ned[1][:, 0]
+    z0 = float(np.interp(ctx.segments.in_air[0].t0, t, z))
+    low = -(z - z0) < h_min
+    edges = np.diff(np.concatenate([[0], low.astype(np.int8), [0]]))
+    spans = []
+    for i, j in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True):
+        # samples i..j-1 are low: the height crossed the limit after sample i-1 and before j
+        spans.append((float(t[max(i - 1, 0)]) if i > 0 else -math.inf,
+                      float(t[j]) if j < len(t) else math.inf))
+    return spans
+
+
+def _reason(kind: int, t0: float, t1: float, h_min: float) -> str:
+    if kind == _LOW:
+        return f"below {h_min:g} m: taking off or landing"
     if kind == _NO_SETPOINT:
         return f"no attitude setpoint for {t1 - t0:.1f} s"
     return _REASONS[kind]
@@ -298,8 +324,15 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     whole = (timeline[0][0], timeline[-1][1])
     t_sp, q_d, thrust_z = _setpoints(ctx)
     covered = _covered(t_sp)
+    h_min = min_height(ctx)
+    low = _low(ctx, h_min)
+    notes = [] if low is not None or not flight.in_air else [
+        f"the log has no height above takeoff (vehicle_local_position.z): the {h_min:g} m "
+        "minimum was not applied, only the land detector's in-air time; a segment may hold a "
+        "takeoff or a landing"]
     bad = [
         (_GROUND, _complement([(s.t0, s.t1) for s in flight.in_air], whole)),
+        (_LOW, low or []),
         (_ACRO, [(m.t0, m.t1) for m in flight.in_mode("ACRO")]),
         (_NO_SETPOINT, _complement(covered, whole)),
         (_NO_THRUST, [] if thrust_z is not None else [whole]),
@@ -310,7 +343,7 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     stretches: list[Span] = []
     for t0, t1, kind in _partition(timeline, bad):
         if kind is not None:
-            skipped.append(_skip(t0, t1, _reason(kind, t0, t1)))
+            skipped.append(_skip(t0, t1, _reason(kind, t0, t1, h_min)))
         elif t1 - t0 < MIN_SEGMENT_S:
             skipped.append(_skip(t0, t1, _SHORT))
         else:
@@ -354,7 +387,8 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     if not segments:
         listed = "; ".join(f"{s['t0']:.1f}-{s['t1']:.1f} s: {s['reason']}" for s in skipped)
         raise ReplayError(f"{log_name}: nothing to replay: {listed or 'the log is empty'}")
-    return Plan(log=log_name, sha256=sha256, target=target, segments=segments, skipped=skipped)
+    return Plan(log=log_name, sha256=sha256, target=target, segments=segments, skipped=skipped,
+                notes=notes)
 
 
 # --- the controller's parameters -----------------------------------------------------------
@@ -445,6 +479,7 @@ def _plan_json(plan: Plan) -> str:
                       "yaw_deg": put(s.yaw_deg), "thrust": put(s.thrust)}
                      for s in plan.segments],
         "skipped": [{"t0": s["t0"], "t1": s["t1"], "reason": s["reason"]} for s in plan.skipped],
+        "notes": list(plan.notes),
     }
     text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
     for k, values in enumerate(lists):
@@ -520,7 +555,11 @@ def read_plan(path: Path) -> Plan:
                     for s in data["segments"]]
         skipped = [{"t0": float(s["t0"]), "t1": float(s["t1"]), "reason": str(s["reason"])}
                    for s in data["skipped"]]
+        notes = data["notes"]
+        if not isinstance(notes, list):
+            raise TypeError("notes is not a list")
         return Plan(log=str(data["log"]), sha256=str(data["sha256"]),
-                    target=str(data["target"]), segments=segments, skipped=skipped)
+                    target=str(data["target"]), segments=segments, skipped=skipped,
+                    notes=[str(n) for n in notes])
     except (KeyError, TypeError, ValueError) as exc:
         raise ReplayError(f"{path}: not a replay plan: {type(exc).__name__}: {exc}") from exc
