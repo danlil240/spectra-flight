@@ -476,3 +476,14 @@ grade edges of the tables (the in-sample cap included), and the 20 % wrong effec
   `stock.model.validation.json` and `changed.model.validation.json` beside the models pool each
   model's own run and the five gate flights (the changed one with `sih-changed.yaml`, which
   scores the same as `sih-stock.yaml` here, R-15).
+- **Wording left by the final review's re-check** (no grade or number is wrong; for the start of
+  the next plan):
+  - the drag finding's first sentence always says "on body x and y specific force … grade
+    none", also for a drag that is "not excited" and for one scored on body x only
+    (`analyzers/validation/__init__.py`);
+  - a log that could not be matched to the model's flights (R-20) gets the drag note
+    "in-sample: the drag job fits the whole log", which is assumed for it, not known;
+  - `validate` prints "its drag left out of the pooled drag (in-sample)" for a fitted flight
+    whose drag is "not excited" (it is left out because it was not excited);
+  - the pooled drag does not carry a log's "body x only" note (the per-log entries do);
+  - the comment in `results.py` listing a score's keys lacks `in_sample`.
