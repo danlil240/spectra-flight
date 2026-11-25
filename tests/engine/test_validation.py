@@ -4,12 +4,16 @@ the synthetic model flight, whose dynamics are exactly the model, against a mode
 from its true coefficients (true_model), and against that model made wrong on purpose."""
 
 import dataclasses
+import functools
+import json
 import math
+import shutil
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from spectra_flight.engine import validation
+from spectra_flight.engine import pipeline, validation
 from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED
 from spectra_flight.engine.analyzers.model.fit import KEYS, Prediction
@@ -18,6 +22,7 @@ from spectra_flight.engine.model_file import (
     COEFFICIENTS,
     Coefficient,
     ModelFile,
+    file_sha256,
     read_model_file,
     write_model_file,
 )
@@ -26,11 +31,18 @@ from spectra_flight.engine.validation import (
     AXES,
     MIN_WINDOWS,
     REGIMES,
+    VALIDATION_FORMAT,
+    VALIDATION_VERSION,
     Flow,
+    ValidationError,
     grade,
+    read_validation,
     regime_of,
     score_log,
     score_prediction,
+    validate_logs,
+    validation_path,
+    write_validation,
 )
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests import synth
@@ -503,3 +515,190 @@ def test_a_low_rate_log():
         assert score.axes[axis].grade == "none"
     assert math.isfinite(score.axes["thrust"].bias_pct)
     assert score.trim == (None, None, None)
+
+
+def test_an_unknown_log_says_it_could_not_be_matched(new_flight_score, ctx):
+    """A log whose SHA-256 is not known may be one the model was fitted on."""
+    assert "could not be matched" not in new_flight_score.scope_note
+    note = score_log(ctx, true_model(), None).scope_note
+    assert "could not be matched to the model's flights" in note and "in-sample" in note, note
+
+
+# --- several logs: validate_logs and the validation file ---------------------------------------
+
+DURATION_S = 150.0  # the validate tests' flights: shorter than the default, for speed
+
+
+@functools.cache
+def _flight(name: str):
+    """The synthetic flight a placeholder file holds the name of: "a" and "b" (seeds 1 and 2) of
+    the one vehicle, "eight" an 8-rotor vehicle."""
+    if name == "eight":
+        positions = [(0.25 * math.cos(math.pi * i / 4), 0.25 * math.sin(math.pi * i / 4))
+                     for i in range(8)]
+        return model_flight_log(duration_s=DURATION_S, positions=positions,
+                                spins=(1, -1) * 4)
+    return model_flight_log(duration_s=DURATION_S, seed={"a": 1, "b": 2}[name])
+
+
+def _load(path, topics=None):
+    """pipeline.load_ulog's stand-in: the flight the file's content names."""
+    return dataclasses.replace(_flight(Path(path).read_text(encoding="utf-8")), path=Path(path))
+
+
+@pytest.fixture(scope="module")
+def logs(tmp_path_factory):
+    """Placeholder log files, a.ulg and b.ulg, and pipeline.load_ulog patched to read them."""
+    folder = tmp_path_factory.mktemp("logs")
+    paths = {}
+    for name in ("a", "b", "eight"):
+        paths[name] = folder / f"{name}.ulg"
+        paths[name].write_text(name, encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pipeline, "load_ulog", _load)
+        yield paths
+
+
+def _model_of(*entries) -> ModelFile:
+    """true_model with these flights: (path, hold-out spans) each, the spans [] for in-sample."""
+    model = true_model(duration_s=DURATION_S)
+    base = model.flights[0]
+    flights = [{**base, "log": path.as_posix(), "sha256": file_sha256(path),
+                "holdout_s": [tuple(s) for s in spans]} for path, spans in entries]
+    return dataclasses.replace(model, flights=flights)
+
+
+def _validate(model, *paths):
+    return validate_logs(model, "ef" * 32, list(paths))
+
+
+@pytest.fixture(scope="module")
+def two_new_flights(logs):
+    return _validate(true_model(duration_s=DURATION_S), logs["a"], logs["b"])
+
+
+def test_report_pools_windows(two_new_flights):
+    report = two_new_flights
+    assert report.scope == "holdout" and report.model_sha256 == "ef" * 32
+    assert [entry["scope"] for entry in report.logs] == ["new_flight", "new_flight"]
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        assert report.axes[axis].windows == sum(e["axes"][axis].windows for e in report.logs)
+        for regime in REGIMES:
+            assert report.regimes[regime][axis].windows == sum(
+                e["regimes"][regime][axis].windows for e in report.logs), (regime, axis)
+    own = sorted(e["axes"]["roll"].error for e in report.logs)
+    assert own[0] < report.axes["roll"].error < own[1], (own, report.axes["roll"])
+    bias = sorted(e["axes"]["thrust"].bias_pct for e in report.logs)
+    assert bias[0] <= report.axes["thrust"].bias_pct <= bias[1]
+
+
+def test_a_pool_of_one_log_is_that_logs_score(logs):
+    report = _validate(true_model(duration_s=DURATION_S), logs["a"])
+    (entry,) = report.logs
+    assert report.axes == entry["axes"] and report.regimes == entry["regimes"]
+
+
+def test_in_sample_logs_stay_out_of_the_pool(logs, two_new_flights):
+    report = _validate(_model_of((logs["a"], [])), logs["a"], logs["b"])
+    assert report.scope == "holdout"
+    assert [entry["scope"] for entry in report.logs] == ["in_sample", "new_flight"]
+    assert [entry["log"] for entry in report.logs] == [logs["a"].as_posix(),
+                                                       logs["b"].as_posix()]
+    new = report.logs[1]["axes"]
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        assert report.axes[axis].windows == new[axis].windows, axis
+    assert report.axes["roll"] == two_new_flights.logs[1]["axes"]["roll"]
+
+
+def test_all_in_sample(logs):
+    report = _validate(_model_of((logs["a"], []), (logs["b"], [])), logs["a"], logs["b"])
+    assert report.scope == "in_sample"
+    assert report.axes["roll"].windows == sum(e["axes"]["roll"].windows for e in report.logs)
+    for axis in AXES:
+        assert report.axes[axis].grade in ("C", "none"), axis
+        for regime in REGIMES:
+            assert report.regimes[regime][axis].grade in ("C", "none"), (regime, axis)
+    assert report.axes["roll"].grade == "C"
+
+
+def test_pooled_drag_leaves_in_sample_drag_out():
+    """The drag pools the sums of the logs' drag scores; a log whose drag is in-sample stays out
+    when another log's is not."""
+    def score(sse, ssr, n, in_sample):
+        drag = validation.AxisScore(n, None, None, None, "none", "")
+        return validation.Score("new_flight", "", 0.0, [], (None, None, None), "this flight",
+                                {"drag": drag}, {}, validation.Windows(
+                                    np.zeros(0), np.zeros(0), [], {}, {}, {}, np.zeros(0)),
+                                None, drag_sums=(sse, ssr), drag_in_sample=in_sample)
+
+    drag = {"bcoef_x": 20.0, "bcoef_y": 20.0, "mcoef": 0.2}
+    pooled = validation.pooled_drag([score(1.0, 100.0, 10, False), score(3.0, 100.0, 30, False)],
+                                    drag)
+    assert pooled.windows == 40 and pooled.error == pytest.approx(math.sqrt(4.0 / 200.0))
+    assert pooled.grade == "A" and pooled.note == ""
+    mixed = validation.pooled_drag([score(1.0, 100.0, 10, False), score(90.0, 100.0, 30, True)],
+                                   drag)
+    assert mixed.windows == 10 and mixed.error == pytest.approx(0.1)
+    only_in = validation.pooled_drag([score(1.0, 100.0, 10, True)], drag)
+    assert only_in.grade == "C" and only_in.note.startswith("in-sample")
+
+
+def test_validation_file_round_trip(two_new_flights, tmp_path):
+    path = tmp_path / "M.validation.json"
+    write_validation(two_new_flights, path)
+    assert read_validation(path) == two_new_flights
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert list(data)[:3] == ["format", "version", "model_sha256"]
+    assert data["format"] == VALIDATION_FORMAT and data["version"] == VALIDATION_VERSION == 1
+    for key, value in (("format", "spectra-flight-results"), ("version", 2),
+                       ("model_sha256", None)):
+        broken = dict(data)
+        if value is None:
+            del broken[key]
+        else:
+            broken[key] = value
+        bad = tmp_path / f"bad-{key}.json"
+        bad.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(ValidationError, match=key) as raised:
+            read_validation(bad)
+        assert str(bad) in str(raised.value)
+
+
+def test_validation_path():
+    assert validation_path(Path("models/quad.yaml")) == Path("models/quad.validation.json")
+    assert validation_path(Path("M.model.yaml")) == Path("M.model.validation.json")
+
+
+def test_a_fitted_log_under_another_name(logs, tmp_path):
+    """Review Focus 5: the log is matched by its content, not its name."""
+    spans = holdout_spans(_in_air(_context(_flight("a"))), 2)
+    model = _model_of((logs["a"], spans))
+    renamed = tmp_path / "renamed.ulg"
+    shutil.copyfile(logs["a"], renamed)
+    report = _validate(model, renamed)
+    (entry,) = report.logs
+    assert entry["scope"] == "holdout" and report.scope == "holdout"
+    assert entry["log"] == renamed.as_posix()
+
+
+def test_another_vehicles_log_is_refused(logs):
+    """Review Focus 1."""
+    with pytest.raises(ValidationError, match="another vehicle") as raised:
+        _validate(true_model(duration_s=DURATION_S), logs["a"], logs["eight"])
+    assert str(logs["eight"]) in str(raised.value)
+
+
+def test_a_missing_log_is_refused(logs, tmp_path):
+    missing = tmp_path / "nope.ulg"
+    with pytest.raises(ValidationError) as raised:
+        _validate(true_model(duration_s=DURATION_S), missing)
+    assert str(missing) in str(raised.value)
+
+
+def test_a_log_with_nothing_to_score(logs):
+    """Review Focus 3: a log whose hold-out spans fit no window is listed with 0 windows and its
+    scope note says why."""
+    report = _validate(_model_of((logs["a"], [(60.0, 61.0)])), logs["a"])
+    (entry,) = report.logs
+    assert entry["axes"]["roll"].windows == 0 and report.axes["roll"].windows == 0
+    assert "no window fits the held-out spans" in entry["scope_note"]

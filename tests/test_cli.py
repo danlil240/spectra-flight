@@ -22,6 +22,7 @@ from spectra_flight.engine.model_file import (
     write_model_file,
 )
 from spectra_flight.engine.results import Finding, read_results
+from spectra_flight.engine.validation import read_validation
 from tests.synth import model_flight_log, quad_hover_log
 
 
@@ -632,6 +633,109 @@ def test_analyze_with_a_file_that_is_not_a_model_exits_2(log_file, tmp_path, cap
     bad.write_text("checks: []\n", encoding="utf-8")
     assert cli.main(["analyze", str(log_file), "--model", str(bad)]) == 2
     assert str(bad) in capsys.readouterr().err
+
+
+# --- spectra-flight validate ------------------------------------------------------------------
+@pytest.fixture
+def validate_files(model_logs, tmp_path):
+    """The model file M.yaml (the synthetic vehicle's true model) and placeholder logs."""
+    from tests.engine.test_validation import true_model
+
+    model = tmp_path / "M.yaml"
+    write_model_file(true_model(duration_s=150.0), model)
+    return model, model_logs
+
+
+def test_validate_writes_the_file_and_prints_the_table(validate_files, tmp_path, capsys):
+    model, model_logs = validate_files
+    first, second = model_logs("a", "b")
+    assert cli.main(["validate", str(model), first, second]) == 0
+    written = tmp_path / "M.validation.json"
+    report = read_validation(written)
+    assert report.model_sha256 == file_sha256(model) and len(report.logs) == 2
+    captured = capsys.readouterr()
+    assert str(written) in captured.out
+    for axis in ("roll", "pitch", "yaw", "thrust", "drag"):
+        assert any(line.split()[:1] == [axis] for line in captured.out.splitlines()), axis
+    assert "hover" in captured.out
+    for log in (first, second):
+        assert any(Path(log).as_posix() in line and "new_flight" in line
+                   for line in captured.out.splitlines()), log
+    assert captured.err.splitlines() == ["spectra-flight: scoring a.ulg",
+                                         "spectra-flight: scoring b.ulg"]
+
+
+def test_validate_quiet_and_out(validate_files, tmp_path, capsys):
+    model, model_logs = validate_files
+    out = tmp_path / "elsewhere" / "v.json"
+    assert cli.main(["validate", str(model), *model_logs("a"), "--out", str(out),
+                     "--quiet"]) == 0
+    assert capsys.readouterr() == (f"{out}\n", "")
+    assert read_validation(out).logs[0]["scope"] == "new_flight"
+    assert not (tmp_path / "M.validation.json").exists()
+
+
+def test_validate_refuses_to_write_over_the_model_or_a_log(validate_files, capsys):
+    model, model_logs = validate_files
+    (log,) = model_logs("a")
+    before = model.read_bytes()
+    for out in (str(model), log):
+        assert cli.main(["validate", str(model), log, "--out", out]) == 2
+        err = capsys.readouterr().err
+        assert "--out" in err and out in err
+    assert model.read_bytes() == before
+
+
+def test_validate_missing_log_exits_2_naming_it(validate_files, tmp_path, capsys):
+    model, model_logs = validate_files
+    missing = tmp_path / "nope.ulg"
+    assert cli.main(["validate", str(model), *model_logs("a"), str(missing)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == "" and str(missing) in captured.err
+    assert not (tmp_path / "M.validation.json").exists()
+
+
+def test_validate_another_vehicles_log_exits_2(validate_files, tmp_path, monkeypatch, capsys):
+    """Review Focus 1."""
+    model, model_logs = validate_files
+    eight = tmp_path / "eight.ulg"
+    eight.write_bytes(b"eight")
+    log = model_flight_log(duration_s=150.0, spins=(1, -1) * 4,
+                           positions=[(0.25, 0.0), (0.0, 0.25), (-0.25, 0.0), (0.0, -0.25),
+                                      (0.18, 0.18), (-0.18, 0.18), (-0.18, -0.18), (0.18, -0.18)])
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: replace(log, path=Path(p)))
+    assert cli.main(["validate", str(model), str(eight)]) == 2
+    err = capsys.readouterr().err
+    assert str(eight) in err and "another vehicle" in err
+    assert not (tmp_path / "M.validation.json").exists()
+
+
+def test_validate_a_log_with_nothing_to_score(validate_files, tmp_path, capsys):
+    """Review Focus 3: written, exit 0, the log with 0 windows and the reason."""
+    model, model_logs = validate_files
+    (log,) = model_logs("a")
+    fitted = read_model_file(model)
+    write_model_file(replace(fitted, flights=[{**fitted.flights[0], "sha256": file_sha256(log),
+                                               "holdout_s": [(60.0, 61.0)]}]), model)
+    assert cli.main(["validate", str(model), log, "--quiet"]) == 0
+    (entry,) = read_validation(tmp_path / "M.validation.json").logs
+    assert entry["scope"] == "holdout" and entry["axes"]["roll"].windows == 0
+    assert "no window fits" in entry["scope_note"]
+
+
+def test_validate_a_bad_model_file_exits_2(model_logs, tmp_path, capsys):
+    bad = tmp_path / "M.yaml"
+    bad.write_text("checks: []\n", encoding="utf-8")
+    assert cli.main(["validate", str(bad), *model_logs("a")]) == 2
+    assert str(bad) in capsys.readouterr().err
+
+
+def test_validate_internal_error_exits_3(validate_files, tmp_path, monkeypatch, capsys):
+    model, model_logs = validate_files
+    monkeypatch.setattr(cli, "validate_logs", _explode)
+    assert cli.main(["validate", str(model), *model_logs("a")]) == 3
+    assert "internal error" in capsys.readouterr().err
+    assert not (tmp_path / "M.validation.json").exists()
 
 
 def test_measures_lists_the_validation_measures(capsys):

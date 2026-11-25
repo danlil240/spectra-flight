@@ -107,6 +107,16 @@ def _with_model(analyzers: Sequence[Analyzer], model: ModelFile | None) -> Seque
     return WITH_MODEL if model is not None and analyzers is ALL else analyzers
 
 
+def _sha256_on_disk(log: FlightLog) -> str | None:
+    """The SHA-256 of the log's file, or None when it has none that can be read."""
+    if log.path is None:
+        return None
+    try:
+        return file_sha256(Path(log.path)) if Path(log.path).is_file() else None
+    except OSError:
+        return None
+
+
 def analyze_log(
     log: FlightLog,
     analyzers: Sequence[Analyzer] = ALL,
@@ -120,7 +130,10 @@ def analyze_log(
     `checks` set the findings' levels; None runs the built-in ones. `vehicle_data` is what the
     vehicle file gave, for the analyzers that need mass or areas. `model` is a model file to
     score the log against (the validation job, appended when `analyzers` is ALL), with its
-    SHA-256 and the log's (None when not known)."""
+    SHA-256 and the log's (None: taken from the log's file when it has one on disk; else the
+    score says the log could not be matched to the model's flights)."""
+    if model is not None and log_sha256 is None:
+        log_sha256 = _sha256_on_disk(log)
     ctx = build_context(log, vehicle_data, model, model_sha256, log_sha256)
     vehicle, flight = ctx.vehicle, ctx.segments
     output, not_applicable = run_analyzers(ctx, _with_model(analyzers, model), checks)

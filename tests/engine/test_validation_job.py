@@ -9,8 +9,10 @@ import sys
 import pytest
 
 from spectra_flight.engine import analyzers
+from spectra_flight.engine import validation as scoring
 from spectra_flight.engine.analyzers import validation as job
 from spectra_flight.engine.checks import load_checks
+from spectra_flight.engine.model_file import file_sha256
 from spectra_flight.engine.pipeline import analyze_log, build_context
 from spectra_flight.engine.results import JOBS
 from tests.engine.test_validation import DRAG_TRUTH, SHA, changed, held_out, true_model
@@ -191,6 +193,44 @@ def test_a_check_can_limit_a_validation_measure(log, tmp_path):
     assert results.worst_level() == "fail"
     true, _ = analyze_log(log, analyzers=[job.ANALYZER], checks=checks, model=true_model())
     assert by_id(true)["validation.roll"].level == "pass"
+
+
+def test_an_axis_without_a_size_is_not_determined(log, monkeypatch):
+    """A scored axis whose size is None (a rate reference summing to 0, a mean specific force of
+    0) is worded "not determined" and has no measure, and the rest of the job is published."""
+    model = true_model()
+    score = scoring.score_log(build_context(log, model=model), model, None)
+    axes = {**score.axes,
+            "roll": dataclasses.replace(score.axes["roll"], error=None),
+            "thrust": dataclasses.replace(score.axes["thrust"], bias_pct=None,
+                                          note="too few windows (5)", windows=5)}
+    monkeypatch.setattr(scoring, "score_log", lambda *a: dataclasses.replace(score, axes=axes))
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=model)
+    found = by_id(results)
+    assert sorted(f.id for f in validation_findings(results)) == sorted(FINDINGS)
+    for axis in ("roll", "thrust"):
+        finding = found[f"validation.{axis}"]
+        assert "not determined" in finding.detail and finding.value is None, finding
+        assert finding.measures == {}
+    assert "validation.roll_error" not in results.measures
+    assert "validation.thrust_bias_pct" not in results.measures
+    assert "validation.pitch_error" in results.measures
+
+
+def test_analyze_log_hashes_the_log_on_disk(log, tmp_path):
+    """With a model and no log_sha256, a log with a path on disk is hashed there: the fitted
+    flight is scored on its hold-out spans; a log without one says it could not be matched."""
+    path = tmp_path / "flight.ulg"
+    path.write_bytes(b"the model flight")
+    model = true_model()
+    model = held_out(dataclasses.replace(model, flights=[
+        {**model.flights[0], "sha256": file_sha256(path)}]), [(60.0, 120.0)])
+    on_disk = dataclasses.replace(log, path=path)
+    results, _ = analyze_log(on_disk, analyzers=[job.ANALYZER], model=model)
+    assert results.validation["scope"] == "holdout"
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=model)
+    assert results.validation["scope"] == "new_flight"
+    assert "could not be matched to the model's flights" in results.validation["scope_note"]
 
 
 def test_without_model_samples_the_drag_is_still_published():

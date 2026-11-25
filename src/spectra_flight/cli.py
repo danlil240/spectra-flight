@@ -1,5 +1,6 @@
 """The spectra-flight command: analyze a PX4 log and write the results file; fit the vehicle
-model to logs and write the model file."""
+model to logs and write the model file; score a model file on logs and write its validation
+file."""
 
 from __future__ import annotations
 
@@ -34,6 +35,16 @@ from spectra_flight.engine.model_file import (
 )
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
+from spectra_flight.engine.validation import AXES as VALIDATION_AXES
+from spectra_flight.engine.validation import (
+    REGIMES,
+    AxisScore,
+    ValidationError,
+    validate_logs,
+    validation_path,
+    write_validation,
+)
+from spectra_flight.engine.validation import Report as ValidationReport
 from spectra_flight.engine.vehicle_file import (
     VehicleFileError,
     load_vehicle_file,
@@ -167,10 +178,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
         description="PX4 flight log analysis",
-        epilog="exit codes: 0 no failing finding (model: the file written); 1 at least one "
-        "finding of level fail (a check of level fail that does not hold); 2 usage or input "
-        "error (missing or unreadable log, invalid check, vehicle or model file, a log the "
-        "model cannot use); 3 internal error",
+        epilog="exit codes: 0 no failing finding (model, validate: the file written); 1 at "
+        "least one finding of level fail (a check of level fail that does not hold); 2 usage "
+        "or input error (missing or unreadable log, invalid check, vehicle or model file, a "
+        "log the model cannot use); 3 internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -234,6 +245,28 @@ def _build_parser() -> argparse.ArgumentParser:
     fit.add_argument(
         "--quiet", action="store_true",
         help="print only the model file's path (no progress on stderr)",
+    )
+    check = sub.add_parser(
+        "validate",
+        help="score a model file on logs, pooled, and write MODEL.validation.json",
+    )
+    check.add_argument("model", type=Path, help="the model file (YAML, from `spectra-flight "
+                       "model`)")
+    check.add_argument("logs", type=Path, nargs="+", metavar="LOG", help="the .ulg files to "
+                       "score: flights the model never saw, or ones it held out spans of")
+    check.add_argument(
+        "--vehicle",
+        type=Path,
+        help="vehicle data file (YAML): mass, rotor positions, torque per thrust, inertia",
+    )
+    check.add_argument(
+        "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
+    )
+    check.add_argument("--out", type=Path, help="the validation file to write (JSON; default: "
+                       "MODEL.validation.json beside the model)")
+    check.add_argument(
+        "--quiet", action="store_true",
+        help="print only the validation file's path (no progress on stderr)",
     )
     return parser
 
@@ -365,9 +398,92 @@ def _model(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _score_cells(axis: str, s: AxisScore) -> tuple[str, str]:
+    """(error, level 1 error) of an axis's score: the thrust's error is its bias."""
+    if axis == "thrust":
+        error = "-" if s.bias_pct is None else f"{round(s.bias_pct, 1) + 0.0:+.1f} %"  # no -0.0
+    else:
+        error = "-" if s.error is None else f"{s.error:.3g}"
+    return error, "-" if s.accel_error is None else f"{s.accel_error:.3g}"
+
+
+def format_validation(report: ValidationReport, path: Path) -> list[str]:
+    """The plain-text report of a validation file: the pooled scores, axis by regime (the drag
+    over the whole flights only), then one line per log with its scope."""
+    lines = [f"Validation: {path}",
+             f"Model: sha256 {report.model_sha256}",
+             f"Scope: {report.scope} ({len(report.logs)} log{'s' if len(report.logs) != 1 else ''}"
+             "; the pooled scores " + ("are in-sample, graded C at best)"
+                                       if report.scope == "in_sample" else
+                                       "are on data the fit did not see)"), ""]
+    rows = [("axis", "regime", "windows", "error", "level 1", "grade", "note")]
+    for axis in VALIDATION_AXES:
+        regimes = [("all", report.axes[axis])]
+        if axis != "drag":
+            regimes += [(r.replace("_", " "), report.regimes[r][axis]) for r in REGIMES]
+        for regime, s in regimes:
+            rows.append((axis, regime, str(s.windows), *_score_cells(axis, s), s.grade, s.note))
+    lines.append("Pooled scores (error: level 2 for roll, pitch and yaw, the bias for thrust, "
+                 "level 1 for drag; windows: drag samples for drag)")
+    lines += ["  " + line for line in _table(rows)]
+    lines.append("")
+    lines.append("Logs")
+    pooled_drag_in_sample = report.axes["drag"].note.startswith("in-sample")
+    rows = []
+    for entry in report.logs:
+        left_out = []
+        if entry["scope"] == "in_sample" and report.scope != "in_sample":
+            left_out.append("left out of the pooled scores (in-sample)")
+        elif entry["axes"]["drag"].note.startswith("in-sample") and not pooled_drag_in_sample:
+            left_out.append("its drag left out of the pooled drag (in-sample)")
+        windows = max(entry["axes"][axis].windows for axis in ("roll", "pitch", "yaw", "thrust"))
+        rows.append((entry["log"], entry["scope"], f"{windows} windows",
+                     "; ".join([*left_out, entry["scope_note"]])))
+    lines += ["  " + line for line in _table(rows)]
+    return lines
+
+
+def _validate(args: argparse.Namespace) -> int:
+    def progress(stage: str, fraction: float) -> None:
+        if not args.quiet and stage != "done":
+            _write(f"spectra-flight: {stage}", sys.stderr)
+
+    out = args.out if args.out is not None else validation_path(args.model)
+    if same_file(out, args.model):
+        _write(f"spectra-flight: error: --out {out} is the model file; the validation file "
+               "would overwrite it", sys.stderr)
+        return EXIT_USAGE
+    clash = next((log for log in args.logs if same_file(out, log)), None)
+    if clash is not None:
+        _write(f"spectra-flight: error: --out {out} is one of the logs ({clash}); the "
+               "validation file would overwrite it", sys.stderr)
+        return EXIT_USAGE
+    try:
+        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        if args.mass_kg is not None:
+            vehicle_data = with_mass(vehicle_data, args.mass_kg)
+        model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
+        report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_validation(report, out)
+    except (OSError, VehicleFileError, ModelFileError, ValidationError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(out))
+    else:
+        for line in format_validation(report, out):
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    commands = {"measures": _measures, "model": _model}
+    commands = {"measures": _measures, "model": _model, "validate": _validate}
     return commands.get(args.command, _analyze)(args)
 
 

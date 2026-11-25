@@ -106,8 +106,8 @@ def _worst_window(score, axis: str) -> tuple[float, float] | None:
 # --- findings --------------------------------------------------------------------------------
 
 
-def _number(value: float) -> str:
-    return f"{value:.3g}"
+def _number(value: float | None) -> str:
+    return "not determined" if value is None else f"{value:.3g}"
 
 
 def _sentences(parts: list[str]) -> str:
@@ -129,9 +129,12 @@ def _by_regime(score, axis: str) -> str:
 
 
 def _detail(score, axis: str, s) -> str:
+    """The finding's detail; a size that is None (a rate reference summing to 0, a mean
+    specific force of 0) is "not determined"."""
     if axis == "thrust":
-        bias = round(s.bias_pct, 1) + 0.0  # never "-0.0"
-        parts = [f"thrust bias {bias:+.1f} % (positive: the model predicts more thrust than the "
+        # never "-0.0"
+        bias = "not determined" if s.bias_pct is None else f"{round(s.bias_pct, 1) + 0.0:+.1f} %"
+        parts = [f"thrust bias {bias} (positive: the model predicts more thrust than the "
                  f"flight shows) over {s.windows} windows, grade {s.grade}"]
         parts.append(f"body z specific force error {_number(s.accel_error)} (level 1, "
                      "normalised)" if s.accel_error is not None else

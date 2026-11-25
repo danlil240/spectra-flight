@@ -31,15 +31,27 @@ missing bcoef or mcoef taken as 0, and said), then the level 1 normalised error 
 specific force together. The drag job fits a whole log, so the drag of a flight in the model is
 in-sample (graded C at best) unless the flight was held out whole. A log without model samples
 still has its drag scored; only a log with neither raises NotApplicable.
+
+Several logs (validate_logs, `spectra-flight validate`): each scored as above, then their
+windows pooled and scored as one set by the code that scores one log's (so a pool of one log is
+that log's score), the drag from the logs' summed squares (pooled_drag). In-sample logs stay out
+of the pool when another log is not. The report is written as MODEL.validation.json.
 """
 
 from __future__ import annotations
 
+import datetime as _dt
+import json
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+import os
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
+
+from spectra_flight import __version__
 
 from .analyzers._common import sig
 from .analyzers.base import AnalysisContext, NotApplicable
@@ -47,8 +59,9 @@ from .analyzers.drag.fit import held_drag
 from .analyzers.drag.samples import DragSamples, prepare_samples
 from .analyzers.model.fit import KEYS, Prediction, predict
 from .analyzers.model.samples import ModelSamples, model_samples, within
-from .model_file import ModelFile
+from .model_file import FILE_MODE, ModelFile, _umask, file_sha256
 from .rotors import GeometryError, rotor_geometry
+from .vehicle_file import VehicleData
 
 WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
 REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
@@ -79,6 +92,8 @@ _NO_DAMPING = "damping taken as 0: the model has none"
 _NO_MEAN_FORCE = "not scored: no mean specific force"
 _W_Z = "w_z from the ground velocity (no wind)"
 _SOURCE = {"model file": "the model file", "this flight": "this flight"}
+_UNMATCHED = ("The log could not be matched to the model's flights (its SHA-256 is not known), "
+              "so its score may be in-sample.")
 
 
 @dataclass(frozen=True)
@@ -100,6 +115,12 @@ class Windows:
     rate_err: dict[str, np.ndarray]  # roll, pitch, yaw -> (w,) level 2 RMS (the axes driven)
     rate_end_err: dict[str, np.ndarray]  # -> (w,) model minus measured at the window's end
     dv_err: np.ndarray  # (w,) m/s, body z, level 2 (nan when thrust is not predicted)
+    # what a set of windows is scored from, with the prediction's samples (_set_scores):
+    rate_ref: dict[str, np.ndarray] = field(default_factory=dict)  # -> (w,) the measured
+    # rate's RMS about its window-start value (the level 2 reference)
+    bounds: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.int64))  # (w,
+    # 2) [k0, k1) of each window's samples in the prediction
+    not_scored: dict[str, str] = field(default_factory=dict)  # axis -> why, for this log
 
 
 @dataclass(frozen=True)
@@ -127,6 +148,10 @@ class Score:
     regimes: dict[str, dict[str, AxisScore]]  # regime -> axis -> score
     windows: Windows  # empty without model samples
     prediction: Prediction | None  # None: the log has no model samples (only the drag scored)
+    # the drag's sums, for pooling it over logs: (squared error, squared reference) summed over
+    # the drag samples and both axes; None: the drag not scored
+    drag_sums: tuple[float, float] | None = None
+    drag_in_sample: bool = False  # the drag job saw this log (a flight in the model)
 
 
 # --- labels and grades ---------------------------------------------------------------------
@@ -290,54 +315,88 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
             dv_err[j] = float(np.sum(0.5 * (e[1:] + e[:-1]) * np.diff(ts)))
 
     windows = Windows(t0=t0, t1=t0 + WINDOW_S, regime=regime, accel_err=accel_err,
-                      rate_err=rate_err, rate_end_err=rate_end_err, dv_err=dv_err)
-
-    def scores(chosen: np.ndarray) -> dict[str, AxisScore]:
-        n = len(chosen)
-        mask = np.zeros(len(p.t), dtype=bool)
-        for j in chosen:
-            mask[bounds[j][0]:bounds[j][1]] = True
-        out = {}
-        for axis in AXES:
-            if axis in skip:
-                out[axis] = AxisScore(0, None, None, None, "none", skip[axis])
-                continue
-            accel = _level_1(p, _CHANNEL[axis], mask) if n else None
-            error = bias = None
-            if axis == "thrust":
-                accel, bias = _thrust(p, mask, accel) if n else (None, None)
-                size = bias
-            else:
-                error = _level_2(rate_err[axis][chosen], rate_ref[axis][chosen]) if n else None
-                size = error
-            name, note = "none", ""
-            if n < MIN_WINDOWS:
-                note = f"too few windows ({n})"
-            elif axis == "thrust" and bias is None:
-                note = _NO_MEAN_FORCE
-            elif axis != "thrust" and _rms(rate_ref[axis][chosen]) < EXCITED_RATE_RAD_S:
-                note = "not excited"
-            else:
-                limits = GRADE_BIAS_PCT if axis == "thrust" else GRADE_ERROR
-                name = grade(size, limits, in_sample) if size is not None else "none"
-            note = _with_note(note, _NO_DAMPING if axis in undamped else "")
-            out[axis] = AxisScore(n, accel, error, bias, name, note)
-        return out
-
-    labels = np.asarray(regime, dtype=object)
-    every = scores(np.arange(w))
-    per_regime = {r: scores(np.flatnonzero(labels == r)) for r in REGIMES}
+                      rate_err=rate_err, rate_end_err=rate_end_err, dv_err=dv_err,
+                      rate_ref=rate_ref,
+                      bounds=np.array([b[:2] for b in bounds], dtype=np.int64).reshape(-1, 2),
+                      not_scored=skip)
+    every, per_regime = _all_scores([(p, windows)], undamped, in_sample)
     return windows, every, per_regime
 
 
-def _level_1(p: Prediction, ch: str, mask: np.ndarray) -> float | None:
-    """RMS of predicted minus measured over the samples, over the RMS of the measured about
-    its mean there."""
-    if ch not in p.measured or not mask.any():
+_Part = tuple[Prediction, Windows]  # one log's prediction and its windows
+
+
+def _all_scores(parts: Sequence[_Part], undamped: set[str], in_sample: bool
+                ) -> tuple[dict[str, AxisScore], dict[str, dict[str, AxisScore]]]:
+    """(axis -> AxisScore over all the parts' windows, regime -> axis -> AxisScore over the
+    windows of that regime), the windows of every part scored as one set."""
+    every = _set_scores([(p, w, np.arange(len(w.t0))) for p, w in parts], undamped, in_sample)
+    per_regime = {}
+    for r in REGIMES:
+        chosen = [(p, w, np.flatnonzero(np.asarray(w.regime, dtype=object) == r))
+                  for p, w in parts]
+        per_regime[r] = _set_scores(chosen, undamped, in_sample)
+    return every, per_regime
+
+
+def _set_scores(chosen: Sequence[tuple[Prediction, Windows, np.ndarray]], undamped: set[str],
+                in_sample: bool) -> dict[str, AxisScore]:
+    """Each axis over one set of windows: the windows `chosen` (indices) of each prediction. A
+    prediction whose log does not score an axis takes no part in it; when none does, the first's
+    reason is the axis's note."""
+    out = {}
+    for axis in AXES:
+        live = [(p, w, c) for p, w, c in chosen if axis not in w.not_scored]
+        if not live:
+            out[axis] = AxisScore(0, None, None, None, "none", chosen[0][1].not_scored[axis])
+            continue
+        n = sum(len(c) for _, _, c in live)
+        samples = [(p, _mask(p, w, c)) for p, w, c in live]
+        accel = _level_1(samples, _CHANNEL[axis]) if n else None
+        error = bias = None
+        refs = np.zeros(0)
+        if axis == "thrust":
+            accel, bias = _thrust(samples, accel) if n else (None, None)
+            size = bias
+        elif n:  # (a prediction without windows may have no rates: an empty one)
+            refs = np.concatenate([w.rate_ref[axis][c] for _, w, c in live if len(c)])
+            errors = np.concatenate([w.rate_err[axis][c] for _, w, c in live if len(c)])
+            error = size = _level_2(errors, refs)
+        else:
+            size = None
+        name, note = "none", ""
+        if n < MIN_WINDOWS:
+            note = f"too few windows ({n})"
+        elif axis == "thrust" and bias is None:
+            note = _NO_MEAN_FORCE
+        elif axis != "thrust" and _rms(refs) < EXCITED_RATE_RAD_S:
+            note = "not excited"
+        else:
+            limits = GRADE_BIAS_PCT if axis == "thrust" else GRADE_ERROR
+            name = grade(size, limits, in_sample) if size is not None else "none"
+        note = _with_note(note, _NO_DAMPING if axis in undamped else "")
+        out[axis] = AxisScore(n, accel, error, bias, name, note)
+    return out
+
+
+def _mask(p: Prediction, w: Windows, chosen: np.ndarray) -> np.ndarray:
+    """The prediction's samples inside the chosen windows."""
+    mask = np.zeros(len(p.t), dtype=bool)
+    for k0, k1 in w.bounds[chosen]:
+        mask[k0:k1] = True
+    return mask
+
+
+def _level_1(samples: Sequence[tuple[Prediction, np.ndarray]], ch: str) -> float | None:
+    """RMS of predicted minus measured over the samples (each prediction's masked ones), over
+    the RMS of the measured about its mean there."""
+    have = [(p, mask) for p, mask in samples if ch in p.measured]
+    if not have or not any(mask.any() for _, mask in have):
         return None
-    measured = p.measured[ch][mask]
+    measured = np.concatenate([p.measured[ch][mask] for p, mask in have])
+    predicted = np.concatenate([p.predicted[ch][mask] for p, mask in have])
     spread = _rms(measured - measured.mean())
-    return _rms(p.predicted[ch][mask] - measured) / spread if spread > 0.0 else None
+    return _rms(predicted - measured) / spread if spread > 0.0 else None
 
 
 def _level_2(errors: np.ndarray, refs: np.ndarray) -> float | None:
@@ -345,17 +404,19 @@ def _level_2(errors: np.ndarray, refs: np.ndarray) -> float | None:
     return float(np.sqrt(np.sum(errors * errors))) / ref if ref > 0.0 else None
 
 
-def _thrust(p: Prediction, mask: np.ndarray, accel: float | None
+def _thrust(samples: Sequence[tuple[Prediction, np.ndarray]], accel: float | None
             ) -> tuple[float | None, float | None]:
     """(level 1 normalised error when the summed command was excited, bias in per cent; None
-    when the mean measured specific force is 0), over the samples of the scored windows (mask).
-    The bias is the mean of predicted minus
-    measured over the signed mean measured: the body z specific force is negative in flight, so
-    a positive bias means the model predicts more thrust than the flight shows."""
-    measured = p.measured["z"][mask]
+    when the mean measured specific force is 0), over the samples of the scored windows (each
+    prediction's mask). The bias is the mean of predicted minus measured over the signed mean
+    measured: the body z specific force is negative in flight, so a positive bias means the
+    model predicts more thrust than the flight shows."""
+    measured = np.concatenate([p.measured["z"][mask] for p, mask in samples])
+    predicted = np.concatenate([p.predicted["z"][mask] for p, mask in samples])
+    command = np.concatenate([p.command_sum[mask] for p, mask in samples])
     mean = float(measured.mean())
-    bias = 100.0 * float(np.mean(p.predicted["z"][mask] - measured)) / mean if mean else None
-    lo, hi = np.percentile(p.command_sum[mask], _SPAN_PERCENTILES)
+    bias = 100.0 * float(np.mean(predicted - measured)) / mean if mean else None
+    lo, hi = np.percentile(command, _SPAN_PERCENTILES)
     return (accel if hi - lo >= EXCITED_COMMAND_SPAN else None), bias
 
 
@@ -438,11 +499,13 @@ def _drag_within(s: DragSamples, spans: Sequence[tuple[float, float]]) -> DragSa
 
 
 def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, why: str,
-                spans: Sequence[tuple[float, float]] | None, in_sample: bool) -> AxisScore:
+                spans: Sequence[tuple[float, float]] | None, in_sample: bool
+                ) -> tuple[AxisScore, tuple[float, float] | None]:
     """The drag over the drag samples inside `spans` (None: all of them), the model's
-    coefficients `drag` (bcoef_x, bcoef_y, mcoef; None where not determined) held."""
-    def none(note: str) -> AxisScore:
-        return AxisScore(0, None, None, None, "none", note)
+    coefficients `drag` (bcoef_x, bcoef_y, mcoef; None where not determined) held; and its
+    sums (_drag_graded), None when it is not scored."""
+    def none(note: str) -> tuple[AxisScore, None]:
+        return AxisScore(0, None, None, None, "none", note), None
 
     if all(drag[key] is None for key in _DRAG_KEYS):
         return none(_NO_DRAG_MODEL)
@@ -458,16 +521,39 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
     k = np.array([0.0 if drag[key] is None else 1.0 / float(drag[key])
                   for key in ("bcoef_x", "bcoef_y")])
     held = held_drag(scored, k, 0.0 if drag["mcoef"] is None else float(drag["mcoef"]))
-    spread = _rms(held.measured - held.measured.mean(axis=0))
-    error = _rms(held.predicted - held.measured) / spread if spread > 0.0 else None
+    about_mean = held.measured - held.measured.mean(axis=0)
+    error = held.predicted - held.measured
+    sums = (float(np.sum(error * error)), float(np.sum(about_mean * about_mean)))
+    return _drag_graded(len(scored.t), sums, drag, in_sample), sums
+
+
+def _drag_graded(n: int, sums: tuple[float, float], drag: Mapping[str, float | None],
+                 in_sample: bool) -> AxisScore:
+    """The drag's score from its sums over n samples: the squared error and the squared
+    measured about its mean (each log's own), both axes. The level 1 normalised error is the
+    square root of their ratio."""
     missing = [key for key in _DRAG_KEYS if drag[key] is None]
     note = _with_note(_DRAG_IN_SAMPLE if in_sample else "",
                       f"the model has no {' or '.join(missing)}: taken as 0" if missing else "")
-    if error is None:
-        return AxisScore(len(scored.t), None, None, None, "none",
+    squared_error, squared_spread = sums
+    if not squared_spread > 0.0:
+        return AxisScore(n, None, None, None, "none",
                          _with_note("not scored: no spread in the measured drag", note))
-    return AxisScore(len(scored.t), error, error, None, grade(error, GRADE_ERROR, in_sample),
-                     note)
+    error = math.sqrt(squared_error / squared_spread)
+    return AxisScore(n, error, error, None, grade(error, GRADE_ERROR, in_sample), note)
+
+
+def pooled_drag(scores: Sequence[Score], drag: Mapping[str, float | None]) -> AxisScore:
+    """The drag over the logs' drag samples together: their summed squared errors over their
+    summed squared references. A log whose drag is in-sample stays out when another log's is
+    not; with no log's drag scored, the first log's drag score (its reason)."""
+    have = [s for s in scores if s.drag_sums is not None]
+    if not have:
+        return scores[0].axes["drag"]
+    used = [s for s in have if not s.drag_in_sample] or have
+    sums = (sum(s.drag_sums[0] for s in used), sum(s.drag_sums[1] for s in used))
+    return _drag_graded(sum(s.axes["drag"].windows for s in used), sums, drag,
+                        all(s.drag_in_sample for s in used))
 
 
 # --- the score -----------------------------------------------------------------------------
@@ -507,7 +593,8 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     """The log scored against the model: its model samples' parts and its drag, each when the
     log has what it needs. Raises NotApplicable with the reason when the vehicle is not a
     multicopter, the model file is of another vehicle (_same_vehicle), or the log has neither
-    model samples nor drag samples."""
+    model samples nor drag samples. A log_sha256 of None is a log that could not be matched to
+    the model's flights: scored as a new flight, and the scope note says it may be in-sample."""
     kind = ctx.vehicle.vehicle_class
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
@@ -525,6 +612,7 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
         raise NotApplicable(f"no model samples ({no_model}) and no drag samples ({no_drag})")
 
     entry = model.flight(log_sha256) if log_sha256 is not None else None
+    unmatched = f" {_UNMATCHED}" if log_sha256 is None else ""
     if entry is None:
         scope, spans = "new_flight", None
     elif entry.get("holdout_s"):
@@ -533,7 +621,8 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
         scope, spans = "in_sample", None
     # the drag job fits whole logs: in-sample for any flight in the model not held out whole
     drag_in_sample = entry is not None and not (spans and _held_out_whole(spans, ctx))
-    drag_score = _drag_score(drag, drag_samples, no_drag, spans, drag_in_sample)
+    drag_score, drag_sums = _drag_score(drag, drag_samples, no_drag, spans, drag_in_sample)
+    pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample}
     regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES)
 
     if samples is None:
@@ -548,16 +637,15 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
                           rate_end_err={}, dv_err=nothing)
         note = (f"Scored {_what(scope, spans)}: the drag only, {drag_score.windows} drag "
                 f"samples; the model's rotational and thrust parts could not be scored "
-                f"({no_model}).")
+                f"({no_model}).{unmatched}")
         return Score(scope=scope, scope_note=note, scored_s=0.0, spans=spans,
                      trim=(None, None, None), trim_source="this flight", axes=axes,
-                     regimes=regimes, windows=windows, prediction=None)
+                     regimes=regimes, windows=windows, prediction=None, **pooling)
 
     geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
     scored = within(samples, spans) if spans is not None else samples
 
-    values = {key: (math.nan if model.coefficients[key].value is None
-                    else float(model.coefficients[key].value)) for key in KEYS}
+    values = _coefficient_values(model)
     # an axis with an effectiveness and no damping: predicted with the damping taken as 0 (R-7)
     given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)}}
     file_trim = entry.get("trim_rad_s2") if entry is not None else None
@@ -593,10 +681,10 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
         spans = _stretch_spans(scored) if len(scored.t) else []
     scored_s = _covered(windows.t0, windows.t1)
     v_ref_source = "model file" if v_ref is not None else "this flight"
-    note = _scope_note(scope, spans, trim_source, v_ref_source, len(windows.t0), why)
+    note = _scope_note(scope, spans, trim_source, v_ref_source, len(windows.t0), why) + unmatched
     return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans, trim=trim,
                  trim_source=trim_source, axes=axes, regimes=regimes, windows=windows,
-                 prediction=p)
+                 prediction=p, **pooling)
 
 
 def _what(scope: str, spans: list[tuple[float, float]]) -> str:
@@ -621,3 +709,246 @@ def _scope_note(scope: str, spans: list[tuple[float, float]], trim_source: str,
         because = f" ({why})" if why else ""
         return f"Scored {what}, but no window fits {where}{because}; {_W_Z}."
     return f"Scored {what}, {n_windows} windows, {terms}; {_W_Z}."
+
+
+# --- several logs: the validation file -------------------------------------------------------
+
+VALIDATION_FORMAT, VALIDATION_VERSION = "spectra-flight-validation", 1
+SCOPES = ("holdout", "new_flight", "in_sample")
+_GRADES = ("A", "B", "C", "none")
+_LOG_KEYS = ("log", "sha256", "scope", "scope_note", "scored_s", "axes", "regimes")
+
+
+class ValidationError(ValueError):
+    """A log, or a validation file, that cannot be used; the message names it (and the key)."""
+
+
+@dataclass(frozen=True)
+class Report:
+    model_sha256: str
+    created: str  # ISO 8601 UTC, "2026-11-25T10:00:00Z"
+    engine_version: str
+    logs: list[dict]  # per log, _LOG_KEYS: its POSIX path, sha256, scope and own scores
+    axes: dict[str, AxisScore]  # pooled over the logs' windows
+    regimes: dict[str, dict[str, AxisScore]]
+    scope: str  # "holdout" when every pooled log is holdout or new_flight, else "in_sample"
+
+
+def _coefficient_values(model: ModelFile) -> dict[str, float]:
+    return {key: (math.nan if model.coefficients[key].value is None
+                  else float(model.coefficients[key].value)) for key in KEYS}
+
+
+def _named(path: Path, text: str) -> str:
+    return text if str(path) in text else f"{path}: {text}"
+
+
+def _score_file(path: Path, model: ModelFile, model_sha256: str, topics: set[str],
+                vehicle_data: VehicleData | None) -> tuple[str, Score]:
+    """(the log's SHA-256, its score). Raises ValidationError naming the log."""
+    # the pipeline imports the analyzers, whose package imports the validation job, which
+    # imports this module: imported here, not at the top (ruling R-1)
+    from . import pipeline
+
+    try:
+        digest = file_sha256(path)
+    except OSError as error:
+        raise ValidationError(f"{path}: cannot read the log: {error.strerror or error}"
+                              ) from error
+    try:
+        log = pipeline.load_ulog(path, topics)
+    except (OSError, ValueError) as error:
+        raise ValidationError(_named(path, f"cannot read the log: {error}")) from error
+    ctx = pipeline.build_context(log, vehicle_data, model, model_sha256, digest)
+    try:
+        return digest, score_log(ctx, model, digest)
+    except NotApplicable as error:
+        raise ValidationError(f"{path}: cannot be scored against the model: {error}"
+                              ) from error
+
+
+def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
+                  vehicle_data: VehicleData | None = None,
+                  progress: Callable[[str, float], None] | None = None) -> Report:
+    """Every log scored against the model, and their windows pooled: scored as one set (not a
+    mean of the logs' scores), the drag over the logs' drag samples together (pooled_drag). A
+    log that is in-sample is listed and scored but left out of the pooled scores when another
+    log is not. Raises ValidationError naming a log that cannot be used."""
+    from . import segments as segments_module  # (ruling R-1, as _score_file)
+    from . import vehicle as vehicle_module
+    from .analyzers import WITH_MODEL, required_topics
+
+    paths = [Path(p) for p in paths]
+    if not paths:
+        raise ValidationError("no logs to score")
+    topics = required_topics(WITH_MODEL)
+    topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
+    scored = []
+    for i, path in enumerate(paths):
+        if progress is not None:
+            progress(f"scoring {path.name}", i / len(paths))
+        scored.append((path, *_score_file(path, model, model_sha256, topics, vehicle_data)))
+
+    scores = [score for _, _, score in scored]
+    pooled = [s for s in scores if s.scope != "in_sample"] or scores
+    scope = "in_sample" if all(s.scope == "in_sample" for s in pooled) else "holdout"
+    parts = [(s.prediction, s.windows) for s in pooled if s.prediction is not None]
+    if parts:
+        axes, regimes = _all_scores(parts, _undamped(_coefficient_values(model)),
+                                    scope == "in_sample")
+    else:  # no log has model samples: the first one's reason
+        axes = dict(pooled[0].axes)
+        regimes = {r: dict(v) for r, v in pooled[0].regimes.items()}
+    axes["drag"] = pooled_drag(scores, {key: model.coefficients[key].value
+                                        for key in _DRAG_KEYS})
+    for r in REGIMES:
+        regimes[r]["drag"] = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES)
+    if progress is not None:
+        progress("done", 1.0)
+    return Report(
+        model_sha256=model_sha256,
+        created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        engine_version=__version__,
+        logs=[{"log": path.as_posix(), "sha256": digest, "scope": s.scope,
+               "scope_note": s.scope_note, "scored_s": float(s.scored_s),
+               "axes": dict(s.axes), "regimes": {r: dict(v) for r, v in s.regimes.items()}}
+              for path, digest, s in scored],
+        axes=axes, regimes=regimes, scope=scope)
+
+
+def validation_path(model_path: Path) -> Path:
+    """Where the validation file of a model file goes: M.yaml -> M.validation.json, beside it."""
+    model_path = Path(model_path)
+    return model_path.with_name(f"{model_path.stem}.validation.json")
+
+
+def _finite(value: float | None) -> float | None:
+    return None if value is None or not math.isfinite(value) else float(value)
+
+
+def _axis_dict(s: AxisScore) -> dict:
+    return {"windows": int(s.windows), "accel_error": _finite(s.accel_error),
+            "error": _finite(s.error), "bias_pct": _finite(s.bias_pct), "grade": s.grade,
+            "note": s.note}
+
+
+def _scores_dict(axes: Mapping[str, AxisScore], regimes: Mapping[str, Mapping[str, AxisScore]]
+                 ) -> dict:
+    return {"axes": {axis: _axis_dict(s) for axis, s in axes.items()},
+            "regimes": {r: {axis: _axis_dict(s) for axis, s in v.items()}
+                        for r, v in regimes.items()}}
+
+
+def write_validation(report: Report, path: Path) -> None:
+    """Write the report as JSON in the fixed key order, atomically. Raises OSError when the
+    file cannot be written."""
+    path = Path(path)
+    data = {"format": VALIDATION_FORMAT, "version": VALIDATION_VERSION,
+            "model_sha256": report.model_sha256, "created": report.created,
+            "engine_version": report.engine_version, "scope": report.scope,
+            **_scores_dict(report.axes, report.regimes),
+            "logs": [{**{key: entry[key] for key in _LOG_KEYS[:5]},
+                      **_scores_dict(entry["axes"], entry["regimes"])}
+                     for entry in report.logs]}
+    text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(text)
+        os.chmod(temp, FILE_MODE & ~_umask())  # mkstemp makes it 0600
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
+
+
+class _Reader:
+    """Typed reads from a validation file's JSON; a ValidationError names the file and key."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def fail(self, key: str, text: str) -> ValidationError:
+        return ValidationError(f"{self.path}: {key}: {text}")
+
+    def get(self, obj: Mapping, key: str, where: str, kinds: tuple, optional: bool = False):
+        name = f"{where}.{key}" if where else key
+        if key not in obj:
+            raise self.fail(name, "missing")
+        value = obj[key]
+        if value is None and optional:
+            return None
+        if isinstance(value, bool) or not isinstance(value, kinds):
+            raise self.fail(name, f"{value!r} is not a {' or '.join(k.__name__ for k in kinds)}")
+        return value
+
+    def number(self, obj: Mapping, key: str, where: str) -> float | None:
+        value = self.get(obj, key, where, (int, float), optional=True)
+        return None if value is None else float(value)
+
+    def choice(self, obj: Mapping, key: str, where: str, allowed: Sequence[str]) -> str:
+        value = self.get(obj, key, where, (str,))
+        if value not in allowed:
+            name = f"{where}.{key}" if where else key
+            raise self.fail(name, f"{value!r} is not one of {', '.join(allowed)}")
+        return value
+
+    def axis(self, obj: Mapping, where: str) -> AxisScore:
+        return AxisScore(windows=self.get(obj, "windows", where, (int,)),
+                         accel_error=self.number(obj, "accel_error", where),
+                         error=self.number(obj, "error", where),
+                         bias_pct=self.number(obj, "bias_pct", where),
+                         grade=self.choice(obj, "grade", where, _GRADES),
+                         note=self.get(obj, "note", where, (str,)))
+
+    def scores(self, obj: Mapping, where: str) -> tuple[dict, dict]:
+        """(axis -> AxisScore, regime -> axis -> AxisScore) from obj's axes and regimes."""
+        def block(parent: Mapping, parent_path: str, key: str) -> dict:
+            path = f"{parent_path}.{key}" if parent_path else key
+            inner = self.get(parent, key, parent_path, (dict,))
+            return {axis: self.axis(self.get(inner, axis, path, (dict,)), f"{path}.{axis}")
+                    for axis in AXES}
+
+        axes = block(obj, where, "axes")
+        regimes_ = self.get(obj, "regimes", where, (dict,))
+        regimes_path = f"{where}.regimes" if where else "regimes"
+        regimes = {r: block(regimes_, regimes_path, r) for r in REGIMES}
+        return axes, regimes
+
+
+def read_validation(path: Path) -> Report:
+    """Read a validation file. Raises ValidationError naming the file and the key (also for a
+    file that cannot be read)."""
+    path = Path(path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ValidationError(f"{path}: cannot read the validation file: {error}") from error
+    if not isinstance(data, dict):
+        raise ValidationError(f"{path}: not a validation file (no JSON object)")
+    read = _Reader(path)
+    kind = data.get("format")
+    if kind != VALIDATION_FORMAT:
+        raise read.fail("format", f"{kind!r}, not {VALIDATION_FORMAT!r}")
+    version = data.get("version")
+    if isinstance(version, bool) or version != VALIDATION_VERSION:
+        raise read.fail("version", f"{version!r} is not supported (this engine reads version "
+                                   f"{VALIDATION_VERSION})")
+    axes, regimes = read.scores(data, "")
+    logs = []
+    for i, entry in enumerate(read.get(data, "logs", "", (list,))):
+        where = f"logs[{i}]"
+        if not isinstance(entry, dict):
+            raise read.fail(where, "not an object")
+        own_axes, own_regimes = read.scores(entry, where)
+        logs.append({"log": read.get(entry, "log", where, (str,)),
+                     "sha256": read.get(entry, "sha256", where, (str,)),
+                     "scope": read.choice(entry, "scope", where, SCOPES),
+                     "scope_note": read.get(entry, "scope_note", where, (str,)),
+                     "scored_s": float(read.get(entry, "scored_s", where, (int, float))),
+                     "axes": own_axes, "regimes": own_regimes})
+    return Report(model_sha256=read.get(data, "model_sha256", "", (str,)),
+                  created=read.get(data, "created", "", (str,)),
+                  engine_version=read.get(data, "engine_version", "", (str,)),
+                  logs=logs, axes=axes, regimes=regimes,
+                  scope=read.choice(data, "scope", "", ("holdout", "in_sample")))
