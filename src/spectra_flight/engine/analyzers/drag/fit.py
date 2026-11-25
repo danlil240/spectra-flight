@@ -466,6 +466,9 @@ class HeldDrag:
     bias: np.ndarray  # (2,) m/s^2, body x, y, solved with them
     measured: np.ndarray  # (n, 2) m/s^2, body x, y specific force
     predicted: np.ndarray  # (n, 2)
+    # (2,) m/s, 95th percentile of |u_x|, |u_y| with this wind, as DragFit.airspeed_p95 (what
+    # limits.flown reads)
+    airspeed_p95: np.ndarray
 
 
 def held_drag(s: DragSamples, k: np.ndarray, mcoef: float) -> HeldDrag:
@@ -487,4 +490,5 @@ def held_drag(s: DragSamples, k: np.ndarray, mcoef: float) -> HeldDrag:
         bias=bias,
         measured=s.f_xy,
         predicted=p.predict(np.array([kappa, float(mcoef), *bias]), wind, phi),
+        airspeed_p95=np.percentile(np.abs(p.air(wind)[:2]), 95.0, axis=1),
     )

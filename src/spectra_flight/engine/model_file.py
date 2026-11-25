@@ -38,13 +38,13 @@ version 1 file that has them is an error). The writer always writes version 2.
   `vehicle`, `engine_version` and `created` text; no other top-level key (`excitation` is
   optional).
 - `flights`: at least one mapping; `log` non-empty text (POSIX separators as written) and
-  `sha256` 64 hex digits, both required; `duration_s`, `mass_kg`, `v_ref` a number or null,
-  `mass_source`, `w_z_source` text or null, `trim_rad_s2` three numbers (each may be null) or
-  null; version 2 adds `thr_mdl_fac` (the autopilot's THR_MDL_FAC the log was flown with: a
-  number or null) and `holdout_s` (the spans of the log held out of the fit, validation's:
-  a list of `[t0, t1]` seconds, each finite with t0 < t1, ascending and not overlapping, `[]`
-  for none; written as a flow list, read as a list of float tuples), both required, written
-  after `w_z_source` in that order; no other key.
+  `sha256` 64 hex digits, both required, no two flights of one `sha256`; `duration_s`,
+  `mass_kg`, `v_ref` a number or null, `mass_source`, `w_z_source` text or null, `trim_rad_s2`
+  three numbers (each may be null) or null; version 2 adds `thr_mdl_fac` (the autopilot's
+  THR_MDL_FAC the log was flown with: a number or null) and `holdout_s` (the spans of the log
+  held out of the fit, validation's: a list of `[t0, t1]` seconds, each finite with t0 < t1,
+  ascending and not overlapping, `[]` for none; written as a flow list, read as a list of
+  float tuples), both required, written after `w_z_source` in that order; no other key.
 - `geometry`: `source` vehicle_file or log_parameters, `rotor_count` an integer of at least 1,
   `rotors` that many mappings of `x` and `y` (finite numbers, metres) and `spin` (the integer 1
   or -1); no other key in either.
@@ -419,6 +419,12 @@ def _parse(data: Any, where: str) -> ModelFile:
     if not isinstance(flights, list) or not flights:
         raise ModelFileError(f"{where}: flights must be a list of at least one flight")
     flights = [_flight(i, flight, where, version) for i, flight in enumerate(flights)]
+    first: dict[str, int] = {}
+    for i, flight in enumerate(flights):
+        j = first.setdefault(flight["sha256"], i)
+        if j != i:
+            raise ModelFileError(f"{where}: flights[{i}].sha256 is flights[{j}]'s: one log is "
+                                 "listed once")
     geometry = _geometry(data["geometry"], where)
     coefficients = data["coefficients"]
     if not isinstance(coefficients, dict):

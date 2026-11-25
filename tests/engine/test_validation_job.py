@@ -12,7 +12,7 @@ from spectra_flight.engine import analyzers
 from spectra_flight.engine import validation as scoring
 from spectra_flight.engine.analyzers import validation as job
 from spectra_flight.engine.checks import load_checks
-from spectra_flight.engine.model_file import file_sha256
+from spectra_flight.engine.model_file import Coefficient, file_sha256
 from spectra_flight.engine.pipeline import analyze_log, build_context
 from spectra_flight.engine.results import JOBS
 from tests.engine.test_validation import DRAG_TRUTH, SHA, changed, held_out, true_model
@@ -148,6 +148,11 @@ def test_a_held_out_flight_names_its_scope(log):
     assert results.validation["scope"] == "holdout"
     assert results.validation["model_sha256"] is None
     assert results.validation["spans"] == [[60.0, 120.0]]
+    assert all(not s["in_sample"] for s in results.validation["axes"].values())
+    in_sample, _ = analyze_log(log, analyzers=[job.ANALYZER], model=true_model(),
+                               log_sha256=SHA)
+    assert all(s["in_sample"] for s in in_sample.validation["axes"].values())
+    assert in_sample.validation["regimes"]["hover"]["roll"]["in_sample"] is True
 
 
 def test_a_model_that_does_not_predict_warns(log):
@@ -231,6 +236,47 @@ def test_analyze_log_hashes_the_log_on_disk(log, tmp_path):
     results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=model)
     assert results.validation["scope"] == "new_flight"
     assert "could not be matched to the model's flights" in results.validation["scope_note"]
+    # it may be in-sample: capped and marked so
+    assert all(s["in_sample"] for s in results.validation["axes"].values())
+    assert results.validation["axes"]["roll"]["grade"] in ("C", "none")
+
+
+def _graded_drag(**values):
+    """true_model with drag coefficients graded A (DRAG_TRUTH with `values` over it; None: not
+    determined)."""
+    model = true_model()
+    units = {"bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2", "mcoef": "1/s"}
+    drag = {}
+    for key, value in {**DRAG_TRUTH, **values}.items():
+        drag[key] = (Coefficient(value, units[key], "A", "identified") if value is not None else
+                     Coefficient(None, units[key], "none", "not_determined", None, "removed"))
+    return dataclasses.replace(model, coefficients={**model.coefficients, **drag})
+
+
+@pytest.mark.parametrize("log", [
+    pytest.param(lambda: drag_flight_log(speeds=(0.3,), wind_ne=(0.0, 0.0)), id="0.3 m/s"),
+    pytest.param(lambda: model_flight_log(), id="hover")])
+def test_a_slow_flight_does_not_warn_against_a_right_drag(log):
+    """The air barely moved: the drag is "not excited", an info finding with no measure, not a
+    warning that the model does not predict the flight."""
+    results, _ = analyze_log(log(), analyzers=[job.ANALYZER], model=_graded_drag())
+    drag = by_id(results)["validation.drag"]
+    assert drag.level == "info" and "Not excited: the air speed reached only" in drag.detail, drag
+    assert DOES_NOT_PREDICT not in drag.detail
+    assert "validation.drag_error" not in results.measures
+
+
+def test_a_drag_model_graded_on_bcoef_alone_warns():
+    """The drag warning takes the best grade among the drag coefficients the model has: here
+    bcoef_x and bcoef_y (A), ten times too much drag, and no mcoef."""
+    model = _graded_drag(bcoef_x=4.0, bcoef_y=5.0, mcoef=None)
+    results, _ = analyze_log(drag_flight_log(), analyzers=[job.ANALYZER], model=model)
+    drag = by_id(results)["validation.drag"]
+    assert drag.level == "warning", drag
+    assert "The model's bcoef_x is graded A" in drag.detail, drag.detail
+    right, _ = analyze_log(drag_flight_log(), analyzers=[job.ANALYZER],
+                           model=_graded_drag(mcoef=None))
+    assert by_id(right)["validation.drag"].level == "info"
 
 
 def test_without_model_samples_the_drag_is_still_published():

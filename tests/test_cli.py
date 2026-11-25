@@ -599,6 +599,19 @@ def test_model_holdout_log_that_does_not_exist_exits_2_naming_it(model_logs, tmp
     assert not out.exists()
 
 
+def test_model_the_same_log_fitted_and_held_out_exits_2(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    (first,) = model_logs("a")
+    (tmp_path / "copy").mkdir()
+    copy = tmp_path / "copy" / "a.ulg"
+    copy.write_bytes(Path(first).read_bytes())
+    assert cli.main(["model", str(copy), first, "--out", str(out),
+                     "--holdout-log", str(copy)]) == 2
+    err = capsys.readouterr().err
+    assert "the same log" in err and first in err and str(copy) in err
+    assert not out.exists()
+
+
 def test_model_every_log_held_out_exits_2(model_logs, tmp_path, capsys):
     out = tmp_path / "model.yaml"
     (first,) = model_logs("a")
@@ -721,6 +734,21 @@ def test_validate_a_log_with_nothing_to_score(validate_files, tmp_path, capsys):
     (entry,) = read_validation(tmp_path / "M.validation.json").logs
     assert entry["scope"] == "holdout" and entry["axes"]["roll"].windows == 0
     assert "no window fits" in entry["scope_note"]
+
+
+def test_validate_an_empty_log_pooled_with_one_that_scores(validate_files, tmp_path, capsys):
+    """A log whose hold-out spans fit no window, pooled with a new flight: exit 0, the empty log
+    listed with its reason, the pooled scores the new flight's."""
+    model, model_logs = validate_files
+    first, second = model_logs("a", "b")
+    fitted = read_model_file(model)
+    write_model_file(replace(fitted, flights=[{**fitted.flights[0], "sha256": file_sha256(first),
+                                               "holdout_s": [(60.0, 61.0)]}]), model)
+    assert cli.main(["validate", str(model), first, second, "--quiet"]) == 0
+    report = read_validation(tmp_path / "M.validation.json")
+    empty, scored = report.logs
+    assert empty["axes"]["roll"].windows == 0 and "no window fits" in empty["scope_note"]
+    assert report.axes["roll"] == scored["axes"]["roll"]
 
 
 def test_validate_the_same_log_twice_exits_2(validate_files, tmp_path, capsys):

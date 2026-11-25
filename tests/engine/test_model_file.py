@@ -761,6 +761,36 @@ def test_a_held_out_log_need_not_be_among_the_logs(logs):
     assert model.flight(file_sha256(b))["holdout_s"]
 
 
+def test_the_same_log_under_two_names_is_refused(logs, tmp_path):
+    """Two loaded logs of one SHA-256, fitted or held out: refused, naming both paths (else a
+    fitted log listed again as held out would score as a hold-out on data the fit used)."""
+    (a,) = logs("a")
+    (tmp_path / "copy").mkdir()
+    copy = tmp_path / "copy" / "a.ulg"  # the same stem: the fixture loads the same flight
+    copy.write_bytes(a.read_bytes())
+    for paths, held in (([copy, a], [copy]), ([a, copy], []), ([a], [copy])):
+        with pytest.raises(ModelBuildError, match="the same log") as error:
+            build_model(paths, None, holdout_logs=held)
+        assert str(a) in str(error.value) and str(copy) in str(error.value), (paths, held)
+
+
+def test_a_flight_listed_twice_is_refused(tmp_path):
+    """One SHA-256 under two flights: the reader and the writer refuse it, naming the key."""
+    def twice(data):
+        data["flights"].append({**data["flights"][0], "log": "flights/copy.ulg"})
+
+    path = _edited(tmp_path, twice)
+    with pytest.raises(ModelFileError, match=r"flights\[1\]\.sha256") as error:
+        read_model_file(path)
+    assert str(path) in str(error.value) and "flights[0]" in str(error.value)
+    flight = _model().flights[0]
+    model = _model(flights=[flight, {**flight, "log": "flights/copy.ulg"}])
+    out = tmp_path / "written.yaml"
+    with pytest.raises(ModelFileError, match=r"flights\[1\]\.sha256"):
+        write_model_file(model, out)
+    assert not out.exists()
+
+
 def test_nothing_left_to_fit(logs):
     a, b = logs("a", "b")
     with pytest.raises(ModelBuildError, match="no log is left to fit: every log is held out"):

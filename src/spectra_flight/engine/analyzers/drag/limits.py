@@ -12,7 +12,7 @@ such a term as not resolved, through `body_resolved`, the one place that rule li
 
 from __future__ import annotations
 
-from .fit import DragFit
+from .fit import DragFit, HeldDrag
 
 FLOWN_MS = 3.0  # m/s: a body axis whose airspeed p95 is under this was not flown (grade C's)
 
@@ -41,8 +41,9 @@ def beyond_ekf2(fit: DragFit, axis: str) -> bool:
     return bool(fit.resolved[key]) and hi * bcoef_upper(axis) < 1.0
 
 
-def flown(fit: DragFit, axis: str) -> bool:
-    """The airspeed along body `axis` reached FLOWN_MS (95th percentile)."""
+def flown(fit: DragFit | HeldDrag, axis: str) -> bool:
+    """The airspeed along body `axis` reached FLOWN_MS (95th percentile): of the drag job's fit,
+    or of the model's coefficients held (validation's drag score)."""
     return bool(fit.airspeed_p95["xy".index(axis)] >= FLOWN_MS)
 
 

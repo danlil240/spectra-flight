@@ -443,7 +443,7 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     them (`vehicle_data`'s). `holdout_every` (at least 2) leaves every Nth block of each fitted
     log's in-air time out of the fit; `holdout_logs` leave whole logs out (one also among
     `paths` is held out; one that is not is added after them). Raises ModelBuildError naming a
-    log that cannot be used."""
+    log that cannot be used, or both paths of one log (one SHA-256) given twice."""
 
     def report(stage: str, fraction: float) -> None:
         if progress is not None:
@@ -465,10 +465,15 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
 
     everything = [*paths, *added]
     held_flag = [*held_among, *[True] * len(added)]
-    loaded = []
+    loaded: list[_Flight] = []
     for i, path in enumerate(everything):
         report(f"loading {path.name}", _LOAD_END * i / len(everything))
-        loaded.append(_load(path, topics, vehicle_data))
+        flight = _load(path, topics, vehicle_data)
+        twin = next((f for f in loaded if f.sha256 == flight.sha256), None)
+        if twin is not None:  # under two names, a fitted log could be listed as held out too
+            raise ModelBuildError(f"{twin.path} and {path} are the same log (one SHA-256): "
+                                  "give it once")
+        loaded.append(flight)
     # the held-out logs are checked against the fitted logs' rotors (those come first)
     fitted_logs = [f for f, held in zip(loaded, held_flag, strict=True) if not held]
     held_logs = [f for f, held in zip(loaded, held_flag, strict=True) if held]

@@ -6,8 +6,10 @@ One analyzer, model_validation, for multicopters, run only when a model file is 
 
 - findings validation.scope (what was scored) and validation.roll, .pitch, .yaw, .thrust and
   .drag, each info, or a warning when the axis was scored, graded none, and the model's
-  coefficient for it (eff_x, eff_y, eff_z, thrust_per_kg, mcoef) is graded A or B: the model
-  does not predict this flight. An axis not scored has an info finding whose detail is the
+  coefficient for it (eff_x, eff_y, eff_z, thrust_per_kg; for the drag the best graded of
+  mcoef, bcoef_x and bcoef_y it has) is graded A or B: the model does not predict this flight.
+  A drag whose air speed never reached the drag job's FLOWN_MS is "not excited": ungraded, no
+  warning. An axis not scored has an info finding whose detail is the
   reason, and no measure. Each finding's window is the worst window of the worst graded regime
   (the drag's, which has no windows, the scored spans' extent);
 - measures (selection "flight") for what was scored;
@@ -41,8 +43,8 @@ _AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # the findings' order
 _ROTATIONAL = ("roll", "pitch", "yaw")
 _CHANNEL = {"roll": "x", "pitch": "y", "yaw": "yaw", "thrust": "z"}  # Prediction's channels
 _CHANNEL_UNIT = {"x": "rad/s^2", "y": "rad/s^2", "yaw": "rad/s^2", "z": "m/s^2"}
-_COEFFICIENT = {"roll": "eff_x", "pitch": "eff_y", "yaw": "eff_z", "thrust": "thrust_per_kg",
-                "drag": "mcoef"}
+_COEFFICIENT = {"roll": ("eff_x",), "pitch": ("eff_y",), "yaw": ("eff_z",),
+                "thrust": ("thrust_per_kg",), "drag": ("mcoef", "bcoef_x", "bcoef_y")}
 _PREDICTS_AT = ("A", "B")  # a coefficient graded so that should predict the flight
 _GRADES = ("A", "B", "C", "none")
 _UNGRADED = ("not scored", "too few windows", "not excited")
@@ -155,6 +157,15 @@ def _detail(score, axis: str, s) -> str:
     return _sentences(parts)
 
 
+def _coefficient(model, axis: str):
+    """(name, Coefficient) of the axis's coefficient the model has (a value), the best graded
+    of the drag's three; None when it has none."""
+    have = [(name, model.coefficients[name]) for name in _COEFFICIENT[axis]
+            if name in model.coefficients and model.coefficients[name].value is not None]
+    order = (*_GRADES, "n/a")
+    return min(have, key=lambda c: order.index(c[1].grade), default=None)
+
+
 def _finding(ctx: AnalysisContext, score, axis: str, plotted: dict) -> Finding:
     s = score.axes[axis]
     fid, title = f"validation.{axis}", f"{axis.capitalize()} prediction"
@@ -164,11 +175,11 @@ def _finding(ctx: AnalysisContext, score, axis: str, plotted: dict) -> Finding:
     value = _size(axis, s)
     detail = _detail(score, axis, s)
     level = "info"
-    coefficient = ctx.model.coefficients.get(_COEFFICIENT[axis])
-    if (s.grade == "none" and _graded(axis, s) and coefficient is not None
-            and coefficient.grade in _PREDICTS_AT):
+    found = _coefficient(ctx.model, axis)
+    if (s.grade == "none" and _graded(axis, s) and found is not None
+            and found[1].grade in _PREDICTS_AT):
         level = "warning"
-        detail += (f" The model's {_COEFFICIENT[axis]} is graded {coefficient.grade}, yet this "
+        detail += (f" The model's {found[0]} is graded {found[1].grade}, yet this "
                    f"flight's {axis} grades none: {DOES_NOT_PREDICT}.")
     window = _extent(score.spans) if axis == "drag" else _worst_window(score, axis)
     signals, plot = plotted.get(axis, ([], None))

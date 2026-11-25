@@ -385,6 +385,43 @@ def test_nothing_to_score(ctx):
     assert score.scored_s == 0
     assert len(score.windows.t0) == 0
     assert "no window fits the held-out spans" in score.scope_note
+    # nothing was predicted: every axis the prediction would carry says so, with the reason
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        assert score.axes[axis].note == "not scored: no stretch of at least 1 s to predict", axis
+        assert axis in score.windows.not_scored, axis
+
+
+def test_a_missing_mu_z_is_taken_as_zero(ctx, new_flight_score):
+    """The thrust of a model with thrust per kg and no body z drag is scored with mu_z taken as
+    0, and says so; without thrust per kg it is not scored."""
+    score = score_log(ctx, changed(true_model(), mu_z=None), OTHER_SHA)
+    zero = score_log(ctx, changed(true_model(), mu_z=0.0), OTHER_SHA)
+    thrust = score.axes["thrust"]
+    assert thrust.note == "body z drag taken as 0: the model has none", thrust
+    assert thrust.windows == new_flight_score.axes["thrust"].windows
+    assert thrust.grade in ("A", "B", "C") and math.isfinite(thrust.bias_pct), thrust
+    assert thrust.bias_pct == pytest.approx(zero.axes["thrust"].bias_pct, abs=1e-9)
+    assert thrust.grade == zero.axes["thrust"].grade
+    for regime in REGIMES:
+        if score.regimes[regime]["thrust"].windows:
+            assert "body z drag taken as 0" in score.regimes[regime]["thrust"].note, regime
+    lost = score_log(ctx, changed(true_model(), thrust_per_kg=None), OTHER_SHA).axes["thrust"]
+    assert (lost.grade, lost.note) == ("none", "not scored: the model has no thrust per kg")
+
+
+def test_a_file_trim_with_one_null_axis_keeps_the_others(ctx):
+    """The file's trim is used per axis where it is a number; only the missing one is estimated
+    from the scored data, and the scope note says which came from where."""
+    true = MODEL_KNOBS["trim"]
+    model = true_model()
+    off = [true[0] + 0.2, None, true[2] - 0.1]  # the file's roll and yaw, on purpose not true
+    model = dataclasses.replace(model, flights=[{**model.flights[0], "trim_rad_s2": off}])
+    score = score_log(ctx, model, SHA)
+    assert score.trim[0] == pytest.approx(off[0]) and score.trim[2] == pytest.approx(off[2])
+    assert score.trim[1] == pytest.approx(true[1], abs=0.05), score.trim
+    assert score.trim_source == "model file and this flight"
+    assert ("its trims from the model file (roll, yaw) and this flight (pitch)"
+            in score.scope_note), score.scope_note
 
 
 # --- the drag ----------------------------------------------------------------------------------
@@ -433,12 +470,35 @@ def test_drag_score_of_a_fitted_flight_is_in_sample(drag_ctx, ctx, holdout_model
     assert score.scope == "holdout"
     assert drag.note.startswith("in-sample: the drag job fits the whole log"), drag
     assert drag.grade in ("C", "none"), drag
-    # the model flight: roll is scored on its hold-out spans, the drag in-sample
+    assert drag.in_sample and score.drag_in_sample, drag
+    assert not any(score.axes[axis].in_sample for axis in AXES if axis != "drag")
+    # the model flight: roll is scored on its hold-out spans; the drag of its hover is not
+    # excited, and in-sample
     model = changed(holdout_model, **DRAG_TRUTH)
     score = score_log(ctx, model, SHA)
     assert score.scope == "holdout" and score.axes["roll"].grade == "A", score.axes["roll"]
-    assert score.axes["drag"].note.startswith("in-sample"), score.axes["drag"]
-    assert score.axes["drag"].grade in ("C", "none")
+    assert score.axes["drag"].note.startswith("not excited"), score.axes["drag"]
+    assert score.axes["drag"].in_sample and score.axes["drag"].grade == "none"
+    assert not score.axes["roll"].in_sample
+
+
+def test_in_sample_is_a_field_of_every_axis(ctx, true_score, new_flight_score):
+    """An in-sample log: every axis, every regime. A log that could not be matched may be
+    in-sample: capped and marked, its scope still new_flight."""
+    in_sample = score_log(ctx, true_model(), SHA)
+    assert in_sample.in_sample
+    for axis in AXES:
+        assert in_sample.axes[axis].in_sample, axis
+        for regime in REGIMES:
+            assert in_sample.regimes[regime][axis].in_sample, (regime, axis)
+    for score in (true_score, new_flight_score):
+        assert not score.in_sample
+        assert not any(s.in_sample for s in score.axes.values())
+    unmatched = score_log(ctx, true_model(), None)
+    assert unmatched.scope == "new_flight" and unmatched.in_sample
+    assert all(unmatched.axes[axis].in_sample for axis in AXES)
+    assert all(unmatched.axes[axis].grade in ("C", "none") for axis in AXES)
+    assert new_flight_score.axes["roll"].grade == "A"  # the same flight, matched: uncapped
 
 
 def test_drag_score_of_a_flight_held_out_whole(drag_ctx):
@@ -464,6 +524,41 @@ def test_a_missing_drag_coefficient_is_taken_as_zero(drag_ctx):
     drag = score.axes["drag"]
     assert "the model has no bcoef_y" in drag.note, drag
     assert drag.windows > 0 and drag.error is not None
+
+
+@pytest.mark.parametrize("speeds, error", [
+    ((3, 6, 9, 12), None), ((1, 2), 2.0), ((0.5, 1), 1.0), ((0.3,), 0.3)])
+def test_the_drag_is_graded_only_where_the_air_moved(speeds, error):
+    """The drag job's rule for an axis that was flown (limits.flown: the air speed along it,
+    95th percentile, at least FLOWN_MS) with the wind held_drag solved: a calm flight at
+    walking pace is "not excited", not graded. With the true coefficients, measured before the
+    rule: 0.036 (A) at 3 to 12 m/s, 0.284 (B) at 1 and 2, 0.534 (C) at 0.5 and 1, 0.862 (none)
+    at 0.3."""
+    score = score_log(_context(drag_flight_log(speeds=speeds, wind_ne=(0.0, 0.0))),
+                      drag_model(), OTHER_SHA)
+    drag = score.axes["drag"]
+    if error is None:
+        assert drag.grade == "A" and drag.note == "", drag
+        assert score.drag_sums is not None
+        return
+    assert drag.grade == "none" and drag.error is None and drag.windows > 0, drag
+    said = f"not excited: the air speed reached only {error:.1f} m/s"
+    assert drag.note.startswith(said), drag.note
+    assert score.drag_sums is None  # nothing to pool
+
+
+def test_a_drag_flown_along_one_body_axis_scores_that_axis():
+    """Nose first, calm: the air moves along body x only, so only x is scored, and said."""
+    score = score_log(_context(drag_flight_log(nose_first=True, wind_ne=(0.0, 0.0))),
+                      drag_model(), OTHER_SHA)
+    drag = score.axes["drag"]
+    assert drag.grade in ("A", "B") and drag.error is not None, drag
+    assert drag.note.startswith("body x only: the air speed along body y reached only "), drag
+
+
+def test_the_drag_of_a_hover_is_not_excited(ctx):
+    drag = score_log(ctx, drag_model(), OTHER_SHA).axes["drag"]
+    assert drag.grade == "none" and drag.note.startswith("not excited:"), drag
 
 
 @pytest.mark.parametrize("key", ["bcoef_x", "bcoef_y"])
@@ -668,14 +763,14 @@ def test_pooled_drag_leaves_in_sample_drag_out():
 
 def test_an_in_sample_log_stays_out_of_the_pooled_drag(logs):
     """A log held out in spans (its drag in-sample: the drag job fits whole logs) and a whole
-    in-sample log: only the first is pooled, its drag too."""
+    in-sample log: only the first is pooled, its drag too (here a hover's: not excited)."""
     spans = holdout_spans(_in_air(_context(_flight("a"))), 2)
     model = changed(_model_of((logs["a"], spans), (logs["b"], [])), **DRAG_TRUTH)
     report = _validate(model, logs["a"], logs["b"])
     assert [entry["scope"] for entry in report.logs] == ["holdout", "in_sample"]
     held = report.logs[0]["axes"]["drag"]
-    assert held.windows > 0 and held.note.startswith("in-sample"), held
-    assert report.axes["drag"].windows == held.windows, report.axes["drag"]
+    assert held.windows > 0 and held.in_sample and held.note.startswith("not excited"), held
+    assert report.axes["drag"] == held, report.axes["drag"]
 
 
 def test_the_same_log_twice_is_refused(logs, tmp_path):
@@ -705,6 +800,29 @@ def test_validation_file_round_trip(two_new_flights, tmp_path):
         with pytest.raises(ValidationError, match=key) as raised:
             read_validation(bad)
         assert str(bad) in str(raised.value)
+
+
+def test_in_sample_in_the_validation_file(logs, tmp_path):
+    """A hold-out log of a fitted flight with drag in the model: in_sample on its drag only,
+    written per axis and read back."""
+    spans = holdout_spans(_in_air(_context(_flight("a"))), 2)
+    report = _validate(changed(_model_of((logs["a"], spans)), **DRAG_TRUTH), logs["a"])
+    (entry,) = report.logs
+    assert entry["scope"] == "holdout"
+    assert [axis for axis in AXES if entry["axes"][axis].in_sample] == ["drag"]
+    assert report.axes["drag"].in_sample and not report.axes["roll"].in_sample
+    path = tmp_path / "M.validation.json"
+    write_validation(report, path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["axes"]["drag"]["in_sample"] is True
+    assert data["logs"][0]["axes"]["roll"]["in_sample"] is False
+    assert list(data["axes"]["roll"]) == ["windows", "accel_error", "error", "bias_pct", "grade",
+                                          "note", "in_sample"]
+    assert read_validation(path) == report
+    data["axes"]["roll"]["in_sample"] = "no"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValidationError, match=r"axes\.roll\.in_sample"):
+        read_validation(path)
 
 
 def test_validation_path():
@@ -745,3 +863,17 @@ def test_a_log_with_nothing_to_score(logs):
     (entry,) = report.logs
     assert entry["axes"]["roll"].windows == 0 and report.axes["roll"].windows == 0
     assert "no window fits the held-out spans" in entry["scope_note"]
+
+
+def test_a_log_with_nothing_to_score_pooled_with_one_that_scores(logs):
+    """A log whose prediction is empty takes no part in the pool: it is listed with its reason,
+    and the pooled scores are the other log's alone."""
+    model = _model_of((logs["a"], [(60.0, 61.0)]))
+    report = _validate(model, logs["a"], logs["b"])
+    empty, scored = report.logs
+    assert empty["scope"] == "holdout" and empty["axes"]["roll"].windows == 0
+    assert "no window fits the held-out spans" in empty["scope_note"]
+    assert empty["axes"]["thrust"].note == "not scored: no stretch of at least 1 s to predict"
+    alone = _validate(model, logs["b"])
+    assert report.axes == alone.axes and report.regimes == alone.regimes
+    assert report.axes["roll"] == scored["axes"]["roll"]

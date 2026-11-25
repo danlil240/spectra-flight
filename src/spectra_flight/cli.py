@@ -415,7 +415,7 @@ def format_validation(report: ValidationReport, path: Path) -> list[str]:
         said = "the pooled scores are in-sample, graded C at best"
     else:
         said = "the pooled scores are on data the fit did not see"
-        if report.axes["drag"].note.startswith("in-sample"):  # the drag job fits whole logs
+        if report.axes["drag"].in_sample:  # the drag job fits whole logs
             said += "; the drag: in-sample, see its note"
     lines = [f"Validation: {path}", f"Model: sha256 {report.model_sha256}",
              f"Scope: {report.scope} ({count}; {said})", ""]
@@ -431,13 +431,13 @@ def format_validation(report: ValidationReport, path: Path) -> list[str]:
     lines += ["  " + line for line in _table(rows)]
     lines.append("")
     lines.append("Logs")
-    pooled_drag_in_sample = report.axes["drag"].note.startswith("in-sample")
+    pooled_drag_in_sample = report.axes["drag"].in_sample
     rows = []
     for entry in report.logs:
         left_out = []
         if entry["scope"] == "in_sample" and report.scope != "in_sample":
             left_out.append("left out of the pooled scores (in-sample)")
-        elif entry["axes"]["drag"].note.startswith("in-sample") and not pooled_drag_in_sample:
+        elif entry["axes"]["drag"].in_sample and not pooled_drag_in_sample:
             left_out.append("its drag left out of the pooled drag (in-sample)")
         windows = max(entry["axes"][axis].windows for axis in ("roll", "pitch", "yaw", "thrust"))
         rows.append((entry["log"], entry["scope"], f"{windows} windows",
