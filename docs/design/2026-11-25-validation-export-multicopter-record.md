@@ -452,11 +452,13 @@ rulings P-1 to P-12 are numbered on here from R-22.
 **The headline.** Three replays of `stock-1`'s plan by the stock SIH vehicle agree with the real
 flight on every compared signal (roll 0.131 to 0.135, pitch 0.050 to 0.052, yaw 0.135 to 0.162,
 roll rate 0.241 to 0.250, pitch rate 0.173 to 0.193, normalised; `AGREE` 0.3). A vehicle with
-1.6, 2 and 2 times the inertia differs on roll rate (0.542), pitch rate (0.727) and yaw (0.470),
-and still agrees on the roll and pitch angles (0.243, 0.131): the rates are what separates. The
+1.6, 2 and 2 times the inertia differs on roll rate (0.542), pitch rate (0.727) and the yaw
+angle (0.470; yaw rate is not compared on this flight, R-34), and still agrees on the roll and
+pitch angles (0.243, 0.131): on roll and pitch the rates are what separates. The
 export of the fitted stock model, flown, lands on the floor (every signal inside the
-same-vehicle runs' range, thrust +0.62 %). The 40 % stronger vehicle reads +46.2 % thrust, and
-its export (+39.1 %) +41.4 %; the same vehicle +0.4 to +0.7 %. Three things the plan did not
+same-vehicle runs' range, thrust +0.62 %). The 40 % stronger vehicle reads +46.2 % thrust
+(6.2 points over, every segment over 40, not explained) and its export (+39.1 %) +41.4 %; the
+same vehicle +0.4 to +0.7 %. Three things the plan did not
 expect were found and changed: the real flight's yaw feed-forward, which an Offboard attitude
 replay cannot carry, made the same vehicle's yaw "differ" (0.50), and those samples are now left
 out (R-34); yaw is compared absolute, not relative to the segment's start (R-33); and the
@@ -604,16 +606,18 @@ the last real feed-forward over 0.01 rad/s, 78 % of them):
 
 | run | yaw, relative (Task 6) | yaw, absolute | yaw, absolute, without the feed-forward | yaw rate | yaw rate, without |
 |---|---|---|---|---|---|
-| replay-smoke | 0.504 | 0.290 | 0.166 | 0.336 | quiet |
-| replay-same-1 | 0.504 | 0.287 | 0.141 | 0.337 | quiet |
-| replay-same-2 | 0.497 | 0.285 | 0.140 | 0.335 | quiet |
-| replay-inertia | 0.720 | 0.360 | 0.461 | 0.577 | quiet |
-| replay-changed | 0.542 | 0.274 | 0.183 | 0.388 | quiet |
-| replay-export-stock | 0.503 | 0.288 | 0.152 | 0.339 | quiet |
-| replay-export-changed | 0.550 | 0.277 | 0.226 | 0.400 | quiet |
+| replay-smoke | 0.504 | 0.290 | 0.162 | 0.336 | quiet |
+| replay-same-1 | 0.504 | 0.287 | 0.136 | 0.337 | quiet |
+| replay-same-2 | 0.497 | 0.285 | 0.135 | 0.335 | quiet |
+| replay-inertia | 0.720 | 0.360 | 0.470 | 0.577 | quiet |
+| replay-changed | 0.542 | 0.274 | 0.201 | 0.388 | quiet |
+| replay-export-stock | 0.503 | 0.288 | 0.149 | 0.339 | quiet |
+| replay-export-changed | 0.550 | 0.277 | 0.241 | 0.400 | quiet |
 
-(This probe's mask is the same rule as `compare`'s; `compare`'s own numbers, in the pooled table
-above, differ in the third decimal: it filters the yaw rate before it masks.) With the
+(The probe's "without" column matches `compare`'s pooled yaw to 0.001. Its first version timed
+the feed-forward by the ULog's raw timestamps, 0.284 s off the engine's time base (the log's
+start), and read 0.140 to 0.226 there, 0.017 under `compare` on `replay-changed` and 0.014 on
+`replay-export-changed`; those first numbers went into Task 7's first report, not here.) With the
 feed-forward in, yaw's floor (0.29) and the inertia run (0.36) are too close to set anything on
 and the changed vehicle (0.27) sits under the floor; without it yaw separates the inertia run
 (0.47 against 0.14 to 0.16). Yaw rate off the turns is 0.0137 rad/s RMS, under `QUIET`: on this
@@ -628,9 +632,12 @@ thrust followed the fitted drag (segment 8: drag 1.77, +70.9 %; segment 7: 0.54,
 after about 1 / μ the speed difference settles at −ε·a_T / μ and only the first second tells ε
 from μ. With the drag held at SIH's 1.0 every segment read +37 to +43 % (`vertical.py`). The
 controller's ruling: one ε and one μ over all segments, with the real vehicle's vertical thrust
-acceleration, g − v̇_z,real, as the forcing (R-31). Fitted in the integral form the plan's
-ruling wrote, the pooled fit did worse, and fitted to the speed difference itself it reads the
-truth (`output_error.py`, `pooled_debug.py`):
+acceleration, g − v̇_z,real, as the forcing (R-31). The order of events: the pooled fit was
+first built as ruled, in the equation's integral form, and read `replay-changed` as +11.4 %; the
+fit to the speed difference itself (output error) was chosen after that, and checked on a
+constructed speed difference with a known truth (R-31, the test below). On the runs it reads
+`replay-changed` as +46.2 % (6.2 points, 15 %, over its +40, every segment over 40) and
+`replay-export-changed` as +41.4 % (truth +39.1) (`output_error.py`, `pooled_debug.py`):
 
 | run (truth) | integral form, from 0 / 0.5 / 1 s | as built (output error), from 0 / 0.5 / 1 s | drag, as built, 0 / 0.5 / 1 s | per segment, as built, from 0.5 s |
 |---|---|---|---|---|
@@ -725,10 +732,15 @@ The ledger's (in brackets), then Task 7's own.
   value. Assumptions, in the docstring: the same vertical drag on both vehicles; the real
   vehicle's own drag term μ·v_z,real left out of a_T. Reason: per segment the two unknowns are
   not separable (above); over all segments they are, and both are the vehicle's. The ruling
-  wrote the fit in the equation's integral form; that form read `replay-changed` as +11.4 % and
-  a constructed +40 % as +35.2 % (the test below), and the output-error form, the same model
-  and unknowns, reads them as +46.2 % and +39.1 %. Cost if wrong: the vertical code reworked
-  once more; the integral form's numbers are in the table to compare with.
+  wrote the fit in the equation's integral form. It was built that way first and read
+  `replay-changed` as +11.4 %; after that the output-error form (the same model, unknowns,
+  forcing, pooling and start) was chosen, checked on a constructed speed difference with a
+  known truth, and ratified by the controller. That form reads `replay-changed` as +46.2 % and
+  the constructed +40 % as +39.1 % (the integral form: +35.2 %; the test below). The
+  constructed case tells the two forms apart because it holds the μ·v_z,real term `compare`
+  leaves out of the forcing: on data that obeys the fitted model exactly both forms read
+  exactly (ε 0 and 0.4 with the real vehicle level, both). Cost if wrong: the vertical code
+  reworked once more; the integral form's numbers are in the table to compare with.
 - **R-32, cut segments as flown** (P-2). The plan expected `replay-changed` to leave the height
   band; with SIH's vertical drag (1.0 1/s at 1 kg) its +40 % climb settles near 4 m/s, about
   55 m in 15 s from 60 m, under 150 m. No segment of any run was cut; the test pins that. The
@@ -759,9 +771,11 @@ The ledger's (in brackets), then Task 7's own.
   alone, and yaw's rate is not tested in closed loop at all.
 - **R-35, `AGREE` 0.3 and `QUIET` (1°, 0.05 rad/s) stay** (Task 7, by the brief's Step 3 rule).
   Every same-vehicle run agrees on every compared signal, the largest 0.250 (roll rate, 0.05
-  under); `replay-inertia` differs on the rates of both axes whose inertia changed (0.542,
-  0.727) and on yaw (0.470). No threshold lies between overlapping values: the pooled floor and
-  the inertia run do not overlap on the rates or on yaw. One value serves angles and rates; the
+  under); `replay-inertia` differs on roll rate and pitch rate (0.542, 0.727) and on the yaw
+  angle (0.470). Its inertia changed on all three axes and the brief's Step 3 asks for the rates
+  of all three, but yaw rate is not compared on this flight (R-34): the yaw axis rests on the
+  yaw angle. No threshold lies between overlapping values: the pooled floor and the inertia run
+  do not overlap on roll rate, pitch rate or the yaw angle. One value serves angles and rates; the
   angles do not separate the inertia run (roll 0.243, pitch 0.131) and are not asked to. Cost if
   wrong: `AGREE` rests on one flight of one simulator, and the roll-rate floor is 0.05 under it
   (below).
@@ -792,18 +806,22 @@ within 4 to 6, every segment within 3 to 7). `tests/engine/test_sitl_logs.py` (m
 `sitllog`; the plan, the exports and the comparisons made in a temporary folder):
 
 - `test_the_same_vehicle_is_the_floor[replay-smoke, replay-same-1, replay-same-2]`: every
-  segment flown in full, every compared signal agrees under its measured bound (roll 0.15,
-  pitch 0.06, yaw 0.18, roll rate 0.27, pitch rate 0.21), yaw's note "22 % of the samples left
-  out", yaw rate "too little motion", thrust +0.2 to +1.0 %.
+  segment flown in full, every compared signal agrees under its bound (roll 0.16, pitch 0.06,
+  yaw 0.19, roll rate 0.28, pitch rate 0.22: each at least a tenth over the largest measured),
+  yaw's note "22 % of the samples left out", yaw rate "too little motion", thrust +0.2 to
+  +1.0 %.
 - `test_a_changed_vehicle_is_caught`: `replay-inertia` flown in full, roll rate, pitch rate and
-  yaw "differ" at 0.45, 0.6 and 0.4 or more and at least twice the floor's bound, roll and pitch
-  angles agree, thrust 0 to +1 %; `replay-changed` and `replay-export-changed` flown in full
-  (none cut), thrust +43 to +49 % and +38 to +45 %, drag 0.9 to 1.3, both rates "differ".
+  the yaw angle "differ" at 0.45, 0.6 and 0.4 or more and at least twice the largest value of
+  the three same-vehicle runs (0.542 against 0.250, 0.727 against 0.193, 0.470 against 0.162),
+  roll and pitch angles agree, thrust 0 to +1 %; `replay-changed` and `replay-export-changed`
+  flown in full (none cut), thrust +43 to +49 % and +38 to +45 %, drag 0.9 to 1.3, both rates
+  "differ".
 - `test_the_exported_fit_flies_like_the_vehicle`: `replay-export-stock` agrees on every signal
   that agrees at the floor, within 0.03 of the three floor runs' range, thrust +0.2 to +1.0 %.
 - `test_the_exported_parameters_are_near_the_truth[stock, changed]`: the fits made here,
-  exported: mass and arms exact, thrust and yaw torque within 1 %, inertia within 3 %, lag and
-  damping within 5 %, `SIH_KDV` 0.86 to 0.88 and 0.93 to 0.94, `THR_MDL_FAC` 0.
+  exported: mass and arms exact, thrust and yaw torque within 1 %, inertia within 4 %, lag and
+  damping within 6 % (each a quarter or more over the largest measured, inside the model
+  milestone's acceptance), `SIH_KDV` 0.86 to 0.88 and 0.93 to 0.94, `THR_MDL_FAC` 0.
 
 ## Not done, and open
 
@@ -878,6 +896,11 @@ What export, replay and compare leave (the second part; plan 3 is written from t
   vehicle's own vertical drag, left out of a_T, is the first thing to probe (a constructed case
   with the real vehicle swinging ±1.5 m/s reads 0.355 for 0.4). The fitted drag is weakly
   determined where the two vehicles are alike (0.5 to 0.8 for SIH's 1.0).
+- **The thrust's systematic over-read on SIH, unexplained.** The +40 % vehicle reads +46.2 %
+  (every segment over 40: +42.4 to +49.6) with a fitted drag of 1.16 against SIH's 1.0; its
+  export (+39.1 %) +41.4 % with 0.98. Candidates not checked: the changed vehicle's slower
+  motor (`SIH_T_TAU` 0.08 against 0.05), the real vehicle's own drag term left out of a_T, the
+  two vehicles' tilt differing in the climb. The item on the start (below) does not cover it.
 - **Hover thrust compared directly.** The simulated vehicle hovers in Hold before every
   segment, the real one in its level, unaccelerated stretches, and both log
   `hover_thrust_estimate`: their ratio is a measure of thrust per kg that needs no drag and no

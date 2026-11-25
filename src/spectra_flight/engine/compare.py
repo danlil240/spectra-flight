@@ -398,7 +398,7 @@ def thrust_fit(spans: list[_VerticalSpan]) -> tuple[float, float]:
     The model's own d is compared, not the equation's integral form (d(t) - d(t0) = -eps
     integral a_T - mu integral d): there any small mismatch of eps / mu (a slower motor, a drag
     a few per cent off) builds up over the segment, the late samples outweigh the rest and the
-    fit lowers mu to cut it; it read SIH's +40 % as +11 %, a synthetic +40 % as +30 %."""
+    fit lowers mu to cut it; it read SIH's +40 % as +11 %."""
     res = minimize_scalar(lambda mu: _eps_at(spans, mu)[1], bounds=(0.0, MAX_DRAG_1_S),
                           method="bounded", options={"xatol": 1e-4})
     mu = float(res.x)

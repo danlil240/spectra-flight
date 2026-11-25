@@ -1,7 +1,9 @@
 # A replay on SIH (run_sitl.sh with PLAN) of a vehicle that differs from stock in rotation
 # only: the inertia changed (stock 0.025, 0.025, 0.03 kg m^2); thrust, yaw torque, motor lag,
 # mass, arms, drag and damping stock. The thrust is the real vehicle's, so no segment leaves
-# the height band and the rates of all three axes can be compared.
+# the height band. On stock-1's plan roll and pitch rate are compared; yaw rate is not (the
+# real flight fed yaw forward where it turned, and those samples are left out), so the yaw axis
+# is judged on the yaw angle.
 SIH_IXX 0.04
 SIH_IYY 0.05
 SIH_IZZ 0.06

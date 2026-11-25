@@ -948,10 +948,12 @@ def test_validation_stays_in_budget(sih_validation, sitl_log, tmp_path):
 SAME_VEHICLE = ("replay-smoke", "replay-same-1", "replay-same-2")
 # The same vehicle, pooled, as measured (R-30, R-35): roll rate 0.241 to 0.250 and pitch rate
 # 0.173 to 0.193 at 5 Hz (under AGREE 0.3 by 0.05: the gyro's noise against this flight's small
-# roll), roll 0.131 to 0.135, pitch 0.050 to 0.052, yaw 0.135 to 0.162 (22 % left out, R-34)
-FLOOR_AT_MOST = {"roll": 0.15, "pitch": 0.06, "yaw": 0.18, "roll_rate": 0.27, "pitch_rate": 0.21}
+# roll), roll 0.131 to 0.135, pitch 0.050 to 0.052, yaw 0.135 to 0.162 (22 % left out, R-34).
+# Each bound leaves the largest measured value at least a tenth of the bound below it
+FLOOR_AT_MOST = {"roll": 0.16, "pitch": 0.06, "yaw": 0.19, "roll_rate": 0.28, "pitch_rate": 0.22}
 # replay-inertia (inertia 0.04, 0.05, 0.06 against 0.025, 0.025, 0.03): roll rate 0.542, pitch
-# rate 0.727, yaw 0.470 differ; its roll and pitch angles, 0.243 and 0.131, still agree
+# rate 0.727 and the yaw angle 0.470 differ (yaw rate is not compared: R-34); its roll and pitch
+# angles, 0.243 and 0.131, still agree
 INERTIA_AT_LEAST = {"roll_rate": 0.45, "pitch_rate": 0.6, "yaw": 0.4}
 # The vertical, one fit over the ten segments (R-31): the same vehicle +0.44 to +0.71 % with a
 # drag of 0.65 to 0.77 1/s; 7 N against 5 N per rotor (+40 %) +46.2 % (drag 1.16; segments
@@ -960,9 +962,10 @@ SAME_THRUST_PCT = (0.2, 1.0)
 CHANGED_THRUST_PCT = {"replay-changed": (43.0, 49.0), "replay-export-changed": (38.0, 45.0)}
 # The exports of the two fits against the truth (Step 1): thrust and yaw torque within 0.6 %,
 # inertia within 2.5 %, the lag 4.2 and 1.3 %, the damping 4.2 and 3.1 % low; SIH_KDV from mu_z
-# 12.9 and 6.5 % low (the model record's "mu_z 6 to 14 % low")
-EXPORT_WITHIN = {"SIH_T_MAX": 0.01, "SIH_Q_MAX": 0.01, "SIH_IXX": 0.03, "SIH_IYY": 0.03,
-                 "SIH_IZZ": 0.03, "SIH_T_TAU": 0.05, "SIH_KDW": 0.05}
+# 12.9 and 6.5 % low (the model record's "mu_z 6 to 14 % low"); each bound a quarter or more
+# over the largest measured, and inside the model milestone's acceptance (5 %, 10 %)
+EXPORT_WITHIN = {"SIH_T_MAX": 0.01, "SIH_Q_MAX": 0.01, "SIH_IXX": 0.04, "SIH_IYY": 0.04,
+                 "SIH_IZZ": 0.04, "SIH_T_TAU": 0.06, "SIH_KDW": 0.06}
 EXPORT_KDV = {"stock": (0.86, 0.88), "changed": (0.93, 0.94)}
 TRUTH_RUN = {"stock": "stock-1", "changed": "model-changed"}
 
@@ -1015,16 +1018,19 @@ def test_the_same_vehicle_is_the_floor(replays, run):
 
 
 def test_a_changed_vehicle_is_caught(replays):
-    """replay-inertia differs on roll rate, pitch rate and yaw with every segment flown in full,
-    at least twice the floor; its roll and pitch angles still agree (the rates separate).
-    replay-changed (+40 % thrust) is flown in full too, none cut (the simulated drag holds its
-    climb near 4 m/s: R-32), and its thrust reads within its band; so does its export's."""
+    """replay-inertia differs on roll rate, pitch rate and the yaw angle with every segment flown
+    in full, each at least twice the largest the same vehicle's three runs give (roll rate 0.542
+    against 0.250, pitch rate 0.727 against 0.193, yaw 0.470 against 0.162); its roll and pitch
+    angles still agree (on roll and pitch the rates separate). replay-changed (+40 % thrust) is
+    flown in full too, none cut (the simulated drag holds its climb near 4 m/s: R-32), and its
+    thrust reads within its band; so does its export's."""
     c = replays("replay-inertia")
     _flown_in_full(c)
     for name, at_least in INERTIA_AT_LEAST.items():
         s = c["signals"][name]
+        floor = max(replays(run)["signals"][name]["normalised"] for run in SAME_VEHICLE)
         assert s["verdict"] == "differs" and s["normalised"] >= at_least, (name, s)
-        assert s["normalised"] >= 2.0 * FLOOR_AT_MOST[name], (name, s)
+        assert s["normalised"] >= 2.0 * floor, (name, s, floor)
     for name in ("roll", "pitch"):
         assert c["signals"][name]["verdict"] == "agrees", c["signals"][name]
     assert 0.0 <= c["vertical"]["thrust_pct"] <= SAME_THRUST_PCT[1], c["vertical"]

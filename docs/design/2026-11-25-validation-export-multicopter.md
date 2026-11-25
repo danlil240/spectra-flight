@@ -607,8 +607,9 @@ In `examples/sitl-gate`:
   plain difference over a segment cannot give the thrust.
 - **The thresholds** stay at `AGREE` 0.3, `QUIET` 1° and 0.05 rad/s, measured against the two
   floors (R-35): the same vehicle agrees on every compared signal (0.250 at most, roll rate);
-  a vehicle with 1.6 and 2 times the inertia differs on the rates (0.542, 0.727) and on yaw
-  (0.470); its roll and pitch angles still agree (0.243, 0.131).
+  a vehicle with 1.6, 2 and 2 times the inertia differs on roll and pitch rate (0.542, 0.727)
+  and on the yaw angle (0.470), yaw rate not compared (R-34); its roll and pitch angles still
+  agree (0.243, 0.131).
 
 ### Proof
 
@@ -656,8 +657,9 @@ and aggressive parts):
 Item 2: thrust and yaw torque within 0.6 %, inertia within 2.5 %, the lag within 4.2 %;
 `SIH_KDV` 12.9 and 6.5 % low (the fits' `mu_z`). Item 3: three stock replays agree on every
 compared signal; a vehicle with only its inertia changed (`params/inertia-changed.params`)
-differs on roll rate, pitch rate and yaw; `model-changed.params` (+40 % thrust) differs on the
-rates and reads +46.2 % thrust, no segment cut; its export +41.4 % (truth +39.1 %). Item 4: the
+differs on roll rate, pitch rate and the yaw angle; `model-changed.params` (+40 % thrust)
+differs on the rates and reads +46.2 % thrust (6.2 points over, not explained), no segment cut;
+its export +41.4 % (truth +39.1 %). Item 4: the
 export of the stock fit lands inside the same-vehicle runs' range on every signal, thrust
 +0.62 % (the same vehicle +0.4 to +0.7 %). Yaw rate is not compared on this flight (R-34).
 
