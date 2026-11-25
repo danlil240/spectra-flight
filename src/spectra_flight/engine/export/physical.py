@@ -1,0 +1,196 @@
+"""A model file's ratios as physical values: kilograms, newtons, kg m^2 (docs/design/
+2026-11-25-validation-export-multicopter.md, "Export", "Ratios to physical values").
+
+A simulated vehicle moves the same for any mass when every ratio is kept, so a missing
+measurement is replaced by a stated nominal value and the ratios are honoured exactly: with
+`T_max = thrust_per_kg * m`, `I_xx = T_max / eff_x` and `I_zz = T_max * kappa / eff_z`, the
+simulation's `T_max / m`, `T_max / I_xx` and `T_max * kappa / I_zz` are the model's own for any
+`m` and `kappa`. Shared by the exporters of every target.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from ..model_file import Coefficient, ModelFile
+from . import Exported, ExportError, Note
+
+NOMINAL_MASS_KG = 1.0
+NOMINAL_KAPPA_M = 0.016
+FLOWN_FAC_SPREAD = 0.01  # the flights' THR_MDL_FAC agree when they differ by no more than this
+REQUIRED = ("thrust_per_kg", "eff_x", "eff_y", "eff_z", "lag_total")
+_GRADE_ORDER = ("A", "B", "C", "none")  # best to worst; "n/a" (a given value) has no place
+
+
+@dataclass(frozen=True)
+class Physical:
+    mass_kg: float
+    t_max_n: float  # one rotor at full command
+    rotors: tuple[tuple[float, float, int], ...]  # (x, y, spin) m, body FRD, the model's order
+    inertia: tuple[float, float, float]  # kg m^2, xx yy zz
+    kappa_m: float
+    lag_s: float
+    damping: tuple[float, float, float]  # N m s/rad, d_i * I_i; 0 where not determined
+    mcoef: float | None
+    mu_z: float | None  # 1/s
+    bcoef: tuple[float | None, float | None]  # kg/m^2
+    a: float  # the vehicle's thrust curve shape
+    flown_thr_mdl_fac: float | None  # the fitted flights' value when they agree to 0.01
+
+
+def worst_grade(grades: list[str]) -> str:
+    """The worst of A, B, C, none; n/a (a given value) does not worsen one, and only n/a is n/a."""
+    ranked = [g for g in grades if g in _GRADE_ORDER]
+    return max(ranked, key=_GRADE_ORDER.index) if ranked else "n/a"
+
+
+def flown_thr_mdl_fac(model: ModelFile) -> float | None:
+    """THR_MDL_FAC of the flights that shaped the model (`fitted`), when they agree to 0.01.
+
+    A log held out whole did not shape the model and its vehicle setting may differ.
+    """
+    values = [float(f["thr_mdl_fac"]) for f in model.flights
+              if f.get("fitted", True) and f.get("thr_mdl_fac") is not None]
+    if not values or max(values) - min(values) > FLOWN_FAC_SPREAD:
+        return None
+    return sum(values) / len(values)
+
+
+def _required(model: ModelFile, name: str) -> Coefficient:
+    c = model.coefficients.get(name)
+    if c is None or c.value is None:
+        why = c.note if c is not None and c.note else "the model file does not hold it"
+        raise ExportError(f"{name} is not determined, and the export needs it: {why}")
+    return c
+
+
+def physical(model: ModelFile, mass_kg: float | None = None
+             ) -> tuple[Physical, list[Exported], list[Note]]:
+    """The model's values in physical units, their provenance, and what was assumed or flagged."""
+    co = model.coefficients
+    req = {name: _required(model, name) for name in REQUIRED}
+    exported: list[Exported] = []
+    notes: list[Note] = []
+    used = list(REQUIRED)  # the coefficients whose values went out (for the grade C notes)
+
+    def grade_of(*names: str) -> str:
+        return worst_grade([co[n].grade for n in names])
+
+    def det(name: str) -> float | None:
+        c = co.get(name)
+        return None if c is None or c.value is None else float(c.value)
+
+    # mass: the nominal one is assumed, and graded n/a like a given one (the ratios hold)
+    model_mass = det("mass")
+    if mass_kg is not None:
+        m, mass_names = float(mass_kg), []
+        exported.append(Exported("mass", m, "kg", "--mass-kg", "n/a"))
+    elif model_mass is not None:
+        m, mass_names = model_mass, ["mass"]
+        used.append("mass")
+        exported.append(Exported("mass", m, "kg", "mass", "n/a"))
+    else:
+        m, mass_names = NOMINAL_MASS_KG, []
+        notes.append(Note("mass", f"no mass given and none in the model: {NOMINAL_MASS_KG:g} kg "
+                          "taken as nominal; forces, torques and energies in this simulation "
+                          "are not the vehicle's; motion is"))
+        exported.append(Exported("mass", m, "kg", "nominal", "n/a"))
+
+    t_max = float(req["thrust_per_kg"].value) * m
+    exported.append(Exported("t_max", t_max, "N", ", ".join(["thrust_per_kg", *mass_names]),
+                             grade_of("thrust_per_kg", *mass_names)))
+
+    kappa = det("torque_to_thrust")
+    kappa_names: list[str] = []
+    if kappa is None:
+        kappa = NOMINAL_KAPPA_M
+        notes.append(Note("torque to thrust", f"torque_to_thrust is not determined: "
+                          f"{NOMINAL_KAPPA_M:g} m taken as nominal; it scales the yaw inertia "
+                          "and the rotor torque together, so yaw motion is the vehicle's"))
+        exported.append(Exported("kappa", kappa, "m", "nominal", "n/a"))
+    else:
+        kappa_names = ["torque_to_thrust"]
+        used.append("torque_to_thrust")
+        exported.append(Exported("kappa", kappa, "m", "torque_to_thrust",
+                                 grade_of("torque_to_thrust")))
+
+    # inertia: a measured one as it is, else from the effectiveness
+    inertia: list[float] = []
+    for axis in "xyz":
+        name, eff = f"inertia_{axis}{axis}", f"eff_{axis}"
+        c = co.get(name)
+        if c is not None and c.source == "measured" and c.value is not None:
+            value, source, grade = float(c.value), f"{name} (measured)", c.grade
+            used.append(name)
+        else:
+            e = float(req[eff].value)
+            names = [eff, "thrust_per_kg", *mass_names]
+            if axis == "z":
+                value = t_max * kappa / e
+                names += kappa_names
+            else:
+                value = t_max / e
+            source, grade = ", ".join(names), grade_of(*names)
+        inertia.append(value)
+        exported.append(Exported(name, value, "kg m^2", source, grade))
+
+    lag = float(req["lag_total"].value)
+    exported.append(Exported("lag", lag, "s", "lag_total", grade_of("lag_total")))
+
+    # rotational damping d_i * I_i: 0 where d_i is not determined
+    damping: list[float] = []
+    no_damping = []
+    for axis, inertia_i in zip("xyz", inertia, strict=True):
+        d = det(f"damp_{axis}")
+        if d is None:
+            damping.append(0.0)
+            no_damping.append(f"damp_{axis}")
+            continue
+        used.append(f"damp_{axis}")
+        damping.append(d * inertia_i)
+        inertia_grade = next(e.grade for e in exported if e.name == f"inertia_{axis}{axis}")
+        exported.append(Exported(f"damping_{axis}", d * inertia_i, "N m s/rad",
+                                 f"damp_{axis}, inertia_{axis}{axis}",
+                                 worst_grade([co[f"damp_{axis}"].grade, inertia_grade])))
+    if no_damping:
+        notes.append(Note("damping", f"{', '.join(no_damping)} not determined: rotational "
+                          "damping taken as 0 on those axes"))
+
+    # drag
+    drag = {name: det(name) for name in ("mcoef", "mu_z", "bcoef_x", "bcoef_y")}
+    units = {"mcoef": "1/s", "mu_z": "1/s", "bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2"}
+    for name, value in drag.items():
+        if value is not None:
+            used.append(name)
+            exported.append(Exported(name, value, units[name], name, grade_of(name)))
+    no_drag = [name for name, value in drag.items() if value is None]
+    if no_drag:
+        notes.append(Note("drag", f"{', '.join(no_drag)} not determined: taken as 0 (no drag "
+                          "from them)"))
+
+    # the thrust curve's shape: the model's `a` (a log parameter's value is the flown factor)
+    flown = flown_thr_mdl_fac(model)
+    a_value = det("a")
+    if a_value is None:
+        a_value = flown if flown is not None else 0.0
+        notes.append(Note("thrust curve", "a is not determined: the curve is taken as the "
+                          f"flown THR_MDL_FAC ({a_value:g})"))
+        exported.append(Exported("a", a_value, "", "THR_MDL_FAC", "n/a"))
+    else:
+        used.append("a")
+        exported.append(Exported("a", a_value, "", "a", grade_of("a")))
+
+    for name in used:
+        if co[name].grade == "C":
+            notes.append(Note("grade C", f"{name} is graded C: it is exported, but the model "
+                              "holds it with little confidence"))
+    geometry = model.geometry
+    if geometry.get("source") == "log_parameters":
+        notes.append(Note("geometry", "the rotor positions come from the log's parameters: "
+                          "nobody vouched for them"))
+
+    rotors = tuple((float(r["x"]), float(r["y"]), int(r["spin"])) for r in geometry["rotors"])
+    phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
+                    (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
+                    (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown)
+    return phys, exported, notes
