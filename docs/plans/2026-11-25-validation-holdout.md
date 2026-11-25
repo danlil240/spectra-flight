@@ -303,8 +303,9 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
   for `d = 0`; `d` the model's damping, taken as 0 when nan). `rate_err` is the RMS of
   `ω̂ − rate` over the window. Normalised over a set: `√Σ rate_err² / √Σ ref²`, `ref` the RMS
   of `rate − rate(t0)` over the window. `√(Σ ref²/w) < EXCITED_RATE_RAD_S`: "not excited".
-- Thrust: `bias_pct = 100 · mean(predicted − measured) / |mean(measured)|` over the scored
-  samples; `dv_err` per window is the integral of `predicted − measured`. `accel_error` is
+- Thrust: `bias_pct = 100 · mean(predicted − measured) / mean(measured)` over the scored
+  samples (the signed mean, as the spec says: positive when the model has more thrust than
+  the flight; amended 2026-11-25, the first text divided by the absolute value); `dv_err` per window is the integral of `predicted − measured`. `accel_error` is
   given only when the command span reaches `EXCITED_COMMAND_SPAN`.
 - Per-flight terms. A flight in the model file: its entry's `trim_rad_s2` and `v_ref`
   (passed to `predict`). A flight not in it, or held out whole (both null): `v_ref` the
