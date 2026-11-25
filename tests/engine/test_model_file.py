@@ -1,4 +1,4 @@
-"""The model file (format spectra-flight-model, version 1) and build_model, which fits several
+"""The model file (format spectra-flight-model, version 2) and build_model, which fits several
 logs together into it (docs/design/2026-11-22-vehicle-model-multicopter.md, "The model file")."""
 
 from __future__ import annotations
@@ -26,9 +26,11 @@ from spectra_flight.engine.model_file import (
     GRADES_BY_SOURCE,
     MODEL_FORMAT,
     MODEL_VERSION,
+    MODEL_VERSIONS,
     Coefficient,
     ModelFile,
     ModelFileError,
+    file_sha256,
     read_model_file,
     write_model_file,
 )
@@ -67,7 +69,8 @@ def _model(**kw) -> ModelFile:
         created="2026-11-22T10:00:00Z",
         flights=[{"log": "flights/a.ulg", "sha256": "ab" * 32, "duration_s": 612.4,
                   "mass_kg": 2.1, "mass_source": "file", "trim_rad_s2": [0.12, -0.05, 0.01],
-                  "v_ref": 15.8, "w_z_source": "ground velocity"}],
+                  "v_ref": 15.8, "w_z_source": "ground velocity", "thr_mdl_fac": None,
+                  "holdout_s": []}],
         geometry={"source": "vehicle_file", "rotor_count": 1,
                   "rotors": [{"x": 0.15, "y": 0.15, "spin": 1}]},
         coefficients=_coefficients(),
@@ -94,11 +97,12 @@ def test_keys_are_written_in_the_spec_order(tmp_path):
     assert top[: len(SPEC_ORDER)] == list(SPEC_ORDER)
     data = yaml.safe_load(text)
     assert data["format"] == MODEL_FORMAT == "spectra-flight-model"
-    assert data["version"] == MODEL_VERSION == 1
+    assert data["version"] == MODEL_VERSION == 2
     assert list(data["coefficients"]["thrust_per_kg"]) == [
         "value", "interval", "unit", "grade", "source"]
-    assert list(data["flights"][0])[:7] == [
-        "log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2", "v_ref"]
+    assert list(data["flights"][0]) == [
+        "log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2", "v_ref",
+        "w_z_source", "thr_mdl_fac", "holdout_s"]
 
 
 def test_a_not_determined_coefficient_is_null_with_a_note(tmp_path):
@@ -132,7 +136,7 @@ def _edited(tmp_path, edit) -> Path:
 
 @pytest.mark.parametrize("edit, key", [
     (lambda d: d.update(format="spectra-flight-results"), "format"),
-    (lambda d: d.update(version=2), "version"),
+    (lambda d: d.update(version=3), "version"),
     (lambda d: d["coefficients"]["thrust_per_kg"].pop("unit"),
      r"coefficients\.thrust_per_kg\.unit"),
     (lambda d: d["coefficients"]["a"].update(source="guessed"), r"coefficients\.a\.source"),
@@ -215,6 +219,73 @@ def test_the_v1_contract_names_the_key_it_breaks(tmp_path, edit, key):
     with pytest.raises(ModelFileError, match=key) as error:
         read_model_file(path)
     assert str(path) in str(error.value)
+
+
+def _flight_model(**kw) -> ModelFile:
+    flight = _model().flights[0] | {"thr_mdl_fac": 0.3,
+                                    "holdout_s": [(60.0, 80.0), (140.0, 160.0)]} | kw
+    return _model(flights=[flight])
+
+
+def test_version_2_round_trip(tmp_path):
+    model = _flight_model()
+    path = tmp_path / "model.yaml"
+    write_model_file(model, path)
+    text = path.read_text(encoding="utf-8")
+    assert "\nversion: 2\n" in text
+    assert "holdout_s: [[60.0, 80.0], [140.0, 160.0]]" in text
+    assert MODEL_VERSIONS == (1, 2)
+    assert read_model_file(path) == model
+
+
+def _version_1(tmp_path, edit=lambda d: None) -> Path:
+    def to_v1(data):
+        data["version"] = 1
+        for key in ("thr_mdl_fac", "holdout_s"):
+            data["flights"][0].pop(key)
+        edit(data)
+    return _edited(tmp_path, to_v1)
+
+
+def test_version_1_still_reads(tmp_path):
+    model = read_model_file(_version_1(tmp_path))
+    assert model.flights[0]["thr_mdl_fac"] is None
+    assert model.flights[0]["holdout_s"] == []
+    assert model == _model()
+
+
+def test_version_1_rejects_the_new_keys(tmp_path):
+    path = _version_1(tmp_path, lambda d: d["flights"][0].update(holdout_s=[[60.0, 80.0]]))
+    with pytest.raises(ModelFileError, match=r"flights\[0\]\.holdout_s"):
+        read_model_file(path)
+
+
+@pytest.mark.parametrize("spans", [
+    [[80, 60]], [[60, 80], [70, 90]], [[60]], [["a", 2]], [[60, 80], [20, 40]],
+    [[60, float("nan")]], [[60, 80, 90]], "60-80", [[True, 80]],
+])
+def test_holdout_spans_are_checked(tmp_path, spans):
+    path = _edited(tmp_path, lambda d: d["flights"][0].update(holdout_s=spans))
+    with pytest.raises(ModelFileError, match=r"flights\[0\]\.holdout_s"):
+        read_model_file(path)
+
+
+def test_thr_mdl_fac_is_a_number_or_null(tmp_path):
+    path = _edited(tmp_path, lambda d: d["flights"][0].update(thr_mdl_fac="x"))
+    with pytest.raises(ModelFileError, match=r"flights\[0\]\.thr_mdl_fac"):
+        read_model_file(path)
+
+
+def test_flight_by_sha256():
+    model = _flight_model()
+    assert model.flight("ab" * 32) is model.flights[0]
+    assert model.flight("cd" * 32) is None
+
+
+def test_file_sha256(tmp_path):
+    path = tmp_path / "x.bin"
+    path.write_bytes(b"spectra" * 400_000)  # more than one read block
+    assert file_sha256(path) == hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def test_the_contract_names_every_coefficient_the_build_writes():

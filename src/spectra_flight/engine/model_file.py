@@ -5,14 +5,15 @@ model file"); the single source of truth the exporters read. Written in a fixed 
 
 ```yaml
 format: spectra-flight-model
-version: 1
+version: 2
 vehicle: quad_x500
 type: multicopter
 engine_version: 0.1.0.dev0
 created: '2026-11-22T10:00:00Z'
 flights:
 - {log: flights/a.ulg, sha256: ..., duration_s: 612.4, mass_kg: 2.1, mass_source: file,
-   trim_rad_s2: [0.12, -0.05, 0.01], v_ref: 15.8, w_z_source: ground velocity}
+   trim_rad_s2: [0.12, -0.05, 0.01], v_ref: 15.8, w_z_source: ground velocity,
+   thr_mdl_fac: 0.3, holdout_s: [[60.0, 80.0]]}
 geometry: {source: vehicle_file, rotor_count: 4, rotors: [{x: 0.15, y: 0.15, spin: 1}, ...]}
 coefficients:
   thrust_per_kg: {value: 4.96, interval: [4.88, 5.03], unit: m/s^2, grade: A, source: identified}
@@ -28,16 +29,22 @@ identified value, `none` for one the logs did not determine (also a value held a
 autopilot's or a default), and `n/a` for a value given rather than fitted (measured, the
 vehicle file's, --mass-kg).
 
-The version 1 contract, which `read_model_file` holds a file to and `write_model_file` holds a
-model to (anything else is a ModelFileError naming the key):
+The version 2 contract, which `read_model_file` holds a file to and `write_model_file` holds a
+model to (anything else is a ModelFileError naming the key). The reader also takes version 1,
+which is the same without the flights' `thr_mdl_fac` and `holdout_s` (read as None and []; a
+version 1 file that has them is an error). The writer always writes version 2.
 
-- `format` spectra-flight-model; `version` the integer 1 (not 1.0); `type` multicopter;
+- `format` spectra-flight-model; `version` the integer 2 or 1 (not 2.0); `type` multicopter;
   `vehicle`, `engine_version` and `created` text; no other top-level key (`excitation` is
   optional).
 - `flights`: at least one mapping; `log` non-empty text (POSIX separators as written) and
   `sha256` 64 hex digits, both required; `duration_s`, `mass_kg`, `v_ref` a number or null,
   `mass_source`, `w_z_source` text or null, `trim_rad_s2` three numbers (each may be null) or
-  null; no other key.
+  null; version 2 adds `thr_mdl_fac` (the autopilot's THR_MDL_FAC the log was flown with: a
+  number or null) and `holdout_s` (the spans of the log held out of the fit, validation's:
+  a list of `[t0, t1]` seconds, each finite with t0 < t1, ascending and not overlapping, `[]`
+  for none; written as a flow list, read as a list of float tuples), both required, written
+  after `w_z_source` in that order; no other key.
 - `geometry`: `source` vehicle_file or log_parameters, `rotor_count` an integer of at least 1,
   `rotors` that many mappings of `x` and `y` (finite numbers, metres) and `spin` (the integer 1
   or -1); no other key in either.
@@ -65,6 +72,7 @@ no partial file appears. Both raise ModelFileError, whose message names the file
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import math
 import os
 import re
@@ -76,7 +84,8 @@ from typing import Any
 import yaml
 
 MODEL_FORMAT = "spectra-flight-model"
-MODEL_VERSION = 1
+MODEL_VERSION = 2  # what the writer writes
+MODEL_VERSIONS = (1, 2)  # what the reader takes
 
 MODEL_TYPE = "multicopter"
 
@@ -113,13 +122,18 @@ _ROTOR_KEYS = ("x", "y", "spin")
 # a flight's keys: number or null, text or null; log and sha256 are required text
 _FLIGHT_NUMBERS = ("duration_s", "mass_kg", "v_ref")
 _FLIGHT_TEXTS = ("mass_source", "w_z_source")
-_FLIGHT_KEYS = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2", "v_ref",
-                "w_z_source")
+_FLIGHT_KEYS_V1 = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2",
+                   "v_ref", "w_z_source")
+_FLIGHT_KEYS = (*_FLIGHT_KEYS_V1, "thr_mdl_fac", "holdout_s")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 class _Flow(dict):
     """A mapping written on one line (wrapped at the width): {value: 4.96, unit: m/s^2, ...}."""
+
+
+class _FlowList(list):
+    """A list written on one line: [[60.0, 80.0], [140.0, 160.0]]."""
 
 
 class _Dumper(yaml.SafeDumper):
@@ -128,6 +142,10 @@ class _Dumper(yaml.SafeDumper):
 
 _Dumper.add_representer(_Flow, lambda dumper, data: dumper.represent_mapping(
     "tag:yaml.org,2002:map", data, flow_style=True))
+
+
+_Dumper.add_representer(_FlowList, lambda dumper, data: dumper.represent_sequence(
+    "tag:yaml.org,2002:seq", data, flow_style=True))
 
 
 class ModelFileError(ValueError):
@@ -150,6 +168,7 @@ class ModelFile:
     type: str
     engine_version: str
     created: str  # ISO 8601 UTC, "2026-11-22T10:00:00Z"
+    # Per log (_FLIGHT_KEYS): thr_mdl_fac is a float or None, holdout_s a list of (t0, t1) tuples
     flights: list[dict]
     geometry: dict
     coefficients: dict[str, Coefficient]
@@ -157,12 +176,26 @@ class ModelFile:
     # How well the flights excited each part (grade.excitation): thrust, roll, pitch, yaw
     excitation: dict[str, float | None] = field(default_factory=dict)
 
+    def flight(self, sha256: str) -> dict | None:
+        """The flights entry of the log with this SHA-256, or None."""
+        return next((f for f in self.flights if f.get("sha256") == sha256), None)
+
 
 # --- to and from the YAML structure ----------------------------------------------------------
 
 
 def _number(value: Any) -> float | None:
     return None if value is None else float(value)
+
+
+def _flight_as_dict(flight: dict) -> dict:
+    """A flights entry in the written key order, the spans as a flow list of [t0, t1]."""
+    out = {key: flight[key] for key in _FLIGHT_KEYS_V1 if key in flight}
+    out["thr_mdl_fac"] = _number(flight.get("thr_mdl_fac"))
+    out["holdout_s"] = _FlowList(_FlowList([_number(t0), _number(t1)])
+                                 for t0, t1 in flight.get("holdout_s", ()))
+    out.update({k: v for k, v in flight.items() if k not in out})  # (an unknown key: read refuses)
+    return out
 
 
 def _as_dict(model: ModelFile) -> dict:
@@ -182,7 +215,7 @@ def _as_dict(model: ModelFile) -> dict:
         "type": model.type,
         "engine_version": model.engine_version,
         "created": model.created,
-        "flights": list(model.flights),
+        "flights": [_flight_as_dict(f) for f in model.flights],
         "geometry": model.geometry,
         "coefficients": coefficients,
         "not_modelled": list(model.not_modelled),
@@ -217,11 +250,32 @@ def _unknown(raw: dict, known: tuple[str, ...], where: str, key: str) -> None:
                              f"(known: {', '.join(known)})")
 
 
-def _flight(i: int, raw: Any, where: str) -> dict:
+def _holdout(raw: Any, where: str, key: str) -> list[tuple[float, float]]:
+    """The hold-out spans: [t0, t1] pairs of finite numbers, t0 < t1, ascending, disjoint."""
+    if not isinstance(raw, list | tuple):
+        raise ModelFileError(f"{where}: {key} must be a list of [t0, t1] spans, not {raw!r}")
+    spans: list[tuple[float, float]] = []
+    for span in raw:
+        if (not isinstance(span, list | tuple) or len(span) != 2
+                or not all(_is_number(t) for t in span)):
+            raise ModelFileError(f"{where}: {key} must hold [t0, t1] spans of two numbers, "
+                                 f"not {span!r}")
+        t0, t1 = float(span[0]), float(span[1])
+        if not t0 < t1:
+            raise ModelFileError(f"{where}: {key} span {span!r} must have t0 < t1")
+        if spans and t0 < spans[-1][1]:
+            raise ModelFileError(f"{where}: {key} span {span!r} must start at or after the end "
+                                 f"of the one before ({spans[-1][1]:g}): ascending, not "
+                                 "overlapping")
+        spans.append((t0, t1))
+    return spans
+
+
+def _flight(i: int, raw: Any, where: str, version: int) -> dict:
     key = f"flights[{i}]"
     if not isinstance(raw, dict):
         raise ModelFileError(f"{where}: {key} must be a mapping, not {raw!r}")
-    _unknown(raw, _FLIGHT_KEYS, where, key)
+    _unknown(raw, _FLIGHT_KEYS if version >= 2 else _FLIGHT_KEYS_V1, where, key)
     for part in ("log", "sha256"):
         if part not in raw:
             raise ModelFileError(f"{where}: {key}.{part} is missing")
@@ -243,7 +297,20 @@ def _flight(i: int, raw: Any, where: str) -> dict:
             v is None or _is_number(v) for v in trim)):
         raise ModelFileError(f"{where}: {key}.trim_rad_s2 must be three numbers (or nulls) or "
                              f"null, not {trim!r}")
-    return raw
+    out = dict(raw)
+    if version >= 2:
+        for part in ("thr_mdl_fac", "holdout_s"):
+            if part not in raw:
+                raise ModelFileError(f"{where}: {key}.{part} is missing")
+        fac = raw["thr_mdl_fac"]
+        if fac is not None and not _is_number(fac):
+            raise ModelFileError(f"{where}: {key}.thr_mdl_fac must be a number or null, "
+                                 f"not {fac!r}")
+        out["thr_mdl_fac"] = None if fac is None else float(fac)
+        out["holdout_s"] = _holdout(raw["holdout_s"], where, f"{key}.holdout_s")
+    else:
+        out["thr_mdl_fac"], out["holdout_s"] = None, []
+    return out
 
 
 def _geometry(raw: Any, where: str) -> dict:
@@ -334,9 +401,10 @@ def _parse(data: Any, where: str) -> ModelFile:
     if fmt != MODEL_FORMAT:
         raise ModelFileError(f"{where}: format must be {MODEL_FORMAT}, not {fmt!r}")
     version = data.get("version")
-    if type(version) is not int or version != MODEL_VERSION:  # (1.0 and True are not 1)
+    if type(version) is not int or version not in MODEL_VERSIONS:  # (2.0 and True are not ints)
         raise ModelFileError(f"{where}: version {version!r} is not one this reader knows "
-                             f"(it reads version {MODEL_VERSION}, an integer)")
+                             f"(it reads versions {', '.join(map(str, MODEL_VERSIONS))}, "
+                             "an integer)")
     unknown = sorted(str(k) for k in data.keys() - set(_TOP_KEYS))
     if unknown:
         raise ModelFileError(f"{where}: unknown key {', '.join(unknown)} "
@@ -345,12 +413,12 @@ def _parse(data: Any, where: str) -> ModelFile:
         if key not in data:
             raise ModelFileError(f"{where}: {key} is missing")
     if data["type"] != MODEL_TYPE:
-        raise ModelFileError(f"{where}: type must be {MODEL_TYPE} (version {MODEL_VERSION} "
+        raise ModelFileError(f"{where}: type must be {MODEL_TYPE} (version {version} "
                              f"models multicopters), not {data['type']!r}")
     flights = data["flights"]
     if not isinstance(flights, list) or not flights:
         raise ModelFileError(f"{where}: flights must be a list of at least one flight")
-    flights = [_flight(i, flight, where) for i, flight in enumerate(flights)]
+    flights = [_flight(i, flight, where, version) for i, flight in enumerate(flights)]
     geometry = _geometry(data["geometry"], where)
     coefficients = data["coefficients"]
     if not isinstance(coefficients, dict):
@@ -362,7 +430,7 @@ def _parse(data: Any, where: str) -> ModelFile:
     for name in names:
         if name not in COEFFICIENTS:
             raise ModelFileError(f"{where}: coefficients.{name} is not a coefficient of "
-                                 f"version {MODEL_VERSION}")
+                                 f"version {version}")
     not_modelled = data["not_modelled"]
     if not isinstance(not_modelled, list) or not all(isinstance(s, str) for s in not_modelled):
         raise ModelFileError(f"{where}: not_modelled must be a list of text")
@@ -399,6 +467,15 @@ def _umask() -> int:
     mask = os.umask(0)
     os.umask(mask)
     return mask
+
+
+def file_sha256(path: Path) -> str:
+    """The SHA-256 of the file's bytes, 64 lower-case hex digits."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def write_model_file(model: ModelFile, path: Path) -> None:

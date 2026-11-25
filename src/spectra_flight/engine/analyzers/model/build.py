@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as _dt
-import hashlib
 import math
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -42,7 +41,7 @@ from spectra_flight import __version__
 from ... import pipeline
 from ... import segments as segments_module
 from ... import vehicle as vehicle_module
-from ...model_file import Coefficient, ModelFile
+from ...model_file import Coefficient, ModelFile, file_sha256
 from ...rotors import GeometryError, RotorGeometry, rotor_geometry
 from ...vehicle_file import VehicleData
 from .. import drag as drag_job
@@ -109,14 +108,6 @@ class _Flight:
     thr_mdl_fac_logged: bool  # the log has THR_MDL_FAC (else the samples took 0)
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _named(path: Path, text: str) -> str:
     return text if str(path) in text else f"{path}: {text}"
 
@@ -153,7 +144,7 @@ def _wind(d: _Drag) -> tuple[float, float] | None:
 def _load(path: Path, topics: set[str], data: VehicleData | None) -> _Flight:
     """One log, ready for the fit. Raises ModelBuildError naming the log."""
     try:
-        digest = _sha256(path)
+        digest = file_sha256(path)
     except OSError as error:
         raise ModelBuildError(f"{path}: cannot read the log: {error.strerror or error}") from error
     try:
@@ -324,6 +315,8 @@ def _flights(flights: Sequence[_Flight], fit: ModelFit, data: VehicleData | None
             "trim_rad_s2": None if all(v is None for v in trims) else trims,
             "v_ref": _number(v_ref),
             "w_z_source": f.samples.w_z_source,
+            "thr_mdl_fac": _number(f.samples.thr_mdl_fac),
+            "holdout_s": [],
         })
     return out
 
