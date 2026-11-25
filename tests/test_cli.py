@@ -780,6 +780,37 @@ def test_validate_the_same_log_twice_exits_2(validate_files, tmp_path, capsys):
     assert not (tmp_path / "M.validation.json").exists()
 
 
+def _validation_report(drag_notes):
+    """A pooled report (one drag that is not in-sample, from a log that is not listed here) and
+    one fitted flight per drag note: scope holdout, its drag in-sample with that note."""
+    from spectra_flight.engine.validation import REGIMES, AxisScore, Report
+
+    def scores(drag):
+        axes = {axis: AxisScore(10, 0.1, 0.1, None, "A", "", False)
+                for axis in ("roll", "pitch", "yaw", "thrust")}
+        return axes | {"drag": drag}
+
+    pooled = scores(AxisScore(50, 0.1, 0.1, None, "A", "", False))
+    logs = [{"log": f"{i}.ulg", "sha256": "ab" * 32, "scope": "holdout", "scope_note": "",
+             "scored_s": 1.0, "regimes": {},
+             "axes": scores(AxisScore(5, None, None, None, "none", note, True))}
+            for i, note in enumerate(drag_notes)]
+    return Report("ef" * 32, "2026-11-25T10:00:00Z", __version__, logs, pooled,
+                  {r: pooled for r in REGIMES}, "holdout")
+
+
+def test_validate_says_why_a_drag_is_left_out_of_the_pooled_drag():
+    """A fitted flight's drag that was not excited is left out because it was not excited, one
+    that was scored because it is in-sample."""
+    report = _validation_report(["not excited: the air speed reached only 0.3 m/s",
+                                 "in-sample: the drag job fits the whole log"])
+    lines = [line for line in cli.format_validation(report, Path("M.validation.json"))
+             if line.strip().startswith(("0.ulg", "1.ulg"))]
+    assert "its drag left out of the pooled drag (not excited)" in lines[0], lines[0]
+    assert "(in-sample)" not in lines[0], lines[0]
+    assert "its drag left out of the pooled drag (in-sample)" in lines[1], lines[1]
+
+
 def test_validate_header_names_an_in_sample_pooled_drag(validate_files, tmp_path, capsys):
     """The model flight held out in spans: a hold-out score, its drag in-sample (the drag job
     fits whole logs); the Scope line says the drag is not on unseen data."""

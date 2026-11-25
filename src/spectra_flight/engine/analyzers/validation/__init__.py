@@ -143,8 +143,12 @@ def _detail(score, axis: str, s) -> str:
         parts.append(f"body z specific force error {_number(s.accel_error)} (level 1, "
                      "normalised)" if s.accel_error is not None else
                      "the summed command varied too little for a level 1 error")
+    elif axis == "drag" and not _graded(axis, s):
+        # not excited: no grade of a scored axis, the score's own reason
+        parts = [f"drag {s.note}"]
     elif axis == "drag":
-        parts = [f"drag error {_number(s.error)} on body x and y specific force (level 1, "
+        body = " and ".join(score.drag_flown) or "x and y"  # the body axes it was scored on
+        parts = [f"drag error {_number(s.error)} on body {body} specific force (level 1, "
                  f"normalised) over {s.windows} drag samples, the wind solved with the model's "
                  f"coefficients held, grade {s.grade}"]
     else:
@@ -158,7 +162,8 @@ def _detail(score, axis: str, s) -> str:
             moved = float(np.sqrt(np.mean(refs * refs)))
             parts.append(f"the measured rate moved {moved:.3g} rad/s about each window's start "
                          "(RMS, the level 2 reference)")
-    parts.append(s.note)
+    if axis != "drag" or _graded(axis, s):  # (a drag not graded has its note above)
+        parts.append(s.note)
     if axis != "drag":
         parts.append(_by_regime(score, axis))
     return _sentences(parts)

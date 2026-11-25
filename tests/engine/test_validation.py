@@ -502,6 +502,19 @@ def test_in_sample_is_a_field_of_every_axis(ctx, true_score, new_flight_score):
     assert new_flight_score.axes["roll"].grade == "A"  # the same flight, matched: uncapped
 
 
+def test_the_drag_of_an_unmatched_log_may_be_in_sample(drag_ctx):
+    """A log that could not be matched to the model's flights (no SHA-256) is not known to be a
+    fitted flight: its drag note says it may be in-sample, in the words of its scope note, not
+    the fitted flight's "the drag job fits the whole log". Its grade and flag are as before."""
+    score = score_log(drag_ctx, drag_model(), None)
+    drag = score.axes["drag"]
+    assert drag.in_sample and score.drag_in_sample and drag.grade in ("C", "none"), drag
+    assert drag.note.startswith("may be in-sample: the log could not be matched to the model's "
+                                "flights"), drag
+    assert "the drag job fits the whole log" not in drag.note
+    assert "could not be matched to the model's flights" in score.scope_note
+
+
 def test_drag_score_of_a_flight_held_out_whole(drag_ctx):
     """A log held out whole (the model file's fitted: false) took no part in the drag
     coefficients: a hold-out drag score (the record's R-5). It is the flag that says so, not the
@@ -558,6 +571,7 @@ def test_a_drag_flown_along_one_body_axis_scores_that_axis():
     drag = score.axes["drag"]
     assert drag.grade in ("A", "B") and drag.error is not None, drag
     assert drag.note.startswith("body x only: the air speed along body y reached only "), drag
+    assert score.drag_flown == "x"
 
 
 def test_the_drag_of_a_hover_is_not_excited(ctx):
@@ -763,6 +777,28 @@ def test_pooled_drag_leaves_in_sample_drag_out():
     assert mixed.windows == 10 and mixed.error == pytest.approx(0.1)
     only_in = validation.pooled_drag([score(1.0, 100.0, 10, True)], drag)
     assert only_in.grade == "C" and only_in.note.startswith("in-sample")
+
+
+def test_pooled_drag_says_which_body_axes_were_scored():
+    """A log's drag scored on one body axis says so; so does the pool, and says only what is
+    true of it: "body x only" when every pooled log scored x alone, how many logs scored one
+    axis when they differ, nothing when every log scored both."""
+    def score(flown):
+        drag = validation.AxisScore(10, None, None, None, "none", "")
+        return validation.Score("new_flight", "", 0.0, [], (None, None, None), "this flight",
+                                {"drag": drag}, {}, validation.Windows(
+                                    np.zeros(0), np.zeros(0), [], {}, {}, {}, np.zeros(0)),
+                                None, drag_sums=(1.0, 100.0), drag_flown=flown)
+
+    drag = {"bcoef_x": 20.0, "bcoef_y": 20.0, "mcoef": 0.2}
+    both = validation.pooled_drag([score("xy"), score("xy")], drag)
+    assert both.note == ""
+    same = validation.pooled_drag([score("x"), score("x")], drag)
+    assert same.note.startswith("body x only: "), same.note
+    mixed = validation.pooled_drag([score("x"), score("xy"), score("y")], drag)
+    assert not mixed.note.startswith("body x only") and "body y only" not in mixed.note[:12]
+    assert "body x only in 1 of 3 pooled logs" in mixed.note, mixed.note
+    assert "body y only in 1 of 3 pooled logs" in mixed.note, mixed.note
 
 
 def test_an_in_sample_log_stays_out_of_the_pooled_drag(logs):

@@ -113,6 +113,9 @@ _NO_DRAG = "not scored: drag scoring"  # score_prediction's; score_log scores th
 _DRAG_KEYS = ("bcoef_x", "bcoef_y", "mcoef")
 _NO_DRAG_MODEL = "not scored: the model has no drag"
 _DRAG_IN_SAMPLE = "in-sample: the drag job fits the whole log"
+# a log not matched to the model's flights is not known to be one the drag job fitted
+_DRAG_MAY_BE_IN_SAMPLE = ("may be in-sample: the log could not be matched to the model's flights "
+                          "(its SHA-256 is not known)")
 _DRAG_NO_REGIMES = "not scored: drag is scored over the whole flight"
 _NO_DAMPING = "damping taken as 0: the model has none"
 _NO_LAG = "lag taken as 0: the model has none"
@@ -169,6 +172,7 @@ class Score:
     # the drag samples and both axes; None: the drag not scored
     drag_sums: tuple[float, float] | None = None
     drag_in_sample: bool = False  # the drag job saw this log (a flight in the model)
+    drag_flown: str = ""  # the body axes the drag was scored on: "xy", "x", "y"; "": not scored
     # the rotational and thrust scores are on data the fit saw: an in-sample log, or one that
     # could not be matched to the model's flights (it may be one)
     in_sample: bool = False
@@ -536,7 +540,8 @@ def _drag_within(s: DragSamples, spans: Sequence[tuple[float, float]]) -> DragSa
 
 def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, why: str,
                 spans: Sequence[tuple[float, float]] | None, in_sample: bool,
-                log_in_sample: bool = False) -> tuple[AxisScore, tuple[float, float] | None]:
+                log_in_sample: bool = False, unmatched: bool = False
+                ) -> tuple[AxisScore, tuple[float, float] | None, str]:
     """The drag over the drag samples inside `spans` (None: all of them), the model's
     coefficients `drag` (bcoef_x, bcoef_y, mcoef; None where not determined) held; and its
     sums (_drag_graded), None when it is not scored or not excited.
@@ -544,11 +549,13 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
     Excited is the drag job's rule for a body axis that was flown (limits.flown: the air speed
     along it reached FLOWN_MS, 95th percentile), the air speed taken with the wind held_drag
     solved. Neither axis flown: "not excited", ungraded; one: that axis alone is scored, and
-    the note says so. `in_sample`: the drag job fitted this log; a drag with no samples scored
-    takes the log's `log_in_sample` instead."""
-    def none(note: str, n: int = 0) -> tuple[AxisScore, None]:
+    the note says so. `in_sample`: the drag job fitted this log (`unmatched`: it may have,
+    the log could not be matched to the model's flights); a drag with no samples scored takes
+    the log's `log_in_sample` instead. Returns the score, its sums and the body axes scored
+    ("xy", "x", "y"; "" when the drag is not scored)."""
+    def none(note: str, n: int = 0) -> tuple[AxisScore, None, str]:
         return AxisScore(n, None, None, None, "none", note, in_sample if n else log_in_sample
-                         ), None
+                         ), None, ""
 
     if all(drag[key] is None for key in _DRAG_KEYS):
         return none(_NO_DRAG_MODEL)
@@ -578,16 +585,19 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
     about_mean = (held.measured - held.measured.mean(axis=0))[:, flown]
     error = (held.predicted - held.measured)[:, flown]
     sums = (float(np.sum(error * error)), float(np.sum(about_mean * about_mean)))
-    return _drag_graded(len(scored.t), sums, drag, in_sample, one), sums
+    return (_drag_graded(len(scored.t), sums, drag, in_sample, one, unmatched), sums,
+            "".join("xy"[i] for i in flown))
 
 
 def _drag_graded(n: int, sums: tuple[float, float], drag: Mapping[str, float | None],
-                 in_sample: bool, first: str = "") -> AxisScore:
+                 in_sample: bool, first: str = "", unmatched: bool = False) -> AxisScore:
     """The drag's score from its sums over n samples: the squared error and the squared
     measured about its mean (each log's own), over the body axes flown. The level 1 normalised
-    error is the square root of their ratio. `first` leads the note."""
+    error is the square root of their ratio. `first` leads the note; `unmatched` says an
+    in-sample drag may be (the log could not be matched), not that it is."""
     missing = [key for key in _DRAG_KEYS if drag[key] is None]
-    note = _with_note(_with_note(first, _DRAG_IN_SAMPLE if in_sample else ""),
+    why = _DRAG_MAY_BE_IN_SAMPLE if unmatched else _DRAG_IN_SAMPLE
+    note = _with_note(_with_note(first, why if in_sample else ""),
                       f"the model has no {' or '.join(missing)}: taken as 0" if missing else "")
     squared_error, squared_spread = sums
     if not squared_spread > 0.0:
@@ -602,14 +612,31 @@ def _drag_graded(n: int, sums: tuple[float, float], drag: Mapping[str, float | N
 def pooled_drag(scores: Sequence[Score], drag: Mapping[str, float | None]) -> AxisScore:
     """The drag over the logs' drag samples together: their summed squared errors over their
     summed squared references. A log whose drag is in-sample stays out when another log's is
-    not; with no log's drag scored, the first log's drag score (its reason)."""
+    not; with no log's drag scored, the first log's drag score (its reason). The note says so
+    when a pooled log's drag was scored on one body axis only (_drag_axes_note)."""
     have = [s for s in scores if s.drag_sums is not None]
     if not have:
         return scores[0].axes["drag"]
     used = [s for s in have if not s.drag_in_sample] or have
     sums = (sum(s.drag_sums[0] for s in used), sum(s.drag_sums[1] for s in used))
     return _drag_graded(sum(s.axes["drag"].windows for s in used), sums, drag,
-                        all(s.drag_in_sample for s in used))
+                        all(s.drag_in_sample for s in used), _drag_axes_note(used))
+
+
+def _drag_axes_note(used: Sequence[Score]) -> str:
+    """What is true of the pooled logs' drag axes when a log scored one body axis only: "body x
+    only" when every log did and on the same axis; else how many logs scored each axis alone
+    (the others scored both). "" when every log scored both."""
+    alone = {axis: sum(s.drag_flown == axis for s in used) for axis in "xy"}
+    if not any(alone.values()):
+        return ""
+    for axis, other in (("x", "y"), ("y", "x")):
+        if alone[axis] == len(used):
+            return (f"body {axis} only: the air speed along body {other} did not reach "
+                    f"{FLOWN_MS:g} m/s in any pooled log")
+    parts = [f"body {axis} only in {n} of {len(used)} pooled logs"
+             for axis, n in alone.items() if n]
+    return "the pooled logs did not all score both body axes: " + ", ".join(parts)
 
 
 # --- the score -----------------------------------------------------------------------------
@@ -683,9 +710,11 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     # out whole: the file's `fitted`), and, unmatched, perhaps
     drag_in_sample = log_sha256 is None or (entry is not None
                                             and bool(entry.get("fitted", True)))
-    drag_score, drag_sums = _drag_score(drag, drag_samples, no_drag, spans, drag_in_sample,
-                                        in_sample)
-    pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample, "in_sample": in_sample}
+    drag_score, drag_sums, drag_flown = _drag_score(
+        drag, drag_samples, no_drag, spans, drag_in_sample, in_sample,
+        unmatched=log_sha256 is None)
+    pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample, "in_sample": in_sample,
+               "drag_flown": drag_flown}
     regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES,
                             drag_score.in_sample)
 

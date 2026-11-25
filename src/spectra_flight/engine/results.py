@@ -113,9 +113,9 @@ class Results:
     model: dict[str, dict] | None = None
     # One log scored against a model file, {"model_sha256", "scope", "scope_note", "scored_s",
     # "spans", "trim", "trim_source", "axes": {axis: score}, "regimes": {regime: {axis:
-    # score}}}, a score being {"windows", "accel_error", "error", "bias_pct", "grade", "note"}
-    # (see analyzers/validation); None without a model file (and in a file written before it
-    # existed).
+    # score}}}, a score being {"windows", "accel_error", "error", "bias_pct", "grade", "note",
+    # "in_sample"} (see analyzers/validation); None without a model file (and in a file written
+    # before it existed).
     validation: dict | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION

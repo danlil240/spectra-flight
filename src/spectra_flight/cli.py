@@ -435,7 +435,10 @@ def format_validation(report: ValidationReport, path: Path) -> list[str]:
         if entry["scope"] == "in_sample" and report.scope != "in_sample":
             left_out.append("left out of the pooled scores (in-sample)")
         elif entry["axes"]["drag"].in_sample and not pooled_drag_in_sample:
-            left_out.append("its drag left out of the pooled drag (in-sample)")
+            # not excited: no sums to pool; else the drag job fitted this log
+            why = ("not excited" if entry["axes"]["drag"].note.startswith("not excited")
+                   else "in-sample")
+            left_out.append(f"its drag left out of the pooled drag ({why})")
         windows = max(entry["axes"][axis].windows for axis in ("roll", "pitch", "yaw", "thrust"))
         rows.append((entry["log"], entry["scope"], f"{windows} windows",
                      "; ".join([*left_out, entry["scope_note"]])))

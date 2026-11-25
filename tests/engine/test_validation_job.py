@@ -318,9 +318,24 @@ def test_a_slow_flight_does_not_warn_against_a_right_drag(log):
     warning that the model does not predict the flight."""
     results, _ = analyze_log(log(), analyzers=[job.ANALYZER], model=_graded_drag())
     drag = by_id(results)["validation.drag"]
-    assert drag.level == "info" and "Not excited: the air speed reached only" in drag.detail, drag
+    assert drag.level == "info" and "Drag not excited: the air speed reached only" in drag.detail
     assert DOES_NOT_PREDICT not in drag.detail
     assert "validation.drag_error" not in results.measures
+    # not excited is not a grade "none" of a scored axis
+    assert "grade none" not in drag.detail and "body x and y" not in drag.detail, drag.detail
+
+
+@pytest.mark.parametrize("log, said", [
+    pytest.param(lambda: drag_flight_log(), "on body x and y specific force", id="both axes"),
+    pytest.param(lambda: drag_flight_log(nose_first=True, wind_ne=(0.0, 0.0)),
+                 "on body x specific force", id="body x only")])
+def test_the_drag_finding_names_the_axes_it_was_scored_on(log, said):
+    """A drag scored on one body axis names that axis only, not "body x and y"."""
+    results, _ = analyze_log(log(), analyzers=[job.ANALYZER], model=_graded_drag())
+    detail = by_id(results)["validation.drag"].detail
+    assert said in detail, detail
+    if "x and y" not in said:
+        assert "body x and y" not in detail and "body y specific" not in detail, detail
 
 
 def test_a_drag_model_graded_on_bcoef_alone_warns():
