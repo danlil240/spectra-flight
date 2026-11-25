@@ -146,3 +146,19 @@ def test_physical_is_frozen():
     phys, _, _ = physical(_model())
     with pytest.raises(dataclasses.FrozenInstanceError):
         phys.mass_kg = 2.0  # type: ignore[misc]
+
+
+def test_an_undetermined_curve_shape_is_assumed_when_nothing_was_flown():
+    phys, exported, notes = physical(_model(a=None, flights=[_flight(None)]))
+    assert phys.a == 0.0
+    e = next(e for e in exported if e.name == "a")
+    assert e.source == "assumed" and "THR_MDL_FAC" not in e.source
+    note = next(n for n in notes if n.what == "thrust curve")
+    assert "taken as 0" in note.text and "no fitted flight" in note.text
+
+
+def test_an_undetermined_curve_shape_is_the_flown_factor_when_a_flight_carries_it():
+    phys, exported, notes = physical(_model(a=None, flights=[_flight(0.3), _flight(0.7, False)]))
+    assert phys.a == pytest.approx(0.3)
+    assert next(e for e in exported if e.name == "a").source == "THR_MDL_FAC"
+    assert "flown THR_MDL_FAC (0.3)" in next(n for n in notes if n.what == "thrust curve").text

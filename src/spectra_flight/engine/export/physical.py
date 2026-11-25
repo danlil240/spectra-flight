@@ -172,10 +172,16 @@ def physical(model: ModelFile, mass_kg: float | None = None
     flown = flown_thr_mdl_fac(model)
     a_value = det("a")
     if a_value is None:
-        a_value = flown if flown is not None else 0.0
-        notes.append(Note("thrust curve", "a is not determined: the curve is taken as the "
-                          f"flown THR_MDL_FAC ({a_value:g})"))
-        exported.append(Exported("a", a_value, "", "THR_MDL_FAC", "n/a"))
+        if flown is not None:
+            a_value = flown
+            notes.append(Note("thrust curve", "a is not determined: the curve is taken as the "
+                              f"flown THR_MDL_FAC ({a_value:g})"))
+            exported.append(Exported("a", a_value, "", "THR_MDL_FAC", "n/a"))
+        else:
+            a_value = 0.0
+            notes.append(Note("thrust curve", "a is not determined and no fitted flight carries "
+                              "THR_MDL_FAC: taken as 0"))
+            exported.append(Exported("a", a_value, "", "assumed", "n/a"))
     else:
         used.append("a")
         exported.append(Exported("a", a_value, "", "a", grade_of("a")))
