@@ -8,7 +8,12 @@ import pytest
 from scipy.optimize import lsq_linear
 
 from spectra_flight.engine.analyzers.base import AnalysisContext
-from spectra_flight.engine.analyzers.drag.fit import _bounded_solve, _normal_equations, fit_drag
+from spectra_flight.engine.analyzers.drag.fit import (
+    _bounded_solve,
+    _normal_equations,
+    fit_drag,
+    held_drag,
+)
 from spectra_flight.engine.analyzers.drag.grade import grade
 from spectra_flight.engine.analyzers.drag.samples import prepare_samples
 from spectra_flight.engine.segments import segment_flight
@@ -237,6 +242,23 @@ def test_air_velocity_is_the_models():
     assert fit.air_xy.shape == (len(s.t), 2)
     assert np.abs(fit.air_xy - u).max() < 0.05
     assert fit.airspeed_p95 == pytest.approx(np.percentile(np.abs(fit.air_xy), 95.0, axis=0))
+
+
+def _r2(measured, predicted):
+    res = measured - predicted
+    spread = measured - measured.mean(axis=0)
+    return 1.0 - float((res * res).sum()) / float((spread * spread).sum())
+
+
+def test_held_drag_recovers_the_wind(default_samples, default_fit):
+    """With the flight's true coefficients held, only the wind and the bias are solved: the
+    wind comes back and the model explains the flight as well as the free fit does."""
+    held = held_drag(default_samples, 1.0 / np.array([40.0, 50.0]), 0.15)
+    assert held.wind_ne.shape == (2,) and held.bias.shape == (2,)
+    assert np.hypot(*(held.wind_ne - [3.0, -2.0])) < 0.2, held.wind_ne
+    assert np.array_equal(held.measured, default_samples.f_xy)
+    assert held.predicted.shape == held.measured.shape
+    assert _r2(held.measured, held.predicted) >= default_fit[0].r2 - 0.02
 
 
 def test_fixed_seed_is_deterministic(default_samples, default_fit):

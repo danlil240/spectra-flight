@@ -22,7 +22,15 @@ Over a set of windows (all, or one regime's): roll, pitch and yaw are graded fro
 normalised error (sqrt of the summed squared window errors over that of the measured rate's
 RMS about its window-start value), "not excited" when that rate is below EXCITED_RATE_RAD_S;
 thrust from the size of its bias, its level 1 error given only when the summed command spans
-EXCITED_COMMAND_SPAN. A set of fewer than MIN_WINDOWS windows is not graded. Drag is Task 5's.
+EXCITED_COMMAND_SPAN. A set of fewer than MIN_WINDOWS windows is not graded.
+
+The drag is scored on the drag job's samples (prepare_samples) inside the scored spans (all of
+them for a flight not held out in spans), over the whole flight, not per window or regime: the
+wind and the accelerometer bias solved there with the model's coefficients held (held_drag; a
+missing bcoef or mcoef taken as 0, and said), then the level 1 normalised error of body x and y
+specific force together. The drag job fits a whole log, so the drag of a flight in the model is
+in-sample (graded C at best) unless the flight was held out whole. A log without model samples
+still has its drag scored; only a log with neither raises NotApplicable.
 """
 
 from __future__ import annotations
@@ -35,6 +43,8 @@ import numpy as np
 
 from .analyzers._common import sig
 from .analyzers.base import AnalysisContext, NotApplicable
+from .analyzers.drag.fit import held_drag
+from .analyzers.drag.samples import DragSamples, prepare_samples
 from .analyzers.model.fit import KEYS, Prediction, predict
 from .analyzers.model.samples import ModelSamples, model_samples, within
 from .model_file import ModelFile
@@ -59,7 +69,12 @@ _ROTATIONAL = ("roll", "pitch", "yaw")
 _CHANNEL = {"roll": "x", "pitch": "y", "yaw": "yaw", "thrust": "z"}  # Prediction's channels
 _AXIS_KEY = {"roll": "x", "pitch": "y", "yaw": "z"}  # eff_* and damp_*
 _SPAN_PERCENTILES = (1.0, 99.0)
-_NO_DRAG = "not scored: drag scoring"
+_NO_DRAG = "not scored: drag scoring"  # score_prediction's; score_log scores the drag
+_DRAG_KEYS = ("bcoef_x", "bcoef_y", "mcoef")
+_NO_DRAG_MODEL = "not scored: the model has no drag"
+_DRAG_IN_SAMPLE = "in-sample: the drag job fits the whole log"
+_DRAG_NO_REGIMES = "not scored: drag is scored over the whole flight"
+_HELD_OUT_WHOLE_S = 1e-6  # in-air seconds outside a flight's hold-out spans: held out whole
 _NO_DAMPING = "damping taken as 0: the model has none"
 _NO_MEAN_FORCE = "not scored: no mean specific force"
 _W_Z = "w_z from the ground velocity (no wind)"
@@ -110,8 +125,8 @@ class Score:
     trim_source: str  # "model file" | "this flight"
     axes: dict[str, AxisScore]  # AXES, all windows
     regimes: dict[str, dict[str, AxisScore]]  # regime -> axis -> score
-    windows: Windows
-    prediction: Prediction
+    windows: Windows  # empty without model samples
+    prediction: Prediction | None  # None: the log has no model samples (only the drag scored)
 
 
 # --- labels and grades ---------------------------------------------------------------------
@@ -388,15 +403,91 @@ def _covered(t0: np.ndarray, t1: np.ndarray) -> float:
     return total
 
 
+# --- the drag ------------------------------------------------------------------------------
+
+
+def _merged(spans: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _held_out_whole(spans: Sequence[tuple[float, float]], ctx: AnalysisContext) -> bool:
+    """Whether the hold-out spans cover the log's in-air time (to _HELD_OUT_WHOLE_S): a log
+    held out whole, which took no part in the drag coefficients."""
+    held = _merged(spans)
+    outside = 0.0
+    for segment in ctx.segments.in_air:
+        a, b = float(segment.t0), float(segment.t1)
+        outside += (b - a) - sum(max(0.0, min(b, y) - max(a, x)) for x, y in held)
+    return outside <= _HELD_OUT_WHOLE_S
+
+
+def _drag_within(s: DragSamples, spans: Sequence[tuple[float, float]]) -> DragSamples:
+    """The drag samples inside the spans."""
+    keep = np.zeros(len(s.t), dtype=bool)
+    for a, b in spans:
+        keep |= (s.t >= a) & (s.t <= b)
+    return replace(s, t=s.t[keep], v_ned=s.v_ned[keep], r_bn=s.r_bn[keep], yaw=s.yaw[keep],
+                   f_xy=s.f_xy[keep], f_z=s.f_z[keep], rho=s.rho[keep], tilt=s.tilt[keep],
+                   autopilot_wind=None if s.autopilot_wind is None else s.autopilot_wind[keep])
+
+
+def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, why: str,
+                spans: Sequence[tuple[float, float]] | None, in_sample: bool) -> AxisScore:
+    """The drag over the drag samples inside `spans` (None: all of them), the model's
+    coefficients `drag` (bcoef_x, bcoef_y, mcoef; None where not determined) held."""
+    def none(note: str) -> AxisScore:
+        return AxisScore(0, None, None, None, "none", note)
+
+    if all(drag[key] is None for key in _DRAG_KEYS):
+        return none(_NO_DRAG_MODEL)
+    if samples is None:
+        return none(f"not scored: {why}")
+    scored = _drag_within(samples, spans) if spans is not None else samples
+    if len(scored.t) < 2:
+        return none("not scored: no drag samples in the scored spans")
+    k = np.array([0.0 if drag[key] is None else 1.0 / float(drag[key])
+                  for key in ("bcoef_x", "bcoef_y")])
+    held = held_drag(scored, k, 0.0 if drag["mcoef"] is None else float(drag["mcoef"]))
+    spread = _rms(held.measured - held.measured.mean(axis=0))
+    error = _rms(held.predicted - held.measured) / spread if spread > 0.0 else None
+    missing = [key for key in _DRAG_KEYS if drag[key] is None]
+    note = _with_note(_DRAG_IN_SAMPLE if in_sample else "",
+                      f"the model has no {' or '.join(missing)}: taken as 0" if missing else "")
+    if error is None:
+        return AxisScore(len(scored.t), None, None, None, "none",
+                         _with_note("not scored: no spread in the measured drag", note))
+    return AxisScore(len(scored.t), error, error, None, grade(error, GRADE_ERROR, in_sample),
+                     note)
+
+
+# --- the score -----------------------------------------------------------------------------
+
+
 def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
-    """The log scored against the model. Raises NotApplicable with the reason when the vehicle
-    is not a multicopter or the log has no model samples."""
+    """The log scored against the model: its model samples' parts and its drag, each when the
+    log has what it needs. Raises NotApplicable with the reason when the vehicle is not a
+    multicopter, or the log has neither model samples nor drag samples."""
     kind = ctx.vehicle.vehicle_class
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
                             "multicopters")
-    samples = model_samples(ctx)  # the ground velocity for w_z, no wind (R-5)
-    geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
+    try:
+        samples, no_model = model_samples(ctx), ""  # ground velocity for w_z, no wind (R-5)
+    except NotApplicable as error:
+        samples, no_model = None, str(error)
+    drag = {key: model.coefficients[key].value for key in _DRAG_KEYS}
+    drag_samples, no_drag = None, ""
+    if samples is None or any(v is not None for v in drag.values()):
+        drag_samples, no_drag = prepare_samples(ctx)
+    if samples is None and drag_samples is None:
+        raise NotApplicable(f"no model samples ({no_model}) and no drag samples ({no_drag})")
+
     entry = model.flight(log_sha256) if log_sha256 is not None else None
     if entry is None:
         scope, spans = "new_flight", None
@@ -404,6 +495,29 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
         scope, spans = "holdout", [(float(a), float(b)) for a, b in entry["holdout_s"]]
     else:
         scope, spans = "in_sample", None
+    # the drag job fits whole logs: in-sample for any flight in the model not held out whole
+    drag_in_sample = entry is not None and not (spans and _held_out_whole(spans, ctx))
+    drag_score = _drag_score(drag, drag_samples, no_drag, spans, drag_in_sample)
+    regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES)
+
+    if samples is None:
+        lost = AxisScore(0, None, None, None, "none", f"not scored: {no_model}")
+        axes = {axis: lost for axis in AXES if axis != "drag"} | {"drag": drag_score}
+        regimes = {r: {axis: lost for axis in AXES if axis != "drag"} | {"drag": regime_drag}
+                   for r in REGIMES}
+        if spans is None:
+            spans = list(drag_samples.stretches)
+        nothing = np.zeros(0)
+        windows = Windows(t0=nothing, t1=nothing, regime=[], accel_err={}, rate_err={},
+                          rate_end_err={}, dv_err=nothing)
+        note = (f"Scored {_what(scope, spans)}: the drag only, {drag_score.windows} drag "
+                f"samples; the model's rotational and thrust parts could not be scored "
+                f"({no_model}).")
+        return Score(scope=scope, scope_note=note, scored_s=0.0, spans=spans,
+                     trim=(None, None, None), trim_source="this flight", axes=axes,
+                     regimes=regimes, windows=windows, prediction=None)
+
+    geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
     scored = within(samples, spans) if spans is not None else samples
 
     values = {key: (math.nan if model.coefficients[key].value is None
@@ -435,6 +549,9 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     windows, axes, regimes = score_prediction(
         p, flow, values, in_sample=scope == "in_sample",
         trim=[0.0 if v is None else v for v in trim], rate_hz=rate_hz)
+    axes["drag"] = drag_score
+    for scores in regimes.values():
+        scores["drag"] = regime_drag
 
     if spans is None:
         spans = _stretch_spans(scored) if len(scored.t) else []
@@ -446,14 +563,18 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
                  prediction=p)
 
 
-def _scope_note(scope: str, spans: list[tuple[float, float]], trim_source: str,
-                v_ref_source: str, n_windows: int, why: str) -> str:
+def _what(scope: str, spans: list[tuple[float, float]]) -> str:
     seconds = sum(b - a for a, b in spans)
-    what = {
+    return {
         "holdout": f"the held-out spans ({len(spans)}, {seconds:.0f} s) of a flight in the model",
         "new_flight": "a flight the model never saw, whole",
         "in_sample": "a flight the model was fitted to, whole: in-sample, graded C at best",
     }[scope]
+
+
+def _scope_note(scope: str, spans: list[tuple[float, float]], trim_source: str,
+                v_ref_source: str, n_windows: int, why: str) -> str:
+    what = _what(scope, spans)
     if trim_source == v_ref_source:
         terms = f"its trims and V_ref from {_SOURCE[trim_source]}"
     else:

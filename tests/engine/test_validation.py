@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from spectra_flight.engine import validation
-from spectra_flight.engine.analyzers.base import AnalysisContext
+from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED
 from spectra_flight.engine.analyzers.model.fit import KEYS, Prediction
 from spectra_flight.engine.analyzers.model.samples import holdout_spans
@@ -34,7 +34,7 @@ from spectra_flight.engine.validation import (
 )
 from spectra_flight.engine.vehicle import detect_vehicle
 from tests import synth
-from tests.synth import MODEL_KNOBS, model_events, model_flight_log
+from tests.synth import DRAG_KNOBS, MODEL_KNOBS, drag_flight_log, model_events, model_flight_log
 
 SHA = "ab" * 32  # the model flight's entry in the model file
 OTHER_SHA = "cd" * 32  # a log the model never saw
@@ -205,7 +205,7 @@ def test_the_true_model_scores_at_the_floor(true_score):
         assert score.error < 0.15, (axis, score)
         assert score.note == ""
     assert abs(true_score.axes["thrust"].bias_pct) < 1.0, true_score.axes["thrust"]
-    assert true_score.axes["drag"].note == "not scored: drag scoring"
+    assert true_score.axes["drag"].note == "not scored: the model has no drag"
 
 
 def test_a_wrong_effectiveness_shows_on_its_axis(ctx, holdout_model, true_score):
@@ -350,6 +350,110 @@ def test_nothing_to_score(ctx):
     assert score.scored_s == 0
     assert len(score.windows.t0) == 0
     assert "no window fits the held-out spans" in score.scope_note
+
+
+# --- the drag ----------------------------------------------------------------------------------
+
+DRAG_TRUTH = {"bcoef_x": DRAG_KNOBS["bcoef"][0], "bcoef_y": DRAG_KNOBS["bcoef"][1],
+              "mcoef": DRAG_KNOBS["mcoef"]}
+
+
+def drag_model(**values) -> ModelFile:
+    """true_model with the drag flight's true drag coefficients (`values` over them)."""
+    return changed(true_model(), **{**DRAG_TRUTH, **values})
+
+
+def _context(log) -> AnalysisContext:
+    return AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+
+
+@pytest.fixture(scope="module")
+def drag_ctx():
+    return _context(drag_flight_log())
+
+
+def _in_air(ctx) -> list[tuple[float, float]]:
+    return [(float(s.t0), float(s.t1)) for s in ctx.segments.in_air]
+
+
+def test_drag_score_of_a_new_flight():
+    """A second drag flight (seed 2; the default is seed 1), not in the model."""
+    score = score_log(_context(drag_flight_log(seed=2)), drag_model(), OTHER_SHA)
+    drag = score.axes["drag"]
+    assert score.scope == "new_flight"
+    assert drag.grade in ("A", "B"), drag
+    assert drag.error == drag.accel_error and drag.windows > 1000, drag
+    assert not drag.note.startswith("in-sample"), drag
+    for regime in REGIMES:
+        assert score.regimes[regime]["drag"].note == (
+            "not scored: drag is scored over the whole flight")
+
+
+def test_drag_score_of_a_fitted_flight_is_in_sample(drag_ctx, ctx, holdout_model):
+    """The drag job fits the whole log, so a flight in the model is in-sample for the drag
+    whatever its hold-out spans, while the model's own parts stay hold-out."""
+    spans = holdout_spans(_in_air(drag_ctx), 2)
+    score = score_log(drag_ctx, held_out(drag_model(), spans), SHA)
+    drag = score.axes["drag"]
+    assert score.scope == "holdout"
+    assert drag.note.startswith("in-sample: the drag job fits the whole log"), drag
+    assert drag.grade in ("C", "none"), drag
+    # the model flight: roll is scored on its hold-out spans, the drag in-sample
+    model = changed(holdout_model, **DRAG_TRUTH)
+    score = score_log(ctx, model, SHA)
+    assert score.scope == "holdout" and score.axes["roll"].grade == "A", score.axes["roll"]
+    assert score.axes["drag"].note.startswith("in-sample"), score.axes["drag"]
+    assert score.axes["drag"].grade in ("C", "none")
+
+
+def test_drag_score_of_a_flight_held_out_whole(drag_ctx):
+    """A log held out whole took no part in the drag coefficients: a hold-out drag score
+    (ruling R-9)."""
+    score = score_log(drag_ctx, held_out(drag_model(), _in_air(drag_ctx)), SHA)
+    drag = score.axes["drag"]
+    assert score.scope == "holdout"
+    assert not drag.note.startswith("in-sample"), drag
+    assert drag.grade in ("A", "B"), drag
+
+
+def test_no_drag_in_the_model(drag_ctx, true_score):
+    score = score_log(drag_ctx, true_model(), OTHER_SHA)
+    drag = score.axes["drag"]
+    assert (drag.windows, drag.grade) == (0, "none")
+    assert drag.note == "not scored: the model has no drag"
+    assert true_score.axes["drag"].note == "not scored: the model has no drag"
+
+
+def test_a_missing_drag_coefficient_is_taken_as_zero(drag_ctx):
+    score = score_log(drag_ctx, drag_model(bcoef_y=None), OTHER_SHA)
+    drag = score.axes["drag"]
+    assert "the model has no bcoef_y" in drag.note, drag
+    assert drag.windows > 0 and drag.error is not None
+
+
+def test_drag_without_model_samples(drag_ctx):
+    """The drag flight logs no motor outputs: the model's other parts are not scored, with
+    model_samples' reason, and the drag is (ruling R-10)."""
+    score = score_log(drag_ctx, drag_model(), OTHER_SHA)
+    roll = score.axes["roll"]
+    assert roll.note.startswith("not scored:") and "CA_ROTOR0_KM" in roll.note, roll
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        assert (score.axes[axis].windows, score.axes[axis].grade) == (0, "none"), axis
+        assert score.axes[axis].note == roll.note
+    assert score.prediction is None and len(score.windows.t0) == 0
+    assert score.trim == (None, None, None)
+    assert score.axes["drag"].grade in ("A", "B"), score.axes["drag"]
+    assert "CA_ROTOR0_KM" in score.scope_note, score.scope_note
+
+
+def test_nothing_at_all_to_score(drag_ctx):
+    log = drag_ctx.log
+    topics = {key: value for key, value in log.topics.items()
+              if key[0] != "vehicle_local_position"}
+    blind = _context(dataclasses.replace(log, topics=topics,
+                                         logged_topics=sorted(topics)))
+    with pytest.raises(NotApplicable, match="CA_ROTOR0_KM.*local position"):
+        score_log(blind, drag_model(), OTHER_SHA)
 
 
 def test_a_low_rate_log():

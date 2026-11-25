@@ -357,20 +357,25 @@ def _wind_windows(s: DragSamples, x: np.ndarray, phi: float, wind: np.ndarray, u
     return windows, changing
 
 
-def _outer_solve(p: _Problem) -> np.ndarray:
-    """(w_n, w_e, phi) minimising the inner solve's residual: Nelder-Mead from calm and from
-    the four compass points at START_SPEED_MS, each with phi at PHI_START, to the coarse
+def _wind_search(cost: Callable[[np.ndarray], float], extra: tuple[float, ...] = (),
+                 cold_steps: tuple[float, ...] = (), fine_steps: tuple[float, ...] = ()
+                 ) -> np.ndarray:
+    """(w_n, w_e, *extra) minimising `cost`: Nelder-Mead from calm and from the four compass
+    points at START_SPEED_MS, any further variables starting at `extra`, to the coarse
     tolerances; the best is then refined to the fine ones."""
-    def cost(z: np.ndarray) -> float:
-        return p.solve(z[:2], z[2])[1]
-
     best = min(
-        (_nelder_mead(cost, np.array([*start, PHI_START]),
-                      (START_STEP_MS, START_STEP_MS, PHI_STEP), _COARSE_XATOL, _COARSE_FATOL)
+        (_nelder_mead(cost, np.array([*start, *extra]),
+                      (START_STEP_MS, START_STEP_MS, *cold_steps), _COARSE_XATOL, _COARSE_FATOL)
          for start in ((0.0, 0.0), (START_SPEED_MS, 0.0), (0.0, START_SPEED_MS),
                        (-START_SPEED_MS, 0.0), (0.0, -START_SPEED_MS))),
         key=lambda found: found[1])[0]
-    return _nelder_mead(cost, best, (RESAMPLE_STEP_MS, RESAMPLE_STEP_MS, PHI_RESAMPLE_STEP))[0]
+    return _nelder_mead(cost, best, (RESAMPLE_STEP_MS, RESAMPLE_STEP_MS, *fine_steps))[0]
+
+
+def _outer_solve(p: _Problem) -> np.ndarray:
+    """(w_n, w_e, phi) minimising the inner solve's residual, phi starting at PHI_START."""
+    return _wind_search(lambda z: p.solve(z[:2], z[2])[1], (PHI_START,), (PHI_STEP,),
+                        (PHI_RESAMPLE_STEP,))
 
 
 def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
@@ -445,4 +450,41 @@ def fit_drag(s: DragSamples, *, bootstrap: int = 100, seed: int = 0) -> DragFit:
         air_xy=u[:2].T.copy(),
         wind_windows=windows,
         wind_changing=changing,
+    )
+
+
+# --- the coefficients held ----------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class HeldDrag:
+    """The drag model with given coefficients against a flight: only the wind and the bias
+    solved. Body FRD, NED."""
+
+    wind_ne: np.ndarray  # (2,) m/s, solved with the coefficients held (the autopilot's mean
+    # when EKF2 fused airspeed, as fit_drag takes it)
+    bias: np.ndarray  # (2,) m/s^2, body x, y, solved with them
+    measured: np.ndarray  # (n, 2) m/s^2, body x, y specific force
+    predicted: np.ndarray  # (n, 2)
+
+
+def held_drag(s: DragSamples, k: np.ndarray, mcoef: float) -> HeldDrag:
+    """fit_drag's model and wind search with k = (1/BCOEF_x, 1/BCOEF_y) (0 for an axis without
+    drag) and MCOEF held: the wind minimises what the model leaves once the biases take its
+    mean, and the biases are that mean."""
+    k = np.asarray(k, dtype=np.float64)
+    kappa = float(np.hypot(k[0], k[1]))
+    phi = math.atan2(float(k[1]), float(k[0])) if kappa > 0.0 else PHI_START
+    held = np.array([kappa, float(mcoef), 0.0, 0.0])
+    p = _Problem(s)
+    if s.wind_fusion == "airspeed" and s.autopilot_wind is not None:
+        wind = np.asarray(s.autopilot_wind, dtype=np.float64)
+    else:
+        wind = _wind_search(lambda w: p.held_cost(held, w, phi))
+    bias = (s.f_xy - p.predict(held, wind, phi)).mean(axis=0)
+    return HeldDrag(
+        wind_ne=wind.copy() if wind.ndim == 1 else wind.mean(axis=0),
+        bias=bias,
+        measured=s.f_xy,
+        predicted=p.predict(np.array([kappa, float(mcoef), *bias]), wind, phi),
     )
