@@ -24,18 +24,25 @@ Files here:
   (`FLY_ARGS="--pattern drag"` flies the drag pattern, `"--pattern model"` the model
   pattern), `FLY_TIMEOUT` limits the flight
   (900 s, 1800 s for the drag pattern) and `VEHICLE` gives the analysis a vehicle data file
-  (`--vehicle`).
+  (`--vehicle`). `EXPORT=DIR` and `PLAN=DIR` fly an export and a replay plan: see
+  [Flying a replay](#flying-a-replay).
 - `check_params.py PARAM_FILE LOG`: exit 0 when the log starts with every `NAME VALUE` of the
   file, 2 naming each parameter it does not (a name PX4 does not know, a value it did not
   take).
-- `fly.py [--pattern gate|drag|model]`: the flight, with MAVSDK on `udpin://0.0.0.0:14540`. The
+- `fly.py [--pattern gate|drag|model|replay] [--plan FILE]`: the flight, with MAVSDK on
+  `udpin://0.0.0.0:14540`. The
   default, `gate`: arm, take off to 10 m, 30 s in
   Position mode with centred sticks (manual control input at 20 Hz, then
   `start_position_control`), a four-waypoint mission (an 80 m square) at 8 m/s, 20 s of
   offboard velocity setpoints (a 2 m/s square), return and land. The centred sticks go on until
   the landing, so that no mode sees manual control lost. Exits 1 on any MAVSDK error or a step
   that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern); `model`:
-  see [The model pattern](#the-model-pattern).
+  see [The model pattern](#the-model-pattern); `replay`: see
+  [Flying a replay](#flying-a-replay).
+- `replay_lib.py`: the replay pattern's helpers (reading a plan, the setpoint held at a time,
+  the height band, merging parameter files, the flight's time limit), standard library only.
+  `run_sitl.sh` runs it on the host too: `replay_lib.py merge FILE [FILE ...]`,
+  `replay_lib.py flight-time PLAN.json`, `replay_lib.py target PLAN.json`.
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
 - `checks.yaml`: the checks, with limits set from the runs below.
 - `params/*.params`: one `NAME VALUE` per line. `stock.params` states the PX4 defaults of the
@@ -53,9 +60,9 @@ Files here:
 
 | Code | Meaning |
 |---|---|
-| 0 | No check of level `fail` is broken |
+| 0 | No check of level `fail` is broken (with `PLAN`, which runs no checks: the replay was flown and its parameters applied) |
 | 1 | At least one check of level `fail` does not hold; the table printed names it |
-| 2 | The log, the check file or the parameter file cannot be used, or the log does not hold the parameter file's values |
+| 2 | The log, the check file, the parameter file, the export or the plan cannot be used, or the log does not hold the parameter file's values |
 | 3 | An internal error in spectra-flight |
 | 4 | The simulation or the flight failed: there is no log to check (see `fly.log`, `px4.log`) |
 
@@ -270,3 +277,49 @@ effectiveness, 10 % on inertia, 30 % on damping, 10 ms on the lag):
 
 The tests marked `sitllog` read `model-stock` and `model-changed` as well, and `stock-1` with
 the stock vehicle file.
+
+## Flying a replay
+
+`run_sitl.sh` flies an export of a vehicle model and a replay plan of a real log, for
+`spectra-flight compare` (from the repository root; the plan is written once and kept):
+
+```
+spectra-flight replay-plan spike/sitl-logs/stock-1/flight.ulg --to sih --out spike/sitl-logs/plans/stock-1
+spectra-flight export MODEL.yaml --to sih --out exports/vehicle
+PLAN=spike/sitl-logs/plans/stock-1 \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/replay-smoke
+EXPORT=exports/vehicle PLAN=spike/sitl-logs/plans/stock-1 \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params runs/replay-export
+```
+
+- `EXPORT=DIR`: the export's `vehicle.params` (`spectra-flight export --to sih`) is applied
+  after the parameter file. `PLAN=DIR`: the plan's `controller.params` (the real vehicle's
+  attitude and rate loops and its allocation geometry) is applied after both, `plan.json` and
+  `replay_lib.py` are copied in beside `fly.py`, and `fly.py --pattern replay` flies it. With
+  either, the files are merged (a later file's value wins, the names in the order first seen)
+  into `OUT_DIR/applied.params`, which is what PX4 boots with and what `check_params.py` checks
+  the log against: a value of the export or of the plan that PX4 did not take fails the run
+  with exit 2. Without either, nothing changes and no `applied.params` is written.
+- With `PLAN`, `FLY_ARGS` must be empty, a plan written for another simulator than SIH is
+  refused (exit 2: this script starts `sihsim_quadx` only), `FLY_TIMEOUT` defaults to the
+  plan's flight time (`replay_lib.py flight-time`) plus 300 s, and the checks are not run: the
+  run exits 0 once the replay was flown with its parameters, 2 and 4 as before.
+  The comparison is `spectra-flight compare`'s, run by hand or by the caller.
+- `fly.py --pattern replay --plan plan.json`: take off to 60 m; for each segment a reposition
+  over the takeoff point at 60 m facing the segment's start heading (Hold, arrived within 3 m
+  and 5°, or flown on after 60 s, logged), 3 s to settle, then Offboard attitude and thrust
+  setpoints (`Attitude`, 50 Hz) through the segment's samples, then Hold. The thrust is the
+  plan's as flown, with no height controller of any kind: a simulated vehicle that climbs or
+  sinks is the result the comparison reports. A segment is cut short when the height above the
+  takeoff point leaves 15 to 150 m. `fly.log` has one line per segment, numbered from 0 as in
+  `plan.json`: `segment 3: flown 15.0 s` or `segment 3: cut short at 9.4 s, height 14.8 m`.
+  Then back over the takeoff point, return and land.
+- **Paced by the autopilot's clock.** The sample sent is the one held at the time since the
+  segment started, never a count of sends, and that time is the autopilot's (the attitude
+  telemetry's timestamp), not the wall clock's: SIH here runs about 2 % slower than real time.
+  Paced by the wall clock, every Offboard span in the log came out 0.31 s short of its 15 s
+  segment; paced by the autopilot, each lasts its segment's length within 0.04 s of log time.
+
+The `stock-1` plan has 10 segments (nine of 15 s and one of 6.6 s, 46.0 to 187.6 s of the
+log); the replay of it takes about 6 minutes in the air and 8 for the whole run. Every segment
+was flown, none cut short: the height changed by −4.2 to +6.6 m over a segment.

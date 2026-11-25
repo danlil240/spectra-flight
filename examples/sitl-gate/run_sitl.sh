@@ -12,10 +12,18 @@
 # Environment: FLY_ARGS, arguments for fly.py (FLY_ARGS="--pattern drag" flies the drag
 # pattern); FLY_TIMEOUT, the flight's time limit in s (default 900, 1800 when FLY_ARGS names
 # the drag pattern); VEHICLE, a vehicle data file the analysis gets as --vehicle.
+# EXPORT=DIR, an export for SIH (spectra-flight export --to sih): its vehicle.params is applied
+# after PARAM_FILE. PLAN=DIR, a replay plan for SIH (spectra-flight replay-plan --to sih): its
+# controller.params is applied last, fly.py flies its plan.json (--pattern replay; FLY_ARGS
+# must be empty), FLY_TIMEOUT defaults to the plan's flight time plus 300 s, and the checks
+# are not run (the comparison is spectra-flight compare's, by hand or by the caller). With
+# EXPORT or PLAN the merged parameters, a later file winning, are written to
+# OUT_DIR/applied.params, applied and checked against the log.
 #
-# Exit code: spectra-flight's: 0 no check of level fail broken; 1 at least one is; 2 the log,
-# the check file or the parameter file cannot be used (also: the log does not hold the
-# file's parameters, so PX4 did not take one); 3 an internal error in spectra-flight.
+# Exit code: spectra-flight's: 0 no check of level fail broken (with PLAN: the replay was
+# flown with its parameters); 1 at least one is; 2 the log, the check file, the parameter
+# file, the export or the plan cannot be used (also: the log does not hold the file's
+# parameters, so PX4 did not take one); 3 an internal error in spectra-flight.
 # 4: the simulation or the flight failed, so there is no log to check.
 #
 # The first run clones PX4 and builds px4_sitl into the Docker volume $PX4_VOLUME (about
@@ -34,10 +42,8 @@ PX4_IMAGE=${PX4_IMAGE:-px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427a
 PX4_VOLUME=${PX4_VOLUME:-spectra-flight-px4-$PX4_TAG}
 SPECTRA_FLIGHT=${SPECTRA_FLIGHT:-spectra-flight}
 FLY_ARGS=${FLY_ARGS:-}
-case "$FLY_ARGS" in
-    *drag*) FLY_TIMEOUT=${FLY_TIMEOUT:-1800} ;;  # about 14.5 minutes of flight
-    *) FLY_TIMEOUT=${FLY_TIMEOUT:-900} ;;
-esac
+EXPORT=${EXPORT:-}
+PLAN=${PLAN:-}
 VEHICLE=${VEHICLE:-}
 PX4=/work/PX4-Autopilot
 ROOTFS=$PX4/build/px4_sitl_default/rootfs
@@ -64,6 +70,44 @@ if [ -z "${PYTHON:-}" ] || ! "$PYTHON" -c "import pyulog" >/dev/null 2>&1; then
     say "no Python with pyulog: set PYTHON to the one spectra-flight is installed in"
     exit 2
 fi
+if [ -n "$EXPORT" ] && [ ! -f "$EXPORT/vehicle.params" ]; then
+    say "no vehicle.params in EXPORT=$EXPORT"
+    exit 2
+fi
+if [ -n "$PLAN" ]; then
+    if [ ! -f "$PLAN/plan.json" ] || [ ! -f "$PLAN/controller.params" ]; then
+        say "no plan.json and controller.params in PLAN=$PLAN"
+        exit 2
+    fi
+    if [ -n "$FLY_ARGS" ]; then
+        say "PLAN flies the replay pattern: FLY_ARGS must be empty (it is \"$FLY_ARGS\")"
+        exit 2
+    fi
+    # Reads and checks the plan; this script starts sihsim_quadx only.
+    target=$("$PYTHON" "$here/replay_lib.py" target "$PLAN/plan.json") || exit 2
+    if [ "$target" != sih ]; then
+        say "the plan in $PLAN is for $target; this script flies SIH only (replay-plan --to sih)"
+        exit 2
+    fi
+    flight_s=$("$PYTHON" "$here/replay_lib.py" flight-time "$PLAN/plan.json") || exit 2
+    FLY_TIMEOUT=${FLY_TIMEOUT:-$((flight_s + 300))}
+    FLY_ARGS="--pattern replay --plan /tmp/sitl/plan.json"
+fi
+case "$FLY_ARGS" in
+    *drag*) FLY_TIMEOUT=${FLY_TIMEOUT:-1800} ;;  # about 14.5 minutes of flight
+    *) FLY_TIMEOUT=${FLY_TIMEOUT:-900} ;;
+esac
+# With an export or a plan, the parameters flown are the files merged, a later one winning.
+if [ -n "$EXPORT$PLAN" ]; then
+    mkdir -p "$out" || exit 2
+    set -- "$params"
+    [ -n "$EXPORT" ] && set -- "$@" "$EXPORT/vehicle.params"
+    [ -n "$PLAN" ] && set -- "$@" "$PLAN/controller.params"
+    "$PYTHON" "$here/replay_lib.py" merge "$@" > "$out/applied.params" || {
+        say "cannot merge $*"; exit 2; }
+    say "parameters: $* -> $out/applied.params"
+    params=$out/applied.params
+fi
 # "NAME VALUE" lines to PX4 shell commands, applied at boot before the modules and the logger
 # start (rcS sources the first px4-rc.params on the PATH). A CR (a CRLF checkout) is dropped,
 # and the value must be a number: PX4 would take "0.32<CR>" or a typo without stopping.
@@ -83,6 +127,10 @@ trap 'dk rm -f "$cid" >/dev/null 2>&1' EXIT INT TERM
 
 dk exec -i "$cid" sh -c 'mkdir -p /tmp/sitl/path && cat > /tmp/sitl/fly.py' < "$here/fly.py" &&
 dk exec -i "$cid" sh -c 'cat > /tmp/sitl/requirements.txt' < "$here/requirements.txt" &&
+if [ -n "$PLAN" ]; then
+    dk exec -i "$cid" sh -c 'cat > /tmp/sitl/replay_lib.py' < "$here/replay_lib.py" &&
+    dk exec -i "$cid" sh -c 'cat > /tmp/sitl/plan.json' < "$PLAN/plan.json"
+fi &&
 printf 'param set SDLOG_PROFILE 17\n%s\n' "$rc_params" |
     dk exec -i "$cid" sh -c 'cat > /tmp/sitl/path/px4-rc.params' || exit 4
 
@@ -144,6 +192,11 @@ dk rm -f "$cid" >/dev/null 2>&1
 if ! "$PYTHON" "$here/check_params.py" "$params" "$out/flight.ulg"; then
     say "the log does not hold the parameters of $params; see $out/px4.log"
     exit 2
+fi
+
+if [ -n "$PLAN" ]; then
+    say "replay of $PLAN flown (see $out/fly.log); compare it with spectra-flight compare"
+    exit 0
 fi
 
 if [ -n "$VEHICLE" ]; then

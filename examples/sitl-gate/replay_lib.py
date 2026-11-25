@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""The pure helpers of the replay pattern (`fly.py --pattern replay`) and of `run_sitl.sh`'s
+`EXPORT` and `PLAN`: reading a replay plan (`spectra-flight replay-plan`), the setpoint held at
+a time into a segment, the height band that ends a segment early, merging parameter files and
+the flight's time limit.
+
+It runs inside the PX4 container beside fly.py, where spectra-flight is not installed, and on
+the host for run_sitl.sh: the standard library only.
+
+    replay_lib.py merge FILE [FILE ...]     # the merged NAME VALUE lines, a later file wins
+    replay_lib.py flight-time PLAN.json     # the replay's flight time in s (fly.py's timeouts)
+    replay_lib.py target PLAN.json          # the simulator the plan was written for
+
+Exit 0, or 2 with the reason on stderr when a file cannot be used.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+
+REPLAY_ALTITUDE_M, BAND_M, SETTLE_S = 60.0, (15.0, 150.0), 3.0
+REPLAY_HZ = 50.0  # the plan's sample rate (replay.py's REPLAY_HZ; plan.json does not state it)
+PLAN_FORMAT, PLAN_VERSION = "spectra-flight-replay", 1
+SAMPLE_KEYS = ("roll_deg", "pitch_deg", "yaw_deg", "thrust")
+# fly.py's time limits, which flight_time_s adds up: the climb to REPLAY_ALTITUDE_M, each
+# reposition over the takeoff point (a segment flown at 8 m/s ends about 120 m away), and the
+# return and landing.
+TAKEOFF_S = 120.0
+RETURN_S = 60.0
+LAND_S = 210.0
+
+
+def load_plan(path: str) -> dict:
+    """The plan of plan.json. ValueError naming what is wrong: not JSON, another format or
+    version, no segments, a segment without a key fly.py uses, or sample lists of unequal or no
+    length. A key it does not use is not refused."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            plan = json.load(f)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{path}: cannot read the replay plan: {exc}") from None
+    if not isinstance(plan, dict):
+        raise ValueError(f"{path}: not a replay plan")
+    if plan.get("format") != PLAN_FORMAT:
+        raise ValueError(f"{path}: format is {plan.get('format')!r}, not {PLAN_FORMAT!r}")
+    if plan.get("version") != PLAN_VERSION:
+        raise ValueError(f"{path}: version is {plan.get('version')!r}, not {PLAN_VERSION}")
+    if not isinstance(plan.get("target"), str):
+        raise ValueError(f"{path}: no target")
+    segments = plan.get("segments")
+    if not isinstance(segments, list) or not segments:
+        raise ValueError(f"{path}: no segments")
+    for k, segment in enumerate(segments):
+        if not isinstance(segment, dict):
+            raise ValueError(f"{path}: segment {k} is not an object")
+        if not isinstance(segment.get("heading_deg"), (int, float)):
+            raise ValueError(f"{path}: segment {k} has no heading_deg")
+        lengths = set()
+        for key in SAMPLE_KEYS:
+            values = segment.get(key)
+            if not isinstance(values, list) or not all(
+                    isinstance(v, (int, float)) for v in values):
+                raise ValueError(f"{path}: segment {k} has no {key} samples")
+            lengths.add(len(values))
+        if len(lengths) != 1 or 0 in lengths:
+            raise ValueError(f"{path}: segment {k}: the sample lists' length differs or is 0")
+    return plan
+
+
+def samples(segment: dict) -> int:
+    return len(segment["thrust"])
+
+
+def duration_s(segment: dict, hz: float = REPLAY_HZ) -> float:
+    """The segment's length: its samples, each held 1/hz."""
+    return samples(segment) / hz
+
+
+def setpoint(segment: dict, t: float, hz: float) -> tuple[float, float, float, float]:
+    """Roll, pitch, yaw (deg) and thrust (0 to 1) at t seconds into the segment: the sample
+    held at that time (sample k covers k/hz to (k+1)/hz), the last one past the end."""
+    k = min(max(int(math.floor(t * hz + 1e-9)), 0), samples(segment) - 1)
+    return tuple(float(segment[key][k]) for key in SAMPLE_KEYS)
+
+
+def outside_band(height_m: float) -> bool:
+    """Whether a height above the takeoff point ends a segment early."""
+    return not BAND_M[0] <= height_m <= BAND_M[1]
+
+
+def merge_params(*texts: str) -> str:
+    """NAME VALUE lines of parameter files, merged: a later file's value wins, each name in the
+    order first seen, comments and blank lines dropped. ValueError naming a line that is not
+    two words (whether they are a name and a number is run_sitl.sh's check)."""
+    merged: dict[str, str] = {}
+    for n, text in enumerate(texts, 1):
+        for number, line in enumerate(text.splitlines(), 1):
+            words = line.split("#", 1)[0].split()
+            if not words:
+                continue
+            if len(words) != 2:
+                raise ValueError(f"file {n}, line {number}: not NAME VALUE: {line.strip()!r}")
+            merged[words[0]] = words[1]
+    return "".join(f"{name} {value}\n" for name, value in merged.items())
+
+
+def flight_time_s(plan: dict) -> float:
+    """The replay's flight time at most, from fly.py's limits: the takeoff, each segment with
+    its reposition and settle, the return over the takeoff point and the landing."""
+    each = sum(duration_s(s) + RETURN_S + SETTLE_S for s in plan["segments"])
+    return TAKEOFF_S + each + RETURN_S + LAND_S
+
+
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def main(argv: list[str]) -> int:
+    usage = ("usage: replay_lib.py merge FILE [FILE ...] | flight-time PLAN.json | "
+             "target PLAN.json")
+    if len(argv) < 2 or argv[0] not in ("merge", "flight-time", "target") or (
+            argv[0] != "merge" and len(argv) != 2):
+        print(usage, file=sys.stderr)
+        return 2
+    sys.stdout.reconfigure(newline="\n")  # LF from a Windows Python too: sh compares the output
+    try:
+        if argv[0] == "merge":
+            sys.stdout.write(merge_params(*(_read(p) for p in argv[1:])))
+        elif argv[0] == "flight-time":
+            print(math.ceil(flight_time_s(load_plan(argv[1]))))  # whole s, for sh arithmetic
+        else:
+            print(load_plan(argv[1])["target"])
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"replay_lib: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

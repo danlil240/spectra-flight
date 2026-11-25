@@ -22,10 +22,22 @@ About 5 minutes. A tilt over 28 deg stops the pattern: the vehicle lands and fly
 It is the flight the model fit (`model`) needs: the rotational parts are graded on the
 doublets, the thrust on the summed command's spread.
 
+`--pattern replay --plan FILE`: fly a replay plan (`spectra-flight replay-plan`, plan.json)
+from 60 m: for each segment, a reposition over the takeoff point at 60 m and the segment's
+start heading (Hold), 3 s to settle, then Offboard attitude and thrust setpoints (`Attitude`,
+50 Hz) through the segment's samples, paced by the autopilot's clock (the attitude telemetry's
+timestamp: SIH runs a little slower than the wall clock), the sample chosen by the time since
+the segment started; then Hold. The thrust is the plan's as flown: no height controller
+(a climb or sink is the result). A segment is cut short when the height leaves 15 to 150 m.
+One line per segment ("segment 3: flown 15.0 s", or "segment 3: cut short at 9.4 s, height
+14.8 m"); then back over the takeoff point, return and land. The helpers are replay_lib.py's,
+beside this file (run_sitl.sh copies both in with PLAN).
+
 Centred sticks are sent at 20 Hz from before the first mode change to the landing, so that no
 mode sees manual control lost.
 
-    python3 fly.py [--pattern gate|drag|model] [ADDRESS]    # default udpin://0.0.0.0:14540
+    python3 fly.py [--pattern gate|drag|model|replay] [--plan FILE] [ADDRESS]
+                                                       # default udpin://0.0.0.0:14540
 
 Exits 0 when the vehicle landed and disarmed after the whole flight, 1 on any MAVSDK error or
 a step that did not finish in time.
@@ -35,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import math
 import os
 import sys
@@ -42,7 +55,7 @@ import time
 
 from mavsdk import System
 from mavsdk.mission import MissionError, MissionItem, MissionPlan, MissionResult
-from mavsdk.offboard import AttitudeRate, VelocityNedYaw
+from mavsdk.offboard import Attitude, AttitudeRate, VelocityNedYaw
 from mavsdk.telemetry import FlightMode
 
 ADDRESS = "udpin://0.0.0.0:14540"
@@ -88,6 +101,11 @@ Z_KP, Z_KD, Z_KI = 1.0, 1.5, 0.3
 XY_KP, XY_KD, XY_ACCEL_MAX = 0.3, 0.8, 2.0  # at most about 11 deg of tilt to hold position
 ATT_KP = 3.0
 YAW_KP = 2.0
+
+# The replay pattern's reposition counts as arrived within these (horizontal and height, m;
+# yaw, deg); the rest of its constants are replay_lib.py's.
+REPLAY_ARRIVE_M = 3.0
+REPLAY_ARRIVE_DEG = 5.0
 
 
 def log(text: str) -> None:
@@ -469,10 +487,133 @@ async def fly_model(drone: System, home) -> None:
         raise aborted  # the flight is not the pattern: exit 1
 
 
-PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model}
+async def track_position(drone: System, state: dict) -> None:
+    """The latest global position (with the height above home) in state["pos"], until
+    cancelled."""
+    async for pos in drone.telemetry.position():
+        state["pos"] = pos
 
 
-async def fly(address: str, pattern: str) -> None:
+async def until(predicate, timeout_s: float, what: str) -> None:
+    """Poll predicate() at 10 Hz until it holds, or a TimeoutError."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    while not predicate():
+        if loop.time() - start > timeout_s:
+            raise TimeoutError(f"{what}: not within {timeout_s:.0f} s")
+        await asyncio.sleep(0.1)
+
+
+async def reposition(drone: System, state: dict, home, heading_deg: float) -> None:
+    """Hold over the takeoff point at REPLAY_ALTITUDE_M, facing heading_deg: wait until within
+    REPLAY_ARRIVE_M and REPLAY_ARRIVE_DEG, or log after RETURN_S and go on."""
+    import replay_lib as rl
+
+    await drone.action.goto_location(home.latitude_deg, home.longitude_deg,
+                                     home.absolute_altitude_m + rl.REPLAY_ALTITUDE_M, heading_deg)
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    while True:
+        pos, att = state["pos"], state["att"]
+        north = math.radians(pos.latitude_deg - home.latitude_deg) * EARTH_RADIUS_M
+        east = (math.radians(pos.longitude_deg - home.longitude_deg) * EARTH_RADIUS_M
+                * math.cos(math.radians(home.latitude_deg)))
+        away = math.hypot(north, east)
+        height = pos.relative_altitude_m - rl.REPLAY_ALTITUDE_M
+        yaw = (heading_deg - att.yaw_deg + 180.0) % 360.0 - 180.0
+        if away < REPLAY_ARRIVE_M and abs(height) < REPLAY_ARRIVE_M \
+                and abs(yaw) < REPLAY_ARRIVE_DEG:
+            return
+        if loop.time() - start > rl.RETURN_S:
+            log(f"reposition: {away:.1f} m away, {height:+.1f} m in height, {yaw:+.0f} deg off "
+                f"heading {heading_deg:.0f} after {rl.RETURN_S:.0f} s; flown on")
+            return
+        await asyncio.sleep(0.1)
+
+
+async def replay_segment(drone: System, state: dict, number: int, segment: dict) -> None:
+    """Offboard attitude and thrust setpoints through the segment's samples, sent at
+    REPLAY_HZ and paced by the autopilot's clock (the attitude telemetry's timestamp): the
+    sample is the one held at the autopilot's time since the start, never a count of sends.
+    SIH does not keep the wall clock exactly (about 2 % slow in the smoke run), and the log,
+    which the comparison reads, is in the autopilot's time. Cut short outside the height band;
+    then Hold."""
+    import replay_lib as rl
+
+    hz = rl.REPLAY_HZ
+    length = rl.duration_s(segment, hz)
+    await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, 0.0, hz)))
+    await drone.offboard.start()  # returns once PX4 has accepted Offboard: the clock starts
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    start_us = state["att"].timestamp_us
+    tick = 0
+    cut = None
+    while True:
+        elapsed = (state["att"].timestamp_us - start_us) / 1e6
+        if elapsed >= length:
+            break
+        if loop.time() - start > 2.0 * length + 5.0:
+            raise TimeoutError(f"segment {number}: the autopilot's clock (attitude timestamp) "
+                               f"is at {elapsed:.1f} s of {length:.1f} s after "
+                               f"{loop.time() - start:.0f} s")
+        height = state["pos"].relative_altitude_m
+        if rl.outside_band(height):
+            cut = (elapsed, height)
+            break
+        await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, elapsed, hz)))
+        tick += 1
+        await asyncio.sleep(max(0.0, start + tick / hz - loop.time()))
+    await drone.offboard.stop()  # MAVSDK puts PX4 in Hold
+    if cut is None:
+        log(f"segment {number}: flown {length:.1f} s")
+    else:
+        log(f"segment {number}: cut short at {cut[0]:.1f} s, height {cut[1]:.1f} m")
+
+
+async def fly_replay(drone: System, home, plan: dict) -> None:
+    """The replay flight: each segment of the plan flown in Offboard attitude and thrust from
+    a hover over the takeoff point at REPLAY_ALTITUDE_M."""
+    import replay_lib as rl
+
+    state: dict = {}
+    for name, setter in (("attitude", drone.telemetry.set_rate_attitude_euler),
+                         ("position", drone.telemetry.set_rate_position)):
+        try:
+            await setter(rl.REPLAY_HZ)
+        except Exception as exc:  # the default rate holds too, if less tightly
+            log(f"{name} telemetry rate not set: {exc}")
+    tasks = [asyncio.create_task(track_position(drone, state)),
+             asyncio.create_task(track_attitude(drone, state))]
+    try:
+        # one subscription each: wait for both trackers' first samples
+        await until(lambda: "pos" in state and "att" in state, 10, "position and attitude")
+        await asyncio.sleep(1.0)
+        await drone.action.set_takeoff_altitude(rl.REPLAY_ALTITUDE_M)
+        await drone.action.arm()
+        await drone.action.takeoff()
+        await until(lambda: state["pos"].relative_altitude_m > rl.REPLAY_ALTITUDE_M - 0.5,
+                    rl.TAKEOFF_S, "takeoff")
+        segments = plan["segments"]
+        log(f"took off to {rl.REPLAY_ALTITUDE_M:.0f} m; {len(segments)} segments of "
+            f"{plan.get('log', 'the plan')}")
+        for number, segment in enumerate(segments):
+            await reposition(drone, state, home, float(segment["heading_deg"]))
+            await asyncio.sleep(rl.SETTLE_S)
+            await replay_segment(drone, state, number, segment)
+        await reposition(drone, state, home, float(segments[-1]["heading_deg"]))
+        log("segments done")
+    finally:
+        for task in tasks:
+            task.cancel()
+
+    await return_and_land(drone)
+
+
+PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model, "replay": fly_replay}
+
+
+async def fly(address: str, pattern: str, plan: dict | None = None) -> None:
     drone = System()
     await drone.connect(system_address=address)
     await first(drone.core.connection_state(), lambda s: s.is_connected, 60, "connection")
@@ -485,9 +626,12 @@ async def fly(address: str, pattern: str) -> None:
     home = await first(drone.telemetry.home(), lambda _: True, 10, "home position")
     log(f"home at {home.latitude_deg:.6f}, {home.longitude_deg:.6f}")
 
+    flight = PATTERNS[pattern]
+    if plan is not None:  # the replay pattern's plan; the others take (drone, home) only
+        flight = functools.partial(flight, plan=plan)
     sticks = asyncio.create_task(centred_sticks(drone))
     try:
-        await PATTERNS[pattern](drone, home)
+        await flight(drone, home)
         if sticks.done():
             sticks.result()  # the stick sender stopped early: raise its error
     finally:
@@ -497,11 +641,24 @@ async def fly(address: str, pattern: str) -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Fly the SITL gate's test flight.")
     parser.add_argument("--pattern", choices=sorted(PATTERNS), default="gate")
+    parser.add_argument("--plan", metavar="FILE",
+                        help="the replay plan (plan.json): required with --pattern replay, "
+                             "ignored by the other patterns")
     parser.add_argument("address", nargs="?", default=ADDRESS)
     args = parser.parse_args(argv[1:])
-    log(f"pattern {args.pattern}")
+    plan = None
+    if args.pattern == "replay":
+        if args.plan is None:
+            parser.error("--pattern replay needs --plan FILE")
+        import replay_lib  # beside this file; only the replay pattern needs it
+
+        try:
+            plan = replay_lib.load_plan(args.plan)
+        except ValueError as exc:
+            parser.error(str(exc))
+    log(f"pattern {args.pattern}{f' {args.plan}' if plan is not None else ''}")
     try:
-        asyncio.run(fly(args.address, args.pattern))
+        asyncio.run(fly(args.address, args.pattern, plan))
     except Exception as exc:  # any MAVSDK error or timeout ends the flight with exit 1
         log(f"FAILED: {type(exc).__name__}: {exc}")
         return 1
