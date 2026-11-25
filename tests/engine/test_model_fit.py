@@ -17,6 +17,7 @@ from spectra_flight.engine.analyzers.model.fit import (
     ModelFit,
     effective_command,
     fit_model,
+    predict,
 )
 from spectra_flight.engine.analyzers.model.samples import model_samples
 from spectra_flight.engine.rotors import rotor_geometry
@@ -387,3 +388,62 @@ def test_a_setpoint_that_never_moves_is_no_instrument(default_flight):
     assert fit.first_stage_f == {"x": 0.0, "y": 0.0, "yaw": 0.0}
     assert all("first-stage F 0.0" in why for why in fit.method.values())
     assert np.isfinite([fit.values[k] for k in ROTATIONAL]).all()
+
+
+# --- one flight's prediction ---------------------------------------------------------------
+
+
+def test_predict_matches_the_fit_curves(default_flight, default_fit):
+    samples, geometry = default_flight
+    out = predict(samples, geometry, default_fit.values, default_fit.trims[0])
+    assert out.dynamic and set(out.measured) == set(out.predicted) == set(default_fit.curves)
+    for channel, (t, measured, predicted) in default_fit.curves.items():
+        assert np.allclose(out.t, t, rtol=0.0, atol=1e-12), channel
+        assert np.allclose(out.measured[channel], measured, rtol=0.0, atol=1e-12), channel
+        assert np.allclose(out.predicted[channel], predicted, rtol=0.0, atol=1e-12), channel
+    assert out.drive.shape == out.rate.shape == (3, len(out.t))
+    assert out.stretch.shape == out.command_sum.shape == out.t.shape
+
+
+def test_predict_drive_integrates_to_the_rate():
+    """Without noise the model is the flight: the drive minus the damping on the rate plus the
+    trim, integrated over 1 s from the measured rate, stays on the measured rate."""
+    samples, geometry = flight(gyro_feedback_noise=0.0, wdot_noise=0.0)
+    true = truth()
+    out = predict(samples, geometry, true, MODEL_KNOBS["trim"])
+    damping, trim = np.asarray(MODEL_KNOBS["damping"]), np.asarray(MODEL_KNOBS["trim"])
+    rhs = out.drive - damping[:, None] * out.rate + trim[:, None]
+    worst = np.zeros(3)
+    for i0, i1 in fit_module._pieces(out.stretch):
+        t = out.t[i0:i1]
+        # 1 s windows, the first 1 s in (past the band's edge transient), to 1 s before the end
+        for start in np.arange(t[0] + 1.0, t[-1] - 2.0, 1.0):
+            k0, k1 = np.searchsorted(t, [start, start + 1.0]) + i0
+            dt = np.diff(out.t[k0:k1 + 1])
+            steps = 0.5 * (rhs[:, k0:k1] + rhs[:, k0 + 1:k1 + 1]) * dt
+            integrated = out.rate[:, k0][:, None] + np.cumsum(steps, axis=1)
+            worst = np.maximum(worst, np.abs(integrated - out.rate[:, k0 + 1:k1 + 1]).max(axis=1))
+    assert np.all(worst < 0.02), worst
+
+
+def test_predict_without_a_coefficient(default_flight):
+    samples, geometry = default_flight
+    true = truth()
+    full = predict(samples, geometry, true, MODEL_KNOBS["trim"])
+    partial = predict(samples, geometry, {**true, "eff_x": float("nan")}, MODEL_KNOBS["trim"])
+    assert set(partial.measured) == set(partial.predicted) == {"z", "y", "yaw"}
+    assert np.isnan(partial.drive[0]).all()
+    assert np.allclose(partial.drive[1:], full.drive[1:])
+    for channel in ("z", "y", "yaw"):
+        assert np.array_equal(partial.measured[channel], full.measured[channel]), channel
+        assert np.array_equal(partial.predicted[channel], full.predicted[channel]), channel
+
+
+def test_predict_takes_v_ref(default_flight):
+    samples, geometry = default_flight
+    values = {**truth(), "c": 1.0}
+    median = float(np.median(samples.voltage))
+    at_median = predict(samples, geometry, values)
+    higher = predict(samples, geometry, values, v_ref=1.05 * median)
+    ratio = np.sqrt(np.mean(higher.predicted["z"] ** 2) / np.mean(at_median.predicted["z"] ** 2))
+    assert ratio == pytest.approx(0.95, abs=0.005)

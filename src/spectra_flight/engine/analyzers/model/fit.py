@@ -78,7 +78,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -162,6 +162,25 @@ class ModelFit:
     # coefficient -> AT_BOUND: pinned at a bound in the fit and every resample (no cap on the
     # grade, unlike a note: the interval is right, it is the bound that holds it)
     at_bound: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, eq=False)
+class Prediction:
+    """One flight's measured and predicted channels at given coefficients (predict)."""
+
+    t: np.ndarray  # (n,) s, the fit's time base (its decimated samples)
+    stretch: np.ndarray  # (n,) int, gap-free pieces
+    dynamic: bool  # False: only "z" is present below
+    measured: dict[str, np.ndarray]  # CHANNELS present -> (n,), filtered as the fit sees it
+    # same keys, same filters; the rotational ones include the damping on the measured rate
+    # and the trim
+    predicted: dict[str, np.ndarray]
+    # (3, n) rad/s^2: eff_i times axis i's torque regressor, through the zero-phase
+    # FIT_BAND_HZ low-pass only (no derivative filter, no damping, no trim); a nan row where
+    # eff_i is nan. None when the flight is not dynamic
+    drive: np.ndarray | None
+    rate: np.ndarray | None  # (3, n) rad/s, measured, through the same zero-phase low-pass
+    command_sum: np.ndarray  # (n,) summed effective command per rotor (unfiltered)
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -273,7 +292,8 @@ class _Flight:
     """One flight's kept samples, its fixed filtered signals and its per-block sums."""
 
     def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int,
-                 fit_rate_hz: float = FIT_RATE_HZ, instruments: bool = False):
+                 fit_rate_hz: float = FIT_RATE_HZ, instruments: bool = False,
+                 v_ref: float | None = None):
         if s.u.shape[1] != g.count:
             raise ValueError(f"{s.u.shape[1]} motor commands for {g.count} rotors")
         # The fit runs on every `step`-th sample of the stretches of at least MIN_STRETCH_S: the
@@ -308,7 +328,7 @@ class _Flight:
         self.v_ratio: np.ndarray | None = None
         if s.voltage is not None and self.n:
             volts = s.voltage[keep]
-            self.v_ref = float(np.median(volts))
+            self.v_ref = float(np.median(volts)) if v_ref is None else float(v_ref)
             self.v_ratio = volts / self.v_ref
         if self.n == 0:
             return
@@ -329,6 +349,8 @@ class _Flight:
         self.w_z = measured(s.w_z[None, :], accel_log)[0]
         self.wdot = measured(np.ascontiguousarray(s.wdot.T))
         self.w = measured(np.ascontiguousarray(s.w.T), dgyro_log)
+        # the body rates through the band alone, what the prediction's drive integrates to
+        self.w_band = measured(np.ascontiguousarray(s.w.T)) if self.dynamic else None
         # the instruments: (3, k, n) per axis, the rate setpoint at each of IV_DELAYS_S and its
         # derivative, through the measured rates' filters
         self.z: np.ndarray | None = None
@@ -382,14 +404,19 @@ class _Flight:
     def _block_sums(self, rows: np.ndarray) -> np.ndarray:
         return np.add.reduceat(rows, self.starts, axis=1).T
 
-    def filtered(self, tau_d: float, tau_m: float, c: float) -> tuple[np.ndarray, np.ndarray]:
-        """(4, n) filtered sums of the linear and the square effective commands (A, B), times
-        (V/V_ref)^c: rows the specific force's sum, then the roll, pitch and yaw torques."""
+    def commands(self, tau_d: float, tau_m: float, c: float) -> tuple[np.ndarray, np.ndarray]:
+        """The effective commands ub (n, N), and the unfiltered (8, n) sums of the linear and
+        the square ones times (V/V_ref)^c: A0 B0 A1 A2 A3 B1 B2 B3."""
         ub = effective_command(self.u, self.t, self.stretch, tau_d, tau_m)
-        # (8, n): A0 B0 A1 A2 A3 B1 B2 B3
         rows = self._spread @ np.concatenate([ub, ub * ub], axis=1).T
         if self.v_ratio is not None and c != 0.0:
             rows *= np.exp(c * self._log_v)
+        return ub, rows
+
+    def filtered(self, tau_d: float, tau_m: float, c: float) -> tuple[np.ndarray, np.ndarray]:
+        """(4, n) filtered sums of the linear and the square effective commands (A, B), times
+        (V/V_ref)^c: rows the specific force's sum, then the roll, pitch and yaw torques."""
+        _, rows = self.commands(tau_d, tau_m, c)
         rows[:2] = _causal(self.accel, rows[:2], self.pieces)
         if self.dynamic:
             rows[2:] = _causal(self.dgyro, rows[2:], self.pieces)
@@ -960,7 +987,8 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
 
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
-                    curves=_curves(p.flights[0], x_star, values, trims[0]), notes=notes,
+                    curves=_curves(_prediction(p.flights[0], values, trims[0], thr_mdl_fac)),
+                    notes=notes,
                     fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage,
                     at_bound=at_bound)
 
@@ -999,15 +1027,60 @@ def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, floa
     return per_rotor, ((1.0 - a) * a_part + a * b_part)[1:]
 
 
-def _curves(f: _Flight, x: np.ndarray, values: dict[str, float], trim: np.ndarray
-            ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Measured and predicted channels of one flight, filtered as the fit saw them."""
-    a_part, b_part = f.filtered(float(x[0]), float(x[1]), float(x[3]))
-    reg = (1.0 - x[_A]) * a_part + x[_A] * b_part
-    out = {"z": (f.t, f.f_z, -values["thrust_per_kg"] * reg[0] - values["mu_z"] * f.w_z)}
+def predict(s: ModelSamples, g: RotorGeometry, values: Mapping[str, float],
+            trim: Sequence[float] | None = None, v_ref: float | None = None,
+            fit_rate_hz: float = FIT_RATE_HZ) -> Prediction:
+    """One flight's measured and predicted channels at the coefficients `values` (KEYS), on
+    the fit's time base and through its filters (what ModelFit.curves holds for its first
+    flight). A nan or missing coefficient of a channel leaves that channel out; tau_d and
+    tau_m nan are 0 and lag_total, when finite, the lag (delay and lag as one first-order
+    lag); a nan `a` is the samples' THR_MDL_FAC, a nan `c` 0. `trim` None: zeros. `v_ref`
+    None: the samples' median voltage over the kept samples, as the fit takes it."""
+    f = _Flight(s, g, 0, fit_rate_hz, v_ref=v_ref)
+    if f.n == 0:
+        raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to predict")
+    return _prediction(f, values, trim, float(s.thr_mdl_fac))
+
+
+def _curves(p: Prediction) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    return {ch: (p.t, p.measured[ch], p.predicted[ch]) for ch in p.measured}
+
+
+def _value(values: Mapping[str, float], key: str) -> float:
+    return float(values.get(key, math.nan))
+
+
+def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] | None,
+                thr_mdl_fac: float = math.nan) -> Prediction:
+    """predict on a built flight: the one definition of what the model predicts, which
+    ModelFit.curves comes from too."""
+    tau_d, tau_m = _value(values, "tau_d"), _value(values, "tau_m")
+    if not (math.isfinite(tau_d) and math.isfinite(tau_m)):
+        lag = _value(values, "lag_total")
+        tau_d, tau_m = 0.0, (lag if math.isfinite(lag) else 0.0)
+    a, c = _value(values, "a"), _value(values, "c")
+    a = a if math.isfinite(a) else thr_mdl_fac
+    c = c if math.isfinite(c) else 0.0
+    trim = np.zeros(3) if trim is None else np.asarray(trim, dtype=np.float64)
+    a_part, b_part = f.filtered(tau_d, tau_m, c)
+    reg = (1.0 - a) * a_part + a * b_part
+    measured, predicted = {}, {}
+    thrust, mu_z = _value(values, "thrust_per_kg"), _value(values, "mu_z")
+    if math.isfinite(thrust) and math.isfinite(mu_z):
+        measured["z"], predicted["z"] = f.f_z, -thrust * reg[0] - mu_z * f.w_z
+    ub, rows = f.commands(tau_d, tau_m, c)
+    drive = rate = None
     if f.dynamic:
+        torque = _zero_phase(f.band, (1.0 - a) * rows[2:5] + a * rows[5:8], f.pieces)
+        drive = np.full((3, f.n), math.nan)
         for i, (ch, axis) in enumerate((("x", "x"), ("y", "y"), ("yaw", "z"))):
-            predicted = (values[f"eff_{axis}"] * reg[i + 1]
-                         - values[f"damp_{axis}"] * f.w[i] + trim[i])
-            out[ch] = (f.t, f.wdot[i], predicted)
-    return out
+            eff, damp = _value(values, f"eff_{axis}"), _value(values, f"damp_{axis}")
+            if math.isfinite(eff):
+                drive[i] = eff * torque[i]
+            if math.isfinite(eff) and math.isfinite(damp):
+                measured[ch] = f.wdot[i]
+                predicted[ch] = eff * reg[i + 1] - damp * f.w[i] + trim[i]
+        rate = f.w_band
+    return Prediction(t=f.t, stretch=f.stretch, dynamic=f.dynamic, measured=measured,
+                      predicted=predicted, drive=drive, rate=rate,
+                      command_sum=ub.sum(axis=1) / ub.shape[1])
