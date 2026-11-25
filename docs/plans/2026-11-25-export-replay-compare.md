@@ -47,6 +47,13 @@ simulated flights by hand (about 10 minutes each), Task 5 one.
   before each segment; the first `SKIP_S = 2.0` of each segment is flown and not compared.
 - **Compare:** verdict `agrees` at a normalised difference of at most `AGREE = 0.3` (starting
   value; Task 7 sets it from the SIH floors and records it).
+  2026-11-26, Task 7 (the [record](../design/2026-11-25-validation-export-multicopter-record.md)'s R-30 to R-36):
+  `AGREE` 0.3 and `QUIET` (1°, 0.05 rad/s) kept, measured against the SIH floors; the body
+  rates low-passed at `RATE_LOWPASS_HZ = 5.0` on both logs, the simulated stretch ending at what
+  was flown; yaw absolute and wrapped, without the samples where the real log fed yaw forward
+  (`YAW_FF_MIN_RAD_S = 0.01`, `YAW_FF_SETTLE_S = 2.0`); `thrust_pct` and `drag_1_s` one fit of
+  the speed difference over all segments from `VERTICAL_SKIP_S = 0.5` s, per segment the
+  thrust error at that drag.
 - **Files written by the engine:** UTF-8, LF, POSIX paths inside them, atomic writes, fixed
   key order. Numbers at 6 significant figures.
 - **Tests:** the task's own files while working; the full suite before the commits of Tasks
@@ -581,7 +588,9 @@ def format_comparison(c: Comparison) -> list[str]
   model milestone's acceptance (thrust and inertia-from-effectiveness as its record's
   table); record what is outside and why.
 - [ ] **Step 2: Fly six replays of `stock-1`'s plan** (`replay-plan stock-1 --to sih`), each
-  into `spike/sitl-logs/<name>/`, and `compare` each with `stock-1`:
+  into `spike/sitl-logs/<name>/`, and `compare` each with `stock-1` (2026-11-26: flown by the
+  controller with `spike/sitl-logs/replay-batch.sh` while Tasks 5 and 6 were reviewed; no
+  segment of any run was cut, `replay-changed` included: the record's R-32):
   - `replay-same-1`, `replay-same-2`: `PLAN` only, stock physics (the same-vehicle floor,
     twice, for its spread);
   - `replay-inertia`: `PLAN` with a new `params/inertia-changed.params` (`SIH_IXX 0.04`,
@@ -600,6 +609,9 @@ def format_comparison(c: Comparison) -> list[str]
   signals separate; do not pick a threshold between overlapping values. Note the thrust: the
   changed vehicle has 7 N against 5 N per rotor, so the replayed thrust climbs it out of the
   band; the record states how many segments were cut and that this is the expected result.
+  2026-11-26 (the record's R-32, R-34): SIH's vertical drag holds the climb near 4 m/s and no
+  segment was cut; yaw rate's axis is "not compared" on `stock-1` once the real flight's yaw
+  feed-forward is left out, so the yaw axis is judged on the yaw angle.
 - [ ] **Step 4: Failing `sitllog` tests** with the recorded numbers as bounds.
   - `test_the_same_vehicle_is_the_floor`: both `replay-same` runs: every compared signal
     "agrees"; `thrust_pct` within the recorded band.

@@ -32,6 +32,9 @@ def _build() -> dict[str, list[str]]:
     # The collective thrust demand that goes with q_d: body z, normalised, negative up (-1..0);
     # what an Offboard attitude setpoint sets
     table["attitude_setpoint.thrust_z"] = ["vehicle_attitude_setpoint.thrust_body[2]"]
+    # The yaw rate the attitude controller feeds forward with the setpoint (rad/s, about the
+    # world z axis; NaN for none, as Offboard attitude setpoints sent without it)
+    table["attitude_setpoint.yaw_sp_move_rate"] = ["vehicle_attitude_setpoint.yaw_sp_move_rate"]
 
     # vehicle_local_position, NED frame
     for axis in "xyz":

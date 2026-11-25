@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from scipy.integrate import cumulative_trapezoid
-from scipy.optimize import lsq_linear
+from scipy.optimize import minimize_scalar
 
 from . import topic_map
 from .analyzers import tuning
@@ -42,12 +42,24 @@ SIGNALS = ("roll", "pitch", "yaw", "roll_rate", "pitch_rate", "yaw_rate")
 # unfiltered it makes two flights of one vehicle differ (normalised 0.47 and 0.51 on the
 # synthetic pair, 0.59, 0.36 and 0.36 on an SIH pair). A starting value, like AGREE
 RATE_LOWPASS_HZ = 5.0
-# The filtered stretch reaches this far beyond the compared span, so the filter's edges lie
-# outside it
+# The filtered stretch starts this far before the compared span, so the filter's edge lies
+# outside it; it reaches as far past the span's end on the real side only (the simulated log
+# is in Hold after what was flown, and its levelling must not leak into the span)
 _RATE_PAD_S = 1.0
-# The thrust fit starts this long after a segment's start: only the first half second, while
-# the simulated vehicle tilts from its hover to the setpoint, is left out (the transient of the
-# speed difference is where the thrust and the drag separate)
+# Where the real flight's attitude setpoint carried a yaw feed-forward
+# (vehicle_attitude_setpoint.yaw_sp_move_rate: missions' and manual flight's turns), the replay
+# cannot follow it: an Offboard attitude setpoint sent with MAVSDK's set_attitude carries none,
+# and PX4's yaw attitude loop alone lags a ramp by its rate over MC_YAW_P (45 deg/s at 2.8: 16
+# deg; 17 to 18 deg measured on SIH). Those samples, and YAW_FF_SETTLE_S after, are left out of
+# yaw and yaw rate. Over YAW_FF_MIN_RAD_S: a feed-forward that small leaves a lag of 0.2 deg at
+# MC_YAW_P 2.8, under QUIET's 1 deg. The lag decays with about 1 / MC_YAW_P (0.36 s at 2.8):
+# 2 s leaves under 1 % of it
+YAW_FF_MIN_RAD_S = 0.01
+YAW_FF_SETTLE_S = 2.0
+FEED_FORWARD_NOTE = ("the real flight's yaw feed-forward, which an Offboard attitude replay "
+                     "does not carry")
+# The thrust fit starts this long after each segment's start: only the first half second, while
+# the simulated vehicle tilts from its hover to the setpoint, is left out
 VERTICAL_SKIP_S = 0.5
 MAX_DRAG_1_S = 5.0  # the fitted vertical drag's bound
 MATCH_SHIFT_S = 1.0  # a segment is looked for this far either side of its span's start
@@ -67,6 +79,7 @@ _QUIET_OF = {name: QUIET["angle_deg" if _UNITS[name] == "deg" else "rate_rad_s"]
 # What compare reads of each log, besides the flight's segmentation and the tuning job's topics
 REQUIRED_TOPICS: set[str] = topic_map.topics_for([
     *(f"attitude_setpoint.q{i}" for i in range(4)), "attitude_setpoint.thrust_z",
+    "attitude_setpoint.yaw_sp_move_rate",
     *(f"attitude.q{i}" for i in range(4)), *(f"rate.{a}.measured" for a in topic_map.AXES),
     "velocity.z",
 ])
@@ -105,7 +118,8 @@ class Comparison:
     compared_s: float
     signals: dict[str, SignalComparison]  # SIGNALS, pooled over the segments
     per_segment: list[dict[str, SignalComparison]]  # one per entry of segments
-    # {"dv_diff_m_s", "thrust_pct", "drag_1_s": means over the segments, "per_segment": [...]}
+    # {"dv_diff_m_s": the mean over the segments, "thrust_pct", "drag_1_s": one fit over all
+    # of them, "per_segment": [{"index", "dv_diff_m_s", "thrust_pct"}]}
     vertical: dict
     measures: list[dict]  # {"name", "real", "sim", "difference", "spread"}
 
@@ -186,7 +200,8 @@ def place(plan: Plan, sim: AnalysisContext) -> list[Placed]:
 
 
 def _attitude(ctx: AnalysisContext) -> dict[str, Series] | None:
-    """Roll, pitch and yaw (ZYX Euler angles, deg; yaw unwrapped) of the log's attitude."""
+    """Roll, pitch and yaw (ZYX Euler angles, deg; yaw unwrapped, so that it interpolates
+    across the wrap) of the log's attitude."""
     signals = [topic_map.get(ctx.log, f"attitude.q{i}") for i in range(4)]
     if any(s is None for s in signals):
         return None
@@ -221,16 +236,46 @@ def _signals(ctx: AnalysisContext) -> dict[str, Series | None]:
 @dataclass
 class _Sums:
     """A signal's sums over compared samples: of the squared difference, of the real signal's
-    squares about its segment's mean, and the sample count."""
+    squares about its segment's mean, and the sample count; and the samples left out for the
+    real flight's yaw feed-forward."""
 
     diff: float = 0.0
     spread: float = 0.0
     n: int = 0
+    left_out: int = 0
 
     def add(self, other: _Sums) -> None:
         self.diff += other.diff
         self.spread += other.spread
         self.n += other.n
+        self.left_out += other.left_out
+
+
+FreeOf = Callable[[np.ndarray], np.ndarray]  # times -> True where no feed-forward was at work
+
+
+def _feed_forward_free(ctx: AnalysisContext) -> FreeOf | None:
+    """Of the real log: True at the times more than YAW_FF_SETTLE_S after the end of every
+    stretch where its yaw feed-forward was over YAW_FF_MIN_RAD_S (each sample held until the
+    next; NaN, PX4's "none", read as 0); None when the log has no feed-forward field, or it
+    never was over the limit."""
+    signal = topic_map.get(ctx.log, "attitude_setpoint.yaw_sp_move_rate")
+    if signal is None:
+        return None
+    t = np.asarray(signal.t, dtype=np.float64)
+    ff = np.nan_to_num(np.asarray(signal.y, dtype=np.float64))
+    active = np.flatnonzero(np.abs(ff) > YAW_FF_MIN_RAD_S)
+    if len(active) == 0:
+        return None
+    starts = t[active]
+    ends = t[np.minimum(active + 1, len(t) - 1)]
+
+    def free(times: np.ndarray) -> np.ndarray:
+        j = np.searchsorted(starts, times, side="right") - 1
+        last_end = np.where(j >= 0, ends[np.clip(j, 0, None)], -np.inf)
+        return times > last_end + YAW_FF_SETTLE_S
+
+    return free
 
 
 def _lowpassed(series: Series, t0: float, t1: float) -> Series:
@@ -248,67 +293,120 @@ def _lowpassed(series: Series, t0: float, t1: float) -> Series:
     return t, _zero_phase(sos, y[None, :], [(0, len(t))])[0]
 
 
-def _segment_sums(name: str, real: Series, sim: Series, p: Placed) -> _Sums | None:
+def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
+                  free: FreeOf | None = None) -> _Sums | None:
+    """The sums of one signal over one segment's compared span; for yaw and yaw rate, without
+    the samples free marks as fed forward (None: none is)."""
     offset = p.t0_sim - p.t0_real
     if name.endswith("_rate"):  # filtered over a stretch wider than the compared span
-        lo, hi = SKIP_S - _RATE_PAD_S, p.flown_s + _RATE_PAD_S
-        real = _lowpassed(real, p.t0_real + lo, p.t0_real + hi)
-        sim = _lowpassed(sim, p.t0_sim + lo, p.t0_sim + hi)
+        lo = SKIP_S - _RATE_PAD_S
+        real = _lowpassed(real, p.t0_real + lo, p.t0_real + p.flown_s + _RATE_PAD_S)
+        sim = _lowpassed(sim, p.t0_sim + lo, p.t0_sim + p.flown_s)
         if len(real[0]) < 2 or len(sim[0]) < 2:
             return None
     t_r, y_r = real
     t_s, y_s = sim
     inside = (t_r >= p.t0_real + SKIP_S) & (t_r <= p.t0_real + p.flown_s)
     inside &= (t_r + offset >= t_s[0]) & (t_r + offset <= t_s[-1])
+    left_out = 0
+    if free is not None and name in ("yaw", "yaw_rate"):
+        kept = inside & free(t_r)
+        left_out = int(inside.sum() - kept.sum())
+        inside = kept
     if inside.sum() < 2:
-        return None
+        return _Sums(left_out=left_out) if left_out else None
     x_r = y_r[inside]
     x_s = np.interp(t_r[inside] + offset, t_s, y_s)
-    if name == "yaw":  # relative to each log's own yaw SKIP_S into the segment
-        x_r = x_r - np.interp(p.t0_real + SKIP_S, t_r, y_r)
-        x_s = x_s - np.interp(p.t0_sim + SKIP_S, t_s, y_s)
-    return _Sums(float(np.sum((x_s - x_r) ** 2)), float(np.sum((x_r - x_r.mean()) ** 2)),
-                 int(inside.sum()))
+    diff = x_s - x_r
+    if name == "yaw":  # absolute: both PX4s track the same yaw setpoint, each in its estimate
+        diff = (diff + 180.0) % 360.0 - 180.0
+    return _Sums(float(np.sum(diff ** 2)), float(np.sum((x_r - x_r.mean()) ** 2)),
+                 int(inside.sum()), left_out)
 
 
 def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
+    left = ""
+    if sums is not None and sums.left_out:
+        share = 100.0 * sums.left_out / (sums.left_out + sums.n)
+        left = f"{share:.0f} % of the samples left out: {FEED_FORWARD_NOTE}"
     if sums is None or sums.n == 0:
-        return SignalComparison(None, None, "not compared", why_not)
+        return SignalComparison(None, None, "not compared", left or why_not)
     rms_diff = math.sqrt(sums.diff / sums.n)
     rms_real = math.sqrt(sums.spread / sums.n)
     quiet = _QUIET_OF[name]
     unit = _UNITS[name]
     if rms_real < quiet:
+        note = f"too little motion: {rms_real:.3g} {unit} RMS, under {quiet:g} {unit}"
         return SignalComparison(rms_diff, None, "not compared",
-                                f"too little motion: {rms_real:.3g} {unit} RMS, under "
-                                f"{quiet:g} {unit}")
+                                "; ".join(filter(None, (note, left))))
     normalised = rms_diff / rms_real
     return SignalComparison(rms_diff, normalised, "agrees" if normalised <= AGREE else "differs",
-                            "")
+                            left)
 
 
 # --- the vertical --------------------------------------------------------------------------
 
 
-def thrust_fit(t: np.ndarray, d: np.ndarray) -> tuple[float, float]:
-    """(c, mu) of d(t) - d(0) = c t - mu integral_0^t d, by least squares with 0 <= mu <=
-    MAX_DRAG_1_S; d the simulated minus the real vertical speed (m/s, down positive), t from the
-    fit's start.
+@dataclass(frozen=True)
+class _VerticalSpan:
+    """One segment's vertical samples from VERTICAL_SKIP_S to its end, at the real log's times
+    t (s, from the first): d, the simulated minus the real vertical speed (m/s, down positive),
+    and inc, the real vehicle's vertical thrust acceleration integrated over each sample step,
+    g dt - dv_real; and the change of vertical speed from SKIP_S to the end, simulated minus
+    real."""
 
-    Both vehicles obey v_z' = g - (thrust acceleration) - mu v_z, so their difference obeys
-    d' = c - mu d with c = -eps g for a relative thrust error eps, whatever speed each started
-    with. It assumes the two have about the same vertical drag mu."""
-    tau = t - t[0]
-    integral = cumulative_trapezoid(d, t, initial=0.0)
-    design = np.column_stack([tau, -integral])
-    fit = lsq_linear(design, d - d[0], bounds=([-np.inf, 0.0], [np.inf, MAX_DRAG_1_S]))
-    return float(fit.x[0]), float(fit.x[1])
+    index: int
+    t: np.ndarray
+    d: np.ndarray
+    inc: np.ndarray
+    dv_diff_m_s: float
+
+    def response(self, mu: float) -> tuple[np.ndarray, np.ndarray]:
+        """(x, y) at the drag mu: x the thrust acceleration through the first-order lag of the
+        drag, integral_t0^t e^(-mu (t - s)) a_T(s) ds (each step's increment at its middle), y
+        the start's speed difference decaying, d(t0) e^(-mu (t - t0)); the model's d is
+        y - eps x."""
+        mid = 0.5 * (self.t[:-1] + self.t[1:])
+        x = np.concatenate([[0.0], np.cumsum(self.inc * np.exp(mu * mid))]) * np.exp(-mu * self.t)
+        return x, self.d[0] * np.exp(-mu * self.t)
 
 
-def _vertical(real: Series | None, sim: Series | None, p: Placed) -> dict | None:
-    """The segment's vertical entry: the change of vertical speed from SKIP_S to the end,
-    simulated minus real (m/s, down positive), and the thrust error and drag of thrust_fit from
-    VERTICAL_SKIP_S; None without the speeds."""
+def _eps_at(spans: list[_VerticalSpan], mu: float) -> tuple[float, float]:
+    """(eps, the residual sum of squares) of the spans at the drag mu: eps by linear least
+    squares on d - y = -eps x."""
+    pairs = [s.response(mu) for s in spans]
+    x = np.concatenate([x for x, _ in pairs])
+    rest = np.concatenate([s.d - y for s, (_, y) in zip(spans, pairs, strict=True)])
+    xx = float(np.sum(x * x))
+    eps = -float(np.sum(x * rest)) / xx if xx > 0.0 else 0.0
+    return eps, float(np.sum((rest + eps * x) ** 2))
+
+
+def thrust_fit(spans: list[_VerticalSpan]) -> tuple[float, float]:
+    """(eps, mu): the simulated vehicle's relative thrust error and the vertical drag, one of
+    each over every span, 0 <= mu <= MAX_DRAG_1_S, by least squares on the speed difference
+    itself: d(t) = d(t0) e^(-mu (t - t0)) - eps integral_t0^t e^(-mu (t - s)) a_T(s) ds (eps
+    linear at each mu, mu by a bounded search).
+
+    Both vehicles obey v_z' = g - a_T - mu v_z (NED), the simulated one with (1 + eps) a_T, so
+    d' = -eps a_T - mu d whatever speed each started with. a_T, the real vehicle's vertical
+    thrust acceleration, is taken as g - v_z,real': a thrust error scales the thrust that was
+    commanded, which varies through a flight. It assumes the two have the same vertical drag,
+    and leaves the real vehicle's own drag term (mu v_z,real) out of a_T: small where it holds
+    its height. One fit over all segments, because within one segment the speed difference
+    settles at -eps a_T / mu after about 1 / mu, and only its first second tells eps from mu.
+    The model's own d is compared, not the equation's integral form (d(t) - d(t0) = -eps
+    integral a_T - mu integral d): there any small mismatch of eps / mu (a slower motor, a drag
+    a few per cent off) builds up over the segment, the late samples outweigh the rest and the
+    fit lowers mu to cut it; it read SIH's +40 % as +11 %, a synthetic +40 % as +30 %."""
+    res = minimize_scalar(lambda mu: _eps_at(spans, mu)[1], bounds=(0.0, MAX_DRAG_1_S),
+                          method="bounded", options={"xatol": 1e-4})
+    mu = float(res.x)
+    return _eps_at(spans, mu)[0], mu
+
+
+def _vertical_span(real: Series | None, sim: Series | None, p: Placed) -> _VerticalSpan | None:
+    """The segment's vertical samples; None without the speeds."""
     if real is None or sim is None:
         return None
     t_r, v_r = real
@@ -319,16 +417,27 @@ def _vertical(real: Series | None, sim: Series | None, p: Placed) -> dict | None
     inside &= (t_r + offset >= t_s[0]) & (t_r + offset <= t_s[-1])
     if inside.sum() < 3:
         return None
-    t = t_r[inside]
-    d = np.interp(t + offset, t_s, v_s) - v_r[inside]
-    c, mu = thrust_fit(t, d)
+    t, v = t_r[inside], v_r[inside]
+    d = np.interp(t + offset, t_s, v_s) - v
+    inc = GRAVITY * np.diff(t) - np.diff(v)
 
     def change(ts: np.ndarray, vs: np.ndarray, start: float) -> float:
         return float(np.interp(start + p.flown_s, ts, vs) - np.interp(start + SKIP_S, ts, vs))
 
     dv = change(t_s, v_s, p.t0_sim) - change(t_r, v_r, p.t0_real)
-    return {"index": p.index, "dv_diff_m_s": dv, "thrust_pct": -100.0 * c / GRAVITY,
-            "drag_1_s": mu}
+    return _VerticalSpan(p.index, t - t[0], d, inc, dv)
+
+
+def _vertical(spans: list[_VerticalSpan]) -> dict:
+    """The vertical block: the mean change of vertical speed, the pooled thrust error (per
+    cent) and drag, and per segment its change of speed and its thrust error at that drag."""
+    if not spans:
+        return {"dv_diff_m_s": None, "thrust_pct": None, "drag_1_s": None, "per_segment": []}
+    eps, mu = thrust_fit(spans)
+    return {"dv_diff_m_s": float(np.mean([s.dv_diff_m_s for s in spans])),
+            "thrust_pct": 100.0 * eps, "drag_1_s": mu,
+            "per_segment": [{"index": s.index, "dv_diff_m_s": s.dv_diff_m_s,
+                             "thrust_pct": 100.0 * _eps_at([s], mu)[0]} for s in spans]}
 
 
 # --- the measures --------------------------------------------------------------------------
@@ -364,10 +473,6 @@ def _log_name(ctx: AnalysisContext, fallback: str) -> str:
     return Path(ctx.log.path).name if ctx.log.path is not None else fallback
 
 
-def _mean(values: list[float]) -> float | None:
-    return float(np.mean(values)) if values else None
-
-
 def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
                  sim_sha256: str, plan: Plan) -> Comparison:
     """The comparison of the real log with its simulated replay of the plan. Raises
@@ -384,9 +489,10 @@ def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
 
     real_signals, sim_signals = _signals(real), _signals(sim)
     real_vz, sim_vz = _series(real, "velocity.z"), _series(sim, "velocity.z")
+    free = _feed_forward_free(real)
     pooled = {name: _Sums() for name in SIGNALS}
     per_segment: list[dict[str, SignalComparison]] = []
-    vertical: list[dict] = []
+    vertical: list[_VerticalSpan] = []
     real_spans: list[tuple[float, float]] = []
     sim_spans: list[tuple[float, float]] = []
     compared_s = 0.0
@@ -404,22 +510,17 @@ def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
         row = {}
         for name in SIGNALS:
             r, s = real_signals[name], sim_signals[name]
-            sums = None if r is None or s is None else _segment_sums(name, r, s, p)
+            sums = None if r is None or s is None else _segment_sums(name, r, s, p, free)
             if sums is not None:
                 pooled[name].add(sums)
             row[name] = _judged(name, sums, "not in both logs")
         per_segment.append(row)
-        entry = _vertical(real_vz, sim_vz, p)
-        if entry is not None:
-            vertical.append(entry)
+        span = _vertical_span(real_vz, sim_vz, p)
+        if span is not None:
+            vertical.append(span)
 
     signals = {name: _judged(name, pooled[name], "not in both logs") for name in SIGNALS}
-    vertical_block = {
-        "dv_diff_m_s": _mean([v["dv_diff_m_s"] for v in vertical]),
-        "thrust_pct": _mean([v["thrust_pct"] for v in vertical]),
-        "drag_1_s": _mean([v["drag_1_s"] for v in vertical]),
-        "per_segment": vertical,
-    }
+    vertical_block = _vertical(vertical)
     measures = _side_by_side(_measures(real, real_spans), _measures(sim, sim_spans)) \
         if real_spans else []
     return Comparison(
@@ -451,6 +552,7 @@ def _comparison_json(c: Comparison) -> str:
         "agree": AGREE, "skip_s": SKIP_S, "min_compared_s": MIN_COMPARED_S,
         "quiet": {"angle_deg": QUIET["angle_deg"], "rate_rad_s": QUIET["rate_rad_s"]},
         "rate_lowpass_hz": RATE_LOWPASS_HZ,
+        "yaw_feed_forward": {"min_rad_s": YAW_FF_MIN_RAD_S, "settle_s": YAW_FF_SETTLE_S},
         "compared_s": _sig(c.compared_s),
         "segments": [
             {"index": p.index, "t0_real": _sig(p.t0_real), "t0_sim": _sig(p.t0_sim),
@@ -463,7 +565,7 @@ def _comparison_json(c: Comparison) -> str:
             "thrust_pct": _sig(c.vertical["thrust_pct"]),
             "drag_1_s": _sig(c.vertical["drag_1_s"]),
             "per_segment": [{"index": v["index"], "dv_diff_m_s": _sig(v["dv_diff_m_s"]),
-                             "thrust_pct": _sig(v["thrust_pct"]), "drag_1_s": _sig(v["drag_1_s"])}
+                             "thrust_pct": _sig(v["thrust_pct"])}
                             for v in c.vertical["per_segment"]]},
         "measures": [{"name": m["name"], "real": _sig(m["real"]), "sim": _sig(m["sim"]),
                       "difference": _sig(m["difference"]), "spread": _sig(m["spread"])}

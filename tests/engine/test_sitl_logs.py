@@ -935,3 +935,157 @@ def test_validation_stays_in_budget(sih_validation, sitl_log, tmp_path):
     results = json.loads((tmp_path / "with" / f"{path.stem}.results.json").read_text("utf-8"))
     assert results["validation"] is not None
     assert took["with"] - took["without"] < 5.0, took
+
+
+# --- export, replay and compare on SIH (the record's "The SIH replays", R-30 to R-36) -------
+#
+# stock-1's plan (replay-plan stock-1 --to sih: 10 segments, 46.0 to 187.6 s) flown by
+# run_sitl.sh with PLAN into spike/sitl-logs/<run> (spike/sitl-logs/replay-batch.sh): stock
+# physics three times (replay-smoke, replay-same-1, replay-same-2), params/inertia-changed.params
+# (replay-inertia), params/model-changed.params (replay-changed), and with EXPORT the SIH exports
+# of the stock and changed models (replay-export-stock, replay-export-changed). The plan, the
+# exports and the comparisons are made here, in a temporary folder, from the kept logs.
+SAME_VEHICLE = ("replay-smoke", "replay-same-1", "replay-same-2")
+# The same vehicle, pooled, as measured (R-30, R-35): roll rate 0.241 to 0.250 and pitch rate
+# 0.173 to 0.193 at 5 Hz (under AGREE 0.3 by 0.05: the gyro's noise against this flight's small
+# roll), roll 0.131 to 0.135, pitch 0.050 to 0.052, yaw 0.135 to 0.162 (22 % left out, R-34)
+FLOOR_AT_MOST = {"roll": 0.15, "pitch": 0.06, "yaw": 0.18, "roll_rate": 0.27, "pitch_rate": 0.21}
+# replay-inertia (inertia 0.04, 0.05, 0.06 against 0.025, 0.025, 0.03): roll rate 0.542, pitch
+# rate 0.727, yaw 0.470 differ; its roll and pitch angles, 0.243 and 0.131, still agree
+INERTIA_AT_LEAST = {"roll_rate": 0.45, "pitch_rate": 0.6, "yaw": 0.4}
+# The vertical, one fit over the ten segments (R-31): the same vehicle +0.44 to +0.71 % with a
+# drag of 0.65 to 0.77 1/s; 7 N against 5 N per rotor (+40 %) +46.2 % (drag 1.16; segments
+# +42.4 to +49.6), its export (+39.1 %: 6.957 N) +41.4 % (drag 0.98; +33.7 to +44.2)
+SAME_THRUST_PCT = (0.2, 1.0)
+CHANGED_THRUST_PCT = {"replay-changed": (43.0, 49.0), "replay-export-changed": (38.0, 45.0)}
+# The exports of the two fits against the truth (Step 1): thrust and yaw torque within 0.6 %,
+# inertia within 2.5 %, the lag 4.2 and 1.3 %, the damping 4.2 and 3.1 % low; SIH_KDV from mu_z
+# 12.9 and 6.5 % low (the model record's "mu_z 6 to 14 % low")
+EXPORT_WITHIN = {"SIH_T_MAX": 0.01, "SIH_Q_MAX": 0.01, "SIH_IXX": 0.03, "SIH_IYY": 0.03,
+                 "SIH_IZZ": 0.03, "SIH_T_TAU": 0.05, "SIH_KDW": 0.05}
+EXPORT_KDV = {"stock": (0.86, 0.88), "changed": (0.93, 0.94)}
+TRUTH_RUN = {"stock": "stock-1", "changed": "model-changed"}
+
+
+@pytest.fixture(scope="module")
+def replays(sitl_log, tmp_path_factory):
+    """run -> the comparison file of compare stock-1 RUN --plan (the plan written here)."""
+    out = tmp_path_factory.mktemp("replays")
+    plan = out / "plan"
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["replay-plan", str(sitl_log("stock-1")), "--to", "sih", "--out",
+                         str(plan)])
+    assert code == 0
+    done = {}
+
+    def get(run):
+        if run not in done:
+            path = out / f"{run}.comparison.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["compare", str(sitl_log("stock-1")), str(sitl_log(run)),
+                                 "--plan", str(plan / "plan.json"), "--out", str(path),
+                                 "--quiet"])
+            assert code == 0
+            done[run] = json.loads(path.read_text(encoding="utf-8"))
+        return done[run]
+
+    return get
+
+
+def _flown_in_full(c):
+    assert [s["note"] for s in c["segments"]] == [""] * 10, c["segments"]
+    assert c["compared_s"] == pytest.approx(121.6, abs=0.2)
+
+
+@pytest.mark.parametrize("run", SAME_VEHICLE)
+def test_the_same_vehicle_is_the_floor(replays, run):
+    """Three flights of the stock vehicle against the real one: every segment flown in full,
+    every compared signal agrees, under the bounds measured; yaw compared without the samples
+    where the real flight fed yaw forward (22 %), yaw rate quiet once they are left out."""
+    c = replays(run)
+    _flown_in_full(c)
+    for name, at_most in FLOOR_AT_MOST.items():
+        s = c["signals"][name]
+        assert s["verdict"] == "agrees" and s["normalised"] <= at_most, (name, s)
+    assert c["signals"]["yaw"]["note"].startswith("22 % of the samples left out")
+    assert c["signals"]["yaw_rate"]["verdict"] == "not compared"
+    assert c["signals"]["yaw_rate"]["note"].startswith("too little motion")
+    low, high = SAME_THRUST_PCT
+    assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+
+
+def test_a_changed_vehicle_is_caught(replays):
+    """replay-inertia differs on roll rate, pitch rate and yaw with every segment flown in full,
+    at least twice the floor; its roll and pitch angles still agree (the rates separate).
+    replay-changed (+40 % thrust) is flown in full too, none cut (the simulated drag holds its
+    climb near 4 m/s: R-32), and its thrust reads within its band; so does its export's."""
+    c = replays("replay-inertia")
+    _flown_in_full(c)
+    for name, at_least in INERTIA_AT_LEAST.items():
+        s = c["signals"][name]
+        assert s["verdict"] == "differs" and s["normalised"] >= at_least, (name, s)
+        assert s["normalised"] >= 2.0 * FLOOR_AT_MOST[name], (name, s)
+    for name in ("roll", "pitch"):
+        assert c["signals"][name]["verdict"] == "agrees", c["signals"][name]
+    assert 0.0 <= c["vertical"]["thrust_pct"] <= SAME_THRUST_PCT[1], c["vertical"]
+    for run, (low, high) in CHANGED_THRUST_PCT.items():
+        c = replays(run)
+        _flown_in_full(c)
+        assert low <= c["vertical"]["thrust_pct"] <= high, (run, c["vertical"])
+        assert 0.9 <= c["vertical"]["drag_1_s"] <= 1.3, (run, c["vertical"])  # truth 1.0
+        for name in ("roll_rate", "pitch_rate"):
+            assert c["signals"][name]["verdict"] == "differs", (run, name, c["signals"][name])
+
+
+def test_the_exported_fit_flies_like_the_vehicle(replays):
+    """The round trip: the export of the stock fit, flown, agrees on every signal that agrees at
+    the floor, within 0.03 of the floor's range, and its thrust within the floor's band."""
+    c = replays("replay-export-stock")
+    _flown_in_full(c)
+    floors = [replays(run)["signals"] for run in SAME_VEHICLE]
+    for name in FLOOR_AT_MOST:
+        s = c["signals"][name]
+        values = [f[name]["normalised"] for f in floors]
+        assert s["verdict"] == "agrees", (name, s)
+        assert min(values) - 0.03 <= s["normalised"] <= max(values) + 0.03, (name, s, values)
+    low, high = SAME_THRUST_PCT
+    assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+
+
+@pytest.fixture(scope="module")
+def sih_exports(sih_validation, tmp_path_factory):
+    """model -> the vehicle.params of export MODEL --to sih, as {name: value}."""
+    out = tmp_path_factory.mktemp("exports")
+    done = {}
+
+    def get(name):
+        if name not in done:
+            folder = out / name
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["export", str(sih_validation.model_file(name)), "--to", "sih",
+                                 "--out", str(folder)])
+            assert code == 0
+            values = {}
+            for line in (folder / "vehicle.params").read_text(encoding="utf-8").splitlines():
+                parts = line.split("#")[0].split()
+                if len(parts) == 2:
+                    values[parts[0]] = float(parts[1])
+            done[name] = values
+        return done[name]
+
+    return get
+
+
+@pytest.mark.parametrize("name", sorted(TRUTH_RUN))
+def test_the_exported_parameters_are_near_the_truth(sih_exports, sitl_log, name):
+    """Each fit exported to SIH against the parameters its run was flown with: within the model
+    milestone's acceptance (5 % thrust, 10 % inertia) and closer, as measured; SIH_KDV from
+    mu_z low, as the model record says."""
+    exported, truth = sih_exports(name), _params(sitl_log(TRUTH_RUN[name]))
+    for key in ("SIH_MASS", "SIH_L_ROLL", "SIH_L_PITCH"):
+        assert exported[key] == pytest.approx(truth[key], rel=1e-6), key
+    for key, within in EXPORT_WITHIN.items():
+        assert exported[key] == pytest.approx(truth[key], rel=within), (key, exported[key])
+    low, high = EXPORT_KDV[name]
+    assert low <= exported["SIH_KDV"] <= high and truth["SIH_KDV"] == 1.0
+    assert exported["THR_MDL_FAC"] == 0.0

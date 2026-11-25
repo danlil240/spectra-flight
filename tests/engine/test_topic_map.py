@@ -60,9 +60,11 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
     # sensor's): a drag flight whose wind came from airspeed fusion
     drag = drag_flight_log(autopilot_wind="airspeed")
     # the hover thrust estimator's topic, which no synthetic flight logs
+    # and the attitude setpoint's yaw feed-forward, which no synthetic flight logs either
     hover = dataclasses.replace(log, topics={**log.topics, ("hover_thrust_estimate", 0): {
         "timestamp": np.array([0.0, 1.0]), "hover_thrust": np.array([0.5, 0.5]),
-        "valid": np.array([1, 1], np.int8)}})
+        "valid": np.array([1, 1], np.int8)}, ("vehicle_attitude_setpoint", 0): {
+        "timestamp": np.array([0.0, 1.0]), "yaw_sp_move_rate": np.array([0.0, 0.1])}})
     unresolved = [name for name in CANONICAL if resolve(log, name) is None
                   and resolve(drag, name) is None and resolve(hover, name) is None]
     assert unresolved == []

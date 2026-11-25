@@ -186,6 +186,10 @@ EXPORT=EXPORT/ PLAN=PLAN/ ./run_sitl.sh                      PX4 flies the plan:
 spectra-flight compare LOG sim.ulg --plan PLAN/plan.json     comparison.json, a table
 ```
 
+2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-22): `replay-plan` takes no `--model` (and no
+`--vehicle`): `spectra-flight replay-plan LOG --to sih --out PLAN/`. A plan belongs to a log, as
+"Replay plan" says.
+
 ### Model file, version 2
 
 Two optional keys per entry of `flights`:
@@ -524,10 +528,19 @@ against the stock simulator for the floors and against an export):
   have no sag to compensate). A parameter the log has and v1.15.4 does not is left out and
   listed.
 
+2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-22, R-25): no vehicle file either (the allocation
+geometry written is the log's own); the allow-list is resolved against PX4 v1.15.4's own
+parameter list (its `parameters.json`, 1885 names) into `IN_TARGET`, and a log's allow-listed
+name not in it is left out and noted.
+
 Segments: in-air time where the vehicle was in a mode that produces attitude setpoints and no
 motor was saturated, cut into pieces of `--segment-s`; when they exceed `--max-s`, the pieces
 with the most setpoint activity are kept, in time order (as `analyze` chooses its model
 windows). A stretch without attitude setpoints is skipped with its reason in the plan.
+2026-11-26, Task 7 (the record's R-26): replayable time is in the air and above the fit's
+minimum height (`min_height`, 3 m on SIH); the stretch below is skipped with "below N m: taking
+off or landing". Replaying a takeoff's thrust (0.12 to 0.3 of full against a hover's 0.49) at
+60 m drops the simulated vehicle while the real one stood on the ground.
 
 ### Flying a replay
 
@@ -545,6 +558,11 @@ In `examples/sitl-gate`:
   the height leaves 15 to 150 m, and `fly.log` says which and when. Then return and land.
 - The simulated vehicle starts each segment from a hover, the real one did not, so the first
   2 s of every segment are flown but not compared.
+- 2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-28): the replay is paced by the autopilot's clock
+  (the attitude telemetry's timestamps), not the wall clock's: PX4 SIH in Docker runs about 2 %
+  slower than real time, and paced by the wall clock every Offboard span came out 0.31 s short
+  of 15 s; by the autopilot's each lasts its segment within 0.04 s. Between segments the vehicle
+  repositions over the takeoff point at 60 m facing the segment's start heading, in Hold.
 
 ### Compare
 
@@ -557,7 +575,7 @@ In `examples/sitl-gate`:
   was cut short, is reported and left out.
 - **Direct difference**, per segment and pooled, after the first 2 s: RMS difference between
   the real and the simulated roll, pitch and yaw (degrees; yaw relative to each segment's
-  start) and body rates (rad/s), and each over the RMS of the real signal about its mean.
+  start; 2026-11-26, Task 7: yaw absolute and wrapped, below) and body rates (rad/s), and each over the RMS of the real signal about its mean.
   Vertical: the difference in the change of vertical speed over the segment (m/s), and the
   per cent of thrust it corresponds to. This is the closed-loop measure of the thrust model.
 - **Measures side by side.** The tuning job runs on both logs restricted to the compared
@@ -567,6 +585,30 @@ In `examples/sitl-gate`:
   the real signal's RMS under its noise). The thresholds are set on SIH from the two floors
   (Anti-goals) and recorded; starting value, a normalised difference of 0.3.
 - Output: a table and `comparison.json`. Exit 0, 2, 3 as elsewhere.
+
+2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-30 to R-36):
+
+- **Yaw** is the absolute difference, wrapped to (−180, 180], not relative to each segment's
+  start: the replayed yaw setpoint is absolute and each PX4 tracks it in its own estimate, and
+  relative to the start a transient at 2 s became an offset for the whole segment (16.3° against
+  4.9° on one SIH segment) (R-33). The samples where the real log's attitude setpoint carried a
+  yaw feed-forward (`yaw_sp_move_rate` over 0.01 rad/s, and 2 s after) are left out of yaw and
+  yaw rate, and the signal's note says how many and why: an Offboard attitude replay does not
+  carry it, and PX4's yaw loop alone lags a 45°/s turn by 17 to 18° (R-34). On SIH's `stock-1`
+  that leaves out 22 % of the samples, and yaw rate is then too quiet to compare.
+- **The body rates** of both logs go through a zero-phase low-pass at 5 Hz before they are
+  differenced (the gyros' independent noise made one vehicle differ from itself: 0.59 on roll
+  rate unfiltered); the angles are not filtered (R-30, R-36).
+- **The vertical**: the change of vertical speed per segment as above, and one relative thrust
+  error and one vertical drag fitted over all segments to the speed difference itself, d(t) =
+  d(t₀) e^(−μ(t−t₀)) − ε ∫ e^(−μ(t−s)) a_T(s) ds, with the real vehicle's vertical thrust
+  acceleration a_T = g − v̇_z,real, from 0.5 s into each segment; `thrust_pct` = 100·ε, and per
+  segment ε with μ held (R-31). With drag the speed difference settles at −ε·a_T / μ, so the
+  plain difference over a segment cannot give the thrust.
+- **The thresholds** stay at `AGREE` 0.3, `QUIET` 1° and 0.05 rad/s, measured against the two
+  floors (R-35): the same vehicle agrees on every compared signal (0.250 at most, roll rate);
+  a vehicle with 1.6 and 2 times the inertia differs on the rates (0.542, 0.727) and on yaw
+  (0.470); its roll and pitch angles still agree (0.243, 0.131).
 
 ### Proof
 
@@ -609,6 +651,15 @@ and aggressive parts):
    difference the method can show) and with `model-changed.params` (it must show).
 4. The round trip: replay `stock-1` with the export of the `model-stock` fit: at or near the
    same-vehicle floor.
+
+2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s "Export, replay and compare"): what the runs showed.
+Item 2: thrust and yaw torque within 0.6 %, inertia within 2.5 %, the lag within 4.2 %;
+`SIH_KDV` 12.9 and 6.5 % low (the fits' `mu_z`). Item 3: three stock replays agree on every
+compared signal; a vehicle with only its inertia changed (`params/inertia-changed.params`)
+differs on roll rate, pitch rate and yaw; `model-changed.params` (+40 % thrust) differs on the
+rates and reads +46.2 % thrust, no segment cut; its export +41.4 % (truth +39.1 %). Item 4: the
+export of the stock fit lands inside the same-vehicle runs' range on every signal, thrust
++0.62 % (the same vehicle +0.4 to +0.7 %). Yaw rate is not compared on this flight (R-34).
 
 **Gazebo:**
 
@@ -668,6 +719,9 @@ goes to the record as not done (Claude's call).
   60 m start, the height band and the 15 s segments are sized for that; a model whose thrust is
   about 4 % low or 8 % high (before drag slows it) cuts segments short, and that is reported
   as the result it is.
+  2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-32): drag does slow it. On SIH (vertical drag
+  1.0 1/s at 1 kg) a +40 % thrust climbs at about 4 m/s at most, about 55 m in 15 s from 60 m:
+  no segment of the +40 % replay of `stock-1` was cut.
 - **Vertical drag in Gazebo.** The motor model's drag acts across the rotor axis only, so
   `mu_z` has no home there and a Gazebo replay drifts vertically more than an SIH one for the
   same thrust error.

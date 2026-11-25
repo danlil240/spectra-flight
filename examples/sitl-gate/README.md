@@ -323,3 +323,36 @@ EXPORT=exports/vehicle PLAN=spike/sitl-logs/plans/stock-1 \
 The `stock-1` plan has 10 segments (nine of 15 s and one of 6.6 s, 46.0 to 187.6 s of the
 log); the replay of it takes about 6 minutes in the air and 8 for the whole run. Every segment
 was flown, none cut short: the height changed by −4.2 to +6.6 m over a segment.
+
+### The replay runs and what `compare` gives on them
+
+Seven replays of that plan, each run like the commands above into `spike/sitl-logs/<run>`
+(`spike/sitl-logs/replay-batch.sh RUN...` flies them one at a time), compared with
+`spectra-flight compare spike/sitl-logs/stock-1/flight.ulg spike/sitl-logs/RUN/flight.ulg --plan
+spike/sitl-logs/plans/stock-1/plan.json`:
+
+| run | parameter file | `EXPORT` |
+|---|---|---|
+| `replay-smoke`, `replay-same-1`, `replay-same-2` | `params/stock.params` | |
+| `replay-inertia` | `params/inertia-changed.params` (inertia 0.04, 0.05, 0.06 kg·m², the rest stock) | |
+| `replay-changed` | `params/model-changed.params` (7 N, inertia, yaw torque, lag) | |
+| `replay-export-stock` | `params/stock.params` | `spectra-flight export spike/sitl-logs/stock.model.yaml --to sih` |
+| `replay-export-changed` | `params/stock.params` | the same for `changed.model.yaml` |
+
+Every run flew all ten segments; none was cut short, `replay-changed` included (SIH's vertical
+drag holds its +40 % climb near 4 m/s). Pooled, normalised (`agrees` at 0.3 or less), the body
+rates low-passed at 5 Hz:
+
+| run | roll | pitch | yaw | roll rate | pitch rate | thrust |
+|---|---|---|---|---|---|---|
+| the same vehicle (three runs) | 0.131 to 0.135 | 0.050 to 0.052 | 0.135 to 0.162 | 0.241 to 0.250 | 0.173 to 0.193 | +0.4 to +0.7 % |
+| `replay-inertia` | 0.243 | 0.131 | 0.470 differs | 0.542 differs | 0.727 differs | +0.3 % |
+| `replay-changed` (+40 %) | 0.193 | 0.122 | 0.200 | 0.584 differs | 0.801 differs | +46.2 % |
+| `replay-export-stock` | 0.134 | 0.050 | 0.149 | 0.242 | 0.174 | +0.6 % |
+| `replay-export-changed` (+39.1 %) | 0.200 | 0.129 | 0.240 | 0.611 differs | 0.858 differs | +41.4 % |
+
+Yaw leaves out the 22 % of samples where `stock-1`'s mission fed yaw forward, which an Offboard
+attitude replay does not carry, and yaw rate is then "not compared" (too little motion). The
+record's "Export, replay and compare"
+([docs/design/2026-11-25-validation-export-multicopter-record.md](../../docs/design/2026-11-25-validation-export-multicopter-record.md))
+has the tables per segment, the yaw and thrust investigations and the limits.
