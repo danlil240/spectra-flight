@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,7 +17,7 @@ from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
-from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model
+from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     CheckFileError,
@@ -312,22 +311,12 @@ def format_model(model: ModelFile, path: Path) -> list[str]:
     return lines
 
 
-def _same_file(a: Path, b: Path) -> bool:
-    """a and b name one file (also through another spelling, or a link to it)."""
-    try:
-        if a.exists() and b.exists() and os.path.samefile(a, b):
-            return True
-    except OSError:
-        pass
-    return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
-
-
 def _model(args: argparse.Namespace) -> int:
     def progress(stage: str, fraction: float) -> None:
         if not args.quiet and stage != "done":
             _write(f"spectra-flight: {stage}", sys.stderr)
 
-    clash = next((log for log in [*args.logs, *args.holdout_log] if _same_file(args.out, log)),
+    clash = next((log for log in [*args.logs, *args.holdout_log] if same_file(args.out, log)),
                  None)
     if clash is not None:
         _write(f"spectra-flight: error: --out {args.out} is one of the logs ({clash}); the "

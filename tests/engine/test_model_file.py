@@ -21,7 +21,7 @@ from spectra_flight.engine.analyzers.base import AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED, ModelBuildError, build_model
 from spectra_flight.engine.analyzers.model.fit import KEYS, NO_SETPOINTS
-from spectra_flight.engine.analyzers.model.samples import holdout_spans
+from spectra_flight.engine.analyzers.model.samples import HOLDOUT_GUARD_S, holdout_spans
 from spectra_flight.engine.model_file import (
     COEFFICIENTS,
     GRADES_BY_SOURCE,
@@ -759,3 +759,64 @@ def test_a_held_out_log_is_checked_against_the_fitted_ones(logs):
     (plane,) = logs("fixed_wing")
     with pytest.raises(ModelBuildError, match="not a multicopter"):
         build_model([a], None, holdout_logs=[plane])
+
+
+def test_the_fit_keeps_a_guard_from_the_holdout_spans(logs, monkeypatch):
+    (path,) = logs("a")
+    spans = holdout_spans(_in_air(path), 4)
+    seen = []
+    real = build.fit_model
+
+    def spy(parts, *args, **kw):
+        seen.extend(samples for samples, _ in parts)
+        return real(parts, *args, **kw)
+
+    monkeypatch.setattr(build, "fit_model", spy)
+    build_model([path], None, holdout_every=4)
+    assert seen
+    for samples in seen:
+        assert len(samples.t) > 0
+        for t0, t1 in spans:
+            near = (samples.t > t0 - HOLDOUT_GUARD_S) & (samples.t < t1 + HOLDOUT_GUARD_S)
+            assert not near.any()
+
+
+def test_a_slow_specific_force_is_not_interpolated_from_the_holdout(logs, monkeypatch):
+    (path,) = logs("a")
+    spans = holdout_spans(_in_air(path), 4)
+    log = _synthetic("a")
+    table = log.topics[("vehicle_acceleration", 0)]
+    t_slow = np.arange(0.0, float(table["timestamp"][-1]), 0.05)  # 20 Hz against 250 Hz
+    slow = {"timestamp": t_slow, **{k: np.interp(t_slow, table["timestamp"], table[k])
+                                    for k in ("xyz[0]", "xyz[1]", "xyz[2]")}}
+    inside = np.zeros(len(t_slow), dtype=bool)
+    for t0, t1 in spans:
+        inside |= (t_slow >= t0) & (t_slow < t1)
+    noisy = dict(slow)
+    noisy["xyz[2]"] = np.where(
+        inside, 50.0 * np.random.default_rng(3).standard_normal(len(t_slow)), slow["xyz[2]"])
+    variants = {
+        "slow": dataclasses.replace(log, topics={**log.topics, ("vehicle_acceleration", 0): slow}),
+        "noisy": dataclasses.replace(log, topics={**log.topics,
+                                                  ("vehicle_acceleration", 0): noisy}),
+    }
+    monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: dataclasses.replace(
+        variants[Path(p).stem], path=Path(p)))
+    paths = []
+    for name in variants:
+        paths.append(path.with_name(f"{name}.ulg"))
+        paths[-1].write_bytes(name.encode())
+    clean, _ = build_model([paths[0]], None, holdout_every=4)
+    dirty, _ = build_model([paths[1]], None, holdout_every=4)
+    _same_coefficients(clean, dirty)
+
+
+def test_a_guarded_sample_cannot_interpolate_from_inside_a_span():
+    t0, t1 = 70.0, 90.0
+    source = np.arange(0.0, 200.0, 0.05)  # a 20 Hz topic
+    inside = (source >= t0) & (source < t1)
+    t = np.arange(0.0, 200.0, 0.004)
+    kept = t[~((t > t0 - HOLDOUT_GUARD_S) & (t < t1 + HOLDOUT_GUARD_S))]
+    reach = np.searchsorted(source, kept, side="right")  # the two source samples np.interp uses
+    used = np.stack([np.clip(reach - 1, 0, len(source) - 1), np.clip(reach, 0, len(source) - 1)])
+    assert not inside[used].any()

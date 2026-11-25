@@ -26,8 +26,10 @@ Hold-out (validation's data): `holdout_every` leaves every Nth block of 20 s of 
 log's in-air time out of the fit (samples.holdout_spans), and `holdout_logs` leave whole logs
 out: such a log is loaded and checked like the others (a multicopter, one vehicle's rotors) but
 takes no part in the fits, the coefficients or the excitation. The model file records the spans
-(`holdout_s`; a held-out log's are all its in-air spans, with no trim or v_ref). The drag job
-still runs on every whole log.
+(`holdout_s`; a held-out log's are all its in-air spans, with no trim or v_ref). The fit also
+leaves out HOLDOUT_GUARD_S either side of each span (a slower topic is interpolated onto the
+samples); the file records the spans alone. The drag job still runs on
+every whole log.
 
 A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
 raises ModelBuildError naming the log and the reason.
@@ -60,7 +62,7 @@ from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
 from .fit import KEYS, NO_SETPOINTS, ModelFit, fit_model
 from .grade import CoefficientGrade, excitation, grade_fit
-from .samples import ModelSamples, holdout_spans, model_samples, without
+from .samples import HOLDOUT_GUARD_S, ModelSamples, holdout_spans, model_samples, without
 
 # The spec's non-goals: what the reduced-form model leaves in its residual.
 NOT_MODELLED = (
@@ -423,7 +425,7 @@ def disagreements(path: Path, joint: ModelFit, joint_grades: dict[str, Coefficie
 # --- the model -------------------------------------------------------------------------------
 
 
-def _same_path(a: Path, b: Path) -> bool:
+def same_file(a: Path, b: Path) -> bool:
     """a and b name one file (also through another spelling, or a link to it)."""
     try:
         if a.exists() and b.exists() and os.path.samefile(a, b):
@@ -453,9 +455,9 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
         raise ModelBuildError("no logs to fit")
     if holdout_every is not None and holdout_every < 2:
         raise ModelBuildError(f"hold out every {holdout_every}th block: needs at least 2")
-    held_among = [any(_same_path(p, h) for h in held_paths) for p in paths]
+    held_among = [any(same_file(p, h) for h in held_paths) for p in paths]
     added = [h for i, h in enumerate(held_paths)
-             if not any(_same_path(h, p) for p in [*paths, *held_paths[:i]])]
+             if not any(same_file(h, p) for p in [*paths, *held_paths[:i]])]
     if all(held_among):
         raise ModelBuildError("no log is left to fit: every log is held out")
     topics = required_topics([drag_job.ANALYZER, MODEL_ANALYZER])
@@ -478,7 +480,10 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
                 for f in fitted_logs}
     flights = []
     for f in fitted_logs:
-        kept = without(f.samples, spans_of[id(f)])
+        # the fit leaves out the spans widened by the guard: a kept sample beside a span is not
+        # interpolated from a held-out source sample of a slower topic
+        widened = [(t0 - HOLDOUT_GUARD_S, t1 + HOLDOUT_GUARD_S) for t0, t1 in spans_of[id(f)]]
+        kept = without(f.samples, widened)
         if len(kept.t) == 0:
             raise ModelBuildError(f"{f.path}: nothing is left of it to fit after the hold-out")
         flights.append(dataclasses.replace(f, samples=kept))

@@ -41,6 +41,7 @@ GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stre
 GAP_PERIODS = 2.5  # a topic's gap threshold is at least this many of its sample periods
 SATURATION_S = 0.05  # a motor pinned at 0 or 1 for longer than this drops its samples
 MAX_ROTORS = 12  # motors.output0..11
+HOLDOUT_GUARD_S = 0.1  # the fit keeps this far from a hold-out span (interpolation)
 HOLDOUT_BLOCK_S = 20.0  # the hold-out is cut from the in-air time in blocks of this length
 
 _AXES = ("roll", "pitch", "yaw")
