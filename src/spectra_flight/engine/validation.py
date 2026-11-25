@@ -43,8 +43,6 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import math
-import os
-import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -59,7 +57,7 @@ from .analyzers.drag.fit import held_drag
 from .analyzers.drag.samples import DragSamples, prepare_samples
 from .analyzers.model.fit import KEYS, Prediction, predict
 from .analyzers.model.samples import ModelSamples, model_samples, within
-from .model_file import FILE_MODE, ModelFile, _umask, file_sha256
+from .model_file import ModelFile, file_sha256, write_text_atomic
 from .rotors import GeometryError, rotor_geometry
 from .vehicle_file import VehicleData
 
@@ -743,25 +741,29 @@ def _named(path: Path, text: str) -> str:
     return text if str(path) in text else f"{path}: {text}"
 
 
-def _score_file(path: Path, model: ModelFile, model_sha256: str, topics: set[str],
-                vehicle_data: VehicleData | None) -> tuple[str, Score]:
-    """(the log's SHA-256, its score). Raises ValidationError naming the log."""
+def _digest(path: Path) -> str:
+    """The log's SHA-256. Raises ValidationError naming the log."""
+    try:
+        return file_sha256(path)
+    except OSError as error:
+        raise ValidationError(f"{path}: cannot read the log: {error.strerror or error}"
+                              ) from error
+
+
+def _score_file(path: Path, digest: str, model: ModelFile, model_sha256: str, topics: set[str],
+                vehicle_data: VehicleData | None) -> Score:
+    """The log's score. Raises ValidationError naming the log."""
     # the pipeline imports the analyzers, whose package imports the validation job, which
     # imports this module: imported here, not at the top (ruling R-1)
     from . import pipeline
 
-    try:
-        digest = file_sha256(path)
-    except OSError as error:
-        raise ValidationError(f"{path}: cannot read the log: {error.strerror or error}"
-                              ) from error
     try:
         log = pipeline.load_ulog(path, topics)
     except (OSError, ValueError) as error:
         raise ValidationError(_named(path, f"cannot read the log: {error}")) from error
     ctx = pipeline.build_context(log, vehicle_data, model, model_sha256, digest)
     try:
-        return digest, score_log(ctx, model, digest)
+        return score_log(ctx, model, digest)
     except NotApplicable as error:
         raise ValidationError(f"{path}: cannot be scored against the model: {error}"
                               ) from error
@@ -773,7 +775,9 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     """Every log scored against the model, and their windows pooled: scored as one set (not a
     mean of the logs' scores), the drag over the logs' drag samples together (pooled_drag). A
     log that is in-sample is listed and scored but left out of the pooled scores when another
-    log is not. Raises ValidationError naming a log that cannot be used."""
+    log is not; within the pooled logs, the drag's own in-sample rule (pooled_drag). Raises
+    ValidationError naming a log that cannot be used, or two paths of the same log (one
+    SHA-256), which would be pooled twice."""
     from . import segments as segments_module  # (ruling R-1, as _score_file)
     from . import vehicle as vehicle_module
     from .analyzers import WITH_MODEL, required_topics
@@ -783,11 +787,19 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
         raise ValidationError("no logs to score")
     topics = required_topics(WITH_MODEL)
     topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
+    digests: dict[str, Path] = {}
+    for path in paths:
+        digest = _digest(path)
+        if digest in digests:
+            raise ValidationError(f"{digests[digest]} and {path} are the same log (one SHA-256): "
+                                  "it would be pooled twice")
+        digests[digest] = path
     scored = []
-    for i, path in enumerate(paths):
+    for i, (digest, path) in enumerate(digests.items()):
         if progress is not None:
             progress(f"scoring {path.name}", i / len(paths))
-        scored.append((path, *_score_file(path, model, model_sha256, topics, vehicle_data)))
+        scored.append((path, digest, _score_file(path, digest, model, model_sha256, topics,
+                                                 vehicle_data)))
 
     scores = [score for _, _, score in scored]
     pooled = [s for s in scores if s.scope != "in_sample"] or scores
@@ -799,7 +811,7 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     else:  # no log has model samples: the first one's reason
         axes = dict(pooled[0].axes)
         regimes = {r: dict(v) for r, v in pooled[0].regimes.items()}
-    axes["drag"] = pooled_drag(scores, {key: model.coefficients[key].value
+    axes["drag"] = pooled_drag(pooled, {key: model.coefficients[key].value
                                         for key in _DRAG_KEYS})
     for r in REGIMES:
         regimes[r]["drag"] = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES)
@@ -850,16 +862,8 @@ def write_validation(report: Report, path: Path) -> None:
             "logs": [{**{key: entry[key] for key in _LOG_KEYS[:5]},
                       **_scores_dict(entry["axes"], entry["regimes"])}
                      for entry in report.logs]}
-    text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(text)
-        os.chmod(temp, FILE_MODE & ~_umask())  # mkstemp makes it 0600
-        os.replace(temp, path)
-    except BaseException:
-        Path(temp).unlink(missing_ok=True)
-        raise
+    write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
+                      + "\n")
 
 
 class _Reader:

@@ -643,6 +643,26 @@ def test_pooled_drag_leaves_in_sample_drag_out():
     assert only_in.grade == "C" and only_in.note.startswith("in-sample")
 
 
+def test_an_in_sample_log_stays_out_of_the_pooled_drag(logs):
+    """A log held out in spans (its drag in-sample: the drag job fits whole logs) and a whole
+    in-sample log: only the first is pooled, its drag too."""
+    spans = holdout_spans(_in_air(_context(_flight("a"))), 2)
+    model = changed(_model_of((logs["a"], spans), (logs["b"], [])), **DRAG_TRUTH)
+    report = _validate(model, logs["a"], logs["b"])
+    assert [entry["scope"] for entry in report.logs] == ["holdout", "in_sample"]
+    held = report.logs[0]["axes"]["drag"]
+    assert held.windows > 0 and held.note.startswith("in-sample"), held
+    assert report.axes["drag"].windows == held.windows, report.axes["drag"]
+
+
+def test_the_same_log_twice_is_refused(logs, tmp_path):
+    copy = tmp_path / "copy.ulg"
+    shutil.copyfile(logs["a"], copy)
+    with pytest.raises(ValidationError, match="are the same log") as raised:
+        _validate(true_model(duration_s=DURATION_S), logs["a"], logs["b"], copy)
+    assert str(logs["a"]) in str(raised.value) and str(copy) in str(raised.value)
+
+
 def test_validation_file_round_trip(two_new_flights, tmp_path):
     path = tmp_path / "M.validation.json"
     write_validation(two_new_flights, path)

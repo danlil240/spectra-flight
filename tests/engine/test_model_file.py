@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 import yaml
 
-from spectra_flight.engine import pipeline
+from spectra_flight.engine import model_file, pipeline
 from spectra_flight.engine.analyzers import drag
 from spectra_flight.engine.analyzers.base import AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build
@@ -34,6 +34,7 @@ from spectra_flight.engine.model_file import (
     file_sha256,
     read_model_file,
     write_model_file,
+    write_text_atomic,
 )
 from spectra_flight.engine.vehicle_file import VehicleData, with_mass
 from tests.synth import MODEL_KNOBS, model_flight_log, quad_hover_log
@@ -317,6 +318,22 @@ def test_the_file_has_the_usual_mode(tmp_path):
         assert path.stat().st_mode & 0o777 == 0o644
     finally:
         os.umask(mask)
+
+
+def test_write_text_atomic(tmp_path, monkeypatch):
+    """The file holds the text; a write that fails leaves the old file and no temporary one."""
+    path = tmp_path / "out.txt"
+    write_text_atomic(path, "first\nα\n")
+    assert path.read_bytes() == "first\nα\n".encode()
+
+    def refuse(src, dst):
+        raise OSError("refused")
+
+    monkeypatch.setattr(model_file.os, "replace", refuse)
+    with pytest.raises(OSError, match="refused"):
+        write_text_atomic(path, "second\n")
+    assert path.read_text(encoding="utf-8") == "first\nα\n"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.txt"]
 
 
 def test_an_unquoted_created_time_reads_as_text(tmp_path):

@@ -410,12 +410,15 @@ def _score_cells(axis: str, s: AxisScore) -> tuple[str, str]:
 def format_validation(report: ValidationReport, path: Path) -> list[str]:
     """The plain-text report of a validation file: the pooled scores, axis by regime (the drag
     over the whole flights only), then one line per log with its scope."""
-    lines = [f"Validation: {path}",
-             f"Model: sha256 {report.model_sha256}",
-             f"Scope: {report.scope} ({len(report.logs)} log{'s' if len(report.logs) != 1 else ''}"
-             "; the pooled scores " + ("are in-sample, graded C at best)"
-                                       if report.scope == "in_sample" else
-                                       "are on data the fit did not see)"), ""]
+    count = f"{len(report.logs)} log{'s' if len(report.logs) != 1 else ''}"
+    if report.scope == "in_sample":
+        said = "the pooled scores are in-sample, graded C at best"
+    else:
+        said = "the pooled scores are on data the fit did not see"
+        if report.axes["drag"].note.startswith("in-sample"):  # the drag job fits whole logs
+            said += "; the drag: in-sample, see its note"
+    lines = [f"Validation: {path}", f"Model: sha256 {report.model_sha256}",
+             f"Scope: {report.scope} ({count}; {said})", ""]
     rows = [("axis", "regime", "windows", "error", "level 1", "grade", "note")]
     for axis in VALIDATION_AXES:
         regimes = [("all", report.axes[axis])]

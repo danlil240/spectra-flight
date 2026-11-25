@@ -723,6 +723,41 @@ def test_validate_a_log_with_nothing_to_score(validate_files, tmp_path, capsys):
     assert "no window fits" in entry["scope_note"]
 
 
+def test_validate_the_same_log_twice_exits_2(validate_files, tmp_path, capsys):
+    model, model_logs = validate_files
+    (log,) = model_logs("a")
+    copy = tmp_path / "copy.ulg"
+    copy.write_bytes(Path(log).read_bytes())
+    assert cli.main(["validate", str(model), log, str(copy)]) == 2
+    err = capsys.readouterr().err
+    assert "are the same log" in err and log in err and str(copy) in err
+    assert not (tmp_path / "M.validation.json").exists()
+
+
+def test_validate_header_names_an_in_sample_pooled_drag(validate_files, tmp_path, capsys):
+    """The model flight held out in spans: a hold-out score, its drag in-sample (the drag job
+    fits whole logs); the Scope line says the drag is not on unseen data."""
+    from spectra_flight.engine.analyzers.model.samples import holdout_spans
+    from spectra_flight.engine.segments import segment_flight
+    from tests.engine.test_validation import DRAG_TRUTH
+
+    model, model_logs = validate_files
+    (log,) = model_logs("a")
+    in_air = [(s.t0, s.t1) for s in segment_flight(_model_log("a")).in_air]
+    fitted = read_model_file(model)
+    units = {"bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2", "mcoef": "1/s"}
+    fitted = replace(fitted, coefficients={**fitted.coefficients, **{
+        key: Coefficient(value, units[key], "A", "identified")
+        for key, value in DRAG_TRUTH.items()}})
+    write_model_file(replace(fitted, flights=[{
+        **fitted.flights[0], "sha256": file_sha256(log),
+        "holdout_s": holdout_spans(in_air, 2)}]), model)
+    assert cli.main(["validate", str(model), log]) == 0
+    scope = next(line for line in capsys.readouterr().out.splitlines()
+                 if line.startswith("Scope:"))
+    assert scope.startswith("Scope: holdout") and "the drag: in-sample" in scope, scope
+
+
 def test_validate_a_bad_model_file_exits_2(model_logs, tmp_path, capsys):
     bad = tmp_path / "M.yaml"
     bad.write_text("checks: []\n", encoding="utf-8")

@@ -486,6 +486,14 @@ def write_model_file(model: ModelFile, path: Path) -> None:
     _parse(data, str(path))  # the same checks as reading: never write what cannot be read
     text = yaml.dump(data, Dumper=_Dumper, sort_keys=False, default_flow_style=None,
                      allow_unicode=True, width=100)
+    write_text_atomic(path, text)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write the text (UTF-8, LF line ends) to the file atomically: a temporary file beside it,
+    given the usual mode, then renamed over it; on any failure the temporary file is removed and
+    the old file is left as it was. Raises OSError when the file cannot be written."""
+    path = Path(path)
     fd, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
