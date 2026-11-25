@@ -1,0 +1,438 @@
+"""Validation's scoring: one log against one model file, on data the fit did not see
+(docs/design/2026-11-25-validation-export-multicopter.md, "Validation").
+
+What is scored: the log's model samples (model_samples, with the ground velocity for w_z and no
+wind, whatever the model's flights had), restricted to the flight's hold-out spans when the log
+is in the model file with some, the whole flight when the log is not in it, and the whole
+flight marked in-sample (grades capped at C) when it is in it with none. The per-flight terms
+(the rotational trims and V_ref) are the model file's for a flight it fitted; otherwise they are
+taken from the scored samples: V_ref their median voltage, each trim the mean of measured minus
+predicted at zero trim.
+
+The prediction (fit.predict) is cut into windows of WINDOW_S stepping WINDOW_STEP_S, each inside
+one stretch and starting SETTLE_S after it (the filters' settling). Per window:
+
+- level 1: the RMS of predicted minus measured angular acceleration and body z specific force;
+- level 2: per rotational axis, the model integrated from the measured rate at the window's
+  start, the drive plus the trim held over each step with the damping on the model's own rate
+  (exact for a held drive), against the measured rate: the error's RMS and its value at the
+  window's end; for body z, the integral of predicted minus measured specific force (m/s).
+
+Over a set of windows (all, or one regime's): roll, pitch and yaw are graded from the level 2
+normalised error (sqrt of the summed squared window errors over that of the measured rate's
+RMS about its window-start value), "not excited" when that rate is below EXCITED_RATE_RAD_S;
+thrust from the size of its bias, its level 1 error given only when the summed command spans
+EXCITED_COMMAND_SPAN. A set of fewer than MIN_WINDOWS windows is not graded. Drag is Task 5's.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from .analyzers._common import sig
+from .analyzers.base import AnalysisContext, NotApplicable
+from .analyzers.model.fit import KEYS, Prediction, predict
+from .analyzers.model.samples import ModelSamples, model_samples, within
+from .model_file import ModelFile
+from .rotors import rotor_geometry
+
+WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
+REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
+AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # channels x, y, yaw, z, and Task 5's
+GRADE_ERROR = (("A", 0.2), ("B", 0.4), ("C", 0.7))
+GRADE_BIAS_PCT = (("A", 2.0), ("B", 5.0), ("C", 10.0))
+EXCITED_RATE_RAD_S = 0.05  # pooled RMS of the rate about its window start below this: "not excited"
+EXCITED_COMMAND_SPAN = 0.1  # summed command per rotor, 1st to 99th percentile
+
+# the regimes' rules over a window, the first that applies (the spec's starting values)
+AGGRESSIVE_TILT_DEG = 25.0  # maximum tilt
+AGGRESSIVE_RATE_RAD_S = 1.0  # RMS of the body rate's norm
+CLIMB_SPEED_M_S = 1.0  # mean vertical speed, either way
+FORWARD_SPEED_M_S = 5.0  # mean horizontal speed
+HOVER_SPEED_H_M_S, HOVER_SPEED_V_M_S = 1.0, 0.5
+
+_ROTATIONAL = ("roll", "pitch", "yaw")
+_CHANNEL = {"roll": "x", "pitch": "y", "yaw": "yaw", "thrust": "z"}  # Prediction's channels
+_AXIS_KEY = {"roll": "x", "pitch": "y", "yaw": "z"}  # eff_* and damp_*
+_SPAN_PERCENTILES = (1.0, 99.0)
+_NO_DRAG = "not scored: drag scoring"
+_W_Z = "w_z from the ground velocity (no wind)"
+
+
+@dataclass(frozen=True)
+class Flow:
+    """What the regimes are told from, on Prediction.t."""
+
+    tilt_deg: np.ndarray  # (n,)
+    rate_rad_s: np.ndarray  # (n,) the norm of the body rate
+    speed_h: np.ndarray  # (n,) m/s
+    speed_v: np.ndarray  # (n,) m/s, v_z positive down
+
+
+@dataclass(frozen=True)
+class Windows:
+    t0: np.ndarray  # (w,) s
+    t1: np.ndarray  # (w,) s
+    regime: list[str]  # (w,) of REGIMES
+    accel_err: dict[str, np.ndarray]  # axis -> (w,) level 1 RMS error (the axes predicted)
+    rate_err: dict[str, np.ndarray]  # roll, pitch, yaw -> (w,) level 2 RMS (the axes driven)
+    rate_end_err: dict[str, np.ndarray]  # -> (w,) model minus measured at the window's end
+    dv_err: np.ndarray  # (w,) m/s, body z, level 2 (nan when thrust is not predicted)
+
+
+@dataclass(frozen=True)
+class AxisScore:
+    windows: int
+    accel_error: float | None  # level 1 normalised
+    # what the grade is taken from (level 2 normalised for roll, pitch, yaw; level 1 for drag;
+    # None for thrust)
+    error: float | None
+    bias_pct: float | None  # thrust only
+    grade: str  # "A" | "B" | "C" | "none"
+    note: str  # "", "not excited", "too few windows (n)", "not scored: ..."
+
+
+@dataclass(frozen=True)
+class Score:
+    scope: str  # "holdout" | "new_flight" | "in_sample"
+    scope_note: str  # one sentence: what was scored, and the per-flight terms
+    scored_s: float  # the seconds the windows cover
+    spans: list[tuple[float, float]]  # the hold-out spans, or the scored stretches
+    trim: tuple[float, float, float]  # rad/s^2
+    trim_source: str  # "model file" | "this flight"
+    axes: dict[str, AxisScore]  # AXES, all windows
+    regimes: dict[str, dict[str, AxisScore]]  # regime -> axis -> score
+    windows: Windows
+    prediction: Prediction
+
+
+# --- labels and grades ---------------------------------------------------------------------
+
+
+def regime_of(tilt_deg: float, rate_rms: float, speed_h: float, speed_v: float) -> str:
+    """The window's regime, the first rule that applies: its maximum tilt, the RMS of its body
+    rate, its mean horizontal and vertical speeds."""
+    if tilt_deg > AGGRESSIVE_TILT_DEG or rate_rms > AGGRESSIVE_RATE_RAD_S:
+        return "aggressive"
+    if abs(speed_v) > CLIMB_SPEED_M_S:
+        return "climb_descent"
+    if speed_h > FORWARD_SPEED_M_S:
+        return "forward"
+    if speed_h < HOVER_SPEED_H_M_S and abs(speed_v) < HOVER_SPEED_V_M_S:
+        return "hover"
+    return "other"
+
+
+def grade(value: float, table: Sequence[tuple[str, float]], in_sample: bool = False) -> str:
+    """The grade of the size of `value` against (grade, limit) rows, best first; "none" above
+    the last or for a nan. In-sample, A and B become C."""
+    size = abs(value)
+    for name, limit in table:
+        if size <= limit:
+            return "C" if in_sample and name in ("A", "B") else name
+    return "none"
+
+
+# --- windows -------------------------------------------------------------------------------
+
+
+def _pieces(stretch: np.ndarray) -> list[tuple[int, int]]:
+    """[i0, i1) of each run of one stretch id."""
+    if len(stretch) == 0:
+        return []
+    edges = np.flatnonzero(np.diff(stretch) != 0) + 1
+    bounds = [0, *edges.tolist(), len(stretch)]
+    return list(zip(bounds[:-1], bounds[1:], strict=True))
+
+
+def _windows(t: np.ndarray, stretch: np.ndarray) -> list[tuple[int, int, float]]:
+    """(k0, k1, t0) of each window: samples t0 <= t < t0 + WINDOW_S (to half a step), inside one
+    stretch whose samples reach the window's end, starting SETTLE_S after the stretch does and
+    every WINDOW_STEP_S after that."""
+    out = []
+    for i0, i1 in _pieces(stretch):
+        ts = t[i0:i1]
+        if len(ts) < 2:
+            continue
+        dt = float(np.median(np.diff(ts)))
+        covered = ts[-1] + dt  # the last sample holds until the next would come
+        j = 0
+        while True:
+            t0 = float(ts[0]) + SETTLE_S + j * WINDOW_STEP_S
+            if t0 + WINDOW_S > covered + 0.5 * dt:
+                break
+            k0, k1 = np.searchsorted(ts, [t0 - 0.5 * dt, t0 + WINDOW_S - 0.5 * dt]) + i0
+            out.append((int(k0), int(k1), t0))
+            j += 1
+    return out
+
+
+def _integrated(rate0: float, drive: np.ndarray, t: np.ndarray, damping: float) -> np.ndarray:
+    """The model's rate from rate0, the drive held over each step, damped on its own rate: the
+    exact solution w[k+1] = w[k] e^(-d dt) + drive[k] (1 - e^(-d dt)) / d (dt for d = 0)."""
+    dt = np.diff(t)
+    x = drive[:-1]
+    if damping == 0.0:
+        return rate0 + np.concatenate([[0.0], np.cumsum(x * dt)])
+    big_d = np.concatenate([[0.0], np.cumsum(damping * dt)])
+    gain = x * (1.0 - np.exp(-damping * dt)) / damping
+    return np.exp(-big_d) * (rate0 + np.concatenate([[0.0], np.cumsum(gain * np.exp(big_d[1:]))]))
+
+
+def _rms(x: np.ndarray) -> float:
+    return float(np.sqrt(np.mean(x * x)))
+
+
+# --- one prediction's scores ---------------------------------------------------------------
+
+
+def _value(values: Mapping[str, float], key: str) -> float:
+    value = values.get(key)
+    return math.nan if value is None else float(value)
+
+
+def _not_scored(p: Prediction, values: Mapping[str, float], rate_hz: float | None
+                ) -> dict[str, str]:
+    """axis -> why it is not scored, for the axes that are not."""
+    out = {"drag": _NO_DRAG}
+    for axis in _ROTATIONAL:
+        if not p.dynamic:
+            out[axis] = (f"not scored: logged at {rate_hz:.0f} Hz" if rate_hz
+                         else "not scored: logged too slowly for the rotational axes")
+        elif not math.isfinite(_value(values, f"eff_{_AXIS_KEY[axis]}")):
+            out[axis] = f"not scored: the model has no {axis} effectiveness"
+    if not math.isfinite(_value(values, "thrust_per_kg")):
+        out["thrust"] = "not scored: the model has no thrust per kg"
+    elif not math.isfinite(_value(values, "mu_z")):
+        out["thrust"] = "not scored: the model has no body z drag (mu_z)"
+    return out
+
+
+def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
+                     in_sample: bool = False, *, trim: Sequence[float] | None = None,
+                     rate_hz: float | None = None) -> tuple[Windows, dict, dict]:
+    """The windows of one prediction and their scores: (Windows, axis -> AxisScore over all
+    windows, regime -> axis -> AxisScore). `values` are the model's coefficients (fit.KEYS, nan
+    where not determined); `trim` the rotational trims the prediction was made with (level 2
+    adds them to the drive; None: zeros); `rate_hz` the log's rate, named when it is too slow
+    for the rotational axes."""
+    trim = np.zeros(3) if trim is None else np.asarray(trim, dtype=np.float64)
+    bounds = _windows(p.t, p.stretch)
+    w = len(bounds)
+    t0 = np.array([b[2] for b in bounds], dtype=np.float64)
+    skip = _not_scored(p, values, rate_hz)
+
+    regime = [regime_of(float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
+                        float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])))
+              for k0, k1, _ in bounds]
+
+    accel_err = {}
+    for axis, ch in _CHANNEL.items():
+        if axis not in skip and ch in p.measured:
+            error = p.predicted[ch] - p.measured[ch]
+            accel_err[axis] = np.array([_rms(error[k0:k1]) for k0, k1, _ in bounds])
+
+    rate_err, rate_end_err, rate_ref = {}, {}, {}
+    for i, axis in enumerate(_ROTATIONAL):
+        if axis in skip or p.drive is None or p.rate is None:
+            continue
+        damping = _value(values, f"damp_{_AXIS_KEY[axis]}")
+        damping = damping if math.isfinite(damping) else 0.0
+        drive = p.drive[i] + trim[i]
+        errs, ends, refs = np.empty(w), np.empty(w), np.empty(w)
+        for j, (k0, k1, _) in enumerate(bounds):
+            rate = p.rate[i, k0:k1]
+            error = _integrated(float(rate[0]), drive[k0:k1], p.t[k0:k1], damping) - rate
+            errs[j], ends[j], refs[j] = _rms(error), error[-1], _rms(rate - rate[0])
+        rate_err[axis], rate_end_err[axis], rate_ref[axis] = errs, ends, refs
+
+    dv_err = np.full(w, math.nan)
+    if "thrust" not in skip and "z" in p.measured:
+        error = p.predicted["z"] - p.measured["z"]
+        for j, (k0, k1, _) in enumerate(bounds):
+            e, ts = error[k0:k1], p.t[k0:k1]
+            dv_err[j] = float(np.sum(0.5 * (e[1:] + e[:-1]) * np.diff(ts)))
+
+    windows = Windows(t0=t0, t1=t0 + WINDOW_S, regime=regime, accel_err=accel_err,
+                      rate_err=rate_err, rate_end_err=rate_end_err, dv_err=dv_err)
+
+    def scores(chosen: np.ndarray) -> dict[str, AxisScore]:
+        n = len(chosen)
+        mask = np.zeros(len(p.t), dtype=bool)
+        for j in chosen:
+            mask[bounds[j][0]:bounds[j][1]] = True
+        out = {}
+        for axis in AXES:
+            if axis in skip:
+                out[axis] = AxisScore(0, None, None, None, "none", skip[axis])
+                continue
+            accel = _level_1(p, _CHANNEL[axis], mask) if n else None
+            error = bias = None
+            if axis == "thrust":
+                accel, bias = _thrust(p, mask, accel) if n else (None, None)
+                size = bias
+            else:
+                error = _level_2(rate_err[axis][chosen], rate_ref[axis][chosen]) if n else None
+                size = error
+            if n < MIN_WINDOWS:
+                out[axis] = AxisScore(n, accel, error, bias, "none", f"too few windows ({n})")
+            elif axis != "thrust" and _rms(rate_ref[axis][chosen]) < EXCITED_RATE_RAD_S:
+                out[axis] = AxisScore(n, accel, error, bias, "none", "not excited")
+            else:
+                limits = GRADE_BIAS_PCT if axis == "thrust" else GRADE_ERROR
+                name = grade(size, limits, in_sample) if size is not None else "none"
+                out[axis] = AxisScore(n, accel, error, bias, name, "")
+        return out
+
+    labels = np.asarray(regime, dtype=object)
+    every = scores(np.arange(w))
+    per_regime = {r: scores(np.flatnonzero(labels == r)) for r in REGIMES}
+    return windows, every, per_regime
+
+
+def _level_1(p: Prediction, ch: str, mask: np.ndarray) -> float | None:
+    """RMS of predicted minus measured over the samples, over the RMS of the measured about
+    its mean there."""
+    if ch not in p.measured or not mask.any():
+        return None
+    measured = p.measured[ch][mask]
+    spread = _rms(measured - measured.mean())
+    return _rms(p.predicted[ch][mask] - measured) / spread if spread > 0.0 else None
+
+
+def _level_2(errors: np.ndarray, refs: np.ndarray) -> float | None:
+    ref = float(np.sqrt(np.sum(refs * refs)))
+    return float(np.sqrt(np.sum(errors * errors))) / ref if ref > 0.0 else None
+
+
+def _thrust(p: Prediction, mask: np.ndarray, accel: float | None
+            ) -> tuple[float | None, float | None]:
+    """(level 1 normalised error when the summed command was excited, bias in per cent; None
+    when the mean measured specific force is 0)."""
+    measured = p.measured["z"][mask]
+    mean = abs(float(measured.mean()))
+    bias = 100.0 * float(np.mean(p.predicted["z"][mask] - measured)) / mean if mean > 0 else None
+    lo, hi = np.percentile(p.command_sum[mask], _SPAN_PERCENTILES)
+    return (accel if hi - lo >= EXCITED_COMMAND_SPAN else None), bias
+
+
+# --- one log -------------------------------------------------------------------------------
+
+
+def _flow(ctx: AnalysisContext, s: ModelSamples, t: np.ndarray) -> Flow:
+    """Tilt from the attitude, the body rate's norm from the samples, and the ground speed, on
+    the times t."""
+    q = [sig(ctx, f"attitude.q{i}") for i in range(4)]
+    v = [sig(ctx, f"velocity.{axis}") for axis in "xyz"]
+    if any(x is None for x in q) or any(x is None for x in v):
+        raise NotApplicable("the log has no attitude or no local position")
+    tq = np.asarray(q[0].t, dtype=np.float64)  # the tilt on the attitude's own times first
+    qw, qx, qy, qz = (np.interp(tq, np.asarray(c.t, np.float64), np.asarray(c.y, np.float64))
+                      for c in q)
+    norm2 = qw * qw + qx * qx + qy * qy + qz * qz
+    with np.errstate(invalid="ignore", divide="ignore"):  # body z against down: R[2, 2]
+        cos_tilt = np.clip(1.0 - 2.0 * (qx * qx + qy * qy) / norm2, -1.0, 1.0)
+    ok = np.isfinite(cos_tilt)
+    tilt = np.interp(t, tq[ok], np.degrees(np.arccos(cos_tilt[ok])))
+    vel = [np.interp(t, np.asarray(c.t, np.float64), np.asarray(c.y, np.float64)) for c in v]
+    w = np.stack([np.interp(t, s.t, s.w[:, i]) for i in range(3)])
+    return Flow(tilt_deg=tilt, rate_rad_s=np.sqrt((w * w).sum(axis=0)),
+                speed_h=np.hypot(vel[0], vel[1]), speed_v=vel[2])
+
+
+def _empty(dynamic: bool) -> Prediction:
+    nothing = np.zeros(0)
+    return Prediction(t=nothing, stretch=np.zeros(0, dtype=np.int64), dynamic=dynamic,
+                      measured={}, predicted={}, drive=None, rate=None, command_sum=nothing)
+
+
+def _stretch_spans(s: ModelSamples) -> list[tuple[float, float]]:
+    return [(float(s.t[i0]), float(s.t[i1 - 1])) for i0, i1 in _pieces(s.stretch)]
+
+
+def _covered(t0: np.ndarray, t1: np.ndarray) -> float:
+    """The seconds the union of [t0, t1) covers."""
+    total, end = 0.0, -math.inf
+    for a, b in sorted(zip(t0.tolist(), t1.tolist(), strict=True)):
+        if b > end:
+            total += b - max(a, end)
+            end = b
+    return total
+
+
+def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
+    """The log scored against the model. Raises NotApplicable with the reason when the vehicle
+    is not a multicopter or the log has no model samples."""
+    kind = ctx.vehicle.vehicle_class
+    if kind != "multicopter":
+        raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
+                            "multicopters")
+    samples = model_samples(ctx)  # the ground velocity for w_z, no wind (R-5)
+    geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
+    entry = model.flight(log_sha256) if log_sha256 is not None else None
+    if entry is None:
+        scope, spans = "new_flight", None
+    elif entry.get("holdout_s"):
+        scope, spans = "holdout", [(float(a), float(b)) for a, b in entry["holdout_s"]]
+    else:
+        scope, spans = "in_sample", None
+    scored = within(samples, spans) if spans is not None else samples
+
+    values = {key: (math.nan if model.coefficients[key].value is None
+                    else float(model.coefficients[key].value)) for key in KEYS}
+    file_trim = entry.get("trim_rad_s2") if entry is not None else None
+    if file_trim is not None and any(v is None for v in file_trim):
+        file_trim = None
+    v_ref = entry.get("v_ref") if entry is not None else None
+    why = ""
+    try:
+        p = predict(scored, geometry, values, trim=file_trim, v_ref=v_ref)
+    except ValueError as error:
+        p, why = _empty(samples.dynamic), str(error)
+
+    if file_trim is not None:
+        trim, trim_source = tuple(float(v) for v in file_trim), "model file"
+    else:  # each rotational channel's mean residual at zero trim (nan: a channel not predicted)
+        trim_source = "this flight"
+        found = {ch: float(np.mean(p.measured[ch] - p.predicted[ch])) if ch in p.measured
+                 else math.nan for ch in ("x", "y", "yaw")}
+        trim = tuple(found.values())
+        p = replace(p, predicted={ch: y + found.get(ch, 0.0) for ch, y in p.predicted.items()})
+
+    flow = _flow(ctx, samples, p.t)
+    rate_hz = min(samples.rate_hz, samples.motor_rate_hz)
+    windows, axes, regimes = score_prediction(
+        p, flow, values, in_sample=scope == "in_sample",
+        trim=[v if math.isfinite(v) else 0.0 for v in trim], rate_hz=rate_hz)
+
+    if spans is None:
+        spans = _stretch_spans(scored) if len(scored.t) else []
+    scored_s = _covered(windows.t0, windows.t1)
+    note = _scope_note(scope, spans, trim_source, v_ref, len(windows.t0), why)
+    return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans, trim=trim,
+                 trim_source=trim_source, axes=axes, regimes=regimes, windows=windows,
+                 prediction=p)
+
+
+def _scope_note(scope: str, spans: list[tuple[float, float]], trim_source: str,
+                v_ref: float | None, n_windows: int, why: str) -> str:
+    seconds = sum(b - a for a, b in spans)
+    what = {
+        "holdout": f"the held-out spans ({len(spans)}, {seconds:.0f} s) of a flight in the model",
+        "new_flight": "a flight the model never saw, whole",
+        "in_sample": "a flight the model was fitted to, whole: in-sample, graded C at best",
+    }[scope]
+    if trim_source == "model file":
+        terms = "its trims and V_ref from the model file"
+    else:
+        terms = ("its trims and V_ref taken from this flight" if v_ref is None else
+                 "its trims taken from this flight, V_ref from the model file")
+    if n_windows == 0:
+        where = "the held-out spans" if scope == "holdout" else "the scored samples"
+        because = f" ({why})" if why else ""
+        return f"Scored {what}, but no window fits {where}{because}; {_W_Z}."
+    return f"Scored {what}, {n_windows} windows, {terms}; {_W_Z}."
