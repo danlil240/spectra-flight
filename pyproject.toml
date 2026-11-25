@@ -26,6 +26,10 @@ dev = ["pytest>=7", "pytest-qt>=4", "ruff"]
 spectra-flight = "spectra_flight.cli:main"
 spectra-flight-app = "spectra_flight.app.__main__:main"
 
+# Exporters, by name: this package's own register as a private package would register its own.
+[project.entry-points."spectra_flight.exporters"]
+sih = "spectra_flight.engine.export.sih:export"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/spectra_flight"]
 

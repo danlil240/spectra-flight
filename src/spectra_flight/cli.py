@@ -1,6 +1,6 @@
 """The spectra-flight command: analyze a PX4 log and write the results file; fit the vehicle
 model to logs and write the model file; score a model file on logs and write its validation
-file."""
+file; write a model file to a simulator."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from spectra_flight import __version__
+from spectra_flight.engine import export as export_module
 from spectra_flight.engine import pipeline as pipeline_module
 from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
@@ -24,6 +25,13 @@ from spectra_flight.engine.checks import (
     CheckFileError,
     count_outcomes,
     load_checks,
+)
+from spectra_flight.engine.export import (
+    Export,
+    ExportError,
+    ExportOptions,
+    validation_block,
+    write_export,
 )
 from spectra_flight.engine.formatting import entry_text, format_number, limit_text, value_text
 from spectra_flight.engine.model_file import (
@@ -265,6 +273,21 @@ def _build_parser() -> argparse.ArgumentParser:
         "--quiet", action="store_true",
         help="print only the validation file's path (no progress on stderr)",
     )
+    export = sub.add_parser(
+        "export",
+        help="write a model file to a simulator (--to NAME), with a manifest of what went out",
+    )
+    export.add_argument("model", type=Path, nargs="?", help="the model file (YAML, from "
+                        "`spectra-flight model`)")
+    export.add_argument("--to", metavar="NAME", help="the target: see --list")
+    export.add_argument("--out", type=Path, help="the folder to write: it must not exist, be "
+                        "empty or hold an earlier export")
+    export.add_argument("--mass-kg", type=float, help="the vehicle's mass; default: the model's")
+    export.add_argument("--thr-mdl-fac", type=float, metavar="F",
+                        help="the vehicle's flown THR_MDL_FAC; default: the model's flights'")
+    export.add_argument("--name", help="the exported vehicle's name; default: the model's")
+    export.add_argument("--list", action="store_true", help="print the registered targets")
+    export.add_argument("--quiet", action="store_true", help="print only the folder written")
     return parser
 
 
@@ -482,9 +505,58 @@ def _validate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def format_export(result: Export, out_dir: Path, validation_line: str | None) -> list[str]:
+    """The plain-text report of an export: the files written, what was assumed and dropped, and
+    the validation line when the model is not validated."""
+    lines = [f"Export: {out_dir} ({result.target_version})", "Files"]
+    lines += [f"  {out_dir / name}" for name in (*result.files, "manifest.json", "MANIFEST.md")]
+    for title, notes in (("Assumed", result.assumed), ("Dropped", result.dropped)):
+        lines += ["", title]
+        lines += [f"  {n.what}: {n.text}" for n in notes] or ["  nothing"]
+    if validation_line is not None:
+        lines += ["", validation_line]
+    return lines
+
+
+def _export(args: argparse.Namespace) -> int:
+    registered = export_module.exporters()
+    if args.list:
+        for name in sorted(registered):
+            _write(name)
+        return EXIT_OK
+    missing = [flag for flag, value in (("MODEL", args.model), ("--to", args.to),
+                                        ("--out", args.out)) if value is None]
+    if missing:
+        _write(f"spectra-flight: error: export needs {', '.join(missing)}", sys.stderr)
+        return EXIT_USAGE
+    if args.to not in registered:
+        _write(f"spectra-flight: error: no exporter named {args.to!r}; registered: "
+               f"{', '.join(sorted(registered)) or 'none'}", sys.stderr)
+        return EXIT_USAGE
+    try:
+        model = read_model_file(args.model)
+        options = ExportOptions(args.mass_kg, args.thr_mdl_fac, args.name)
+        result = write_export(model, args.model, args.to, options, args.out)
+        _, validation_line = validation_block(args.model, file_sha256(args.model))
+    except (OSError, ModelFileError, ExportError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(args.out))
+    else:
+        for line in format_export(result, args.out, validation_line):
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    commands = {"measures": _measures, "model": _model, "validate": _validate}
+    commands = {"measures": _measures, "model": _model, "validate": _validate,
+                "export": _export}
     return commands.get(args.command, _analyze)(args)
 
 

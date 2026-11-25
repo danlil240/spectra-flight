@@ -854,3 +854,102 @@ def test_measures_lists_the_validation_measures(capsys):
     assert cli.main(["measures"]) == 0
     rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()}
     assert rows["validation.roll_error"][1:3] == ["validation", "flight"]  # no unit
+
+
+# --- export ---------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def export_files(tmp_path, monkeypatch):
+    """A model file and a fake export target that records the options it was given."""
+    from spectra_flight.engine import export as export_module
+    from spectra_flight.engine.export import Export, Exported, Note
+    from tests.engine.test_export_physical import _model
+
+    model = tmp_path / "M.yaml"
+    write_model_file(_model(), model)
+    seen = []
+
+    def fake(model_file, options):
+        seen.append(options)
+        return Export("PX4 v1.15.4 FAKE", {"vehicle.params": "SIH_MASS 1\n"},
+                      [Exported("mass", 1.0, "kg", "mass", "n/a")],
+                      [Note("mass", "no mass given: 1 kg taken as nominal")],
+                      [Note("transport delay", "folded into the lag")])
+
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": fake})
+    return model, seen
+
+
+def test_export_list_prints_the_targets(capsys):
+    assert cli.main(["export", "--list"]) == 0
+    assert "sih" in capsys.readouterr().out.split()
+
+
+def test_export_writes_and_prints_the_lists(export_files, tmp_path, capsys):
+    model, seen = export_files
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "fake", "--out", str(out), "--mass-kg", "2.5",
+                     "--thr-mdl-fac", "0.3", "--name", "mine"]) == 0
+    text = capsys.readouterr().out
+    assert text.isascii()
+    assert "vehicle.params" in text and "manifest.json" in text and "MANIFEST.md" in text
+    assert "Assumed" in text and "no mass given" in text
+    assert "Dropped" in text and "transport delay" in text
+    assert "not validated: no hold-out score for this model" in text
+    assert text.index("Assumed") < text.index("Dropped") < text.index("not validated")
+    assert (out / "vehicle.params").is_file() and (out / "manifest.json").is_file()
+    assert (seen[0].mass_kg, seen[0].thr_mdl_fac, seen[0].name) == (2.5, 0.3, "mine")
+
+
+def test_export_quiet_prints_only_the_folder(export_files, tmp_path, capsys):
+    model, _ = export_files
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "fake", "--out", str(out), "--quiet"]) == 0
+    assert capsys.readouterr().out.strip() == str(out)
+
+
+def test_export_unknown_target_exits_2_listing_the_targets(export_files, tmp_path, capsys):
+    model, _ = export_files
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "nope", "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "nope" in err and "fake" in err
+    assert not out.exists()
+
+
+def test_export_into_a_folder_that_is_not_its_own_exits_2(export_files, tmp_path, capsys):
+    model, _ = export_files
+    out = tmp_path / "busy"
+    out.mkdir()
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    assert cli.main(["export", str(model), "--to", "fake", "--out", str(out)]) == 2
+    assert str(out) in capsys.readouterr().err
+    assert [p.name for p in out.iterdir()] == ["notes.txt"]
+
+
+def test_export_error_exits_2_with_its_text_and_leaves_the_folder(export_files, tmp_path,
+                                                                    monkeypatch, capsys):
+    from spectra_flight.engine import export as export_module
+    from spectra_flight.engine.export import ExportError
+
+    model, _ = export_files
+
+    def failing(model_file, options):
+        raise ExportError("eff_x is not determined, and the export needs it: fly more")
+
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": failing})
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "fake", "--out", str(out)]) == 2
+    assert "eff_x is not determined" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_export_needs_a_model_a_target_and_a_folder(export_files, tmp_path, capsys):
+    model, _ = export_files
+    assert cli.main(["export", "--to", "fake", "--out", str(tmp_path / "o")]) == 2
+    assert cli.main(["export", str(model), "--out", str(tmp_path / "o")]) == 2
+    assert cli.main(["export", str(model), "--to", "fake"]) == 2
+    assert cli.main(["export", str(tmp_path / "missing.yaml"), "--to", "fake",
+                     "--out", str(tmp_path / "o")]) == 2
+    assert not (tmp_path / "o").exists()
