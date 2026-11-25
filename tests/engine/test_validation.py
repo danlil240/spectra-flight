@@ -431,6 +431,44 @@ def test_a_missing_drag_coefficient_is_taken_as_zero(drag_ctx):
     assert drag.windows > 0 and drag.error is not None
 
 
+@pytest.mark.parametrize("key", ["bcoef_x", "bcoef_y"])
+@pytest.mark.parametrize("value", [0.0, -20.0, math.nan, math.inf])
+def test_a_ballistic_coefficient_that_is_not_positive_is_not_scored(drag_ctx, key, value):
+    score = score_log(drag_ctx, drag_model(**{key: value}), OTHER_SHA)
+    drag = score.axes["drag"]
+    assert (drag.windows, drag.grade) == (0, "none")
+    assert drag.note == f"not scored: {key} must be positive"
+
+
+def _moved(model: ModelFile, i: int, x: float, y: float, spin: int | None = None) -> ModelFile:
+    rotors = [dict(r) for r in model.geometry["rotors"]]
+    rotors[i].update(x=x, y=y, spin=rotors[i]["spin"] if spin is None else spin)
+    return dataclasses.replace(model, geometry={**model.geometry, "rotors": rotors})
+
+
+def test_a_model_of_another_vehicle_is_not_applicable(ctx):
+    """Review Focus 1: the rotor count first, then each rotor's position and spin in order."""
+    model = true_model()
+    rotors = model.geometry["rotors"]
+    eight = dataclasses.replace(model, geometry={**model.geometry, "rotor_count": 8,
+                                                 "rotors": [*rotors, *rotors]})
+    with pytest.raises(NotApplicable, match=r"^the model file is of another vehicle: it has 8 "
+                                            r"rotors, the log 4$"):
+        score_log(ctx, eight, OTHER_SHA)
+    x, y = rotors[2]["x"], rotors[2]["y"]
+    moved = _moved(model, 2, x + 0.05 * math.copysign(1, x), y + 0.05 * math.copysign(1, y))
+    with pytest.raises(NotApplicable) as raised:
+        score_log(ctx, moved, OTHER_SHA)
+    shown = "(" + ", ".join(f"{v:.2f}".replace("-", "−") for v in (x, y)) + ") m"
+    assert str(raised.value).startswith("the model file is of another vehicle: rotor 2 is at ")
+    assert str(raised.value).endswith(f"m in the model and {shown} in the log")
+    with pytest.raises(NotApplicable, match="rotor 1 spins"):
+        score_log(ctx, _moved(model, 1, rotors[1]["x"], rotors[1]["y"], -rotors[1]["spin"]),
+                  OTHER_SHA)
+    # within POSITION_TOLERANCE_M (1 mm) it is the same vehicle
+    score_log(ctx, _moved(model, 2, x + 0.0005, y), OTHER_SHA)
+
+
 def test_drag_without_model_samples(drag_ctx):
     """The drag flight logs no motor outputs: the model's other parts are not scored, with
     model_samples' reason, and the drag is (ruling R-10)."""

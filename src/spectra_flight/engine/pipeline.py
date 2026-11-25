@@ -11,9 +11,10 @@ from spectra_flight import __version__
 
 from . import segments as segments_module
 from . import vehicle as vehicle_module
-from .analyzers import ALL, required_topics
+from .analyzers import ALL, WITH_MODEL, required_topics
 from .analyzers.base import AnalysisContext, Analyzer, run_analyzers
 from .checks import CheckSet
+from .model_file import ModelFile, file_sha256
 from .reader import load_ulog
 from .results import JOBS, LEVELS, Finding, Results, write_results
 from .segments import segment_flight
@@ -85,11 +86,25 @@ def _vehicle_file_findings(
     return found
 
 
-def build_context(log: FlightLog, vehicle_data: VehicleData | None = None) -> AnalysisContext:
-    """The analyzers' context for a loaded log: the vehicle detected, the flight segmented, and
-    what the vehicle file (and --mass-kg) gave."""
+def build_context(
+    log: FlightLog,
+    vehicle_data: VehicleData | None = None,
+    model: ModelFile | None = None,
+    model_sha256: str | None = None,
+    log_sha256: str | None = None,
+) -> AnalysisContext:
+    """The analyzers' context for a loaded log: the vehicle detected, the flight segmented,
+    what the vehicle file (and --mass-kg) gave, and the model file to score the log against
+    with its and the log's SHA-256."""
     return AnalysisContext(log, detect_vehicle(log), segment_flight(log),
-                           vehicle_data=vehicle_data)
+                           vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
+                           log_sha256=log_sha256)
+
+
+def _with_model(analyzers: Sequence[Analyzer], model: ModelFile | None) -> Sequence[Analyzer]:
+    """With a model file, ALL becomes WITH_MODEL (the validation job appended); any other list
+    runs as given."""
+    return WITH_MODEL if model is not None and analyzers is ALL else analyzers
 
 
 def analyze_log(
@@ -97,13 +112,18 @@ def analyze_log(
     analyzers: Sequence[Analyzer] = ALL,
     checks: CheckSet | None = None,
     vehicle_data: VehicleData | None = None,
+    model: ModelFile | None = None,
+    model_sha256: str | None = None,
+    log_sha256: str | None = None,
 ) -> tuple[Results, dict[str, Signal]]:
     """Run the whole engine on a loaded log; returns the results and the derived signals.
     `checks` set the findings' levels; None runs the built-in ones. `vehicle_data` is what the
-    vehicle file gave, for the analyzers that need mass or areas."""
-    ctx = build_context(log, vehicle_data)
+    vehicle file gave, for the analyzers that need mass or areas. `model` is a model file to
+    score the log against (the validation job, appended when `analyzers` is ALL), with its
+    SHA-256 and the log's (None when not known)."""
+    ctx = build_context(log, vehicle_data, model, model_sha256, log_sha256)
     vehicle, flight = ctx.vehicle, ctx.segments
-    output, not_applicable = run_analyzers(ctx, analyzers, checks)
+    output, not_applicable = run_analyzers(ctx, _with_model(analyzers, model), checks)
 
     findings = list(output.findings)
     if vehicle_data is not None:
@@ -134,6 +154,7 @@ def analyze_log(
         proposals=dict(output.proposals),
         proposal_notes=list(output.proposal_notes),
         model=output.model,
+        validation=output.validation,
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects
@@ -146,11 +167,15 @@ def analyze(
     progress: Callable[[str, float], None] | None = None,
     checks: CheckSet | None = None,
     vehicle_data: VehicleData | None = None,
+    model: ModelFile | None = None,
+    model_sha256: str | None = None,
 ) -> Path:
     """Analyze a ULog file and write `<stem>.results.json` (+ derived file); returns its path.
     `checks` set the findings' levels; None runs the built-in ones; `vehicle_data` is the
-    vehicle file's content."""
+    vehicle file's content; `model` a model file to score the log against (the validation job,
+    appended when `analyzers` is ALL), with its SHA-256; the log's is taken here."""
     path = Path(path)
+    analyzers = _with_model(analyzers, model)
 
     def report(stage: str, fraction: float) -> None:
         if progress is not None:
@@ -175,8 +200,10 @@ def analyze(
         log = load_ulog(path, topics)
     except ValueError as exc:
         raise InputError(str(exc)) from exc
+    log_sha256 = file_sha256(path) if model is not None else None
     report("segment", _LOAD_END)
-    results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks, vehicle_data)
+    results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks, vehicle_data,
+                                   model, model_sha256, log_sha256)
     results.log["path"] = path.as_posix()
 
     report("write", _ANALYZE_END)

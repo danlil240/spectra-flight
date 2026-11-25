@@ -15,7 +15,7 @@ from spectra_flight.engine.signals import Signal, parse_ref
 
 SCHEMA_VERSION = 1
 LEVELS = ("fail", "warning", "info", "pass")  # display order: failures first
-JOBS = ("summary", "tuning", "crash", "commands", "drag", "model")
+JOBS = ("summary", "tuning", "crash", "commands", "drag", "model", "validation")
 # what a panel's x axis is: log time, step lag, Hz, or airspeed in m/s
 PANEL_X = ("time", "lag", "frequency", "airspeed")
 
@@ -78,8 +78,9 @@ class Results:
     into one event at the first occurrence that also carries `count` (int, at least 2) and
     `t_last` (float, time of the last occurrence); a single message has neither key. These
     two keys are optional additions, so SCHEMA_VERSION stays 1. So are `checks`, `vehicle_file`,
-    `proposals`, `proposal_notes`, `model` and a finding's `measures` and `check`. A new job
-    is not: an older engine's reader rejects a finding of job "model" (as it did "drag"), yet
+    `proposals`, `proposal_notes`, `model`, `validation` and a finding's `measures` and
+    `check`. A new job is not: an older engine's reader rejects a finding of job "model" (as it
+    did "drag", and does "validation"), yet
     SCHEMA_VERSION stays 1, because the engine and the app ship together.
 
     NaN and infinity are written as null, so any float field can read back as None.
@@ -110,6 +111,12 @@ class Results:
     # "note"} (see analyzers/model); None when the model job did not run (and in a file written
     # before it existed).
     model: dict[str, dict] | None = None
+    # One log scored against a model file, {"model_sha256", "scope", "scope_note", "scored_s",
+    # "spans", "trim", "trim_source", "axes": {axis: score}, "regimes": {regime: {axis:
+    # score}}}, a score being {"windows", "accel_error", "error", "bias_pct", "grade", "note"}
+    # (see analyzers/validation); None without a model file (and in a file written before it
+    # existed).
+    validation: dict | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""
@@ -253,8 +260,9 @@ def _parse(data: dict) -> Results:
             f"results file has schema version {version}, newer than the supported "
             f"version {SCHEMA_VERSION}; update spectra-flight"
         )
-    if data.get("model") is not None and not isinstance(data["model"], dict):
-        raise TypeError(f"model must be a mapping, not {type(data['model']).__name__}")
+    for block in ("model", "validation"):
+        if data.get(block) is not None and not isinstance(data[block], dict):
+            raise TypeError(f"{block} must be a mapping, not {type(data[block]).__name__}")
     findings = []
     for f in data["findings"]:
         _check("level", f["level"], LEVELS, f"finding {f['id']!r}")

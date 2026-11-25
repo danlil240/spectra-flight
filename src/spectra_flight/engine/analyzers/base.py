@@ -14,6 +14,7 @@ from ..vehicle import VehicleInfo
 
 if TYPE_CHECKING:
     from ..checks import Check, CheckSet
+    from ..model_file import ModelFile
     from ..vehicle_file import VehicleData
 
 
@@ -27,6 +28,11 @@ class AnalysisContext:
     selection: list[tuple[float, float]] | None = None
     # What the vehicle data file (and --mass-kg) gave; None when neither was given.
     vehicle_data: VehicleData | None = None
+    # The model file a validation scores the log against (analyze --model), the SHA-256 of
+    # that file and of the log; None when not given.
+    model: ModelFile | None = None
+    model_sha256: str | None = None
+    log_sha256: str | None = None
 
 
 @dataclass
@@ -48,6 +54,8 @@ class AnalyzerOutput:
     # The `model` block of the results file (coefficient -> its entry); None when no analyzer
     # gives one.
     model: dict[str, dict] | None = None
+    # The `validation` block of the results file; None when no analyzer gives one.
+    validation: dict | None = None
     # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
     checks: dict | None = None
 
@@ -106,6 +114,8 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     for name in part.model or {}:
         if name in (into.model or {}):
             raise ValueError(f"duplicate model coefficient {name!r}")
+    if part.validation is not None and into.validation is not None:
+        raise ValueError("duplicate validation block")
     into.findings.extend(part.findings)
     into.plots.extend(part.plots)
     into.measures.update(part.measures)
@@ -116,6 +126,8 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
     into.proposal_notes.extend(part.proposal_notes)
     if part.model is not None:
         into.model = {**(into.model or {}), **part.model}
+    if part.validation is not None:
+        into.validation = part.validation
 
 
 def run_analyzers(

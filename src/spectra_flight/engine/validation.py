@@ -48,7 +48,7 @@ from .analyzers.drag.samples import DragSamples, prepare_samples
 from .analyzers.model.fit import KEYS, Prediction, predict
 from .analyzers.model.samples import ModelSamples, model_samples, within
 from .model_file import ModelFile
-from .rotors import rotor_geometry
+from .rotors import GeometryError, rotor_geometry
 
 WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
 REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
@@ -446,6 +446,10 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
 
     if all(drag[key] is None for key in _DRAG_KEYS):
         return none(_NO_DRAG_MODEL)
+    for key in ("bcoef_x", "bcoef_y"):  # k is 1 / bcoef: a ballistic coefficient is positive
+        value = drag[key]
+        if value is not None and not (math.isfinite(float(value)) and float(value) > 0.0):
+            return none(f"not scored: {key} must be positive")
     if samples is None:
         return none(f"not scored: {why}")
     scored = _drag_within(samples, spans) if spans is not None else samples
@@ -469,14 +473,46 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
 # --- the score -----------------------------------------------------------------------------
 
 
+def _metres(x: float, y: float) -> str:
+    return "(" + ", ".join(f"{v:.2f}".replace("-", "−") for v in (x, y)) + ") m"
+
+
+def _same_vehicle(ctx: AnalysisContext, model: ModelFile) -> None:
+    """Raises NotApplicable when the model's rotors are not the log's: their count first, then
+    each rotor's position (to build.POSITION_TOLERANCE_M) and spin, in order. A log whose rotor
+    geometry cannot be made is not checked (model_samples says why it has no samples)."""
+    # build imports the pipeline, which imports the analyzers, whose package imports the
+    # validation job, which imports this module: imported here, not at the top (ruling R-1)
+    from .analyzers.model.build import POSITION_TOLERANCE_M
+
+    try:
+        log = rotor_geometry(ctx.log.params, ctx.vehicle_data)
+    except GeometryError:
+        return
+    rotors = model.geometry["rotors"]
+    other = "the model file is of another vehicle"
+    if len(rotors) != log.count:
+        raise NotApplicable(f"{other}: it has {len(rotors)} rotors, the log {log.count}")
+    for i, rotor in enumerate(rotors):
+        x, y = float(log.x[i]), float(log.y[i])
+        if max(abs(rotor["x"] - x), abs(rotor["y"] - y)) > POSITION_TOLERANCE_M:
+            raise NotApplicable(f"{other}: rotor {i} is at {_metres(rotor['x'], rotor['y'])} "
+                                f"in the model and {_metres(x, y)} in the log")
+        if int(rotor["spin"]) != int(log.spin[i]):
+            raise NotApplicable(f"{other}: rotor {i} spins {int(rotor['spin']):+d} in the "
+                                f"model and {int(log.spin[i]):+d} in the log")
+
+
 def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
     """The log scored against the model: its model samples' parts and its drag, each when the
     log has what it needs. Raises NotApplicable with the reason when the vehicle is not a
-    multicopter, or the log has neither model samples nor drag samples."""
+    multicopter, the model file is of another vehicle (_same_vehicle), or the log has neither
+    model samples nor drag samples."""
     kind = ctx.vehicle.vehicle_class
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
                             "multicopters")
+    _same_vehicle(ctx, model)
     try:
         samples, no_model = model_samples(ctx), ""  # ground velocity for w_z, no wind (R-5)
     except NotApplicable as error:

@@ -603,11 +603,12 @@ def _plots(fit: ModelFit, s: ModelSamples, window, out: AnalyzerOutput) -> dict[
         out.plots.append(PlotSpec("model.rates", "model", "Angular acceleration: model", [
             PlotPanel(f"{name} angular acceleration [rad/s^2]", refs[ch], labels)
             for name, _, _, ch in _ROTATIONAL], window))
-    out.plots.append(PlotSpec("model.thrust", "model", "Thrust: model", [
-        PlotPanel("body z specific force [m/s^2]", refs["z"], labels),
-        PlotPanel("summed command", [command], ["summed command"]),
-    ], window))
-    refs["z"] = [*refs["z"], command]
+    if "z" in refs:  # fit.curves leaves out a channel whose coefficient is nan
+        out.plots.append(PlotSpec("model.thrust", "model", "Thrust: model", [
+            PlotPanel("body z specific force [m/s^2]", refs["z"], labels),
+            PlotPanel("summed command", [command], ["summed command"]),
+        ], window))
+        refs["z"] = [*refs["z"], command]
     return refs
 
 
@@ -640,7 +641,7 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     detail, value = _thrust(ctx, fit, grades, n_rotors, exc, fitted_s, total_s, out)
     out.findings.append(Finding(
         "model.thrust", "model", "info", "Thrust", detail, value, "m/s²", None, None, window,
-        refs["z"], "model.thrust",
+        refs.get("z", []), "model.thrust" if "z" in refs else None,
         measures={"model.thrust_per_kg": 1.0} if value is not None else {}))
     detail, value = _motor(fit, grades, out)
     out.findings.append(Finding(

@@ -25,7 +25,13 @@ from spectra_flight.engine.checks import (
     load_checks,
 )
 from spectra_flight.engine.formatting import entry_text, format_number, limit_text, value_text
-from spectra_flight.engine.model_file import ModelFile, write_model_file
+from spectra_flight.engine.model_file import (
+    ModelFile,
+    ModelFileError,
+    file_sha256,
+    read_model_file,
+    write_model_file,
+)
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 from spectra_flight.engine.vehicle_file import (
@@ -163,8 +169,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description="PX4 flight log analysis",
         epilog="exit codes: 0 no failing finding (model: the file written); 1 at least one "
         "finding of level fail (a check of level fail that does not hold); 2 usage or input "
-        "error (missing or unreadable log, invalid check or vehicle file, a log the model "
-        "cannot use); 3 internal error",
+        "error (missing or unreadable log, invalid check, vehicle or model file, a log the "
+        "model cannot use); 3 internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -183,6 +189,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--mass-kg", type=float, help="take-off mass for this log; overrides the vehicle file"
+    )
+    run.add_argument(
+        "--model",
+        type=Path,
+        help="model file (YAML, from `spectra-flight model`) to score this log against: the "
+        "validation job",
     )
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--quiet", action="store_true", help="print only the results path")
@@ -262,15 +274,18 @@ def _analyze(args: argparse.Namespace) -> int:
         vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
+        model = model_sha256 = None
+        if args.model is not None:
+            model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
         out_dir = args.out
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
         json_path = analyze(
             args.log, out_dir, analyzers=ALL, progress=progress, checks=checks,
-            vehicle_data=vehicle_data,
+            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
         )
         results = read_results(json_path)
-    except (OSError, InputError, CheckFileError, VehicleFileError) as exc:
+    except (OSError, InputError, CheckFileError, VehicleFileError, ModelFileError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
     except Exception as exc:  # anything else is a bug; keep it apart from "a finding failed"

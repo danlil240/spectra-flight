@@ -345,3 +345,45 @@ def test_a_model_block_that_is_not_a_mapping_is_rejected(tmp_path):
     edit_json(p, lambda d: d.update(model=[1, 2]))
     with pytest.raises(ValueError, match="r.json"):
         read_results(p)
+
+
+def _validation_block() -> dict:
+    axis = {"windows": 120, "accel_error": 0.31, "error": 0.05, "bias_pct": None, "grade": "A",
+            "note": ""}
+    return {
+        "model_sha256": "ab" * 32, "scope": "holdout",
+        "scope_note": "Scored the held-out spans (2, 40 s) of a flight in the model.",
+        "scored_s": 38.5, "spans": [[60.0, 80.0], [100.0, 120.0]], "trim": [0.3, None, -0.1],
+        "trim_source": "model file", "axes": {"roll": axis},
+        "regimes": {"hover": {"roll": {**axis, "windows": 3, "grade": "none",
+                                       "note": "too few windows (3)"}}},
+    }
+
+
+def test_a_validation_block_round_trips(tmp_path):
+    r = full_results()
+    r.validation = _validation_block()
+    p = tmp_path / "x.results.json"
+    write_results(r, p)
+    assert read_results(p) == r
+
+
+def test_a_file_without_a_validation_block_reads_with_none(tmp_path):
+    p = tmp_path / "x.results.json"
+    write_results(full_results(), p)
+    edit_json(p, lambda d: d.pop("validation"))
+    assert read_results(p).validation is None
+
+
+def test_a_validation_block_that_is_not_a_mapping_is_rejected(tmp_path):
+    p = tmp_path / "r.json"
+    write_results(full_results(), p)
+    edit_json(p, lambda d: d.update(validation=[1, 2]))
+    with pytest.raises(ValueError, match="r.json"):
+        read_results(p)
+
+
+def test_a_validation_finding_reads():
+    from spectra_flight.engine.results import JOBS
+
+    assert JOBS == ("summary", "tuning", "crash", "commands", "drag", "model", "validation")

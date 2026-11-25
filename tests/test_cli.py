@@ -14,7 +14,13 @@ from spectra_flight import __version__, cli
 from spectra_flight.engine import pipeline
 from spectra_flight.engine.analyzers.base import Analyzer, AnalyzerOutput
 from spectra_flight.engine.analyzers.model import build as model_build
-from spectra_flight.engine.model_file import Coefficient, ModelFile, read_model_file
+from spectra_flight.engine.model_file import (
+    Coefficient,
+    ModelFile,
+    file_sha256,
+    read_model_file,
+    write_model_file,
+)
 from spectra_flight.engine.results import Finding, read_results
 from tests.synth import model_flight_log, quad_hover_log
 
@@ -597,3 +603,38 @@ def test_model_every_log_held_out_exits_2(model_logs, tmp_path, capsys):
     (first,) = model_logs("a")
     assert cli.main(["model", first, "--out", str(out), "--holdout-log", first]) == 2
     assert "no log is left to fit" in capsys.readouterr().err
+
+
+# --- analyze --model --------------------------------------------------------------------------
+def test_analyze_with_a_model_prints_a_validation_section(model_logs, tmp_path, capsys):
+    from tests.engine.test_validation import true_model
+
+    model = tmp_path / "M.yaml"
+    write_model_file(true_model(duration_s=150.0), model)
+    (log,) = model_logs("a")
+    assert cli.main(["analyze", log, "--model", str(model), "--out", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "Validation findings" in out and "What was scored" in out
+    results = read_results(tmp_path / "a.results.json")
+    assert results.validation["model_sha256"] == file_sha256(model)
+    assert results.validation["scope"] == "new_flight"
+
+
+def test_analyze_with_a_missing_model_exits_2(log_file, tmp_path, capsys):
+    missing = tmp_path / "missing.yaml"
+    assert cli.main(["analyze", str(log_file), "--model", str(missing)]) == 2
+    assert str(missing) in capsys.readouterr().err
+    assert not (tmp_path / "flight.results.json").exists()
+
+
+def test_analyze_with_a_file_that_is_not_a_model_exits_2(log_file, tmp_path, capsys):
+    bad = tmp_path / "not-a-model.yaml"
+    bad.write_text("checks: []\n", encoding="utf-8")
+    assert cli.main(["analyze", str(log_file), "--model", str(bad)]) == 2
+    assert str(bad) in capsys.readouterr().err
+
+
+def test_measures_lists_the_validation_measures(capsys):
+    assert cli.main(["measures"]) == 0
+    rows = {line.split()[0]: line.split() for line in capsys.readouterr().out.splitlines()}
+    assert rows["validation.roll_error"][1:3] == ["validation", "flight"]  # no unit

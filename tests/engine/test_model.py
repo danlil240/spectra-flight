@@ -394,6 +394,24 @@ def test_fit_notes_reach_the_findings_and_the_block(default_log, monkeypatch):
     assert "widened" not in results.model["inertia_xx"]["note"]
 
 
+def test_a_fit_without_a_thrust_curve_has_no_thrust_plot(default_log, monkeypatch):
+    """ModelFit.curves leaves out a channel whose coefficient is nan: without "z" there is no
+    thrust plot, and the thrust finding has no plot and no signals."""
+    real = model.fit_model
+
+    def no_z(*args, **kwargs):
+        fit = real(*args, **kwargs)
+        return dataclasses.replace(fit, curves={ch: c for ch, c in fit.curves.items()
+                                                if ch != "z"})
+
+    monkeypatch.setattr(model, "fit_model", no_z)
+    results, _ = analyze_log(default_log, analyzers=[model.ANALYZER])
+    assert not any(f.id == "engine.vehicle_model.error" for f in results.findings)
+    thrust = by_id(results)["model.thrust"]
+    assert thrust.plot is None and thrust.signals == []
+    assert [p.id for p in results.plots if p.job == "model"] == ["model.rates"]
+
+
 def test_a_coefficient_at_its_bound_says_so(default_log, monkeypatch):
     real = model.fit_model
     note = "at its bound (0) in the fit and in every resample"

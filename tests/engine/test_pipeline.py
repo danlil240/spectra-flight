@@ -11,12 +11,20 @@ import pytest
 
 from spectra_flight import __version__
 from spectra_flight.engine import pipeline, segments, vehicle
-from spectra_flight.engine.analyzers import ALL, required_topics
-from spectra_flight.engine.analyzers.base import AnalysisContext, Analyzer, AnalyzerOutput
+from spectra_flight.engine import validation as scoring
+from spectra_flight.engine.analyzers import ALL, WITH_MODEL, required_topics
+from spectra_flight.engine.analyzers.base import (
+    AnalysisContext,
+    Analyzer,
+    AnalyzerOutput,
+    NotApplicable,
+)
+from spectra_flight.engine.model_file import file_sha256
 from spectra_flight.engine.pipeline import analyze, analyze_log
 from spectra_flight.engine.reader import load_ulog
 from spectra_flight.engine.results import JOBS, LEVELS, Finding, read_derived, read_results
 from spectra_flight.engine.signals import Signal
+from tests.engine.test_validation import true_model
 from tests.synth import quad_hover_log
 
 
@@ -139,6 +147,57 @@ def test_analyze_defaults_to_the_log_folder(tmp_path, monkeypatch):
     src.write_bytes(b"")
     monkeypatch.setattr(pipeline, "load_ulog", lambda p, topics=None: quad_hover_log())
     assert analyze(src) == tmp_path / "a.results.json"
+
+
+def test_analyze_with_a_model_runs_the_validation_job(tmp_path, monkeypatch):
+    """With a model file, `analyze` appends the validation analyzer to ALL, loads its topics
+    and hashes the log itself; the scoring gets the model's and the log's SHA-256."""
+    src = tmp_path / "flight.ulg"
+    src.write_bytes(b"not a real log")
+    seen_topics, scored = [], []
+
+    def fake_load(path, topics=None):
+        seen_topics.append(set(topics))
+        return replace(quad_hover_log(), path=Path(path))
+
+    def fake_score(ctx, model, log_sha256):
+        scored.append((ctx.model is model, ctx.model_sha256, ctx.log_sha256, log_sha256))
+        raise NotApplicable("scored by the test")
+
+    monkeypatch.setattr(pipeline, "load_ulog", fake_load)
+    monkeypatch.setattr(scoring, "score_log", fake_score)
+    stages: list[str] = []
+    path = analyze(src, tmp_path, progress=lambda s, f: stages.append(s), model=true_model(),
+                   model_sha256="ef" * 32)
+    digest = file_sha256(src)
+    assert scored == [(True, "ef" * 32, digest, digest)]
+    assert "model_validation" in stages
+    assert seen_topics[0] == (
+        required_topics(WITH_MODEL) | vehicle.REQUIRED_TOPICS | segments.REQUIRED_TOPICS
+    )
+    results = read_results(path)
+    assert {"analyzer": "model_validation", "reason": "scored by the test"} in (
+        results.not_applicable)
+    assert results.validation is None
+
+
+def test_a_model_with_an_analyzer_list_runs_only_that_list(monkeypatch):
+    def fail(*args):
+        raise AssertionError("the validation job ran")
+
+    monkeypatch.setattr(scoring, "score_log", fail)
+    kept = [a for a in ALL if a.job == "summary"]
+    results, _ = analyze_log(quad_hover_log(), kept, model=true_model())
+    assert not any(n["analyzer"] == "model_validation" for n in results.not_applicable)
+
+
+def test_build_context_carries_the_model():
+    model = true_model()
+    ctx = pipeline.build_context(quad_hover_log(), model=model, model_sha256="ab" * 32,
+                                 log_sha256="cd" * 32)
+    assert (ctx.model, ctx.model_sha256, ctx.log_sha256) == (model, "ab" * 32, "cd" * 32)
+    bare = pipeline.build_context(quad_hover_log())
+    assert (bare.model, bare.model_sha256, bare.log_sha256) == (None, None, None)
 
 
 @pytest.mark.reallog

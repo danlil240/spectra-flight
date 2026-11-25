@@ -1,0 +1,211 @@
+"""The validation job: analyze_log with a model file, on the synthetic model flight scored
+against its true model (tests/engine/test_validation.py's true_model) and against that model
+made wrong on purpose."""
+
+import dataclasses
+import subprocess
+import sys
+
+import pytest
+
+from spectra_flight.engine import analyzers
+from spectra_flight.engine.analyzers import validation as job
+from spectra_flight.engine.checks import load_checks
+from spectra_flight.engine.pipeline import analyze_log, build_context
+from spectra_flight.engine.results import JOBS
+from tests.engine.test_validation import DRAG_TRUTH, SHA, changed, held_out, true_model
+from tests.synth import drag_flight_log, model_flight_log
+
+FINDINGS = ("validation.scope", "validation.roll", "validation.pitch", "validation.yaw",
+            "validation.thrust", "validation.drag")
+DOES_NOT_PREDICT = "the model does not predict this flight"
+# roll's level 2 error on the model flight (a new flight to the model): 0.051 with the true
+# eff_x, 0.504 at 60 % high (grade C), 0.836 at 100 % high (grade none)
+WRONG_EFF_X = 2.0
+
+
+def validation_findings(results) -> list:
+    return [f for f in results.findings if f.job == "validation"]
+
+
+def by_id(results) -> dict:
+    return {f.id: f for f in results.findings}
+
+
+@pytest.fixture(scope="module")
+def log():
+    return model_flight_log()
+
+
+@pytest.fixture(scope="module")
+def without_model(log):
+    return analyze_log(log)
+
+
+@pytest.fixture(scope="module")
+def with_model(log):
+    return analyze_log(log, model=true_model(), model_sha256="ef" * 32)
+
+
+def _eff_x(factor: float, grade: str):
+    model = true_model()
+    eff_x = model.coefficients["eff_x"]
+    coefficients = {**model.coefficients,
+                    "eff_x": dataclasses.replace(eff_x, value=factor * eff_x.value, grade=grade)}
+    return dataclasses.replace(model, coefficients=coefficients)
+
+
+def test_the_job_and_its_analyzer():
+    assert JOBS[-1] == "validation" and JOBS.index("validation") == JOBS.index("model") + 1
+    assert job.ANALYZER not in analyzers.ALL
+    assert analyzers.WITH_MODEL == [*analyzers.ALL, job.ANALYZER]
+    assert job.ANALYZER.name == "model_validation" and job.ANALYZER.job == "validation"
+    assert job.ANALYZER.vehicle_classes == ("multicopter",)
+    assert all(info.selection == "flight" for info in job.MEASURES)
+    known = analyzers.catalogue()
+    assert known["validation.roll_error"][1] == "validation"
+    assert {info.name for info in job.MEASURES} == {
+        f"validation.{name}" for name in (
+            "roll_error", "pitch_error", "yaw_error", "roll_accel_error", "pitch_accel_error",
+            "yaw_accel_error", "thrust_bias_pct", "thrust_error", "drag_error", "windows")}
+
+
+@pytest.mark.parametrize("module", ["spectra_flight.engine.validation",
+                                    "spectra_flight.engine.analyzers"])
+def test_either_module_imports_first(module):
+    """engine.validation imports modules under analyzers, whose package imports the validation
+    job, which needs engine.validation (ruling R-1): either may be imported first."""
+    done = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True,
+                          text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+def test_without_a_model_nothing_changes(without_model):
+    results, derived = without_model
+    assert validation_findings(results) == []
+    assert not any(name.startswith("validation.") for name in results.measures)
+    assert not any(e["analyzer"] == "model_validation" for e in results.not_applicable)
+    assert not any(name.startswith("validation.") for name in derived)
+    assert not any(p.job == "validation" for p in results.plots)
+    assert results.validation is None
+
+
+def test_findings_measures_and_block(with_model, without_model):
+    results, derived = with_model
+    found = validation_findings(results)
+    assert sorted(f.id for f in found) == sorted(FINDINGS)  # analyze_log sorts them by id
+    assert all(f.level == "info" for f in found), [(f.id, f.level, f.detail) for f in found]
+    assert by_id(results)["validation.scope"].title == "What was scored"
+
+    block = results.validation
+    assert block["model_sha256"] == "ef" * 32
+    assert block["scope"] == "new_flight"
+    assert by_id(results)["validation.scope"].detail == block["scope_note"]
+    assert set(block) == {"model_sha256", "scope", "scope_note", "scored_s", "spans", "trim",
+                          "trim_source", "axes", "regimes"}
+    assert results.measures["validation.roll_error"] == block["axes"]["roll"]["error"]
+    assert by_id(results)["validation.roll"].value == block["axes"]["roll"]["error"]
+    assert by_id(results)["validation.thrust"].value == block["axes"]["thrust"]["bias_pct"]
+    assert by_id(results)["validation.thrust"].unit == "%"
+    assert results.measures["validation.windows"] == block["axes"]["roll"]["windows"]
+    # the drag is not in the model: an info finding saying so, and no measure
+    assert by_id(results)["validation.drag"].detail.startswith("not scored:")
+    assert "validation.drag_error" not in results.measures
+
+    plots = {p.id: p for p in results.plots if p.job == "validation"}
+    assert set(plots) == {"validation.rates", "validation.thrust"}
+    assert len(plots["validation.rates"].panels) == 5
+    assert len(plots["validation.thrust"].panels) == 2
+    for plot in plots.values():
+        assert plot.panels[-1].signals == ["derived:validation.scored"]
+        for panel in plot.panels:
+            for ref in panel.signals:
+                assert ref.removeprefix("derived:") in derived, ref
+    for finding in found:
+        for ref in finding.signals:
+            assert ref.removeprefix("derived:") in derived, (finding.id, ref)
+    assert by_id(results)["validation.roll"].plot == "validation.rates"
+    assert by_id(results)["validation.thrust"].plot == "validation.thrust"
+    scored = derived["validation.scored"]
+    assert set(scored.y.tolist()) == {0.0, 1.0}
+
+    # every other job's findings and measures are those of an analysis without the model
+    others = [f for f in results.findings if f.job != "validation"]
+    assert [(f.id, f.level, f.value) for f in others] == [
+        (f.id, f.level, f.value) for f in without_model[0].findings]
+
+
+def test_the_analyzer_gives_its_findings_in_order(log):
+    out = job.run(build_context(log, model=true_model()))
+    assert [f.id for f in out.findings] == list(FINDINGS)
+
+
+def test_a_held_out_flight_names_its_scope(log):
+    model = held_out(true_model(), [(60.0, 120.0)])
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=model, log_sha256=SHA)
+    assert results.validation["scope"] == "holdout"
+    assert results.validation["model_sha256"] is None
+    assert results.validation["spans"] == [[60.0, 120.0]]
+
+
+def test_a_model_that_does_not_predict_warns(log):
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=_eff_x(WRONG_EFF_X, "A"))
+    found = by_id(results)
+    roll = found["validation.roll"]
+    assert roll.level == "warning", roll
+    assert roll.detail.rstrip(".").endswith(DOES_NOT_PREDICT), roll.detail
+    assert found["validation.pitch"].level == "info"
+
+
+def test_a_weak_coefficient_does_not_warn(log):
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=_eff_x(WRONG_EFF_X, "C"))
+    roll = by_id(results)["validation.roll"]
+    assert roll.level == "info" and DOES_NOT_PREDICT not in roll.detail, roll
+
+
+def test_a_model_of_another_vehicle(log, without_model):
+    """Review Focus 1: an 8-rotor model on the quad flight is not applicable, and the other
+    jobs are as without a model."""
+    model = true_model()
+    rotors = [*model.geometry["rotors"], *model.geometry["rotors"]]
+    model = dataclasses.replace(model, geometry={**model.geometry, "rotor_count": 8,
+                                                 "rotors": rotors})
+    results, _ = analyze_log(log, model=model)
+    (entry,) = [e for e in results.not_applicable if e["analyzer"] == "model_validation"]
+    assert entry["reason"].endswith("it has 8 rotors, the log 4"), entry
+    assert "another vehicle" in entry["reason"]
+    assert validation_findings(results) == [] and results.validation is None
+    assert [(f.id, f.level, f.value) for f in results.findings] == [
+        (f.id, f.level, f.value) for f in without_model[0].findings]
+
+
+def test_a_check_can_limit_a_validation_measure(log, tmp_path):
+    path = tmp_path / "checks.yaml"
+    path.write_text("checks:\n  - name: Roll model error\n    measure: validation.roll_error\n"
+                    "    max: 0.1\n", encoding="utf-8")
+    checks = load_checks(path)
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], checks=checks,
+                             model=_eff_x(1.6, "A"))
+    roll = by_id(results)["validation.roll"]
+    assert roll.level == "fail" and roll.check == "Roll model error", roll
+    assert results.worst_level() == "fail"
+    true, _ = analyze_log(log, analyzers=[job.ANALYZER], checks=checks, model=true_model())
+    assert by_id(true)["validation.roll"].level == "pass"
+
+
+def test_without_model_samples_the_drag_is_still_published():
+    """The drag flight logs no motor outputs: a score with no prediction. The model's parts
+    have info findings saying why, with no plot, signal or measure; the drag is published."""
+    model = changed(true_model(), **DRAG_TRUTH)
+    results, derived = analyze_log(drag_flight_log(), analyzers=[job.ANALYZER], model=model)
+    found = by_id(results)
+    assert sorted(f.id for f in validation_findings(results)) == sorted(FINDINGS)
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        finding = found[f"validation.{axis}"]
+        assert finding.level == "info" and finding.detail.startswith("not scored:"), finding
+        assert finding.plot is None and finding.signals == [] and finding.value is None
+    assert found["validation.drag"].value == results.measures["validation.drag_error"]
+    assert found["validation.drag"].window is not None
+    assert not any(p.job == "validation" for p in results.plots)
+    assert set(results.measures) == {"validation.drag_error"}
+    assert not any(name.startswith("validation.") for name in derived)

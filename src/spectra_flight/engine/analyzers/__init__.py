@@ -5,12 +5,14 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .. import topic_map
-from . import commands, drag, model, summary, tuning
+from . import commands, drag, model, summary, tuning, validation
 from .base import Analyzer, MeasureInfo
 
 ALL: list[Analyzer] = [
     summary.ANALYZER, *tuning.ANALYZERS, *commands.ANALYZERS, *drag.ANALYZERS, *model.ANALYZERS
 ]
+# ALL and the validation job, which runs only when a model file is given (analyze --model).
+WITH_MODEL: list[Analyzer] = [*ALL, validation.ANALYZER]
 
 
 def required_topics(analyzers: Iterable[Analyzer]) -> set[str]:
@@ -18,9 +20,11 @@ def required_topics(analyzers: Iterable[Analyzer]) -> set[str]:
     return topic_map.topics_for(name for a in analyzers for name in a.canonicals)
 
 
-def catalogue(analyzers: Iterable[Analyzer] = ALL) -> dict[str, tuple[MeasureInfo, str]]:
+def catalogue(analyzers: Iterable[Analyzer] = WITH_MODEL
+              ) -> dict[str, tuple[MeasureInfo, str]]:
     """The measure catalogue: name -> (its entry, the job of the analyzer that publishes it),
-    in the analyzers' order. A name declared twice raises ValueError."""
+    in the analyzers' order; by default every analyzer's, the validation job's too (a check file
+    may limit its measures). A name declared twice raises ValueError."""
     out: dict[str, tuple[MeasureInfo, str]] = {}
     for analyzer in analyzers:
         for info in analyzer.measures:

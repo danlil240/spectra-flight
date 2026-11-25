@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from spectra_flight.engine.analyzers import ALL, catalogue
+from spectra_flight.engine.analyzers import ALL, WITH_MODEL, catalogue
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     Check,
@@ -292,8 +292,8 @@ def test_every_measure_an_analyzer_publishes_is_in_the_catalogue(synth_results):
 
 def test_the_catalogue_has_one_entry_per_name_with_a_description():
     known = catalogue()
-    assert sum(len(a.measures) for a in ALL) == len(known)
-    jobs = ("summary", "tuning", "commands", "drag", "model")
+    assert sum(len(a.measures) for a in WITH_MODEL) == len(known)
+    jobs = ("summary", "tuning", "commands", "drag", "model", "validation")
     assert all(info.description and job in jobs for info, job in known.values())
     assert known["rate.roll.overshoot"][0].unit == "fraction"
     assert known["summary.vibration_max_m_s2"][1] == "summary"
