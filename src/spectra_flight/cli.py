@@ -1,6 +1,7 @@
 """The spectra-flight command: analyze a PX4 log and write the results file; fit the vehicle
 model to logs and write the model file; score a model file on logs and write its validation
-file; write a model file to a simulator; write a log's replay plan."""
+file; write a model file to a simulator; write a log's replay plan; compare a log with its
+simulated replay."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from spectra_flight.engine import pipeline as pipeline_module
 from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
+from spectra_flight.engine.analyzers import tuning as tuning_module
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
 from spectra_flight.engine.checks import (
@@ -25,6 +27,14 @@ from spectra_flight.engine.checks import (
     CheckFileError,
     count_outcomes,
     load_checks,
+)
+from spectra_flight.engine.compare import REQUIRED_TOPICS as COMPARE_TOPICS
+from spectra_flight.engine.compare import (
+    CompareError,
+    Comparison,
+    compare_logs,
+    format_comparison,
+    write_comparison,
 )
 from spectra_flight.engine.export import (
     Export,
@@ -50,6 +60,7 @@ from spectra_flight.engine.replay import (
     ReplayError,
     controller_params,
     plan_replay,
+    read_plan,
     write_plan,
 )
 from spectra_flight.engine.replay import REQUIRED_TOPICS as REPLAY_TOPICS
@@ -317,6 +328,20 @@ def _build_parser() -> argparse.ArgumentParser:
                         help=f"the most time to keep, the most active segments first (default "
                         f"{MAX_S:g} s)")
     replay.add_argument("--quiet", action="store_true", help="print only the folder written")
+    compare = sub.add_parser(
+        "compare",
+        help="compare a log with its simulated replay, segment by segment, and write "
+        "SIM.comparison.json",
+    )
+    compare.add_argument("real", type=Path, help="the real flight's .ulg file")
+    compare.add_argument("sim", type=Path, help="the simulated replay's .ulg file")
+    compare.add_argument("--plan", type=Path, required=True,
+                         help="the replay plan flown (plan.json, from `spectra-flight "
+                         "replay-plan` of the real log)")
+    compare.add_argument("--out", type=Path, help="the comparison file to write (JSON; default: "
+                         "SIM.comparison.json beside the simulated log)")
+    compare.add_argument("--quiet", action="store_true",
+                         help="print only the comparison file's path")
     return parser
 
 
@@ -635,10 +660,54 @@ def _replay_plan(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def comparison_path(sim: Path) -> Path:
+    """SIM.comparison.json beside the simulated log (flight.ulg: flight.comparison.json)."""
+    return sim.with_name(f"{sim.stem}.comparison.json")
+
+
+def _load_for_compare(path: Path):
+    try:
+        return pipeline_module.load_ulog(
+            path, COMPARE_TOPICS | REPLAY_TOPICS | _ALWAYS_TOPICS
+            | required_topics(tuning_module.ANALYZERS))
+    except ValueError as exc:  # not a readable ULog
+        raise InputError(str(exc)) from exc
+
+
+def _compare(args: argparse.Namespace) -> int:
+    out = args.out if args.out is not None else comparison_path(args.sim)
+    clash = next((p for p in (args.real, args.sim, args.plan) if same_file(out, p)), None)
+    if clash is not None:
+        _write(f"spectra-flight: error: --out {out} is one of the inputs ({clash}); the "
+               "comparison would overwrite it", sys.stderr)
+        return EXIT_USAGE
+    try:
+        plan = read_plan(args.plan)
+        real_log, sim_log = _load_for_compare(args.real), _load_for_compare(args.sim)
+        comparison: Comparison = compare_logs(
+            build_context(real_log), file_sha256(args.real), build_context(sim_log),
+            file_sha256(args.sim), plan)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        write_comparison(comparison, out)
+    except (OSError, InputError, ReplayError, CompareError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:  # anything else is a bug
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(out))
+    else:
+        for line in [f"Comparison: {out}", *format_comparison(comparison)]:
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
-                "export": _export, "replay-plan": _replay_plan}
+                "export": _export, "replay-plan": _replay_plan, "compare": _compare}
     return commands.get(args.command, _analyze)(args)
 
 

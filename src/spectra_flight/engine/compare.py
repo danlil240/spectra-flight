@@ -1,0 +1,529 @@
+"""Compare (docs/design/2026-11-25-validation-export-multicopter.md, "Compare"): a real log
+against its simulated replay, the same attitude and thrust setpoints flown by real PX4 in a
+simulator, segment by segment.
+
+Each plan segment is found in the simulated log by its own attitude setpoints within an Offboard
+span. Over each placed segment, from SKIP_S after its start (the simulated vehicle starts from a
+hover, the real one did not) to its end: the difference in attitude and body rates against the
+real signal's own motion, a verdict per signal, the vertical speed difference and the thrust
+error it corresponds to (the closed-loop measure of the thrust model: no height controller hides
+it), and the tuning job's measures of both logs side by side. A segment that was not found or
+was cut short is reported, and the rest compared.
+
+This module writes files; it never starts a simulator.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+import numpy as np
+from scipy.integrate import cumulative_trapezoid
+from scipy.optimize import lsq_linear
+
+from . import topic_map
+from .analyzers import tuning
+from .analyzers.base import AnalysisContext, run_analyzers
+from .analyzers.model.fit import _lowpass, _zero_phase
+from .model_file import write_text_atomic
+from .replay import REPLAY_HZ, Plan, _euler_deg, _held, _setpoints
+
+COMPARISON_FORMAT, COMPARISON_VERSION = "spectra-flight-comparison", 1
+SKIP_S, AGREE, MIN_COMPARED_S = 2.0, 0.3, 3.0
+# a real signal's RMS about its mean under this: "not compared" (too little motion to judge)
+QUIET = {"angle_deg": 1.0, "rate_rad_s": 0.05}
+SIGNALS = ("roll", "pitch", "yaw", "roll_rate", "pitch_rate", "yaw_rate")
+# The body rates of both logs go through this zero-phase low-pass (2nd-order Butterworth,
+# forward and backward, at each log's own sample rate) before they are differenced: the gyro's
+# noise is the sensor's, not the vehicle's motion, the two logs' noise is independent, and
+# unfiltered it makes two flights of one vehicle differ (normalised 0.47 and 0.51 on the
+# synthetic pair, 0.59, 0.36 and 0.36 on an SIH pair). A starting value, like AGREE
+RATE_LOWPASS_HZ = 5.0
+# The filtered stretch reaches this far beyond the compared span, so the filter's edges lie
+# outside it
+_RATE_PAD_S = 1.0
+# The thrust fit starts this long after a segment's start: only the first half second, while
+# the simulated vehicle tilts from its hover to the setpoint, is left out (the transient of the
+# speed difference is where the thrust and the drag separate)
+VERTICAL_SKIP_S = 0.5
+MAX_DRAG_1_S = 5.0  # the fitted vertical drag's bound
+MATCH_SHIFT_S = 1.0  # a segment is looked for this far either side of its span's start
+MATCH_MIN = 0.9  # the least correlation of the roll and pitch setpoints that places a segment
+CUT_TOL_S = 0.5  # a span shorter than its segment by more than this: "cut short"
+_SHIFT_STEP_S = 0.002
+_MIN_MATCH_S = 1.0  # a span leaves at least this much to correlate, or nothing is placed in it
+GRAVITY = 9.80665
+NOT_FOUND = "not found in the simulated log"
+# The tuning measures compared, in this order, each for roll, pitch and yaw
+MEASURES = ("rate.*.tracking_error_rms", "attitude.*.tracking_error_rms", "rate.*.rise_time_s",
+            "rate.*.overshoot", "rate.*.delay_s")
+_UNITS = {"roll": "deg", "pitch": "deg", "yaw": "deg", "roll_rate": "rad/s",
+          "pitch_rate": "rad/s", "yaw_rate": "rad/s"}
+_QUIET_OF = {name: QUIET["angle_deg" if _UNITS[name] == "deg" else "rate_rad_s"]
+             for name in SIGNALS}
+# What compare reads of each log, besides the flight's segmentation and the tuning job's topics
+REQUIRED_TOPICS: set[str] = topic_map.topics_for([
+    *(f"attitude_setpoint.q{i}" for i in range(4)), "attitude_setpoint.thrust_z",
+    *(f"attitude.q{i}" for i in range(4)), *(f"rate.{a}.measured" for a in topic_map.AXES),
+    "velocity.z",
+])
+
+Series = tuple[np.ndarray, np.ndarray]  # (times, values)
+
+
+class CompareError(ValueError):
+    """The logs and the plan cannot be compared: the plan is of another log, or no segment of
+    it was found in the simulated log."""
+
+
+@dataclass(frozen=True)
+class Placed:
+    index: int  # the segment's index in the plan
+    t0_real: float  # s, the segment's start in the real log
+    t0_sim: float | None  # s, when its first sample was commanded in the simulated log
+    flown_s: float  # 0 when not placed
+    note: str  # "", "cut short at 9.4 s", "not found in the simulated log"
+
+
+@dataclass(frozen=True)
+class SignalComparison:
+    rms_diff: float | None  # deg or rad/s, simulated minus real
+    normalised: float | None  # rms_diff over the real signal's RMS about its mean
+    verdict: str  # "agrees" | "differs" | "not compared"
+    note: str
+
+
+@dataclass(frozen=True)
+class Comparison:
+    real: dict  # {"log", "sha256"}
+    sim: dict
+    plan_sha256: str
+    segments: list[Placed]
+    compared_s: float
+    signals: dict[str, SignalComparison]  # SIGNALS, pooled over the segments
+    per_segment: list[dict[str, SignalComparison]]  # one per entry of segments
+    # {"dv_diff_m_s", "thrust_pct", "drag_1_s": means over the segments, "per_segment": [...]}
+    vertical: dict
+    measures: list[dict]  # {"name", "real", "sim", "difference", "spread"}
+
+
+# --- placing the segments ------------------------------------------------------------------
+
+
+def _match(roll_plan: np.ndarray, pitch_plan: np.ndarray, span: tuple[float, float],
+           t_sp: np.ndarray, roll: np.ndarray, pitch: np.ndarray) -> float | None:
+    """The time the plan's first sample was commanded in the span, by the highest correlation
+    of the roll and pitch setpoints within MATCH_SHIFT_S of the span's start; None when it is
+    under MATCH_MIN or the span is too short to tell."""
+    n = min(len(roll_plan), int(math.floor((span[1] - span[0] - MATCH_SHIFT_S) * REPLAY_HZ)))
+    if n < _MIN_MATCH_S * REPLAY_HZ or len(t_sp) == 0:
+        return None
+    a_roll = roll_plan[:n] - roll_plan[:n].mean()
+    a_pitch = pitch_plan[:n] - pitch_plan[:n].mean()
+    a_ss = float(np.sum(a_roll ** 2) + np.sum(a_pitch ** 2))
+    if a_ss <= 0.0:
+        return None
+    shifts = np.arange(-MATCH_SHIFT_S, MATCH_SHIFT_S + 0.5 * _SHIFT_STEP_S, _SHIFT_STEP_S)
+    # each sample at the middle of the time it is held: a held setpoint then matches over a
+    # plateau one sample wide, centred on the true start
+    times = span[0] + shifts[:, None] + (np.arange(n) + 0.5) / REPLAY_HZ
+    i = _held(t_sp, times)
+    b_roll = roll[i] - roll[i].mean(axis=1, keepdims=True)
+    b_pitch = pitch[i] - pitch[i].mean(axis=1, keepdims=True)
+    b_ss = np.sum(b_roll ** 2, axis=1) + np.sum(b_pitch ** 2, axis=1)
+    num = b_roll @ a_roll + b_pitch @ a_pitch
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = np.where(b_ss > 0.0, num / np.sqrt(a_ss * b_ss), 0.0)
+    best = int(np.argmax(corr))
+    if corr[best] < MATCH_MIN:
+        return None
+    tol = 1e-9 * max(1.0, abs(float(corr[best])))
+    lo = hi = best
+    while lo > 0 and corr[lo - 1] >= corr[best] - tol:
+        lo -= 1
+    while hi < len(corr) - 1 and corr[hi + 1] >= corr[best] - tol:
+        hi += 1
+    return float(span[0] + 0.5 * (shifts[lo] + shifts[hi]))
+
+
+def place(plan: Plan, sim: AnalysisContext) -> list[Placed]:
+    """Each plan segment in the simulated log, in order: matched to the first of the remaining
+    OFFBOARD spans whose roll and pitch attitude setpoints correlate with the segment's at
+    MATCH_MIN or more (the shift within MATCH_SHIFT_S of the span's start with the highest
+    correlation); a span skipped over is left out. flown_s is the span from that start to its
+    end, at most the segment's length: "cut short at ..." when it is shorter by more than
+    CUT_TOL_S; a segment no span matches is "not found"."""
+    spans = sorted((m.t0, m.t1) for m in sim.segments.in_mode("OFFBOARD"))
+    t_sp, q_d, _ = _setpoints(sim)
+    roll, pitch = _euler_deg(q_d)[:2] if len(t_sp) else (np.empty(0), np.empty(0))
+    placed: list[Placed] = []
+    j = 0
+    for index, segment in enumerate(plan.segments):
+        roll_plan = np.asarray(segment.roll_deg, dtype=np.float64)
+        pitch_plan = np.asarray(segment.pitch_deg, dtype=np.float64)
+        found = None
+        for m in range(j, len(spans)):
+            t0 = _match(roll_plan, pitch_plan, spans[m], t_sp, roll, pitch)
+            if t0 is not None:
+                found = (m, t0)
+                break
+        if found is None:
+            placed.append(Placed(index, segment.t0, None, 0.0, NOT_FOUND))
+            continue
+        m, t0 = found
+        j = m + 1
+        length = len(segment.roll_deg) / REPLAY_HZ
+        flown = min(length, spans[m][1] - t0)
+        note = f"cut short at {flown:.1f} s" if flown < length - CUT_TOL_S else ""
+        placed.append(Placed(index, segment.t0, t0, flown, note))
+    return placed
+
+
+# --- the signals ---------------------------------------------------------------------------
+
+
+def _attitude(ctx: AnalysisContext) -> dict[str, Series] | None:
+    """Roll, pitch and yaw (ZYX Euler angles, deg; yaw unwrapped) of the log's attitude."""
+    signals = [topic_map.get(ctx.log, f"attitude.q{i}") for i in range(4)]
+    if any(s is None for s in signals):
+        return None
+    t = np.asarray(signals[0].t, dtype=np.float64)
+    q = np.stack([np.asarray(s.y, dtype=np.float64) for s in signals])
+    ok = np.isfinite(q).all(axis=0) & (np.linalg.norm(q, axis=0) > 0.0)
+    if ok.sum() < 2:
+        return None
+    roll, pitch, yaw = _euler_deg(q[:, ok])
+    yaw = np.degrees(np.unwrap(np.radians(yaw)))
+    return {"roll": (t[ok], roll), "pitch": (t[ok], pitch), "yaw": (t[ok], yaw)}
+
+
+def _series(ctx: AnalysisContext, canonical: str) -> Series | None:
+    signal = topic_map.get(ctx.log, canonical)
+    if signal is None:
+        return None
+    t = np.asarray(signal.t, dtype=np.float64)
+    y = np.asarray(signal.y, dtype=np.float64)
+    ok = np.isfinite(t) & np.isfinite(y)
+    return (t[ok], y[ok]) if ok.sum() >= 2 else None
+
+
+def _signals(ctx: AnalysisContext) -> dict[str, Series | None]:
+    out: dict[str, Series | None] = dict.fromkeys(SIGNALS)
+    out.update(_attitude(ctx) or {})
+    for axis in topic_map.AXES:
+        out[f"{axis}_rate"] = _series(ctx, f"rate.{axis}.measured")
+    return out
+
+
+@dataclass
+class _Sums:
+    """A signal's sums over compared samples: of the squared difference, of the real signal's
+    squares about its segment's mean, and the sample count."""
+
+    diff: float = 0.0
+    spread: float = 0.0
+    n: int = 0
+
+    def add(self, other: _Sums) -> None:
+        self.diff += other.diff
+        self.spread += other.spread
+        self.n += other.n
+
+
+def _lowpassed(series: Series, t0: float, t1: float) -> Series:
+    """The series over [t0, t1] through the RATE_LOWPASS_HZ zero-phase low-pass, at its own
+    sample rate (unfiltered when the stretch is too short to filter, or the cutoff is at or
+    above its Nyquist frequency)."""
+    t, y = series
+    inside = (t >= t0) & (t <= t1)
+    t, y = t[inside], y[inside]
+    if len(t) < 2:
+        return t, y
+    sos = _lowpass(RATE_LOWPASS_HZ, 1.0 / float(np.median(np.diff(t))))
+    if sos is None or len(t) <= 3 * (2 * len(sos) + 1):  # sosfiltfilt's padding
+        return t, y
+    return t, _zero_phase(sos, y[None, :], [(0, len(t))])[0]
+
+
+def _segment_sums(name: str, real: Series, sim: Series, p: Placed) -> _Sums | None:
+    offset = p.t0_sim - p.t0_real
+    if name.endswith("_rate"):  # filtered over a stretch wider than the compared span
+        lo, hi = SKIP_S - _RATE_PAD_S, p.flown_s + _RATE_PAD_S
+        real = _lowpassed(real, p.t0_real + lo, p.t0_real + hi)
+        sim = _lowpassed(sim, p.t0_sim + lo, p.t0_sim + hi)
+        if len(real[0]) < 2 or len(sim[0]) < 2:
+            return None
+    t_r, y_r = real
+    t_s, y_s = sim
+    inside = (t_r >= p.t0_real + SKIP_S) & (t_r <= p.t0_real + p.flown_s)
+    inside &= (t_r + offset >= t_s[0]) & (t_r + offset <= t_s[-1])
+    if inside.sum() < 2:
+        return None
+    x_r = y_r[inside]
+    x_s = np.interp(t_r[inside] + offset, t_s, y_s)
+    if name == "yaw":  # relative to each log's own yaw SKIP_S into the segment
+        x_r = x_r - np.interp(p.t0_real + SKIP_S, t_r, y_r)
+        x_s = x_s - np.interp(p.t0_sim + SKIP_S, t_s, y_s)
+    return _Sums(float(np.sum((x_s - x_r) ** 2)), float(np.sum((x_r - x_r.mean()) ** 2)),
+                 int(inside.sum()))
+
+
+def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
+    if sums is None or sums.n == 0:
+        return SignalComparison(None, None, "not compared", why_not)
+    rms_diff = math.sqrt(sums.diff / sums.n)
+    rms_real = math.sqrt(sums.spread / sums.n)
+    quiet = _QUIET_OF[name]
+    unit = _UNITS[name]
+    if rms_real < quiet:
+        return SignalComparison(rms_diff, None, "not compared",
+                                f"too little motion: {rms_real:.3g} {unit} RMS, under "
+                                f"{quiet:g} {unit}")
+    normalised = rms_diff / rms_real
+    return SignalComparison(rms_diff, normalised, "agrees" if normalised <= AGREE else "differs",
+                            "")
+
+
+# --- the vertical --------------------------------------------------------------------------
+
+
+def thrust_fit(t: np.ndarray, d: np.ndarray) -> tuple[float, float]:
+    """(c, mu) of d(t) - d(0) = c t - mu integral_0^t d, by least squares with 0 <= mu <=
+    MAX_DRAG_1_S; d the simulated minus the real vertical speed (m/s, down positive), t from the
+    fit's start.
+
+    Both vehicles obey v_z' = g - (thrust acceleration) - mu v_z, so their difference obeys
+    d' = c - mu d with c = -eps g for a relative thrust error eps, whatever speed each started
+    with. It assumes the two have about the same vertical drag mu."""
+    tau = t - t[0]
+    integral = cumulative_trapezoid(d, t, initial=0.0)
+    design = np.column_stack([tau, -integral])
+    fit = lsq_linear(design, d - d[0], bounds=([-np.inf, 0.0], [np.inf, MAX_DRAG_1_S]))
+    return float(fit.x[0]), float(fit.x[1])
+
+
+def _vertical(real: Series | None, sim: Series | None, p: Placed) -> dict | None:
+    """The segment's vertical entry: the change of vertical speed from SKIP_S to the end,
+    simulated minus real (m/s, down positive), and the thrust error and drag of thrust_fit from
+    VERTICAL_SKIP_S; None without the speeds."""
+    if real is None or sim is None:
+        return None
+    t_r, v_r = real
+    t_s, v_s = sim
+    offset = p.t0_sim - p.t0_real
+    end = p.t0_real + p.flown_s
+    inside = (t_r >= p.t0_real + VERTICAL_SKIP_S) & (t_r <= end)
+    inside &= (t_r + offset >= t_s[0]) & (t_r + offset <= t_s[-1])
+    if inside.sum() < 3:
+        return None
+    t = t_r[inside]
+    d = np.interp(t + offset, t_s, v_s) - v_r[inside]
+    c, mu = thrust_fit(t, d)
+
+    def change(ts: np.ndarray, vs: np.ndarray, start: float) -> float:
+        return float(np.interp(start + p.flown_s, ts, vs) - np.interp(start + SKIP_S, ts, vs))
+
+    dv = change(t_s, v_s, p.t0_sim) - change(t_r, v_r, p.t0_real)
+    return {"index": p.index, "dv_diff_m_s": dv, "thrust_pct": -100.0 * c / GRAVITY,
+            "drag_1_s": mu}
+
+
+# --- the measures --------------------------------------------------------------------------
+
+
+def _measures(ctx: AnalysisContext, spans: list[tuple[float, float]]) -> dict[str, float]:
+    from .checks import CheckSet
+
+    output, _ = run_analyzers(replace(ctx, selection=spans), tuning.ANALYZERS,
+                              checks=CheckSet(()))
+    return {k: float(v) for k, v in output.measures.items()
+            if v is not None and math.isfinite(v)}
+
+
+def _side_by_side(real: dict[str, float], sim: dict[str, float]) -> list[dict]:
+    rows = []
+    for pattern in MEASURES:
+        for axis in topic_map.AXES:
+            name = pattern.replace("*", axis)
+            if name not in real or name not in sim:
+                continue
+            spreads = [m[f"{name}_std"] for m in (real, sim) if f"{name}_std" in m]
+            rows.append({"name": name, "real": real[name], "sim": sim[name],
+                         "difference": sim[name] - real[name],
+                         "spread": max(spreads) if spreads else None})
+    return rows
+
+
+# --- the comparison ------------------------------------------------------------------------
+
+
+def _log_name(ctx: AnalysisContext, fallback: str) -> str:
+    return Path(ctx.log.path).name if ctx.log.path is not None else fallback
+
+
+def _mean(values: list[float]) -> float | None:
+    return float(np.mean(values)) if values else None
+
+
+def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
+                 sim_sha256: str, plan: Plan) -> Comparison:
+    """The comparison of the real log with its simulated replay of the plan. Raises
+    CompareError when the plan is of another log (naming both sha256 values) or when no segment
+    of it was found in the simulated log."""
+    if plan.sha256 != real_sha256:
+        raise CompareError(f"the plan is of another log: its sha256 is {plan.sha256} ({plan.log})"
+                           f", the real log's is {real_sha256}")
+    segments = place(plan, sim)
+    if all(p.t0_sim is None for p in segments):
+        raise CompareError(f"no segment of the plan was found in the simulated log (its "
+                           f"{len(sim.segments.in_mode('OFFBOARD'))} Offboard spans hold none of "
+                           f"the plan's {len(plan.segments)} segments)")
+
+    real_signals, sim_signals = _signals(real), _signals(sim)
+    real_vz, sim_vz = _series(real, "velocity.z"), _series(sim, "velocity.z")
+    pooled = {name: _Sums() for name in SIGNALS}
+    per_segment: list[dict[str, SignalComparison]] = []
+    vertical: list[dict] = []
+    real_spans: list[tuple[float, float]] = []
+    sim_spans: list[tuple[float, float]] = []
+    compared_s = 0.0
+    for p in segments:
+        if p.t0_sim is None:
+            per_segment.append({n: _judged(n, None, "not placed") for n in SIGNALS})
+            continue
+        if p.flown_s - SKIP_S < MIN_COMPARED_S:
+            why = f"less than {MIN_COMPARED_S:g} s compared"
+            per_segment.append({n: _judged(n, None, why) for n in SIGNALS})
+            continue
+        compared_s += p.flown_s - SKIP_S
+        real_spans.append((p.t0_real + SKIP_S, p.t0_real + p.flown_s))
+        sim_spans.append((p.t0_sim + SKIP_S, p.t0_sim + p.flown_s))
+        row = {}
+        for name in SIGNALS:
+            r, s = real_signals[name], sim_signals[name]
+            sums = None if r is None or s is None else _segment_sums(name, r, s, p)
+            if sums is not None:
+                pooled[name].add(sums)
+            row[name] = _judged(name, sums, "not in both logs")
+        per_segment.append(row)
+        entry = _vertical(real_vz, sim_vz, p)
+        if entry is not None:
+            vertical.append(entry)
+
+    signals = {name: _judged(name, pooled[name], "not in both logs") for name in SIGNALS}
+    vertical_block = {
+        "dv_diff_m_s": _mean([v["dv_diff_m_s"] for v in vertical]),
+        "thrust_pct": _mean([v["thrust_pct"] for v in vertical]),
+        "drag_1_s": _mean([v["drag_1_s"] for v in vertical]),
+        "per_segment": vertical,
+    }
+    measures = _side_by_side(_measures(real, real_spans), _measures(sim, sim_spans)) \
+        if real_spans else []
+    return Comparison(
+        real={"log": _log_name(real, plan.log), "sha256": real_sha256},
+        sim={"log": _log_name(sim, "simulated log"), "sha256": sim_sha256},
+        plan_sha256=plan.sha256, segments=segments, compared_s=compared_s, signals=signals,
+        per_segment=per_segment, vertical=vertical_block, measures=measures)
+
+
+# --- the file and the report ---------------------------------------------------------------
+
+
+def _sig(value: float | None) -> float | None:
+    """A number at 6 significant figures, never -0; None stays None."""
+    return None if value is None else float(f"{value:.6g}") + 0.0
+
+
+def _signal_json(s: SignalComparison) -> dict:
+    return {"rms_diff": _sig(s.rms_diff), "normalised": _sig(s.normalised),
+            "verdict": s.verdict, "note": s.note}
+
+
+def _comparison_json(c: Comparison) -> str:
+    data = {
+        "format": COMPARISON_FORMAT, "version": COMPARISON_VERSION,
+        "real": {"log": c.real["log"], "sha256": c.real["sha256"]},
+        "sim": {"log": c.sim["log"], "sha256": c.sim["sha256"]},
+        "plan_sha256": c.plan_sha256,
+        "agree": AGREE, "skip_s": SKIP_S, "min_compared_s": MIN_COMPARED_S,
+        "quiet": {"angle_deg": QUIET["angle_deg"], "rate_rad_s": QUIET["rate_rad_s"]},
+        "rate_lowpass_hz": RATE_LOWPASS_HZ,
+        "compared_s": _sig(c.compared_s),
+        "segments": [
+            {"index": p.index, "t0_real": _sig(p.t0_real), "t0_sim": _sig(p.t0_sim),
+             "flown_s": _sig(p.flown_s), "note": p.note,
+             "signals": {n: _signal_json(row[n]) for n in SIGNALS}}
+            for p, row in zip(c.segments, c.per_segment, strict=True)],
+        "signals": {n: _signal_json(c.signals[n]) for n in SIGNALS},
+        "vertical": {
+            "dv_diff_m_s": _sig(c.vertical["dv_diff_m_s"]),
+            "thrust_pct": _sig(c.vertical["thrust_pct"]),
+            "drag_1_s": _sig(c.vertical["drag_1_s"]),
+            "per_segment": [{"index": v["index"], "dv_diff_m_s": _sig(v["dv_diff_m_s"]),
+                             "thrust_pct": _sig(v["thrust_pct"]), "drag_1_s": _sig(v["drag_1_s"])}
+                            for v in c.vertical["per_segment"]]},
+        "measures": [{"name": m["name"], "real": _sig(m["real"]), "sim": _sig(m["sim"]),
+                      "difference": _sig(m["difference"]), "spread": _sig(m["spread"])}
+                     for m in c.measures],
+    }
+    return json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def write_comparison(c: Comparison, path: Path) -> None:
+    """Write the comparison as JSON (fixed key order, 6 significant figures, LF), atomically.
+    OSError when it cannot be written."""
+    write_text_atomic(Path(path), _comparison_json(c))
+
+
+def _cell(value: float | None, unit: str = "") -> str:
+    if value is None:
+        return "-"
+    return f"{value:.3g}" + (f" {unit}" if unit else "")
+
+
+def _table(rows: list[tuple[str, ...]]) -> list[str]:
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    return ["  " + "  ".join(cell.ljust(w) for cell, w in zip(r, widths, strict=True)).rstrip()
+            for r in rows]
+
+
+def format_comparison(c: Comparison) -> list[str]:
+    """The plain-text report: the logs, the segments, the signal table, the vertical line and
+    the measures table."""
+    lines = [f"Real: {c.real['log']} (sha256 {c.real['sha256']})",
+             f"Simulated: {c.sim['log']} (sha256 {c.sim['sha256']})", "", "Segments"]
+    rows = [("segment", "real start", "simulated start", "flown", "note")]
+    rows += [(str(p.index), f"{p.t0_real:.1f} s",
+              "-" if p.t0_sim is None else f"{p.t0_sim:.1f} s", f"{p.flown_s:.1f} s", p.note)
+             for p in c.segments]
+    lines += _table(rows)
+    lines += ["", f"Signals over {c.compared_s:.1f} s compared, from {SKIP_S:g} s into each "
+              f"segment, the body rates low-passed at {RATE_LOWPASS_HZ:g} Hz (agrees at a "
+              f"normalised difference of {AGREE:g} or less)"]
+    rows = [("signal", "RMS difference", "normalised", "verdict", "note")]
+    rows += [(name, _cell(s.rms_diff, _UNITS[name]), _cell(s.normalised), s.verdict, s.note)
+             for name, s in c.signals.items()]
+    lines += _table(rows)
+    v = c.vertical
+    lines.append("")
+    if v["thrust_pct"] is None:
+        lines.append("Vertical: not compared (no vertical speed in both logs)")
+    else:
+        thrust = round(v["thrust_pct"], 1) + 0.0  # never -0.0
+        lines.append(
+            f"Vertical: change of vertical speed, simulated minus real, {v['dv_diff_m_s']:+.3g} "
+            f"m/s (down positive); thrust {thrust:+.1f} % (positive: the simulated vehicle has "
+            f"more thrust); vertical drag {v['drag_1_s']:.3g} 1/s")
+    lines += ["", "Measures (the tuning job on the compared spans; difference: simulated minus "
+              "real; spread: the larger _std)"]
+    if c.measures:
+        rows = [("measure", "real", "simulated", "difference", "spread")]
+        rows += [(m["name"], _cell(m["real"]), _cell(m["sim"]), _cell(m["difference"]),
+                  _cell(m["spread"])) for m in c.measures]
+        lines += _table(rows)
+    else:
+        lines.append("  none that both logs give")
+    return lines

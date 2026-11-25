@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
@@ -1185,6 +1187,15 @@ def _curve_inverse(thrust: float, a: float) -> float:
     return (-(1.0 - a) + math.sqrt((1.0 - a) ** 2 + 4.0 * a * thrust)) / (2.0 * a)
 
 
+def _zyx_quaternion(roll: float, pitch: float, yaw: float) -> tuple[float, float, float, float]:
+    """The quaternion (w, x, y, z) of ZYX Euler angles (rad)."""
+    cr, sr = math.cos(roll / 2), math.sin(roll / 2)
+    cp, sp = math.cos(pitch / 2), math.sin(pitch / 2)
+    cyw, syw = math.cos(yaw / 2), math.sin(yaw / 2)
+    return (cr * cp * cyw + sr * sp * syw, sr * cp * cyw - cr * sp * syw,
+            cr * sp * cyw + sr * cp * syw, cr * cp * syw - sr * sp * cyw)
+
+
 def model_flight_log(**overrides) -> FlightLog:
     """A multicopter flight whose dynamics are exactly the vehicle model with known
     coefficients (the knobs of MODEL_KNOBS; see the equations above this function).
@@ -1225,10 +1236,37 @@ def model_flight_log(**overrides) -> FlightLog:
     thr_mdl_fac_param (PX4 applies THR_MDL_FAC after actuator_motors, in the output module)
     (NaN past the rotor count).
     """
+    return _model_flight(_model_knobs(overrides))
+
+
+def _model_knobs(overrides: dict) -> dict:
+    """MODEL_KNOBS with the overrides; TypeError naming an unknown one."""
     unknown = set(overrides) - set(MODEL_KNOBS)
     if unknown:
         raise TypeError(f"unknown override(s) {sorted(unknown)}; known: {sorted(MODEL_KNOBS)}")
-    o = {**MODEL_KNOBS, **overrides}
+    return {**MODEL_KNOBS, **overrides}
+
+
+@dataclass(frozen=True)
+class _Replay:
+    """What turns model_flight_log's flight into a replay of a plan (replay_pair): its events,
+    its height above the ground (a function of the controller's times), the segments flown in
+    Offboard (start tick at MODEL_CONTROL_HZ, ticks flown, the plan's samples) and the knobs the
+    controller was tuned for (the real vehicle's: PX4's gains do not change with the simulated
+    physics)."""
+
+    events: dict[str, float]
+    height: Callable[[np.ndarray], np.ndarray]
+    segments: list[tuple[int, int, object]]  # (first tick, ticks flown, replay.Segment)
+    controller: dict
+    sample_hz: float  # the plan's samples per second (REPLAY_HZ)
+
+
+def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
+    """model_flight_log's flight of the knobs o; with replay, the replay's flight instead: no
+    programme, the height replay.height over the position loop (in HOLD), and in each of its
+    segments (in OFFBOARD) the plan's attitude and thrust in place of the position and altitude
+    loops, as flown (no tilt compensation: the thrust is the collective as logged)."""
     positions = np.asarray(o["positions"], dtype=np.float64)
     spins = np.asarray(o["spins"], dtype=np.float64)
     n_rot = len(spins)
@@ -1236,8 +1274,8 @@ def model_flight_log(**overrides) -> FlightLog:
             or not np.all(np.abs(spins) == 1.0)):
         raise ValueError("positions must be (x, y) pairs, one per spin, at most 12, spins +-1")
     duration = float(o["duration_s"])
-    ev = model_events(duration)
-    if ev["programme_end"] <= ev["programme"]:
+    ev = model_events(duration) if replay is None else replay.events
+    if replay is None and ev["programme_end"] <= ev["programme"]:
         raise ValueError("duration_s is too short for the flight")
     rng = np.random.default_rng(int(o["seed"]))
     t_max, mass = float(o["t_max_n"]), float(o["mass_kg"])
@@ -1269,10 +1307,22 @@ def model_flight_log(**overrides) -> FlightLog:
     # --- controller references, mixing ----------------------------------------------------
     per = int(round(MODEL_SIM_HZ / MODEL_CONTROL_HZ))
     t_ctrl = np.arange(0, n_steps, per) / MODEL_SIM_HZ
-    height_ref, doublet = _model_references(t_ctrl, ev, bool(o["doublets"]),
-                                            bool(o["vertical_steps"]))
+    offboard = None  # per controller tick: the replayed (roll, pitch, yaw, thrust), or None
+    if replay is None:
+        height_ref, doublet = _model_references(t_ctrl, ev, bool(o["doublets"]),
+                                                bool(o["vertical_steps"]))
+    else:
+        height_ref, doublet = replay.height(t_ctrl), np.zeros((3, len(t_ctrl)))
+        offboard = [None] * len(t_ctrl)
+        ticks_per_sample = int(round(MODEL_CONTROL_HZ / replay.sample_hz))
+        for first, flown, segment in replay.segments:
+            for jc in range(first, min(first + flown, len(t_ctrl))):
+                k = (jc - first) // ticks_per_sample
+                offboard[jc] = (math.radians(segment.roll_deg[k]),
+                                math.radians(segment.pitch_deg[k]),
+                                math.radians(segment.yaw_deg[k]), segment.thrust[k])
     angle_dbl = None  # the attitude doublets (rad, per axis), in place of the rate doublets
-    if o["angle_doublets"] is not None:
+    if replay is None and o["angle_doublets"] is not None:
         amplitudes = tuple(float(v) for v in o["angle_doublets"])
         if len(amplitudes) != 3:
             raise ValueError("angle_doublets must be three amplitudes in rad: roll, pitch, yaw")
@@ -1294,6 +1344,12 @@ def model_flight_log(**overrides) -> FlightLog:
     c_lin, c_sq = 1.0 - a, a
     tm_over_m = t_max / mass
     k_x, k_y, k_z = t_max / ixx, t_max / iyy, t_max * kappa / izz
+    # what the controller's gains were tuned for: the vehicle itself, or a replay's real vehicle
+    ctrl = o if replay is None else {**o, **replay.controller}
+    c_t_max, c_mass = float(ctrl["t_max_n"]), float(ctrl["mass_kg"])
+    c_ixx, c_iyy, c_izz = (float(v) for v in ctrl["inertia"])
+    c_kappa = float(ctrl["kappa"])
+    c_tm_over_m = c_t_max / c_mass
     zero = [0.0] * n_rot
     idle = [_MODEL_IDLE] * n_rot
     cmds: list[list[float]] = []
@@ -1360,17 +1416,21 @@ def model_flight_log(**overrides) -> FlightLog:
                 cmd = idle
             else:
                 nx, ny, nz = seen[jc]
-                ax = -_MODEL_KP_XY * px - _MODEL_KD_XY * vx
-                ay = -_MODEL_KP_XY * py - _MODEL_KD_XY * vy
-                az = _MODEL_KP_Z * (z_ref[jc] - pz) - _MODEL_KD_Z * vz
-                az = min(max(az, -_MODEL_AZ_MAX), _MODEL_AZ_MAX)
-                yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
-                cy, sy = math.cos(yaw), math.sin(yaw)
-                pitch_d = min(max(-(cy * ax + sy * ay) / GRAVITY, -_MODEL_TILT_MAX),
-                              _MODEL_TILT_MAX)
-                roll_d = min(max((-sy * ax + cy * ay) / GRAVITY, -_MODEL_TILT_MAX),
-                             _MODEL_TILT_MAX)
-                if angle_dbl is None:
+                replayed = None if offboard is None else offboard[jc]
+                if replayed is None:  # the position and altitude loops
+                    ax = -_MODEL_KP_XY * px - _MODEL_KD_XY * vx
+                    ay = -_MODEL_KP_XY * py - _MODEL_KD_XY * vy
+                    az = _MODEL_KP_Z * (z_ref[jc] - pz) - _MODEL_KD_Z * vz
+                    az = min(max(az, -_MODEL_AZ_MAX), _MODEL_AZ_MAX)
+                    yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+                    cy, sy = math.cos(yaw), math.sin(yaw)
+                    pitch_d = min(max(-(cy * ax + sy * ay) / GRAVITY, -_MODEL_TILT_MAX),
+                                  _MODEL_TILT_MAX)
+                    roll_d = min(max((-sy * ax + cy * ay) / GRAVITY, -_MODEL_TILT_MAX),
+                                 _MODEL_TILT_MAX)
+                if replayed is not None:  # Offboard: the plan's attitude and thrust, as flown
+                    dw, dx, dy, dz = _zyx_quaternion(*replayed[:3])
+                elif angle_dbl is None:
                     cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
                     cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
                     dw, dx, dy, dz = cr * cp, sr * cp, cr * sp, -sr * sp  # yaw_d = 0
@@ -1396,11 +1456,14 @@ def model_flight_log(**overrides) -> FlightLog:
                 alpha_x = k_rx * (sp_rates[0] - wx - nx) - k_dx * dmeas[0]
                 alpha_y = k_ry * (sp_rates[1] - wy - ny) - k_dy * dmeas[1]
                 alpha_z = k_rz * (sp_rates[2] - wz - nz) - k_dz * dmeas[2]
-                tilt_cos = max(1.0 - 2.0 * (qx * qx + qy * qy), 0.5)
-                collective = (GRAVITY - az) / tilt_cos / tm_over_m
-                m_x = ixx * alpha_x / t_max
-                m_y = iyy * alpha_y / t_max
-                m_z = izz * alpha_z / (t_max * kappa)
+                if replayed is None:
+                    tilt_cos = max(1.0 - 2.0 * (qx * qx + qy * qy), 0.5)
+                    collective = (GRAVITY - az) / tilt_cos / c_tm_over_m
+                else:  # the logged collective is the mean over the rotors
+                    collective = replayed[3] * n_rot
+                m_x = c_ixx * alpha_x / c_t_max
+                m_y = c_iyy * alpha_y / c_t_max
+                m_z = c_izz * alpha_z / (c_t_max * c_kappa)
                 cmd = []
                 s_want = 0.0
                 for p0, p1, p2, p3 in alloc:
@@ -1533,6 +1596,14 @@ def model_flight_log(**overrides) -> FlightLog:
         topics[("battery_status", 0)] = _topic(
             t10, voltage_v=v10, current_a=current, discharged_mah=discharged_mah,
             remaining=np.clip(1.0 - discharged_mah / capacity_mah, 0.0, 1.0))
+    if replay is not None:  # HOLD, but OFFBOARD while a segment is flown
+        nav = np.full(len(t10), NAV_AUTO_LOITER, np.uint8)
+        for first, flown, _ in replay.segments:
+            t0 = first / MODEL_CONTROL_HZ
+            nav[(t10 >= t0) & (t10 < t0 + flown / MODEL_CONTROL_HZ)] = NAV_OFFBOARD
+        status = topics[("vehicle_status", 0)]
+        status["nav_state"] = nav
+        status["nav_state_user_intention"] = nav.copy()
 
     params = {
         "SYS_AUTOSTART": 4001.0, "MAV_TYPE": float({6: 13, 8: 14}.get(n_rot, 2)),
@@ -1558,3 +1629,91 @@ def model_flight_log(**overrides) -> FlightLog:
         info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
         dropouts=[],
     )
+
+
+# --- a replay of a model flight's plan, for compare (engine/compare.py) ------------------------
+# The real flight: the model flight with its doublets as attitude setpoint steps (a replay flies
+# the attitude setpoint; the default flight's rate doublets are added after the attitude loop,
+# which no attitude setpoint holds), 100 s (five full 15 s segments and an 11.5 s one) and no
+# battery sag (a pack's sag is not the vehicle's physics, and SIH has none). These amplitudes pin
+# no motor: the plan skips nothing in the programme.
+REPLAY_DOUBLETS = (0.15, 0.15, 0.1)  # rad: roll, pitch, yaw
+REPLAY_REAL_KNOBS: dict[str, object] = {"duration_s": 100.0, "voltage": False}
+REPLAY_SHA256 = "ab" * 32  # the real flight's, in its plan
+_REPLAY_HEIGHT_M = 30.0  # the simulated flight's hover height, as a replay's REPLAY_ALTITUDE_M
+_REPLAY_CLIMB_S = 10.0
+_REPLAY_HOLD_S = 5.0  # in HOLD before each segment and after the last
+# The first Offboard starts this long after a 10 Hz vehicle_status sample, so a segment's start
+# falls between two of them, as in a real replay: the span's edge is not the segment's start
+_REPLAY_OFFSET_S = 0.052
+_REPLAY_DESCENT_S = 15.0
+_REPLAY_CUT_S = 6.0  # cut_short: the segment ends this long after its start
+_REPLAY_TAKEOFF_S = 5.0
+# What the simulated PX4's gains were tuned for: the real vehicle's, whatever the simulated
+# physics (the replay's controller.params are the real flight's)
+_CONTROLLER_KNOBS = ("t_max_n", "mass_kg", "inertia", "kappa")
+
+
+def _replay_ticks(plan, cut_short: int | None) -> list[tuple[int, int]]:
+    """(first controller tick, ticks flown) of each segment of the plan in the simulated
+    flight: HOLD for _REPLAY_HOLD_S, then the segment in OFFBOARD (cut_short: segment
+    cut_short ends after _REPLAY_CUT_S)."""
+    from spectra_flight.engine.replay import REPLAY_HZ
+
+    per_sample = int(round(MODEL_CONTROL_HZ / REPLAY_HZ))
+    tick = int(round((_REPLAY_TAKEOFF_S + _REPLAY_CLIMB_S + _REPLAY_OFFSET_S) * MODEL_CONTROL_HZ))
+    hold = int(round(_REPLAY_HOLD_S * MODEL_CONTROL_HZ))
+    out = []
+    for k, segment in enumerate(plan.segments):
+        tick += hold
+        flown = len(segment.roll_deg) * per_sample
+        if k == cut_short:
+            flown = min(flown, int(round(_REPLAY_CUT_S * MODEL_CONTROL_HZ)))
+        out.append((tick, flown))
+        tick += flown
+    return out
+
+
+def replay_timeline(plan, cut_short: int | None = None) -> list[tuple[float, float]]:
+    """The truth of replay_pair's simulated flight: (the log time its first sample was
+    commanded, the seconds flown) of each segment of the plan."""
+    return [(first / MODEL_CONTROL_HZ, flown / MODEL_CONTROL_HZ)
+            for first, flown in _replay_ticks(plan, cut_short)]
+
+
+def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
+                angle_doublets=REPLAY_DOUBLETS):
+    """(real flight, simulated flight, plan): a model flight with angle_doublets (rad: roll,
+    pitch, yaw) as the real flight and its replay plan (log "real.ulg", REPLAY_SHA256, sih);
+    and a replay of it by the same synthetic vehicle (with sim_overrides on its knobs; the
+    controller's gains stay the real vehicle's) with the same loops: armed at 2 s, takes off at
+    5 s to _REPLAY_HEIGHT_M, then per segment hovers _REPLAY_HOLD_S in HOLD (the position and
+    altitude loops over the takeoff point) and flies the segment's attitude and thrust samples
+    in OFFBOARD (replay_timeline), HOLD again after the last, descends and lands. Its own
+    vehicle_attitude_setpoint is logged as the model flight's. cut_short=k ends segment k after
+    _REPLAY_CUT_S. Its gyro noise is another draw (seed + 1): another flight."""
+    from spectra_flight.engine.pipeline import build_context
+    from spectra_flight.engine.replay import REPLAY_HZ, plan_replay
+
+    real_knobs = _model_knobs({**REPLAY_REAL_KNOBS, "angle_doublets": tuple(angle_doublets)})
+    real = _model_flight(real_knobs)
+    plan = plan_replay(build_context(real), "real.ulg", REPLAY_SHA256, "sih")
+    ticks = _replay_ticks(plan, cut_short)
+    descent = (ticks[-1][0] + ticks[-1][1]) / MODEL_CONTROL_HZ + _REPLAY_HOLD_S
+    land = descent + _REPLAY_DESCENT_S
+    events = {"arm": 2.0, "takeoff": _REPLAY_TAKEOFF_S, "descent": descent, "land": land,
+              "disarm": land + 2.0}
+
+    def height(t: np.ndarray) -> np.ndarray:
+        return (_REPLAY_HEIGHT_M * _cos_step((t - _REPLAY_TAKEOFF_S) / _REPLAY_CLIMB_S)
+                - (_REPLAY_HEIGHT_M + 1.0) * _cos_step((t - descent) / _REPLAY_DESCENT_S))
+
+    sim_knobs = _model_knobs({
+        **real_knobs, **(sim_overrides or {}), "duration_s": land + 3.0, "doublets": False,
+        "angle_doublets": None, "vertical_steps": False, "seed": int(real_knobs["seed"]) + 1})
+    replay = _Replay(events=events, height=height,
+                     segments=[(first, flown, plan.segments[k])
+                               for k, (first, flown) in enumerate(ticks)],
+                     controller={k: real_knobs[k] for k in _CONTROLLER_KNOBS},
+                     sample_hz=REPLAY_HZ)
+    return real, _model_flight(sim_knobs, replay), plan

@@ -1112,3 +1112,112 @@ def test_replay_plan_has_no_vehicle_option(replay_logs, tmp_path, capsys):
                   "--vehicle", str(vehicle)])
     assert stop.value.code == 2 and "--vehicle" in capsys.readouterr().err
     assert not out.exists()
+
+
+# --- compare --------------------------------------------------------------------------------
+
+
+@functools.cache
+def _compare_pair(cut_short: int | None = None):
+    from tests.synth import replay_pair
+
+    return replay_pair(None, cut_short)
+
+
+@pytest.fixture
+def compare_files(tmp_path, monkeypatch):
+    """A real flight, its simulated replay (cut_short: one segment cut) and the plan, as files:
+    placeholder logs whose stem names the synthetic flight pipeline.load_ulog returns, and the
+    plan written with the real file's sha256 (another_log: a hash of other bytes)."""
+    from spectra_flight.engine.replay import write_plan
+
+    flights = {}
+
+    def load(p, topics=None):
+        if not Path(p).exists():  # as pyulog's reader does
+            raise FileNotFoundError(f"No such file: {p}")
+        return replace(flights[Path(p).name], path=Path(p))
+
+    monkeypatch.setattr(pipeline, "load_ulog", load)
+
+    def make(cut_short: int | None = None, another_log: bool = False, sim=None):
+        real, simulated, plan = _compare_pair(cut_short)
+        real_path, sim_path = tmp_path / "real.ulg", tmp_path / "flight.ulg"
+        real_path.write_bytes(b"real")
+        sim_path.write_bytes(b"sim")
+        flights.update({"real.ulg": real, "flight.ulg": simulated if sim is None else sim})
+        sha = file_sha256(real_path) if not another_log else "ef" * 32
+        write_plan(replace(plan, sha256=sha), {}, [], tmp_path / "plan")
+        return str(real_path), str(sim_path), str(tmp_path / "plan" / "plan.json")
+
+    return make
+
+
+def test_compare_writes_the_comparison_beside_the_simulated_log(compare_files, tmp_path, capsys):
+    real, sim, plan = compare_files()
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 0
+    out = tmp_path / "flight.comparison.json"
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert data["format"] == "spectra-flight-comparison"
+    assert data["real"]["sha256"] == file_sha256(Path(real))
+    assert data["sim"]["sha256"] == file_sha256(Path(sim))
+    text = capsys.readouterr().out
+    assert text.isascii()
+    assert str(out) in text
+    assert "roll_rate" in text and "agrees" in text  # the signal table
+    assert "thrust" in text  # the vertical line
+    assert "rate.roll.tracking_error_rms" in text  # the measures table
+
+
+def test_compare_out_and_quiet(compare_files, tmp_path, capsys):
+    real, sim, plan = compare_files()
+    out = tmp_path / "mine.json"
+    assert cli.main(["compare", real, sim, "--plan", plan, "--out", str(out), "--quiet"]) == 0
+    assert capsys.readouterr().out.strip() == str(out)
+    assert out.exists() and not (tmp_path / "flight.comparison.json").exists()
+
+
+def test_compare_reports_a_cut_segment_and_exits_0(compare_files, capsys):
+    """Review Focus 4."""
+    real, sim, plan = compare_files(cut_short=1)
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 0
+    assert "cut short at 6" in capsys.readouterr().out
+
+
+def test_compare_with_no_offboard_span_exits_2(compare_files, tmp_path, capsys):
+    """Review Focus 4: no segment placed."""
+    real, sim, plan = compare_files(sim=quad_hover_log())
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 2
+    assert "no segment" in capsys.readouterr().err
+    assert not (tmp_path / "flight.comparison.json").exists()
+
+
+def test_compare_a_plan_of_another_log_exits_2(compare_files, tmp_path, capsys):
+    """Review Focus 5: exit 2 naming both sha256 values."""
+    real, sim, plan = compare_files(another_log=True)
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 2
+    err = capsys.readouterr().err
+    assert "ef" * 32 in err and file_sha256(Path(real)) in err
+    assert not (tmp_path / "flight.comparison.json").exists()
+
+
+def test_compare_unreadable_plan_or_log_exits_2(compare_files, tmp_path, capsys):
+    real, sim, plan = compare_files()
+    assert cli.main(["compare", real, sim, "--plan", str(tmp_path / "none.json")]) == 2
+    assert "none.json" in capsys.readouterr().err
+    assert cli.main(["compare", str(tmp_path / "missing.ulg"), sim, "--plan", plan]) == 2
+    assert "missing.ulg" in capsys.readouterr().err
+
+
+def test_compare_out_onto_a_log_exits_2(compare_files, capsys):
+    real, sim, plan = compare_files()
+    assert cli.main(["compare", real, sim, "--plan", plan, "--out", sim]) == 2
+    assert "--out" in capsys.readouterr().err
+    assert Path(sim).read_bytes() == b"sim"
+
+
+def test_compare_internal_error_exits_3(compare_files, monkeypatch, capsys):
+    real, sim, plan = compare_files()
+    monkeypatch.setattr(cli, "compare_logs", _explode)
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 3
+    assert "internal error" in capsys.readouterr().err
