@@ -13,7 +13,7 @@ created: '2026-11-22T10:00:00Z'
 flights:
 - {log: flights/a.ulg, sha256: ..., duration_s: 612.4, mass_kg: 2.1, mass_source: file,
    trim_rad_s2: [0.12, -0.05, 0.01], v_ref: 15.8, w_z_source: ground velocity,
-   thr_mdl_fac: 0.3, holdout_s: [[60.0, 80.0]]}
+   thr_mdl_fac: 0.3, holdout_s: [[60.0, 80.0]], fitted: true}
 geometry: {source: vehicle_file, rotor_count: 4, rotors: [{x: 0.15, y: 0.15, spin: 1}, ...]}
 coefficients:
   thrust_per_kg: {value: 4.96, interval: [4.88, 5.03], unit: m/s^2, grade: A, source: identified}
@@ -31,8 +31,8 @@ vehicle file's, --mass-kg).
 
 The version 2 contract, which `read_model_file` holds a file to and `write_model_file` holds a
 model to (anything else is a ModelFileError naming the key). The reader also takes version 1,
-which is the same without the flights' `thr_mdl_fac` and `holdout_s` (read as None and []; a
-version 1 file that has them is an error). The writer always writes version 2.
+which is the same without the flights' `thr_mdl_fac`, `holdout_s` and `fitted` (read as None,
+[] and True; a version 1 file that has them is an error). The writer always writes version 2.
 
 - `format` spectra-flight-model; `version` the integer 2 or 1 (not 2.0); `type` multicopter;
   `vehicle`, `engine_version` and `created` text; no other top-level key (`excitation` is
@@ -44,7 +44,9 @@ version 1 file that has them is an error). The writer always writes version 2.
   THR_MDL_FAC the log was flown with: a number or null) and `holdout_s` (the spans of the log
   held out of the fit, validation's: a list of `[t0, t1]` seconds, each finite with t0 < t1,
   ascending and not overlapping, `[]` for none; written as a flow list, read as a list of
-  float tuples), both required, written after `w_z_source` in that order; no other key.
+  float tuples) and `fitted` (true, or false for a log held out whole, `--holdout-log`: it gave
+  nothing to the fit, the drag coefficients included), all three required, written after
+  `w_z_source` in that order; no other key.
 - `geometry`: `source` vehicle_file or log_parameters, `rotor_count` an integer of at least 1,
   `rotors` that many mappings of `x` and `y` (finite numbers, metres) and `spin` (the integer 1
   or -1); no other key in either.
@@ -124,7 +126,7 @@ _FLIGHT_NUMBERS = ("duration_s", "mass_kg", "v_ref")
 _FLIGHT_TEXTS = ("mass_source", "w_z_source")
 _FLIGHT_KEYS_V1 = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2",
                    "v_ref", "w_z_source")
-_FLIGHT_KEYS = (*_FLIGHT_KEYS_V1, "thr_mdl_fac", "holdout_s")
+_FLIGHT_KEYS = (*_FLIGHT_KEYS_V1, "thr_mdl_fac", "holdout_s", "fitted")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -168,7 +170,8 @@ class ModelFile:
     type: str
     engine_version: str
     created: str  # ISO 8601 UTC, "2026-11-22T10:00:00Z"
-    # Per log (_FLIGHT_KEYS): thr_mdl_fac is a float or None, holdout_s a list of (t0, t1) tuples
+    # Per log (_FLIGHT_KEYS): thr_mdl_fac is a float or None, holdout_s a list of (t0, t1)
+    # tuples, fitted a bool (False: held out whole)
     flights: list[dict]
     geometry: dict
     coefficients: dict[str, Coefficient]
@@ -194,6 +197,8 @@ def _flight_as_dict(flight: dict) -> dict:
     out["thr_mdl_fac"] = _number(flight.get("thr_mdl_fac"))
     out["holdout_s"] = _FlowList(_FlowList([_number(t0), _number(t1)])
                                  for t0, t1 in flight.get("holdout_s", ()))
+    if "fitted" in flight:  # (required: a flight without it is refused by the read-back)
+        out["fitted"] = flight["fitted"]
     out.update({k: v for k, v in flight.items() if k not in out})  # (an unknown key: read refuses)
     return out
 
@@ -299,9 +304,12 @@ def _flight(i: int, raw: Any, where: str, version: int) -> dict:
                              f"null, not {trim!r}")
     out = dict(raw)
     if version >= 2:
-        for part in ("thr_mdl_fac", "holdout_s"):
+        for part in ("thr_mdl_fac", "holdout_s", "fitted"):
             if part not in raw:
                 raise ModelFileError(f"{where}: {key}.{part} is missing")
+        if not isinstance(raw["fitted"], bool):
+            raise ModelFileError(f"{where}: {key}.fitted must be true or false, "
+                                 f"not {raw['fitted']!r}")
         fac = raw["thr_mdl_fac"]
         if fac is not None and not _is_number(fac):
             raise ModelFileError(f"{where}: {key}.thr_mdl_fac must be a number or null, "
@@ -309,7 +317,7 @@ def _flight(i: int, raw: Any, where: str, version: int) -> dict:
         out["thr_mdl_fac"] = None if fac is None else float(fac)
         out["holdout_s"] = _holdout(raw["holdout_s"], where, f"{key}.holdout_s")
     else:
-        out["thr_mdl_fac"], out["holdout_s"] = None, []
+        out["thr_mdl_fac"], out["holdout_s"], out["fitted"] = None, [], True
     return out
 
 

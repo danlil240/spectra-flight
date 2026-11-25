@@ -94,7 +94,7 @@ def true_model(**knobs) -> ModelFile:
                   "mass_kg": k["mass_kg"], "mass_source": "file",
                   "trim_rad_s2": list(k["trim"]), "v_ref": v_ref,
                   "w_z_source": "ground velocity", "thr_mdl_fac": k["thr_mdl_fac_param"],
-                  "holdout_s": []}],
+                  "holdout_s": [], "fitted": True}],
         geometry={"source": "log_parameters", "rotor_count": len(k["spins"]),
                   "rotors": [{"x": x, "y": y, "spin": s}
                              for (x, y), s in zip(k["positions"], k["spins"], strict=True)]},
@@ -113,8 +113,9 @@ def changed(model: ModelFile, **values: float | None) -> ModelFile:
     return dataclasses.replace(model, coefficients=out)
 
 
-def held_out(model: ModelFile, spans) -> ModelFile:
-    flight = {**model.flights[0], "holdout_s": [tuple(s) for s in spans]}
+def held_out(model: ModelFile, spans, fitted: bool = True) -> ModelFile:
+    """The model with its flight's hold-out spans (fitted False: a log held out whole)."""
+    flight = {**model.flights[0], "holdout_s": [tuple(s) for s in spans], "fitted": fitted}
     return dataclasses.replace(model, flights=[flight])
 
 
@@ -502,13 +503,16 @@ def test_in_sample_is_a_field_of_every_axis(ctx, true_score, new_flight_score):
 
 
 def test_drag_score_of_a_flight_held_out_whole(drag_ctx):
-    """A log held out whole took no part in the drag coefficients: a hold-out drag score
-    (ruling R-9)."""
-    score = score_log(drag_ctx, held_out(drag_model(), _in_air(drag_ctx)), SHA)
+    """A log held out whole (the model file's fitted: false) took no part in the drag
+    coefficients: a hold-out drag score (the record's R-5). It is the flag that says so, not the
+    spans: the same spans on a fitted flight leave its drag in-sample."""
+    score = score_log(drag_ctx, held_out(drag_model(), _in_air(drag_ctx), fitted=False), SHA)
     drag = score.axes["drag"]
     assert score.scope == "holdout"
-    assert not drag.note.startswith("in-sample"), drag
+    assert not drag.note.startswith("in-sample") and not drag.in_sample, drag
     assert drag.grade in ("A", "B"), drag
+    fitted = score_log(drag_ctx, held_out(drag_model(), _in_air(drag_ctx)), SHA).axes["drag"]
+    assert fitted.in_sample and fitted.note.startswith("in-sample"), fitted
 
 
 def test_no_drag_in_the_model(drag_ctx, true_score):
@@ -601,7 +605,7 @@ def test_a_model_of_another_vehicle_is_not_applicable(ctx):
 
 def test_drag_without_model_samples(drag_ctx):
     """The drag flight logs no motor outputs: the model's other parts are not scored, with
-    model_samples' reason, and the drag is (ruling R-10)."""
+    model_samples' reason, and the drag is (the record's R-6)."""
     score = score_log(drag_ctx, drag_model(), OTHER_SHA)
     roll = score.axes["roll"]
     assert roll.note.startswith("not scored:") and "CA_ROTOR0_KM" in roll.note, roll
@@ -823,6 +827,33 @@ def test_in_sample_in_the_validation_file(logs, tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValidationError, match=r"axes\.roll\.in_sample"):
         read_validation(path)
+
+
+def test_end_to_end_without_the_kept_logs(logs, tmp_path):
+    """build_model with a hold-out, the model file written and read, validate_logs, the
+    validation file written and read: on the synthetic flight, the held-out spans scored."""
+    from spectra_flight.engine.analyzers.model.build import build_model
+
+    model, warnings = build_model([logs["a"]], None, holdout_every=2)
+    path = tmp_path / "M.yaml"
+    write_model_file(model, path)
+    model = read_model_file(path)
+    (flight,) = model.flights
+    spans = holdout_spans(_in_air(_context(_flight("a"))), 2)
+    assert flight["holdout_s"] == [pytest.approx(s) for s in spans] and flight["fitted"]
+    report = validate_logs(model, file_sha256(path), [logs["a"]])
+    out = validation_path(path)
+    write_validation(report, out)
+    report = read_validation(out)
+    (entry,) = report.logs
+    assert report.scope == "holdout" and entry["scope"] == "holdout"
+    assert report.model_sha256 == file_sha256(path) and entry["sha256"] == file_sha256(logs["a"])
+    assert f"the held-out spans ({len(spans)}," in entry["scope_note"]
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        score = report.axes[axis]
+        assert score.windows >= MIN_WINDOWS and not score.in_sample, (axis, score)
+        assert score.grade in ("A", "B"), (axis, score)
+    assert report.axes["drag"].note == "not scored: the model has no drag"
 
 
 def test_validation_path():

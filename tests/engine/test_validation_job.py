@@ -6,6 +6,7 @@ import dataclasses
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 from spectra_flight.engine import analyzers
@@ -69,14 +70,17 @@ def test_the_job_and_its_analyzer():
     assert {info.name for info in job.MEASURES} == {
         f"validation.{name}" for name in (
             "roll_error", "pitch_error", "yaw_error", "roll_accel_error", "pitch_accel_error",
-            "yaw_accel_error", "thrust_bias_pct", "thrust_error", "drag_error", "windows")}
+            "yaw_accel_error", "thrust_bias_pct", "thrust_error", "drag_error", "windows",
+            "in_sample")}
 
 
 @pytest.mark.parametrize("module", ["spectra_flight.engine.validation",
                                     "spectra_flight.engine.analyzers"])
 def test_either_module_imports_first(module):
     """engine.validation imports modules under analyzers, whose package imports the validation
-    job, which needs engine.validation (ruling R-1): either may be imported first."""
+    job, which needs engine.validation (an import cycle by design: the job takes the scoring
+    module's names at run time, and the scoring imports the pipeline inside functions): either
+    may be imported first."""
     done = subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True,
                           text=True, check=False)
     assert done.returncode == 0, done.stderr
@@ -200,6 +204,39 @@ def test_a_check_can_limit_a_validation_measure(log, tmp_path):
     assert by_id(true)["validation.roll"].level == "pass"
 
 
+def test_a_check_can_require_a_hold_out(log, tmp_path):
+    """validation.in_sample: 1 when the rotational and thrust scores are on data the fit saw (an
+    in-sample log, or one that could not be matched), else 0; a check of max 0 fails the
+    first."""
+    path = tmp_path / "checks.yaml"
+    path.write_text("checks:\n  - name: Scored on a hold-out\n    measure: validation.in_sample\n"
+                    "    max: 0\n", encoding="utf-8")
+    checks = load_checks(path)
+    for model, sha, expected in ((true_model(), SHA, 1.0),
+                                 (held_out(true_model(), [(60.0, 120.0)]), SHA, 0.0),
+                                 (true_model(), None, 1.0)):
+        results, _ = analyze_log(log, analyzers=[job.ANALYZER], checks=checks, model=model,
+                                 log_sha256=sha)
+        assert results.measures["validation.in_sample"] == expected, sha
+        scope = by_id(results)["validation.scope"]
+        assert scope.level == ("fail" if expected else "pass"), scope
+        assert scope.check == "Scored on a hold-out"
+
+
+def test_a_rotational_finding_gives_its_reference_motion(log):
+    """The RMS of the measured rate about its window starts (the level 2 error's denominator),
+    so a reader can tell a wrong model from an axis that barely moved."""
+    model = true_model()
+    results, _ = analyze_log(log, analyzers=[job.ANALYZER], model=model, log_sha256="ef" * 32)
+    score = scoring.score_log(build_context(log, model=model), model, "ef" * 32)
+    for axis in ("roll", "pitch", "yaw"):
+        refs = score.windows.rate_ref[axis]
+        rms = float(np.sqrt(np.mean(refs * refs)))
+        detail = by_id(results)[f"validation.{axis}"].detail
+        assert (f"The measured rate moved {rms:.3g} rad/s about each window's start (RMS, the "
+                "level 2 reference)") in detail, (axis, detail)
+
+
 def test_an_axis_without_a_size_is_not_determined(log, monkeypatch):
     """A scored axis whose size is None (a rate reference summing to 0, a mean specific force of
     0) is worded "not determined" and has no measure, and the rest of the job is published."""
@@ -293,5 +330,7 @@ def test_without_model_samples_the_drag_is_still_published():
     assert found["validation.drag"].value == results.measures["validation.drag_error"]
     assert found["validation.drag"].window is not None
     assert not any(p.job == "validation" for p in results.plots)
-    assert set(results.measures) == {"validation.drag_error"}
+    # validation.in_sample whenever the job runs: 1 here, a log that could not be matched
+    assert results.measures == {"validation.drag_error": found["validation.drag"].value,
+                                "validation.in_sample": 1.0}
     assert not any(name.startswith("validation.") for name in derived)

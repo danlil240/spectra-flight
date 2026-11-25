@@ -678,6 +678,24 @@ def test_validate_writes_the_file_and_prints_the_table(validate_files, tmp_path,
                                          "spectra-flight: scoring b.ulg"]
 
 
+def test_validate_has_no_mass_option(validate_files, capsys):
+    """The spec's command has no --mass-kg (it had no effect): a usage error."""
+    model, model_logs = validate_files
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["validate", str(model), *model_logs("a"), "--mass-kg", "2"])
+    assert stop.value.code == 2 and "--mass-kg" in capsys.readouterr().err
+
+
+def test_model_holdout_every_that_holds_nothing_out_warns(model_logs, tmp_path, capsys):
+    out = tmp_path / "model.yaml"
+    (log,) = model_logs("a")
+    assert cli.main(["model", log, "--out", str(out), "--holdout-every", "40"]) == 0
+    err = capsys.readouterr().err
+    assert (f"spectra-flight: warning: {log}: too short for --holdout-every 40: nothing is held "
+            "out") in err
+    assert read_model_file(out).flights[0]["holdout_s"] == []
+
+
 def test_validate_quiet_and_out(validate_files, tmp_path, capsys):
     model, model_logs = validate_files
     out = tmp_path / "elsewhere" / "v.json"

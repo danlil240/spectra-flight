@@ -4,10 +4,14 @@
 What is scored: the log's model samples (model_samples, with the ground velocity for w_z and no
 wind, whatever the model's flights had), restricted to the flight's hold-out spans when the log
 is in the model file with some, the whole flight when the log is not in it, and the whole
-flight marked in-sample (grades capped at C) when it is in it with none. The per-flight terms
-(the rotational trims and V_ref) are the model file's for a flight it fitted; otherwise they are
-taken from the scored samples: V_ref their median voltage, each trim the mean of measured minus
-predicted at zero trim.
+flight marked in-sample (grades capped at C) when it is in it with none. A log that could not
+be matched to the model's flights (no SHA-256) is scored as a new flight but capped and marked
+in-sample too: it may be one. Every AxisScore says whether it is on data the fit saw
+(`in_sample`). The per-flight terms (the rotational trims and V_ref) are the model file's for a
+flight it fitted, per axis where the file has a number; otherwise they are taken from the scored
+samples: V_ref their median voltage, each trim the mean of measured minus predicted at zero
+trim. A missing damping, lag or mu_z is taken as 0 and the axis says so; a missing
+effectiveness or thrust per kg leaves its axis not scored.
 
 The prediction (fit.predict) is cut into windows of WINDOW_S stepping WINDOW_STEP_S, each inside
 one stretch and starting SETTLE_S after it (the filters' settling). Per window:
@@ -28,9 +32,11 @@ The drag is scored on the drag job's samples (prepare_samples) inside the scored
 them for a flight not held out in spans), over the whole flight, not per window or regime: the
 wind and the accelerometer bias solved there with the model's coefficients held (held_drag; a
 missing bcoef or mcoef taken as 0, and said), then the level 1 normalised error of body x and y
-specific force together. The drag job fits a whole log, so the drag of a flight in the model is
-in-sample (graded C at best) unless the flight was held out whole. A log without model samples
-still has its drag scored; only a log with neither raises NotApplicable.
+specific force together, over the body axes the drag job would call flown (limits.flown, with
+the solved wind): neither is "not excited", ungraded. The drag job fits a whole log, so the
+drag of a flight in the model is in-sample (graded C at best) unless the flight was held out
+whole (its `fitted` false). A log without model samples still has its drag scored; only a log
+with neither raises NotApplicable.
 
 Several logs (validate_logs, `spectra-flight validate`): each scored as above, then their
 windows pooled and scored as one set by the code that scores one log's (so a pool of one log is
@@ -97,7 +103,6 @@ _DRAG_KEYS = ("bcoef_x", "bcoef_y", "mcoef")
 _NO_DRAG_MODEL = "not scored: the model has no drag"
 _DRAG_IN_SAMPLE = "in-sample: the drag job fits the whole log"
 _DRAG_NO_REGIMES = "not scored: drag is scored over the whole flight"
-_HELD_OUT_WHOLE_S = 1e-6  # in-air seconds outside a flight's hold-out spans: held out whole
 _NO_DAMPING = "damping taken as 0: the model has none"
 _NO_LAG = "lag taken as 0: the model has none"
 _NO_MU_Z = "body z drag taken as 0: the model has none"
@@ -523,27 +528,6 @@ def _covered(t0: np.ndarray, t1: np.ndarray) -> float:
 # --- the drag ------------------------------------------------------------------------------
 
 
-def _merged(spans: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
-    out: list[tuple[float, float]] = []
-    for a, b in sorted(spans):
-        if out and a <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
-
-
-def _held_out_whole(spans: Sequence[tuple[float, float]], ctx: AnalysisContext) -> bool:
-    """Whether the hold-out spans cover the log's in-air time (to _HELD_OUT_WHOLE_S): a log
-    held out whole, which took no part in the drag coefficients."""
-    held = _merged(spans)
-    outside = 0.0
-    for segment in ctx.segments.in_air:
-        a, b = float(segment.t0), float(segment.t1)
-        outside += (b - a) - sum(max(0.0, min(b, y) - max(a, x)) for x, y in held)
-    return outside <= _HELD_OUT_WHOLE_S
-
-
 def _drag_within(s: DragSamples, spans: Sequence[tuple[float, float]]) -> DragSamples:
     """The drag samples inside the spans."""
     keep = np.zeros(len(s.t), dtype=bool)
@@ -644,7 +628,8 @@ def _same_vehicle(ctx: AnalysisContext, model: ModelFile) -> None:
     each rotor's position (to build.POSITION_TOLERANCE_M) and spin, in order. A log whose rotor
     geometry cannot be made is not checked (model_samples says why it has no samples)."""
     # build imports the pipeline, which imports the analyzers, whose package imports the
-    # validation job, which imports this module: imported here, not at the top (ruling R-1)
+    # validation job, which imports this module: imported here, not at the top (an import
+    # cycle by design)
     from .analyzers.model.build import POSITION_TOLERANCE_M
 
     try:
@@ -677,7 +662,7 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
                             "multicopters")
     _same_vehicle(ctx, model)
     try:
-        samples, no_model = model_samples(ctx), ""  # ground velocity for w_z, no wind (R-5)
+        samples, no_model = model_samples(ctx), ""  # ground velocity for w_z, no wind (record R-3)
     except NotApplicable as error:
         samples, no_model = None, str(error)
     drag = {key: model.coefficients[key].value for key in _DRAG_KEYS}
@@ -698,10 +683,10 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     # on data the fit saw, capped at C: an in-sample log, and one that could not be matched (it
     # may be one; the safe side)
     in_sample = scope == "in_sample" or log_sha256 is None
-    # the drag job fits whole logs: in-sample for any flight in the model not held out whole
-    # (and, unmatched, perhaps)
-    drag_in_sample = log_sha256 is None or (
-        entry is not None and not (spans and _held_out_whole(spans, ctx)))
+    # the drag job fits whole logs: in-sample for any flight in the model it fitted (not held
+    # out whole: the file's `fitted`), and, unmatched, perhaps
+    drag_in_sample = log_sha256 is None or (entry is not None
+                                            and bool(entry.get("fitted", True)))
     drag_score, drag_sums = _drag_score(drag, drag_samples, no_drag, spans, drag_in_sample,
                                         in_sample)
     pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample, "in_sample": in_sample}
@@ -860,7 +845,7 @@ def _score_file(path: Path, digest: str, model: ModelFile, model_sha256: str, to
                 vehicle_data: VehicleData | None) -> Score:
     """The log's score. Raises ValidationError naming the log."""
     # the pipeline imports the analyzers, whose package imports the validation job, which
-    # imports this module: imported here, not at the top (ruling R-1)
+    # imports this module: imported here, not at the top (an import cycle by design)
     from . import pipeline
 
     try:
@@ -884,7 +869,7 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     log is not; within the pooled logs, the drag's own in-sample rule (pooled_drag). Raises
     ValidationError naming a log that cannot be used, or two paths of the same log (one
     SHA-256), which would be pooled twice."""
-    from . import segments as segments_module  # (ruling R-1, as _score_file)
+    from . import segments as segments_module  # (inside: the import cycle, as _score_file)
     from . import vehicle as vehicle_module
     from .analyzers import WITH_MODEL, required_topics
 

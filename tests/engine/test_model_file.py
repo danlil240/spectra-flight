@@ -72,7 +72,7 @@ def _model(**kw) -> ModelFile:
         flights=[{"log": "flights/a.ulg", "sha256": "ab" * 32, "duration_s": 612.4,
                   "mass_kg": 2.1, "mass_source": "file", "trim_rad_s2": [0.12, -0.05, 0.01],
                   "v_ref": 15.8, "w_z_source": "ground velocity", "thr_mdl_fac": None,
-                  "holdout_s": []}],
+                  "holdout_s": [], "fitted": True}],
         geometry={"source": "vehicle_file", "rotor_count": 1,
                   "rotors": [{"x": 0.15, "y": 0.15, "spin": 1}]},
         coefficients=_coefficients(),
@@ -104,7 +104,7 @@ def test_keys_are_written_in_the_spec_order(tmp_path):
         "value", "interval", "unit", "grade", "source"]
     assert list(data["flights"][0]) == [
         "log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2", "v_ref",
-        "w_z_source", "thr_mdl_fac", "holdout_s"]
+        "w_z_source", "thr_mdl_fac", "holdout_s", "fitted"]
 
 
 def test_a_not_determined_coefficient_is_null_with_a_note(tmp_path):
@@ -243,7 +243,7 @@ def test_version_2_round_trip(tmp_path):
 def _version_1(tmp_path, edit=lambda d: None) -> Path:
     def to_v1(data):
         data["version"] = 1
-        for key in ("thr_mdl_fac", "holdout_s"):
+        for key in ("thr_mdl_fac", "holdout_s", "fitted"):
             data["flights"][0].pop(key)
         edit(data)
     return _edited(tmp_path, to_v1)
@@ -253,13 +253,35 @@ def test_version_1_still_reads(tmp_path):
     model = read_model_file(_version_1(tmp_path))
     assert model.flights[0]["thr_mdl_fac"] is None
     assert model.flights[0]["holdout_s"] == []
+    assert model.flights[0]["fitted"] is True
     assert model == _model()
 
 
-def test_version_1_rejects_the_new_keys(tmp_path):
-    path = _version_1(tmp_path, lambda d: d["flights"][0].update(holdout_s=[[60.0, 80.0]]))
-    with pytest.raises(ModelFileError, match=r"flights\[0\]\.holdout_s"):
+@pytest.mark.parametrize("key, value", [("holdout_s", [[60.0, 80.0]]), ("fitted", True)])
+def test_version_1_rejects_the_new_keys(tmp_path, key, value):
+    path = _version_1(tmp_path, lambda d: d["flights"][0].update({key: value}))
+    with pytest.raises(ModelFileError, match=rf"flights\[0\]\.{key}"):
         read_model_file(path)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None, "missing"])
+def test_fitted_is_true_or_false(tmp_path, value):
+    """Version 2's flights[].fitted: required, true or false (false: held out whole)."""
+    def edit(data):
+        if value == "missing":
+            del data["flights"][0]["fitted"]
+        else:
+            data["flights"][0]["fitted"] = value
+
+    path = _edited(tmp_path, edit)
+    with pytest.raises(ModelFileError, match=r"flights\[0\]\.fitted") as error:
+        read_model_file(path)
+    assert str(path) in str(error.value)
+    held = _flight_model(fitted=False)
+    out = tmp_path / "held.yaml"
+    write_model_file(held, out)
+    assert "fitted: false" in out.read_text(encoding="utf-8")
+    assert read_model_file(out) == held
 
 
 @pytest.mark.parametrize("spans", [
@@ -700,12 +722,24 @@ def _same_coefficients(first: ModelFile, second: ModelFile) -> None:
 
 def test_holdout_every_is_recorded(logs):
     (path,) = logs("a")
-    model, _ = build_model([path], None, holdout_every=4)
+    model, warnings = build_model([path], None, holdout_every=4)
     spans = holdout_spans(_in_air(path), 4)
     assert spans
     assert model.flights[0]["holdout_s"] == [pytest.approx(s) for s in spans]
+    assert model.flights[0]["fitted"] is True
+    assert not [w for w in warnings if "holdout-every" in w]
     plain, _ = build_model([path], None)
     assert plain.flights[0]["holdout_s"] == []
+
+
+def test_holdout_every_that_holds_nothing_out_warns(logs):
+    """A log too short for every Nth 20 s block: a warning naming it, not a silent in-sample."""
+    a, b = logs("a", "b")
+    model, warnings = build_model([a, b], None, holdout_every=40)
+    assert [f["holdout_s"] for f in model.flights] == [[], []]
+    for path in (a, b):
+        said = [w for w in warnings if str(path) in w and "holdout-every" in w]
+        assert said == [f"{path}: too short for --holdout-every 40: nothing is held out"], said
 
 
 def test_the_fit_does_not_see_the_holdout(logs, monkeypatch):
@@ -747,9 +781,11 @@ def test_a_held_out_log(logs):
     assert held is not None
     assert held["holdout_s"] == [pytest.approx(s) for s in _in_air(b)]
     assert held["trim_rad_s2"] is None and held["v_ref"] is None
+    assert held["fitted"] is False
     assert held["thr_mdl_fac"] == pytest.approx(_synthetic("b").params["THR_MDL_FAC"])
     fitted = model.flight(file_sha256(a))
     assert fitted["holdout_s"] == [] and fitted["trim_rad_s2"] is not None
+    assert fitted["fitted"] is True
     assert [f["log"] for f in model.flights] == [a.as_posix(), b.as_posix()]
     _same_coefficients(model, alone)
 

@@ -12,7 +12,9 @@ One analyzer, model_validation, for multicopters, run only when a model file is 
   warning. An axis not scored has an info finding whose detail is the
   reason, and no measure. Each finding's window is the worst window of the worst graded regime
   (the drag's, which has no windows, the scored spans' extent);
-- measures (selection "flight") for what was scored;
+- measures (selection "flight") for what was scored, and validation.in_sample (1 when the
+  rotational and thrust scores are on data the fit saw: an in-sample log, or one that could not
+  be matched to the model's flights; else 0) whenever the job runs, on the scope finding;
 - plots validation.rates (measured against predicted angular acceleration per axis, the rate
   error at each window's end, the scored spans) and validation.thrust (body z specific force,
   the scored spans), when the log has model samples (a score with a prediction);
@@ -20,7 +22,7 @@ One analyzer, model_validation, for multicopters, run only when a model file is 
   score over all windows and per regime, with the model file's SHA-256.
 
 The scoring module imports modules under analyzers/, whose package imports this one: it is
-imported as a module and its names are taken at run time (ruling R-1).
+imported as a module and its names are taken at run time (an import cycle by design).
 """
 
 from __future__ import annotations
@@ -151,6 +153,11 @@ def _detail(score, axis: str, s) -> str:
         parts = [f"rate error {_number(s.error)} of the measured rate's motion (level 2, the "
                  f"model integrated over each 1 s window){level_1}, over {s.windows} windows, "
                  f"grade {s.grade}"]
+        refs = score.windows.rate_ref.get(axis)
+        if refs is not None and len(refs):  # tells a wrong model from an axis that barely moved
+            moved = float(np.sqrt(np.mean(refs * refs)))
+            parts.append(f"the measured rate moved {moved:.3g} rad/s about each window's start "
+                         "(RMS, the level 2 reference)")
     parts.append(s.note)
     if axis != "drag":
         parts.append(_by_regime(score, axis))
@@ -202,6 +209,7 @@ def _measures(score) -> dict[str, float]:
     if _scored(drag):
         found["validation.drag_error"] = drag.error
     found["validation.windows"] = float(len(score.windows.t0)) or None
+    found["validation.in_sample"] = 1.0 if score.in_sample else 0.0
     return {name: float(v) for name, v in found.items() if v is not None and math.isfinite(v)}
 
 
@@ -312,7 +320,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     plotted = _plots(score, extent, out)
     scope_signals = ["derived:validation.scored"] if "validation.scored" in out.derived else []
     out.findings.append(Finding("validation.scope", "validation", "info", "What was scored",
-                                score.scope_note, None, "", None, None, extent, scope_signals))
+                                score.scope_note, None, "", None, None, extent, scope_signals,
+                                measures={"validation.in_sample": 1.0}))
     out.findings.extend(_finding(ctx, score, axis, plotted) for axis in _AXES)
     out.measures.update(_measures(score))
     out.validation = _block(ctx, score)
@@ -340,6 +349,9 @@ MEASURES = (
             "The model's body x and y specific force error with its drag coefficients held "
             "(level 1, normalised)"),
     _flight("validation.windows", "", "The 1 s windows the model was scored on"),
+    _flight("validation.in_sample", "",
+            "1 when the rotational and thrust scores are on data the fit saw (an in-sample log, "
+            "or one not matched to the model's flights), else 0"),
 )
 
 ANALYZER = Analyzer("model_validation", "validation", ("multicopter",), CANONICALS, run,

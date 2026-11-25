@@ -26,10 +26,11 @@ Hold-out (validation's data): `holdout_every` leaves every Nth block of 20 s of 
 log's in-air time out of the fit (samples.holdout_spans), and `holdout_logs` leave whole logs
 out: such a log is loaded and checked like the others (a multicopter, one vehicle's rotors) but
 takes no part in the fits, the coefficients or the excitation. The model file records the spans
-(`holdout_s`; a held-out log's are all its in-air spans, with no trim or v_ref). The fit also
-leaves out HOLDOUT_GUARD_S either side of each span (a slower topic is interpolated onto the
-samples); the file records the spans alone. The drag job still runs on
-every whole log.
+(`holdout_s`; a held-out log's are all its in-air spans, with no trim or v_ref, and `fitted`
+false). A log too short for one span at `holdout_every` warns: nothing of it is held out. The
+fit also leaves out HOLDOUT_GUARD_S either side of each span (a slower topic is interpolated
+onto the samples); the file records the spans alone. The drag job still runs on every whole
+log. Two logs of one SHA-256 (a log under two names) are refused.
 
 A log that cannot be used (missing, unreadable, not a multicopter, not applicable for the model)
 raises ModelBuildError naming the log and the reason.
@@ -338,6 +339,7 @@ def _flights(entries: Sequence[tuple[_Flight, bool, list[tuple[float, float]]]],
             "w_z_source": f.samples.w_z_source,
             "thr_mdl_fac": _number(f.samples.thr_mdl_fac),
             "holdout_s": spans,
+            "fitted": not held,
         })
     return out
 
@@ -483,6 +485,8 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     # what each fitted log is fitted on: its samples less the hold-out spans
     spans_of = {id(f): holdout_spans(f.in_air, holdout_every) if holdout_every else []
                 for f in fitted_logs}
+    warnings += [f"{f.path}: too short for --holdout-every {holdout_every}: nothing is held out"
+                 for f in fitted_logs if holdout_every and not spans_of[id(f)]]
     flights = []
     for f in fitted_logs:
         # the fit leaves out the spans widened by the guard: a kept sample beside a span is not

@@ -259,9 +259,6 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="vehicle data file (YAML): mass, rotor positions, torque per thrust, inertia",
     )
-    check.add_argument(
-        "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
-    )
     check.add_argument("--out", type=Path, help="the validation file to write (JSON; default: "
                        "MODEL.validation.json beside the model)")
     check.add_argument(
@@ -463,8 +460,6 @@ def _validate(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     try:
         vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
-        if args.mass_kg is not None:
-            vehicle_data = with_mass(vehicle_data, args.mass_kg)
         model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
         report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress)
         out.parent.mkdir(parents=True, exist_ok=True)
