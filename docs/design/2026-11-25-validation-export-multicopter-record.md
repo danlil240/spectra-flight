@@ -14,13 +14,16 @@ B ≤ 0.2, C ≤ 0.3, "about 10, 20, 30 % off"; the thrust keeps the spec's 2, 5
 On it, over all windows of each flight, the model of the vehicle that flew grades A or B on
 roll, pitch and yaw on the four gate flights flown with stock rate gains (0.041 to 0.151) and
 C on roll and pitch on the one with tripled rate gains (0.262, 0.259); its thrust grades A, or
-B on two flights (+2.0 and +2.3 %: its `mu_z` is 0.871 against SIH's 1.0). The model of the
+B on two flights (+2.03 and +2.34 %: its `mu_z` is 0.871 against SIH's 1.0; `stock-1`'s on
+the B side of the 2 % limit and `stock-3`'s +1.95 % on the A side, both on the line). The model of the
 changed vehicle (40 % more thrust, 12.5 %, 30 % and 25 % less roll, pitch and yaw
 effectiveness, a lag 30 ms longer) grades none on all four over all windows of the same
 flights, with one case on the line (`stock-1`'s roll, 0.2998, C); per regime it still gets a
-C in some sets ("Where they overlap"). On the stock-gain flights the gyro's noise sets the
+C in some sets ("Where the changed model still gets a grade"), one more on the line there
+(`stock-2`'s hover yaw, 0.3003, none). On the stock-gain flights the gyro's noise sets the
 floor: with SIH's noise-free rates in place of the logged ones the right model's level 2
-error there is 0.02 to 0.06 (the synthetic floor), against 0.04 to 0.15 logged. On the tripled
+error is 0.02 to 0.06 (the synthetic floor) on `stock-1` and the two hold-outs, the flights
+that check was run on, against 0.04 to 0.15 logged. On the tripled
 gains it is 0.15 to 0.18 even noise-free, against 0.26 logged: more than half of that floor
 is a model miss not explained here. Two things were found on the way: `--holdout-every 4` on the stock SIH run leaves its lag not determined, and validation then
 predicted with no lag and said nothing (fixed: the axis now says "lag taken as 0", R-10); and a
@@ -52,6 +55,14 @@ not hidden: R-13).
   it took the lag as 0 (R-10); `GRADE_ERROR` a scale by meaning (R-11), `GRADE_BIAS_PCT` the
   spec's (R-12), `GRADE_DRAG_ERROR` split off at the starting values; the `sitllog`
   tests of validation; the README's "Validation (multicopter)".
+- **The final review's fix wave**: a log with nothing predicted no longer breaks the pool; one
+  log under two names refused (R-16); a missing `mu_z` taken as 0 (R-17); the drag's
+  excitation (R-18); `in_sample` per axis and the `validation.in_sample` measure (R-19, R-20);
+  the model file's `fitted` (R-21); a file trim used per axis; the drag warning on the best
+  graded drag coefficient; the reference motion in each rotational finding; `validate
+  --mass-kg` removed (it had no effect); `validation_file.py` split out of the scoring (the
+  file I/O, importing nothing of the analyzers). The SIH numbers above did not move (the
+  models carry no drag and have `mu_z`).
 
 ## The SIH runs
 
@@ -115,9 +126,9 @@ model pattern flies no drag legs). s: the command's time.
 | model | log | scope | windows | roll | pitch | yaw | thrust (bias / level 1) | s |
 |---|---|---|---|---|---|---|---|---|
 | stock | model-stock | holdout | 97 | 0.442 / 0.77 none | 0.064 / 0.34 A | 0.037 / 0.28 A | +1.0 % / 0.99 A | 1.6 |
-| stock | stock-1 | new_flight | 281 | 0.150 / 0.45 B | 0.085 / 0.28 A | 0.054 / 0.49 A | +2.0 % / 0.74 B | 1.3 |
+| stock | stock-1 | new_flight | 281 | 0.150 / 0.45 B | 0.085 / 0.28 A | 0.054 / 0.49 A | +2.03 % / 0.74 B (on the line) | 1.3 |
 | stock | stock-2 | new_flight | 280 | 0.145 / 0.44 B | 0.091 / 0.28 A | 0.053 / 0.48 A | +2.3 % / 0.74 B | 1.3 |
-| stock | stock-3 | new_flight | 282 | 0.151 / 0.46 B | 0.088 / 0.28 A | 0.054 / 0.50 A | +1.9 % / 0.74 A | 1.4 |
+| stock | stock-3 | new_flight | 282 | 0.151 / 0.46 B | 0.088 / 0.28 A | 0.054 / 0.50 A | +1.95 % / 0.74 A (on the line) | 1.4 |
 | stock | bad_rate_gain | new_flight | 271 | 0.262 / 0.37 C | 0.259 / 0.42 C | 0.060 / 0.52 A | +1.9 % / 0.73 A | 1.3 |
 | stock | weak_position_gain | new_flight | 341 | 0.150 / 0.45 B | 0.106 / 0.33 B | 0.041 / 0.39 A | +1.5 % / 0.72 A | 1.4 |
 | changed | model-changed | holdout | 114 | 0.216 / 0.70 C | 0.085 / 0.43 A | 0.085 / 0.52 A | −2.1 % / 0.75 B | 1.6 |
@@ -152,7 +163,7 @@ over 5 m/s) never reaches 10 windows on these flights.
 | stock-1 | other | 91 | 0.127 B | 0.087 A | 0.046 A | +1.0 % A | **0.259 C** | 0.379 none | 0.314 none | +41.8 % none |
 | stock-2 | aggressive | 97 | 0.140 B | 0.079 A | 0.055 A | +3.3 % B | 0.328 none | 0.420 none | 0.355 none | +50.9 % none |
 | stock-2 | climb, descent | 12 | 0.315 none | (n.e.) | (n.e.) | +1.2 % A | 0.420 none | (n.e.) | (n.e.) | +41.5 % none |
-| stock-2 | hover | 75 | 0.208 C | 0.151 B | 0.070 A | +1.3 % A | 0.364 none | 0.323 none | 0.300 none | +40.6 % none |
+| stock-2 | hover | 75 | 0.208 C | 0.151 B | 0.070 A | +1.3 % A | 0.364 none | 0.323 none | 0.3003 none (on the line) | +40.6 % none |
 | stock-2 | other | 95 | 0.121 B | 0.082 A | 0.043 A | +2.1 % B | **0.273 C** | 0.368 none | **0.298 C** | +43.4 % none |
 | stock-3 | aggressive | 99 | 0.143 B | 0.072 A | 0.054 A | +3.2 % B | 0.328 none | 0.402 none | 0.338 none | +51.1 % none |
 | stock-3 | hover | 80 | 0.185 B | 0.232 C | 0.073 A | +1.3 % A | 0.323 none | 0.378 none | **0.242 C** | +40.7 % none |
@@ -218,8 +229,9 @@ differences) in place of the logged rates (and angular acceleration), scored by 
 | bad_rate_gain | stock | 0.262, 0.259, 0.060 | 0.152, 0.181, 0.019 | 0.08, 0.09, 0.02 |
 | bad_rate_gain | changed | 0.418, 0.411, 0.313 | 0.410, 0.409, 0.314 | 0.45, 0.54, 0.36 |
 
-With the noise taken out the right model is at the synthetic floor on the stock-gain flights
-and the hold-outs (0.02 to 0.06), and the changed model barely moves: there the method
+With the noise taken out the right model is at the synthetic floor on `stock-1` and the two
+hold-outs (0.02 to 0.06; the other stock-gain flights were not swapped), and the changed model
+barely moves: there the method
 separates the two vehicles by a factor 6 to 18 (`stock-1`), and what narrows the gap on the
 logged signals is the noise. On the tripled gains the right model stays at 0.15 and 0.18 on
 roll and pitch even noise-free (logged 0.26): more than half of that floor is not noise but
@@ -329,7 +341,7 @@ numbering (the ledger's in brackets), then Task 8's own.
   C on roll and pitch with the tripled gains (and none on the hold-out's barely moved roll,
   R-13); the changed model none on every axis over all windows of every flight, but for
   `stock-1`'s roll at 0.2998, on the C limit (the test pins it by its value, not by a grade),
-  and C in eight regime sets ("Where the changed model still gets a grade"). In-sample scores
+  `stock-2`'s hover yaw at 0.3003 just over it (none), and C in eight regime sets ("Where the changed model still gets a grade"). In-sample scores
   are capped at C as before, so an in-sample error above 0.3 grades none. The drag keeps the
   spec's starting values in its own table (`GRADE_DRAG_ERROR`, 0.2, 0.4, 0.7), not set from any
   measured floor: the SIH model runs have no drag. The spec's Grade table and the plan's Global
@@ -339,7 +351,9 @@ numbering (the ledger's in brackets), then Task 8's own.
   the right model's +2.0 and +2.3 % on `stock-1` and `stock-2` graded A; a limit moved so that a
   result passes is what the design's anti-goal forbids. The right model grades B on those two
   flights, and that is right: its `mu_z` is 0.871 against SIH's 1.0 (above), so it predicts too
-  little drag in fast windows, +3.2 to +3.7 % in aggressive ones. In-sample, a thrust bias over
+  little drag in fast windows, +3.2 to +3.7 % in aggressive ones on four of the five flights
+  (`weak_position_gain` +1.9 %). `stock-1`'s +2.03 % and `stock-3`'s +1.95 % sit on the 2 %
+  limit, so the tests pin them by value, not by grade. In-sample, a thrust bias over
   10 % grades none.
 - **R-13, a weakly excited axis is not hidden** (Task 8). The stock model's own hold-out (every
   5th block) holds roll at a pooled 0.082 rad/s about the window starts, 2.5 times SIH's roll
@@ -358,6 +372,45 @@ numbering (the ledger's in brackets), then Task 8's own.
   `model-changed` with `sih-changed.yaml`. Reason: the vehicle file gives the flight's mass and
   rotor positions (which validation checks against the model's), not the model's; both files
   have mass 1 kg and the same arms, so either would score the same here.
+
+The final review's fix wave (the controller's rulings):
+
+- **R-16, one log once** (I-2). `model` refuses two loaded logs of one SHA-256 (fitted or held
+  out, under two names), naming both paths, and the model file refuses two flights of one
+  `sha256`, naming the key. Reason: `model copy.ulg a.ulg --holdout-log copy.ulg` listed the
+  hash twice, the held-out entry first, and validation then scored `a.ulg` as a hold-out, graded
+  uncapped, on data the fit used.
+- **R-17, a missing `mu_z` is taken as 0** (I-3). Thrust per kg without `mu_z` is scored with
+  `mu_z` 0 and says "body z drag taken as 0: the model has none", as a missing damping (R-4) or
+  lag (R-10); a missing thrust per kg stays "not scored". Reason: `mu_z` is the coefficient a
+  hover-heavy flight is least likely to determine, and the thrust bias is what a simulator's
+  hover depends on.
+- **R-18, the drag's excitation is the drag job's rule** (I-4). The drag job calls a body axis
+  flown when its air speed reaches `FLOWN_MS` (3 m/s, 95th percentile; `analyzers/drag/limits.py`,
+  `flown`); it has no minimum sample count for it. Validation applies that function to the air
+  speed with the wind `held_drag` solved: neither axis flown is "not excited: the air speed
+  reached only X m/s", ungraded, no warning, and left out of the pooled drag; one flown is
+  scored on that axis alone, and the note says so. Reason: with the true coefficients, calm
+  synthetic drag flights at 1 and 2, 0.5 and 1, and 0.3 m/s graded B, C and none (0.284, 0.534,
+  0.862), and `analyze --model` warned "the model does not predict this flight" against a right
+  model; at 3 to 12 m/s it grades A (0.036). The model flight's hover, with drag in the model,
+  is "not excited" too.
+- **R-19, `in_sample` is a field** (I-5). Every axis score carries `in_sample`, true when it is
+  on data the fit saw (every axis of an in-sample log, the drag of a flight the drag job
+  fitted), in the results block and the validation file (`VALIDATION_VERSION` stays 1: no file
+  of it was released); the CLI reads it, not the note's "in-sample" prefix (the note stays).
+  Reason: the next plan's export manifest copies grades per axis without notes. The measure
+  `validation.in_sample` (1 or 0) lets a check file require a hold-out.
+- **R-20, a log that cannot be matched is in-sample** (M-2). `analyze --model` on a log it
+  cannot hash scores it as a new flight with the note that it may be in-sample, and now also
+  caps its grades at C and marks it `in_sample`. Reason: it may be a fitted flight; err to the
+  safe side.
+- **R-21, the model file says a log was held out whole** (M-10). Version 2 (unreleased) gains a
+  required per-flight `fitted: true | false` (false: `--holdout-log`), written after `holdout_s`;
+  a version 1 file reads as `fitted: true`. Validation uses it for the drag's in-sample rule
+  (R-5) in place of inferring it from the in-air spans (a 1e-6 s tolerance, now gone). Reason:
+  the next plan's "the flights' `thr_mdl_fac` when they agree" would otherwise count held-out
+  logs, and the inference depended on the segmentation matching the build's.
 
 Other calls of the build that changed the plan but not the spec: `format_validation` lives in
 `cli.py` beside `format_model` (presentation belongs with the CLI); the atomic write became one
@@ -391,6 +444,11 @@ grade edges of the tables (the in-sample cap included), and the 20 % wrong effec
 - **"Not excited" relative to the log's noise.** The spec's rule is "below its noise"; as built
   it is an absolute 0.05 rad/s. A per-log, per-axis estimate of the rate's noise in the band
   would let a weakly moved axis (R-13) say "not excited" without making a quiet axis ungraded.
+  The noise-relative excitation test for rotation is the next plans'.
+- **The drag's excitation as built** (R-18) is the drag job's absolute 3 m/s on the air speed's
+  95th percentile, not the size of the drag signal against the accelerometer's noise; a windy
+  hover reaches it on the wind alone (the synthetic drag flight at 0.3 m/s in a 3.6 m/s wind is
+  flown, and grades A).
 - **The bootstrap's edge on the delay** (R-10): at `--holdout-every 4` on `model-stock` the
   delay's resamples reach the search's edge and the lag is not determined, where the point
   estimate is right. The model milestone's bootstrap (`fit._bootstrap`) is where to look.
@@ -412,5 +470,9 @@ grade edges of the tables (the in-sample cap included), and the 20 % wrong effec
   specific force's noise, the model record's R-9): the bias carries the thrust grade.
 - **The kept model files** for the next plan: `spike/sitl-logs/stock.model.yaml` (every 5th
   block, the one the tables rest on, with its lag), `changed.model.yaml` (every 4th), and
-  `stock-every4.model.yaml` (the plan's command, no lag; not for export). The validation files
-  are in `spike/sitl-logs/validation/`.
+  `stock-every4.model.yaml` (the plan's command, no lag; not for export), regenerated after the
+  final review (with `fitted`). The per-log validation files are in
+  `spike/sitl-logs/validation/` (and `pool.json`, the stock model on `stock-1` and `stock-2`);
+  `stock.model.validation.json` and `changed.model.validation.json` beside the models pool each
+  model's own run and the five gate flights (the changed one with `sih-changed.yaml`, which
+  scores the same as `sih-stock.yaml` here, R-15).

@@ -779,11 +779,12 @@ GRADE_ORDER = ("A", "B", "C", "none")
 # the stock model on the gate flights, over all windows, under the record's R-11 and R-12 (its
 # table: roll 0.145 to 0.151, B; pitch 0.085 to 0.106; yaw 0.041 to 0.060, A; the tripled rate
 # gains' roll and pitch 0.262 and 0.259, C; the thrust bias +1.50 to +2.34 %, B over 2 % on
-# stock-1 and stock-2: the model's mu_z is 0.871 against SIH's 1.0)
+# stock-1 and stock-2: the model's mu_z is 0.871 against SIH's 1.0). stock-1's +2.03 % and
+# stock-3's +1.95 % sit on the 2 % limit: pinned by value (STOCK_THRUST_ON_THE_LINE), not grade
 STOCK_ON_GATE = {
-    "stock-1": {"roll": "B", "pitch": "A", "yaw": "A", "thrust": "B"},
+    "stock-1": {"roll": "B", "pitch": "A", "yaw": "A"},
     "stock-2": {"roll": "B", "pitch": "A", "yaw": "A", "thrust": "B"},
-    "stock-3": {"roll": "B", "pitch": "A", "yaw": "A", "thrust": "A"},
+    "stock-3": {"roll": "B", "pitch": "A", "yaw": "A"},
     "bad_rate_gain": {"roll": "C", "pitch": "C", "yaw": "A", "thrust": "A"},
     "weak_position_gain": {"roll": "B", "pitch": "B", "yaw": "A", "thrust": "A"},
 }
@@ -793,6 +794,7 @@ HOLDOUT_GRADES = {"stock": {"pitch": "A", "yaw": "A", "thrust": "A"},
 # the changed model's one all-window axis on the C limit (0.3): stock-1's roll, 0.2998
 ON_THE_LINE = {("stock-1", "roll"): (0.295, 0.305)}
 STOCK_THRUST_BIAS_PCT = (1.0, 3.0)
+STOCK_THRUST_ON_THE_LINE = {"stock-1": (1.98, 2.08), "stock-3": (1.90, 2.00)}
 CHANGED_THRUST_BIAS_PCT = (40.0, 50.0)  # measured +43.8 to +45.4 %: 7 N against 5 N per rotor
 
 
@@ -872,9 +874,10 @@ def test_the_stock_model_validates_on_the_stock_flights(sih_validation, run):
     SIH's, so it predicts too little drag in fast windows)."""
     report = sih_validation("stock", run)
     assert report["logs"][0]["scope"] == "new_flight"
-    assert {axis: report["axes"][axis]["grade"] for axis in VALIDATED} == STOCK_ON_GATE[run]
-    low, high = STOCK_THRUST_BIAS_PCT
-    assert low < report["axes"]["thrust"]["bias_pct"] < high
+    pinned = STOCK_ON_GATE[run]
+    assert {axis: report["axes"][axis]["grade"] for axis in pinned} == pinned
+    low, high = STOCK_THRUST_ON_THE_LINE.get(run, STOCK_THRUST_BIAS_PCT)
+    assert low < report["axes"]["thrust"]["bias_pct"] < high, report["axes"]["thrust"]
     assert report["axes"]["drag"]["note"] == "not scored: the model has no drag"
 
 
@@ -886,7 +889,8 @@ def test_the_changed_model_does_not_validate_on_the_stock_flights(sih_validation
     changed one's error is the larger, and a grade lower wherever the stock model has a grade to
     lose; where the stock model already grades none (roll climbing or descending, roll and pitch
     hovering on the tripled rate gains) the two overlap: the record's R-11. In some regimes the
-    changed model still gets a grade (C): the record's "Where they overlap"."""
+    changed model still gets a grade (C): the record's "Where the changed model still gets a
+    grade"."""
     stock, wrong = sih_validation("stock", run), sih_validation("changed", run)
     thrust = wrong["axes"]["thrust"]
     assert thrust["grade"] == "none"

@@ -101,7 +101,7 @@ spectra-flight analyze LOG [--checks FILE] [--out DIR] [--vehicle FILE] [--mass-
 spectra-flight measures [LOG]
 spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
                      [--holdout-every N] [--holdout-log LOG ...] [--quiet]
-spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--mass-kg KG] [--out FILE] [--quiet]
+spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--out FILE] [--quiet]
 ```
 
 `model` is described under "Vehicle model (multicopter)", `validate` and `--model` under
@@ -445,7 +445,7 @@ coefficients:
 
 ```
 spectra-flight model LOG [LOG ...] --out MODEL [--vehicle FILE] [--holdout-every N] [--holdout-log LOG ...]
-spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--mass-kg KG] [--out FILE] [--quiet]
+spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--out FILE] [--quiet]
 spectra-flight analyze LOG --model MODEL [--vehicle FILE]
 ```
 
@@ -458,7 +458,9 @@ kind of flying, before the model is used anywhere
 and leaves every Nth out of the fit (the Nth, 2Nth, and so on: interleaved, so the held-out
 data spans the same battery and the same kinds of flying as the rest), with 0.1 s more on each
 side. `--holdout-log LOG` (repeatable) keeps a whole log out; it need not be among the fitted
-LOGs. The model file records both under each flight's `holdout_s`.
+LOGs. The model file records both under each flight's `holdout_s`, and a log held out whole
+as `fitted: false`. A log too short for one block at that N warns that nothing of it is held
+out, and one log given twice (one SHA-256, under two names) is refused.
 
 **`spectra-flight validate`** scores every LOG against the model file: the held-out spans of a
 log the model was fitted on (matched by SHA-256), the whole of a log it never saw, and the
@@ -470,13 +472,18 @@ descent, forward, hover or other, and scored at two levels:
 - **level 1**: the angular acceleration and body z specific force the model predicts from the
   motor commands, against the measured;
 - **level 2**: the model integrated over the window from the measured rate at its start,
-  against the measured rate (roll, pitch, yaw), and the vertical velocity error (thrust).
+  against the measured rate (roll, pitch, yaw).
+
+Thrust is published as its bias and its level 1 error.
 
 Roll, pitch and yaw are graded on the level 2 error over the RMS of the measured rate's change
 in its windows (0 is perfect, 1 no better than standing still); thrust on its **bias**, the mean
 predicted minus measured specific force over the mean measured (positive: the model has more
 thrust than was flown), which a simulator's hover depends on; drag (when the model has it) on
-level 1 with the wind solved on the scored samples.
+level 1 with the wind solved on the scored samples, over the body axes the air moved along: by
+the drag job's own rule, an axis whose air speed (95th percentile) stays under 3 m/s was not
+flown, so a flight where neither was is "not excited" for the drag (no grade, no warning), and
+one flown along a single axis is scored on that axis.
 
 | Grade | roll, pitch, yaw | thrust bias | drag |
 |---|---|---|---|
@@ -486,12 +493,16 @@ level 1 with the wind solved on the scored samples.
 
 The roll, pitch and yaw error is about the relative error of the model's gain (a 20 % wrong
 effectiveness scores about 0.19), so A, B and C read "about 10, 20, 30 % off". A log the model
-was fitted on, with nothing held out, is capped at C, so there an error over 0.3 grades none.
+was fitted on, with nothing held out, is capped at C, so there an error over 0.3 grades none;
+so is a log that cannot be matched to the model's flights (one `analyze` cannot hash), which
+may be one. Every score says whether it is on data the fit saw (`in_sample`, in the validation
+file and the results file).
 The drag's limits are the design's starting values, not yet checked against a flight.
 
 A regime with fewer than 10 windows is "too few windows", and an axis whose rate barely moves
-"not excited": neither is graded. A coefficient the model lacks is taken as 0 and the axis says
-so ("damping taken as 0", "lag taken as 0"). The windows of all the logs are pooled into one
+"not excited": neither is graded. A missing damping, lag or body z drag (`mu_z`) is taken as 0
+and the axis says so ("damping taken as 0", "lag taken as 0", "body z drag taken as 0"); a
+missing effectiveness or thrust per kg leaves its axis not scored. The windows of all the logs are pooled into one
 table (axis by regime), printed and written to `MODEL.validation.json` beside the model (or
 `--out`) with each log's own scores and scope; in-sample logs stay out of the pool when another
 log is not. A log of another vehicle (other rotor positions) is refused, and so is the same log
@@ -511,11 +522,15 @@ Scope: holdout (2 logs; the pooled scores are on data the fit did not see)
 
 **`analyze LOG --model MODEL`** runs the same scoring on the one log as the job `validation`:
 the findings Roll, Pitch, Yaw, Thrust and Drag prediction (a warning when an axis grades none
-while the model's own coefficient for it graded A or B) and What was scored; plots of measured
-against predicted over time with the scored spans shaded; the measures
+while the model's own coefficient for it graded A or B; for the drag, the best graded of
+`mcoef`, `bcoef_x` and `bcoef_y`) and What was scored; each rotational finding also gives how
+far the measured rate moved (the level 2 reference), to tell a wrong model from an axis that
+barely moved; plots of measured against predicted over time with a bottom "scored" panel
+marking the scored spans; the measures
 `validation.{roll,pitch,yaw}_error`, `validation.{roll,pitch,yaw}_accel_error`,
-`validation.thrust_bias_pct`, `validation.thrust_error`, `validation.drag_error` and
-`validation.windows` for check files; and a `validation` block in the results file. Give the
+`validation.thrust_bias_pct`, `validation.thrust_error`, `validation.drag_error`,
+`validation.windows` and `validation.in_sample` (1 when the scores are on data the fit saw: a
+check of `max: 0` requires a hold-out) for check files; and a `validation` block in the results file. Give the
 same `--vehicle` as for the fit: the rotor positions must match the model's.
 
 **Proven on PX4 SIH** (the numbers are in the
@@ -529,8 +544,9 @@ flights, one case on the C limit (roll, 0.2998). The limits it showed:
 - **Sensor noise sets most of the floor.** SIH's gyro noise, through the fit's 8 Hz band, is
   0.035, 0.019 and 0.007 rad/s on roll, pitch and yaw. On the stock-gain flights a right
   model's level 2 error (0.04 to 0.15) is that noise over how much the rate moves: 0.02 to
-  0.06 with SIH's noise-free rates. With tripled rate gains it is 0.26 logged and still 0.15 to
-  0.18 noise-free: a model miss there, not explained yet. Where the rate moves little (the
+  0.06 with SIH's noise-free rates (checked on `stock-1` and the two models' hold-outs). With
+  tripled rate gains it is 0.26 logged and still 0.15 to 0.18 noise-free: a model miss there,
+  not explained yet. Where the rate moves little (the
   stock model's hold-out holds roll at 2.5 times its noise) the right model grades none: 0.44,
   against 0.05 noise-free. Level 1's error is 0.3 to 0.8 for the right model on SIH: the noise
   in the measured angular acceleration.

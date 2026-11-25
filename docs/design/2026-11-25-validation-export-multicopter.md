@@ -211,6 +211,11 @@ flights:
   with `holdout_s` covering its whole in-air time and contributes nothing to the fit.
 - A version 1 file reads as one with neither key. The contract otherwise stays as the model
   milestone's final review left it.
+- 2026-11-25, final review (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-16, R-21): a third required key per flight,
+  `fitted: true | false` (false for a log held out whole with `--holdout-log`), written after
+  `holdout_s`; a version 1 file reads as `fitted: true`. No two flights may share a `sha256`
+  (the reader and the writer refuse it), and `model` refuses one log given twice (under two
+  names), fitted or held out.
 
 ### Validation
 
@@ -231,7 +236,10 @@ The scope note says so. Task 5 (R-6): a log without model samples still has its 
 roll, pitch, yaw and thrust are then "not scored" with the reason. Task 8 (R-10): an axis whose
 effectiveness the model has without its damping is scored with the damping as 0 (Task 4, R-4),
 and a model with no lag (neither the delay and lag apart nor their total) is predicted with no
-lag; the axis's note says which was taken.
+lag; the axis's note says which was taken. Final review (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-17, R-20): thrust per kg
+without `mu_z` is scored with `mu_z` taken as 0 ("body z drag taken as 0"), not "not scored";
+a log that cannot be matched to the model's flights (no SHA-256) is scored as a new flight but
+capped at C and marked in-sample.
 
 **Per-flight terms.** The model's trims and `V_ref` are per flight. For a flight in the model
 file they are the file's. For a new flight the trim is the mean residual of each rotational
@@ -281,7 +289,10 @@ score (2026-11-25, Task 5, the record's R-5: a flight in the model's `flights` t
 out whole, `--holdout-log`, gave nothing to the drag coefficients either, so its drag score is
 a hold-out). The wind the drag job hands the fit for `w_z` is two numbers from the whole flight
 too; that is stated, not changed (Claude's call: restricting the drag job to spans is a change
-to the drag job for a small gain).
+to the drag job for a small gain). 2026-11-25, final review (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-18, R-21): the drag is
+scored only over the body axes the drag job would call flown (its `FLOWN_MS`, 3 m/s on the air
+speed's 95th percentile, with the wind solved here); neither is "not excited", ungraded, with no
+warning. Whether the flight was held out whole is the model file's `fitted`, not inferred.
 
 **Regimes.** Each window gets one label, the first that applies (thresholds are Claude's
 starting values, tuned on the logs and recorded):
@@ -355,6 +366,11 @@ SIH's roll noise grades the right model none (R-13).
   `validation.windows`. A check file can set limits on them.
 - Results file: an optional `validation` block (per axis and regime: windows, both errors,
   grade; the scope; the model's `sha256`).
+  2026-11-25, final review (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-19): every axis score in the block and in the validation
+  file carries `in_sample` (true when it is on data the fit saw: every axis of an in-sample or
+  unmatched log, the drag of a flight the drag job fitted), and the measure
+  `validation.in_sample` (1 or 0) is published whenever the job runs, so a check can require a
+  hold-out. The plots' scored spans are a bottom "scored" panel, not shading.
 - `spectra-flight validate MODEL LOG [LOG …] [--vehicle FILE] [--out FILE] [--quiet]`: scores
   every log, pools the windows, prints a table (axis by regime) and writes
   `MODEL.validation.json` beside the model (or `--out`): the model's `sha256`, each log's
