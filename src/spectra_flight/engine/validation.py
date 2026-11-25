@@ -60,7 +60,10 @@ _CHANNEL = {"roll": "x", "pitch": "y", "yaw": "yaw", "thrust": "z"}  # Predictio
 _AXIS_KEY = {"roll": "x", "pitch": "y", "yaw": "z"}  # eff_* and damp_*
 _SPAN_PERCENTILES = (1.0, 99.0)
 _NO_DRAG = "not scored: drag scoring"
+_NO_DAMPING = "damping taken as 0: the model has none"
+_NO_MEAN_FORCE = "not scored: no mean specific force"
 _W_Z = "w_z from the ground velocity (no wind)"
+_SOURCE = {"model file": "the model file", "this flight": "this flight"}
 
 
 @dataclass(frozen=True)
@@ -102,7 +105,8 @@ class Score:
     scope_note: str  # one sentence: what was scored, and the per-flight terms
     scored_s: float  # the seconds the windows cover
     spans: list[tuple[float, float]]  # the hold-out spans, or the scored stretches
-    trim: tuple[float, float, float]  # rad/s^2
+    trim: tuple[float | None, float | None, float | None]  # rad/s^2; None: no trim (the axis
+    # is not predicted: no effectiveness, or a log too slow for the rotational axes)
     trim_source: str  # "model file" | "this flight"
     axes: dict[str, AxisScore]  # AXES, all windows
     regimes: dict[str, dict[str, AxisScore]]  # regime -> axis -> score
@@ -212,19 +216,32 @@ def _not_scored(p: Prediction, values: Mapping[str, float], rate_hz: float | Non
     return out
 
 
+def _undamped(values: Mapping[str, float]) -> set[str]:
+    """The rotational axes whose effectiveness the model has but not their damping."""
+    return {axis for axis in _ROTATIONAL
+            if math.isfinite(_value(values, f"eff_{_AXIS_KEY[axis]}"))
+            and not math.isfinite(_value(values, f"damp_{_AXIS_KEY[axis]}"))}
+
+
+def _with_note(note: str, extra: str) -> str:
+    return f"{note}; {extra}" if note and extra else note or extra
+
+
 def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
                      in_sample: bool = False, *, trim: Sequence[float] | None = None,
                      rate_hz: float | None = None) -> tuple[Windows, dict, dict]:
     """The windows of one prediction and their scores: (Windows, axis -> AxisScore over all
     windows, regime -> axis -> AxisScore). `values` are the model's coefficients (fit.KEYS, nan
-    where not determined); `trim` the rotational trims the prediction was made with (level 2
-    adds them to the drive; None: zeros); `rate_hz` the log's rate, named when it is too slow
-    for the rotational axes."""
+    where not determined; an axis with an effectiveness and no damping is scored with the
+    damping taken as 0, and says so); `trim` the rotational trims the prediction was made with
+    (level 2 adds them to the drive; None: zeros); `rate_hz` the log's rate, named when it is
+    too slow for the rotational axes."""
     trim = np.zeros(3) if trim is None else np.asarray(trim, dtype=np.float64)
     bounds = _windows(p.t, p.stretch)
     w = len(bounds)
     t0 = np.array([b[2] for b in bounds], dtype=np.float64)
     skip = _not_scored(p, values, rate_hz)
+    undamped = _undamped(values)
 
     regime = [regime_of(float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
                         float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])))
@@ -278,14 +295,18 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
             else:
                 error = _level_2(rate_err[axis][chosen], rate_ref[axis][chosen]) if n else None
                 size = error
+            name, note = "none", ""
             if n < MIN_WINDOWS:
-                out[axis] = AxisScore(n, accel, error, bias, "none", f"too few windows ({n})")
+                note = f"too few windows ({n})"
+            elif axis == "thrust" and bias is None:
+                note = _NO_MEAN_FORCE
             elif axis != "thrust" and _rms(rate_ref[axis][chosen]) < EXCITED_RATE_RAD_S:
-                out[axis] = AxisScore(n, accel, error, bias, "none", "not excited")
+                note = "not excited"
             else:
                 limits = GRADE_BIAS_PCT if axis == "thrust" else GRADE_ERROR
                 name = grade(size, limits, in_sample) if size is not None else "none"
-                out[axis] = AxisScore(n, accel, error, bias, name, "")
+            note = _with_note(note, _NO_DAMPING if axis in undamped else "")
+            out[axis] = AxisScore(n, accel, error, bias, name, note)
         return out
 
     labels = np.asarray(regime, dtype=object)
@@ -312,7 +333,8 @@ def _level_2(errors: np.ndarray, refs: np.ndarray) -> float | None:
 def _thrust(p: Prediction, mask: np.ndarray, accel: float | None
             ) -> tuple[float | None, float | None]:
     """(level 1 normalised error when the summed command was excited, bias in per cent; None
-    when the mean measured specific force is 0). The bias is the mean of predicted minus
+    when the mean measured specific force is 0), over the samples of the scored windows (mask).
+    The bias is the mean of predicted minus
     measured over the signed mean measured: the body z specific force is negative in flight, so
     a positive bias means the model predicts more thrust than the flight shows."""
     measured = p.measured["z"][mask]
@@ -386,13 +408,15 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
 
     values = {key: (math.nan if model.coefficients[key].value is None
                     else float(model.coefficients[key].value)) for key in KEYS}
+    # an axis with an effectiveness and no damping: predicted with the damping taken as 0 (R-7)
+    given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)}}
     file_trim = entry.get("trim_rad_s2") if entry is not None else None
     if file_trim is not None and any(v is None for v in file_trim):
         file_trim = None
     v_ref = entry.get("v_ref") if entry is not None else None
     why = ""
     try:
-        p = predict(scored, geometry, values, trim=file_trim, v_ref=v_ref)
+        p = predict(scored, geometry, given, trim=file_trim, v_ref=v_ref)
     except ValueError as error:
         p, why = _empty(samples.dynamic), str(error)
 
@@ -401,38 +425,40 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     else:  # each rotational channel's mean residual at zero trim (nan: a channel not predicted)
         trim_source = "this flight"
         found = {ch: float(np.mean(p.measured[ch] - p.predicted[ch])) if ch in p.measured
-                 else math.nan for ch in ("x", "y", "yaw")}
+                 else None for ch in ("x", "y", "yaw")}
         trim = tuple(found.values())
-        p = replace(p, predicted={ch: y + found.get(ch, 0.0) for ch, y in p.predicted.items()})
+        p = replace(p, predicted={ch: y + (found.get(ch) or 0.0)
+                                  for ch, y in p.predicted.items()})
 
     flow = _flow(ctx, samples, p.t)
     rate_hz = min(samples.rate_hz, samples.motor_rate_hz)
     windows, axes, regimes = score_prediction(
         p, flow, values, in_sample=scope == "in_sample",
-        trim=[v if math.isfinite(v) else 0.0 for v in trim], rate_hz=rate_hz)
+        trim=[0.0 if v is None else v for v in trim], rate_hz=rate_hz)
 
     if spans is None:
         spans = _stretch_spans(scored) if len(scored.t) else []
     scored_s = _covered(windows.t0, windows.t1)
-    note = _scope_note(scope, spans, trim_source, v_ref, len(windows.t0), why)
+    v_ref_source = "model file" if v_ref is not None else "this flight"
+    note = _scope_note(scope, spans, trim_source, v_ref_source, len(windows.t0), why)
     return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans, trim=trim,
                  trim_source=trim_source, axes=axes, regimes=regimes, windows=windows,
                  prediction=p)
 
 
 def _scope_note(scope: str, spans: list[tuple[float, float]], trim_source: str,
-                v_ref: float | None, n_windows: int, why: str) -> str:
+                v_ref_source: str, n_windows: int, why: str) -> str:
     seconds = sum(b - a for a, b in spans)
     what = {
         "holdout": f"the held-out spans ({len(spans)}, {seconds:.0f} s) of a flight in the model",
         "new_flight": "a flight the model never saw, whole",
         "in_sample": "a flight the model was fitted to, whole: in-sample, graded C at best",
     }[scope]
-    if trim_source == "model file":
-        terms = "its trims and V_ref from the model file"
+    if trim_source == v_ref_source:
+        terms = f"its trims and V_ref from {_SOURCE[trim_source]}"
     else:
-        terms = ("its trims and V_ref taken from this flight" if v_ref is None else
-                 "its trims taken from this flight, V_ref from the model file")
+        terms = (f"its trims from {_SOURCE[trim_source]}, V_ref from "
+                 f"{_SOURCE[v_ref_source]}")
     if n_windows == 0:
         where = "the held-out spans" if scope == "holdout" else "the scored samples"
         because = f" ({why})" if why else ""

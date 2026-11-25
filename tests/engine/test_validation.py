@@ -175,6 +175,15 @@ def test_windows_stay_inside_stretches():
     assert axes["drag"].windows == 0 and axes["drag"].note == "not scored: drag scoring"
 
 
+def test_thrust_with_no_mean_specific_force_is_not_scored():
+    t = np.arange(2000) * 0.01
+    p, flow = _flat_prediction(t, np.zeros(len(t), dtype=np.int64))
+    _, axes, _ = score_prediction(p, flow, dict.fromkeys(KEYS, 1.0))
+    thrust = axes["thrust"]
+    assert thrust.windows >= MIN_WINDOWS and thrust.bias_pct is None
+    assert (thrust.grade, thrust.note) == ("none", "not scored: no mean specific force")
+
+
 def test_grades():
     for error, expected in ((0.2, "A"), (0.21, "B"), (0.4, "B"), (0.7, "C"), (0.71, "none")):
         assert grade(error, validation.GRADE_ERROR) == expected, error
@@ -249,11 +258,33 @@ def test_holdout_scope(ctx, spans, true_score, new_flight_score):
         assert in_sample.axes[axis].grade in ("C", "none"), axis
         for regime in REGIMES:
             assert in_sample.regimes[regime][axis].grade in ("C", "none"), (regime, axis)
+    # the true model grades A out of sample: in-sample it is capped to exactly C
+    assert all(in_sample.axes[axis].grade == "C" for axis in ROTATIONAL)
 
     assert new_flight_score.scope == "new_flight"
     assert new_flight_score.trim_source == "this flight"
     assert np.allclose(new_flight_score.trim, MODEL_KNOBS["trim"], atol=0.05)
     assert score_log(ctx, true_model(), None).scope == "new_flight"
+
+    # trims from the file, V_ref not: the note says where each came from
+    no_v_ref = true_model()
+    no_v_ref = dataclasses.replace(no_v_ref, flights=[{**no_v_ref.flights[0], "v_ref": None}])
+    note = score_log(ctx, no_v_ref, SHA).scope_note
+    assert "its trims from the model file, V_ref from this flight" in note, note
+
+
+def test_a_missing_damping_is_taken_as_zero(ctx, new_flight_score):
+    """An axis with an effectiveness and no damping is scored with the damping as 0 at both
+    levels, and says so. Measured on the new flight: roll's level 2 error 0.244 against the true
+    model's 0.051 (the synthetic damping is 0.8 1/s), level 1 0.333 against 0.309; the
+    recovered roll trim 0.3005."""
+    score = score_log(ctx, changed(true_model(), damp_x=None), OTHER_SHA)
+    roll, true = score.axes["roll"], new_flight_score.axes["roll"]
+    assert roll.note == "damping taken as 0: the model has none", roll
+    assert roll.windows == true.windows and roll.accel_error is not None
+    assert score.trim[0] == pytest.approx(MODEL_KNOBS["trim"][0], abs=0.05)
+    assert true.error < roll.error < 0.35, (roll, true)
+    assert score.axes["pitch"] == new_flight_score.axes["pitch"]
 
 
 @pytest.fixture(scope="module")
@@ -329,3 +360,4 @@ def test_a_low_rate_log():
         assert score.axes[axis].note == "not scored: logged at 10 Hz", score.axes[axis]
         assert score.axes[axis].grade == "none"
     assert math.isfinite(score.axes["thrust"].bias_pct)
+    assert score.trim == (None, None, None)
