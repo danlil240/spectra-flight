@@ -190,6 +190,13 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
         param(f"SIM_GZ_EC_FUNC{c}", float(100 + c), "", source=f"motor {c}")
         param(f"SIM_GZ_EC_MIN{c}", 0.0, "rad/s", source="the model's curve (thrust 0 at 0)")
         param(f"SIM_GZ_EC_MAX{c}", MAX_ROT_VELOCITY, "rad/s", source="maxRotVelocity")
+    # A motor idling at 0 rad/s reads to PX4 v1.15.4's Gazebo bridge as an ESC not armed, and
+    # PX4 disarms 0.3 s after arming with the ESC check on (the record's R-44, R-46)
+    param("FD_ESCS_EN", 0.0, "", source="assumed")
+    assumed.append(Note("ESC check", (
+        "FD_ESCS_EN 0: with SIM_GZ_EC_MINn 0 a motor at idle turns at 0 rad/s, which PX4's "
+        "Gazebo bridge reports as an ESC not armed, and PX4 would disarm right after arming; "
+        "no ESC failure is detected in this simulation")))
     flown = flown_factor(p, options.thr_mdl_fac)
     fac, diff = sim_thr_mdl_fac(p.a, flown, lambda u: u ** 2)
     extra = ["--thr-mdl-fac"] if options.thr_mdl_fac is not None else (
@@ -404,7 +411,8 @@ def _readme(name: str, rotors: int) -> str:
         "3. Apply `vehicle.params` (for each line `NAME VALUE`, `param set NAME VALUE`), after "
         "any other parameter file: it sets the rotor geometry (`CA_ROTOR_COUNT`, "
         "`CA_ROTORn_PX/PY/KM`), the motor outputs (`SIM_GZ_EC_FUNCn`, `SIM_GZ_EC_MINn` 0, "
-        "`SIM_GZ_EC_MAXn`) and `THR_MDL_FAC`.",
+        "`SIM_GZ_EC_MAXn`), `FD_ESCS_EN` 0 (a motor idling at 0 rad/s reads as an ESC not "
+        "armed, and PX4 would disarm) and `THR_MDL_FAC`.",
         "",
         "With spectra-flight's SITL gate: `SIM=gz EXPORT=/path/to/this/export "
         "examples/sitl-gate/run_sitl.sh` does all three.",

@@ -236,6 +236,18 @@ def test_the_parameters_are_a_gate_parameter_file():
         assert p[f"CA_ROTOR{k}_KM"] == pytest.approx((-1) ** k * 0.02)
 
 
+def test_the_esc_check_is_off_for_a_motor_that_idles_at_zero():
+    """SIM_GZ_EC_MINn 0 idles a motor at zero speed, which PX4 v1.15.4's Gazebo bridge reports
+    as an ESC not armed: with the ESC check on, PX4 disarms right after arming (the record's
+    R-44 and R-46: spike/sitl-logs/gz-model, gz-export-arming). The export turns it off and
+    says so."""
+    result = export(_x500(), ExportOptions())
+    p = _params(result)
+    assert p["SIM_GZ_EC_MIN1"] == 0 and p["FD_ESCS_EN"] == 0
+    assert any(n.what == "ESC check" and "FD_ESCS_EN 0" in n.text for n in result.assumed)
+    assert "`FD_ESCS_EN` 0" in result.files["README.md"]
+
+
 def test_more_rotors_than_gazebos_outputs_are_refused():
     nine = [(0.3 * math.cos(k * 0.7), 0.3 * math.sin(k * 0.7), (-1) ** k) for k in range(9)]
     with pytest.raises(ExportError, match="9 rotors"):
