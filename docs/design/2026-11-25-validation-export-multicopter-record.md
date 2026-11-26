@@ -1105,7 +1105,7 @@ With the real vehicle's drag in the forcing, every +40 % reading is nearer its t
 same run without it: on the new runs by 2.4 points (`replay-changed`, 6.5 → 4.1 over) and 1.3
 (`replay-export-changed`, 5.8 → 4.5 over); on plan 2's runs by 5.0 (6.2 → 1.2) and 1.1 (2.3 →
 1.2). The same vehicle moves by 0.03 points or less and stays within +1 % (+0.16 to +0.39 %
-here, +0.32 to +0.67 % on plan 2's runs). The task's test, "nearer than +46.2 and +41.4 %", is
+here, +0.32 to +0.69 % on plan 2's runs). The task's test, "nearer than +46.2 and +41.4 %", is
 met by `replay-changed` (+44.1) and not by `replay-export-changed` (+43.6 against plan 2's
 +41.4): its reading moved by the runs, not by C-5 (+44.9 without the term, against plan 2's
 +41.4 without it). C-5 is kept (R-42). The over-read is smaller and still there, and on these
