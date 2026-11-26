@@ -13,7 +13,6 @@ from __future__ import annotations
 import datetime as _dt
 import importlib
 import json
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from importlib.metadata import entry_points
@@ -21,10 +20,12 @@ from pathlib import Path, PurePosixPath
 
 from spectra_flight import __version__
 
+from ..formatting import sig6
 from ..model_file import ModelFile, file_sha256, write_text_atomic
 from ..validation_file import ValidationError, read_validation, validation_path
 
-EXPORT_FORMAT, EXPORT_VERSION = "spectra-flight-export", 1
+EXPORT_FORMAT, EXPORT_VERSION = "spectra-flight-export", 2
+_VERSION_1_FILES = ("vehicle.params",)  # a version 1 manifest lists no files: SIH wrote this one
 ENTRY_POINT_GROUP = "spectra_flight.exporters"
 _BUILTIN = {"sih": "spectra_flight.engine.export.sih:export"}
 _RESERVED = ("manifest.json", "MANIFEST.md")
@@ -73,12 +74,16 @@ class Export:
 Exporter = Callable[[ModelFile, ExportOptions], Export]
 
 
-def _lazy(spec: str) -> Exporter:
+def _lazy(name: str, spec: str) -> Exporter:
     """An exporter that imports its module on the first call ("module:function")."""
     module, _, attribute = spec.partition(":")
 
     def call(model: ModelFile, options: ExportOptions) -> Export:
-        return getattr(importlib.import_module(module), attribute)(model, options)
+        try:
+            function = getattr(importlib.import_module(module), attribute)
+        except Exception as error:  # a module that is missing, or that fails as it loads
+            raise _not_loaded(name, error) from error
+        return function(model, options)
 
     return call
 
@@ -87,15 +92,24 @@ def _lazy_point(point) -> Exporter:
     """An exporter that loads its entry point on the first call."""
 
     def call(model: ModelFile, options: ExportOptions) -> Export:
-        return point.load()(model, options)
+        try:
+            function = point.load()
+        except Exception as error:
+            raise _not_loaded(point.name, error) from error
+        return function(model, options)
 
     return call
+
+
+def _not_loaded(name: str, error: Exception) -> ExportError:
+    return ExportError(f"the exporter {name!r} could not be loaded: "
+                       f"{type(error).__name__}: {error}")
 
 
 def exporters() -> dict[str, Exporter]:
     """The registered exporters by name: this package's own, then those of the entry-point
     group (one of them cannot take a built-in's name). None is imported until it is called."""
-    found: dict[str, Exporter] = {name: _lazy(spec) for name, spec in _BUILTIN.items()}
+    found: dict[str, Exporter] = {name: _lazy(name, spec) for name, spec in _BUILTIN.items()}
     for point in entry_points(group=ENTRY_POINT_GROUP):
         if point.name not in found:
             found[point.name] = _lazy_point(point)
@@ -106,9 +120,11 @@ def _sig(value: float | None) -> float | None:
     """A number at 6 significant figures (None stays None)."""
     if value is None:
         return None
-    if not math.isfinite(value):
-        raise ExportError(f"{value} cannot be written to the manifest: not a finite number")
-    return float(f"{value:.6g}")
+    try:
+        return sig6(value)
+    except ValueError:
+        raise ExportError(
+            f"{value} cannot be written to the manifest: not a finite number") from None
 
 
 def validation_block(model_path: Path, model_sha256: str) -> tuple[dict | None, str | None]:
@@ -134,14 +150,15 @@ def _notes(notes: list[Note]) -> list[dict]:
     return [{"what": n.what, "text": n.text} for n in notes]
 
 
-def _check_out(out_dir: Path) -> None:
-    """The folder must not exist, be empty, or hold a previous export (its manifest.json)."""
+def _check_out(out_dir: Path) -> list[str]:
+    """The folder must not exist, be empty, or hold a previous export (its manifest.json).
+    Returns the files that export wrote, as its manifest lists them."""
     if not out_dir.exists():
-        return
+        return []
     if not out_dir.is_dir():
         raise ExportError(f"--out {out_dir} is not a folder")
     if not any(out_dir.iterdir()):
-        return
+        return []
     try:
         previous = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
         ours = isinstance(previous, dict) and previous.get("format") == EXPORT_FORMAT
@@ -150,6 +167,32 @@ def _check_out(out_dir: Path) -> None:
     if not ours:
         raise ExportError(f"--out {out_dir} is not empty and holds no earlier export (no "
                           f"manifest.json of format {EXPORT_FORMAT}): choose another folder")
+    files = previous.get("files", _VERSION_1_FILES if previous.get("version") == 1 else [])
+    return [f for f in files if isinstance(f, str)] if isinstance(files, (list, tuple)) else []
+
+
+def _remove_stale(out_dir: Path, listed: list[str], written: dict[str, str]) -> None:
+    """Delete the files a previous manifest lists that this export did not write (and the
+    folders that leaves empty); nothing else in the folder is touched."""
+    for name in listed:
+        if name in written:
+            continue
+        try:
+            _check_files({name: ""})
+        except ExportError:
+            continue  # a manifest that names a path outside the folder is not obeyed
+        path = out_dir / PurePosixPath(name)
+        try:
+            path.unlink()
+        except OSError:
+            continue  # already gone, or not a file
+        for folder in path.parents:
+            if folder == out_dir:
+                break
+            try:
+                folder.rmdir()  # only an empty folder goes
+            except OSError:
+                break
 
 
 def _check_files(files: dict[str, str]) -> None:
@@ -205,13 +248,14 @@ def write_export(model: ModelFile, model_path: Path, target: str, options: Expor
     """Run the exporter `target` and write its files, `manifest.json` and `MANIFEST.md` to
     out_dir. Raises ExportError (the folder is not an earlier export's, the target is not
     registered, the exporter refuses the model). The files are written only after the exporter
-    returned, so an export that fails leaves the folder as it was."""
+    returned, so an export that fails leaves the folder as it was. The files a previous export
+    of the folder listed that this one does not write are removed."""
     model_path, out_dir = Path(model_path), Path(out_dir)
     registered = exporters()
     if target not in registered:
         raise ExportError(f"no exporter named {target!r}; registered: "
                           f"{', '.join(sorted(registered)) or 'none'}")
-    _check_out(out_dir)
+    previous_files = _check_out(out_dir)
     result = registered[target](model, options)
     _check_files(result.files)
     sha = file_sha256(model_path)
@@ -224,7 +268,7 @@ def write_export(model: ModelFile, model_path: Path, target: str, options: Expor
         "values": [{"name": v.name, "value": _sig(v.value), "unit": v.unit, "source": v.source,
                     "grade": v.grade} for v in result.values],
         "assumed": _notes(result.assumed), "dropped": _notes(result.dropped),
-        "validation": validation,
+        "validation": validation, "files": sorted(result.files),
     }
     manifest_json = json.dumps(manifest, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     manifest_md = _manifest_md(manifest, validation_line)
@@ -235,4 +279,5 @@ def write_export(model: ModelFile, model_path: Path, target: str, options: Expor
         write_text_atomic(path, text)
     write_text_atomic(out_dir / "manifest.json", manifest_json)
     write_text_atomic(out_dir / "MANIFEST.md", manifest_md)
+    _remove_stale(out_dir, previous_files, result.files)
     return result

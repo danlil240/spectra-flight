@@ -29,10 +29,11 @@ import numpy as np
 
 from . import topic_map
 from .analyzers.base import AnalysisContext
-from .analyzers.drag.samples import _stacked, min_height
-from .analyzers.model.samples import _saturated_spans
+from .analyzers.drag.samples import min_height, stacked
+from .analyzers.model.samples import saturated_spans
 from .export import ExportError
 from .export.sih import SIH_SLOTS, sih_slots
+from .formatting import sig6, text6
 from .model_file import write_text_atomic
 from .rotors import RotorGeometry
 from .signals import parse_ref
@@ -118,7 +119,10 @@ class Plan:
 
 def _sig(value: float) -> float:
     """A number at 6 significant figures; never -0."""
-    return float(f"{value:.6g}") + 0.0
+    try:
+        return sig6(value)
+    except ValueError:
+        raise ReplayError(f"{value} cannot be written to the plan: not a finite number") from None
 
 
 def _step(value: float) -> float:
@@ -150,7 +154,7 @@ def _wrap_deg(angle: float) -> float:
     return angle + 360.0 if angle <= -180.0 else angle
 
 
-def _euler_deg(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def euler_deg(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """ZYX Euler angles (roll, pitch, yaw) in degrees of quaternions (4, n), w first."""
     w, x, y, z = q / np.linalg.norm(q, axis=0)
     roll = np.arctan2(2.0 * (w * x + y * z), 1.0 - 2.0 * (x * x + y * y))
@@ -159,7 +163,7 @@ def _euler_deg(q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return np.degrees(roll), np.degrees(pitch), np.degrees(yaw)
 
 
-def _held(t_sample: np.ndarray, t: np.ndarray) -> np.ndarray:
+def held(t_sample: np.ndarray, t: np.ndarray) -> np.ndarray:
     """Index of the sample in force at each time t (the last at or before it)."""
     return np.maximum(np.searchsorted(t_sample, t, side="right") - 1, 0)
 
@@ -178,7 +182,7 @@ def _complement(spans: Sequence[Span], within: Span) -> list[Span]:
     return [(a, b) for a, b in out if b > a]
 
 
-def _setpoints(ctx: AnalysisContext) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+def setpoints(ctx: AnalysisContext) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     """(times, q_d (4, n), the thrust's body z or None) of the finite attitude setpoints."""
     signals = [topic_map.get(ctx.log, f"attitude_setpoint.q{i}") for i in range(4)]
     if any(s is None for s in signals):
@@ -224,7 +228,7 @@ def _saturated(ctx: AnalysisContext) -> tuple[list[Span], str | None]:
     if not motors or len(motors[0].t) < 2:
         return [], f"the log has no motor outputs: {_NOT_LOOKED_FOR}"
     u = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1)
-    return _saturated_spans(np.asarray(motors[0].t, dtype=np.float64), u), None
+    return saturated_spans(np.asarray(motors[0].t, dtype=np.float64), u), None
 
 
 def _partition(timeline: Sequence[Span], bad: list[tuple[int, list[Span]]]
@@ -252,7 +256,7 @@ def _low(ctx: AnalysisContext, h_min: float) -> list[Span] | None:
     """The spans below h_min above the takeoff point (as the model's samples apply it: the
     logged local position's height against its value at the first takeoff), each from the last
     sample above to the next sample above; None when the log has no height to apply it to."""
-    height_ned = _stacked(ctx, ["position.z"])
+    height_ned = stacked(ctx, ["position.z"])
     if height_ned is None or not ctx.segments.in_air:
         return None
     t, z = height_ned[0], height_ned[1][:, 0]
@@ -285,11 +289,11 @@ def _skip(t0: float, t1: float, reason: str) -> dict:
 def _segment(t0: float, n: int, t_sp: np.ndarray, q_d: np.ndarray, thrust_z: np.ndarray,
              heading: tuple[np.ndarray, np.ndarray]) -> Segment:
     times = t0 + np.arange(n) / REPLAY_HZ
-    i = _held(t_sp, times)
-    roll, pitch, yaw = _euler_deg(q_d[:, i])
+    i = held(t_sp, times)
+    roll, pitch, yaw = euler_deg(q_d[:, i])
     thrust = np.clip(-thrust_z[i], 0.0, 1.0)
     t_att, q_att = heading
-    yaw0 = _euler_deg(q_att[:, _held(t_att, np.array([t0]))])[2][0]
+    yaw0 = euler_deg(q_att[:, held(t_att, np.array([t0]))])[2][0]
     return Segment(
         t0=t0, t1=_sig_down(t0 + n / REPLAY_HZ), heading_deg=_wrap_deg(_sig(yaw0)),
         roll_deg=[_sig(v) for v in roll], pitch_deg=[_sig(v) for v in pitch],
@@ -334,7 +338,7 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     flight = ctx.segments
     timeline = [(s.t0, s.t1) for s in flight.armed] or [(0.0, float(ctx.log.duration_s))]
     whole = (timeline[0][0], timeline[-1][1])
-    t_sp, q_d, thrust_z = _setpoints(ctx)
+    t_sp, q_d, thrust_z = setpoints(ctx)
     covered = _covered(t_sp)
     h_min = min_height(ctx)
     low = _low(ctx, h_min)
@@ -473,10 +477,11 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
 
 def _fmt(value: float) -> str:
     """A parameter value at 6 significant figures; never -0."""
-    if not math.isfinite(value):
-        raise ReplayError(f"{value} cannot be written to a parameter file: not a finite number")
-    text = f"{value:.6g}"
-    return "0" if float(text) == 0.0 else text
+    try:
+        return text6(value)
+    except ValueError:
+        raise ReplayError(
+            f"{value} cannot be written to a parameter file: not a finite number") from None
 
 
 def _plan_json(plan: Plan) -> str:

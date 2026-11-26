@@ -57,3 +57,20 @@ def test_scalars_values_and_limits():
     assert limit_text(Finding("a", "summary", "info", "t", limit=3.0, limit_kind="min")) == ">= 3"
     assert value_text(Finding("a", "summary", "info", "t")) == ""
     assert limit_text(Finding("a", "summary", "info", "t")) == ""
+
+
+def test_six_figures():
+    from spectra_flight.engine.formatting import sig6, text6
+
+    assert text6(-0.0000001e-3) == "-1e-10"
+    assert text6(-0.0) == "0"
+    assert text6(1234567.0) == "1.23457e+06"
+    assert text6(0.1 + 0.2) == "0.3"
+    assert sig6(1234567.0) == 1234570.0
+    assert sig6(-0.0) == 0.0 and str(sig6(-0.0)) == "0.0"
+    assert str(sig6(-1e-9 * 0.0)) == "0.0"
+    for bad in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(ValueError):
+            text6(bad)
+        with pytest.raises(ValueError):
+            sig6(bad)

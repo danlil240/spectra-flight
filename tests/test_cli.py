@@ -928,6 +928,30 @@ def test_export_into_a_folder_that_is_not_its_own_exits_2(export_files, tmp_path
     assert [p.name for p in out.iterdir()] == ["notes.txt"]
 
 
+def test_an_exporter_that_cannot_load_exits_2(export_files, tmp_path, monkeypatch,
+                                                  capsys):
+    from types import SimpleNamespace
+
+    from spectra_flight.engine import export as export_module
+
+    model, _ = export_files
+    monkeypatch.undo()  # the real registry, with one entry point whose module is missing
+
+    def load():
+        import importlib
+
+        return importlib.import_module("sphera_exporter_that_is_not_installed").export
+
+    monkeypatch.setattr(export_module, "entry_points", lambda group: [
+        SimpleNamespace(name="sphera", load=load)])
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "sphera", "--out", str(out)]) == 2
+    err = capsys.readouterr().err
+    assert "the exporter 'sphera' could not be loaded" in err
+    assert "sphera_exporter_that_is_not_installed" in err
+    assert not out.exists()
+
+
 def test_export_error_exits_2_with_its_text_and_leaves_the_folder(export_files, tmp_path,
                                                                     monkeypatch, capsys):
     from spectra_flight.engine import export as export_module

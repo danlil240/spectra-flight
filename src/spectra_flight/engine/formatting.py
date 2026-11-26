@@ -32,6 +32,21 @@ def format_number(value: float | None) -> str:
     return "0" if text == "-0" else text
 
 
+def text6(value: float) -> str:
+    """A number at 6 significant figures as text, for the files the engine writes; never "-0".
+    Raises ValueError for a number that is not finite."""
+    if not math.isfinite(value):
+        raise ValueError(f"{value} is not a finite number")
+    text = f"{value:.6g}"
+    return "0" if float(text) == 0.0 else text
+
+
+def sig6(value: float) -> float:
+    """A number at 6 significant figures; never -0. Raises ValueError for a number that is not
+    finite."""
+    return float(text6(value))
+
+
 def format_scalar(value: float | str) -> str:
     """A summary value: strings as they are, numbers through format_number."""
     return value if isinstance(value, str) else format_number(value)

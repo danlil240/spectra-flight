@@ -83,8 +83,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import minimize, minimize_scalar
-from scipy.signal import butter, lfilter, lfilter_zi, sosfilt, sosfilt_zi, sosfiltfilt
+from scipy.signal import lfilter, lfilter_zi, sosfilt, sosfilt_zi
 
+from ...filters import lowpass, zero_phase
 from ...rotors import RotorGeometry
 from .samples import ModelSamples
 
@@ -250,14 +251,6 @@ def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: 
 # --- filters (rows are signals, time along the last axis) ---------------------------------------
 
 
-def _lowpass(cutoff_hz: float | None, fs: float) -> np.ndarray | None:
-    """A 2nd-order Butterworth low-pass as second-order sections, or None when it does not
-    apply (no cutoff, or one at or above the Nyquist frequency, where PX4 leaves it off)."""
-    if cutoff_hz is None or not fs > 0.0 or cutoff_hz >= 0.5 * fs:
-        return None
-    return butter(2, cutoff_hz, fs=fs, output="sos")
-
-
 def _causal(sos: np.ndarray | None, x: np.ndarray, pieces: list[tuple[int, int]]) -> np.ndarray:
     if sos is None:
         return x
@@ -267,16 +260,6 @@ def _causal(sos: np.ndarray | None, x: np.ndarray, pieces: list[tuple[int, int]]
         xs = x[:, i0:i1]
         zi = zi0[:, None, :] * xs[:, 0][None, :, None]
         out[:, i0:i1], _ = sosfilt(sos, xs, axis=-1, zi=zi)
-    return out
-
-
-def _zero_phase(sos: np.ndarray | None, x: np.ndarray, pieces: list[tuple[int, int]]
-                ) -> np.ndarray:
-    if sos is None:
-        return x
-    out = np.empty_like(x)
-    for i0, i1 in pieces:
-        out[:, i0:i1] = sosfiltfilt(sos, x[:, i0:i1], axis=-1)
     return out
 
 
@@ -302,7 +285,7 @@ class _Flight:
         # mean over its step, so that holding it over the step keeps the lag exact to first order.
         fs_log = s.rate_hz
         dgyro_hz = s.dgyro_cutoff_hz if MATCH_DERIVATIVE_FILTER else None
-        dgyro_log, accel_log = _lowpass(dgyro_hz, fs_log), _lowpass(s.accel_cutoff_hz, fs_log)
+        dgyro_log, accel_log = lowpass(dgyro_hz, fs_log), lowpass(s.accel_cutoff_hz, fs_log)
         step = max(1, int(1.01 * fs_log / fit_rate_hz))  # 1 % for a rate's jitter
         for sos, hz in ((dgyro_log, dgyro_hz), (accel_log, s.accel_cutoff_hz)):
             if sos is not None:
@@ -337,13 +320,13 @@ class _Flight:
         # pass their filters at the log's rate, then are cut to the fit's samples: the band is
         # their anti-alias filter; the command-driven columns are filtered at the fit's rate
         fs = fs_log / step
-        band_log = _lowpass(min(FIT_BAND_HZ, 0.45 * fs_log), fs_log)
-        self.band = _lowpass(min(FIT_BAND_HZ, 0.45 * fs), fs)
-        self.dgyro = None if dgyro_log is None else _lowpass(dgyro_hz, fs)
-        self.accel = None if accel_log is None else _lowpass(s.accel_cutoff_hz, fs)
+        band_log = lowpass(min(FIT_BAND_HZ, 0.45 * fs_log), fs_log)
+        self.band = lowpass(min(FIT_BAND_HZ, 0.45 * fs), fs)
+        self.dgyro = None if dgyro_log is None else lowpass(dgyro_hz, fs)
+        self.accel = None if accel_log is None else lowpass(s.accel_cutoff_hz, fs)
 
         def measured(x: np.ndarray, causal: np.ndarray | None = None) -> np.ndarray:
-            return _zero_phase(band_log, _causal(causal, x, full), full)[:, keep]
+            return zero_phase(band_log, _causal(causal, x, full), full)[:, keep]
 
         self.f_z = measured(s.f_z[None, :])[0]
         self.w_z = measured(s.w_z[None, :], accel_log)[0]
@@ -362,7 +345,7 @@ class _Flight:
                     ts = s.t[i0:i1]
                     for i in range(3):
                         x[i, i0:i1] = np.interp(ts - delay, ts, s.w_sp[i0:i1, i])
-                x = _zero_phase(band_log, _causal(dgyro_log, x, full), full)
+                x = zero_phase(band_log, _causal(dgyro_log, x, full), full)
                 d = np.zeros_like(x)
                 for i0, i1 in full:
                     d[:, i0:i1] = np.gradient(x[:, i0:i1], s.t[i0:i1], axis=-1)
@@ -420,9 +403,9 @@ class _Flight:
         rows[:2] = _causal(self.accel, rows[:2], self.pieces)
         if self.dynamic:
             rows[2:] = _causal(self.dgyro, rows[2:], self.pieces)
-            rows = _zero_phase(self.band, rows, self.pieces)
+            rows = zero_phase(self.band, rows, self.pieces)
         else:
-            rows[:2] = _zero_phase(self.band, rows[:2], self.pieces)
+            rows[:2] = zero_phase(self.band, rows[:2], self.pieces)
             rows[2:] = 0.0
         return rows[[0, 2, 3, 4]], rows[[1, 5, 6, 7]]
 
@@ -1071,7 +1054,7 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
     ub, rows = f.commands(tau_d, tau_m, c)
     drive = rate = None
     if f.dynamic:
-        torque = _zero_phase(f.band, (1.0 - a) * rows[2:5] + a * rows[5:8], f.pieces)
+        torque = zero_phase(f.band, (1.0 - a) * rows[2:5] + a * rows[5:8], f.pieces)
         drive = np.full((3, f.n), math.nan)
         for i, (ch, axis) in enumerate((("x", "x"), ("y", "y"), ("yaw", "z"))):
             eff, damp = _value(values, f"eff_{axis}"), _value(values, f"damp_{axis}")

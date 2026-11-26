@@ -34,7 +34,7 @@ from ...rotors import GeometryError, rotor_geometry
 from ...signals import parse_ref
 from .._common import air, sig
 from ..base import AnalysisContext, NotApplicable
-from ..drag.samples import EDGE_TRIM_S, _dcm, _quaternion_at, _stacked, min_height
+from ..drag.samples import EDGE_TRIM_S, _dcm, _quaternion_at, min_height, stacked
 
 MIN_DYNAMIC_RATE_HZ = 100.0
 GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stretch
@@ -170,7 +170,7 @@ def held(t_sample: np.ndarray, y: np.ndarray, t: np.ndarray) -> np.ndarray:
     return y[np.maximum(i, 0)]
 
 
-def _saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
+def saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
     """[start, end) of each run of motor samples with any command at 0 or 1 that lasts longer
     than SATURATION_S."""
     pinned = np.any((u >= 1.0) | (u <= 0.0), axis=1)
@@ -222,7 +222,7 @@ def model_samples(
     if any(a is None for a in accels):
         raise NotApplicable(
             "the log has no angular acceleration (vehicle_angular_velocity.xyz_derivative)")
-    rate_stack = _stacked(ctx, [f"rate.{axis}.measured" for axis in _AXES]
+    rate_stack = stacked(ctx, [f"rate.{axis}.measured" for axis in _AXES]
                           + [f"angular_accel.{axis}" for axis in "xyz"])
     if rate_stack is None:
         raise NotApplicable("the angular velocity holds no finite samples")
@@ -230,11 +230,11 @@ def model_samples(
     force_s = sig(ctx, "specific_force.z")
     if force_s is None:
         raise NotApplicable("the log has no specific force")
-    att = _stacked(ctx, [f"attitude.q{i}" for i in range(4)])
+    att = stacked(ctx, [f"attitude.q{i}" for i in range(4)])
     if att is None:
         raise NotApplicable("the log has no attitude")
-    vel = _stacked(ctx, [f"velocity.{axis}" for axis in "xyz"])
-    height_ned = _stacked(ctx, ["position.z"])
+    vel = stacked(ctx, [f"velocity.{axis}" for axis in "xyz"])
+    height_ned = stacked(ctx, ["position.z"])
     if vel is None or height_ned is None:
         raise NotApplicable("the log has no local position")
 
@@ -256,7 +256,7 @@ def model_samples(
     keep &= np.isfinite(u).all(axis=1)  # a NaN command drops the samples it touches
     for a, b in _gaps(tm):  # (a hole in t_av holds no sample of its own)
         keep &= ~((t_av > a) & (t_av < b))
-    for a, b in _saturated_spans(tm, um):
+    for a, b in saturated_spans(tm, um):
         keep &= ~((t_av >= a) & (t_av < b))
 
     tf, yf = _finite(force_s)
@@ -287,7 +287,7 @@ def model_samples(
         tv, yv = _finite(volt)
         voltage = np.interp(t, tv, yv) if len(tv) else None
 
-    setpoints = _stacked(ctx, [f"rate.{axis}.setpoint" for axis in _AXES])
+    setpoints = stacked(ctx, [f"rate.{axis}.setpoint" for axis in _AXES])
     w_sp = None if setpoints is None else held(setpoints[0], setpoints[1], t)
 
     hover = None

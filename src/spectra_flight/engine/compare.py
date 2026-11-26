@@ -27,9 +27,10 @@ from scipy.optimize import minimize_scalar
 from . import topic_map
 from .analyzers import tuning
 from .analyzers.base import AnalysisContext, run_analyzers
-from .analyzers.model.fit import _lowpass, _zero_phase
+from .filters import lowpass, zero_phase
+from .formatting import sig6
 from .model_file import write_text_atomic
-from .replay import REPLAY_HZ, Plan, _euler_deg, _held, _setpoints
+from .replay import REPLAY_HZ, Plan, euler_deg, held, setpoints
 
 COMPARISON_FORMAT, COMPARISON_VERSION = "spectra-flight-comparison", 1
 SKIP_S, AGREE, MIN_COMPARED_S = 2.0, 0.3, 3.0
@@ -146,7 +147,7 @@ def _match(roll_plan: np.ndarray, pitch_plan: np.ndarray, span: tuple[float, flo
     # each sample at the middle of the time it is held: a held setpoint then matches over a
     # plateau one sample wide, centred on the true start
     times = span[0] + shifts[:, None] + (np.arange(n) + 0.5) / REPLAY_HZ
-    i = _held(t_sp, times)
+    i = held(t_sp, times)
     b_roll = roll[i] - roll[i].mean(axis=1, keepdims=True)
     b_pitch = pitch[i] - pitch[i].mean(axis=1, keepdims=True)
     b_ss = np.sum(b_roll ** 2, axis=1) + np.sum(b_pitch ** 2, axis=1)
@@ -173,8 +174,8 @@ def place(plan: Plan, sim: AnalysisContext) -> list[Placed]:
     end, at most the segment's length: "cut short at ..." when it is shorter by more than
     CUT_TOL_S; a segment no span matches is "not found"."""
     spans = sorted((m.t0, m.t1) for m in sim.segments.in_mode("OFFBOARD"))
-    t_sp, q_d, _ = _setpoints(sim)
-    roll, pitch = _euler_deg(q_d)[:2] if len(t_sp) else (np.empty(0), np.empty(0))
+    t_sp, q_d, _ = setpoints(sim)
+    roll, pitch = euler_deg(q_d)[:2] if len(t_sp) else (np.empty(0), np.empty(0))
     placed: list[Placed] = []
     j = 0
     for index, segment in enumerate(plan.segments):
@@ -214,7 +215,7 @@ def _attitude(ctx: AnalysisContext) -> dict[str, Series] | None:
     ok = np.isfinite(q).all(axis=0) & (np.linalg.norm(q, axis=0) > 0.0)
     if ok.sum() < 2:
         return None
-    roll, pitch, yaw = _euler_deg(q[:, ok])
+    roll, pitch, yaw = euler_deg(q[:, ok])
     yaw = np.degrees(np.unwrap(np.radians(yaw)))
     return {"roll": (t[ok], roll), "pitch": (t[ok], pitch), "yaw": (t[ok], yaw)}
 
@@ -248,12 +249,16 @@ class _Sums:
     spread: float = 0.0
     n: int = 0
     left_out: int = 0
+    slow_hz: float | None = None  # a rate topic's rate when it is too slow to low-pass: the least
 
     def add(self, other: _Sums) -> None:
         self.diff += other.diff
         self.spread += other.spread
         self.n += other.n
         self.left_out += other.left_out
+        if other.slow_hz is not None:
+            self.slow_hz = other.slow_hz if self.slow_hz is None else min(self.slow_hz,
+                                                                          other.slow_hz)
 
 
 FreeOf = Callable[[np.ndarray], np.ndarray]  # times -> True where no feed-forward was at work
@@ -292,10 +297,20 @@ def _lowpassed(series: Series, t0: float, t1: float) -> Series:
     t, y = t[inside], y[inside]
     if len(t) < 2:
         return t, y
-    sos = _lowpass(RATE_LOWPASS_HZ, 1.0 / float(np.median(np.diff(t))))
+    sos = lowpass(RATE_LOWPASS_HZ, 1.0 / float(np.median(np.diff(t))))
     if sos is None or len(t) <= 3 * (2 * len(sos) + 1):  # sosfiltfilt's padding
         return t, y
-    return t, _zero_phase(sos, y[None, :], [(0, len(t))])[0]
+    return t, zero_phase(sos, y[None, :], [(0, len(t))])[0]
+
+
+def _slow_hz(series: Series) -> float | None:
+    """The series' sample rate when RATE_LOWPASS_HZ is too high to filter at it (the cutoff at
+    or above its Nyquist frequency: 10 Hz or less), else None."""
+    t, _ = series
+    if len(t) < 2:
+        return None
+    fs = 1.0 / float(np.median(np.diff(t)))
+    return fs if lowpass(RATE_LOWPASS_HZ, fs) is None else None
 
 
 def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
@@ -303,7 +318,10 @@ def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
     """The sums of one signal over one segment's compared span; for yaw and yaw rate, without
     the samples free marks as fed forward (None: none is)."""
     offset = p.t0_sim - p.t0_real
+    slow_hz = None
     if name.endswith("_rate"):  # filtered over a stretch wider than the compared span
+        slow = [hz for hz in (_slow_hz(real), _slow_hz(sim)) if hz is not None]
+        slow_hz = min(slow) if slow else None
         lo = SKIP_S - _RATE_PAD_S
         real = _lowpassed(real, p.t0_real + lo, p.t0_real + p.flown_s + _RATE_PAD_S)
         sim = _lowpassed(sim, p.t0_sim + lo, p.t0_sim + p.flown_s)
@@ -319,7 +337,7 @@ def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
         left_out = int(inside.sum() - kept.sum())
         inside = kept
     if inside.sum() < 2:
-        return _Sums(left_out=left_out) if left_out else None
+        return _Sums(left_out=left_out, slow_hz=slow_hz) if left_out else None
     x_r = y_r[inside]
     x_s = np.interp(t_r[inside] + offset, t_s, y_s)
     diff = x_s - x_r
@@ -332,7 +350,7 @@ def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
     kept = np.flatnonzero(inside)
     runs = np.split(np.arange(len(kept)), np.flatnonzero(np.diff(kept) > 1) + 1)
     spread = sum(float(np.sum((x_r[r] - x_r[r].mean()) ** 2)) for r in runs)
-    return _Sums(float(np.sum(diff ** 2)), spread, int(inside.sum()), left_out)
+    return _Sums(float(np.sum(diff ** 2)), spread, int(inside.sum()), left_out, slow_hz)
 
 
 def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
@@ -340,6 +358,8 @@ def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
     if sums is not None and sums.left_out:
         share = 100.0 * sums.left_out / (sums.left_out + sums.n)
         left = f"{share:.0f} % of the samples left out: {FEED_FORWARD_NOTE}"
+    if sums is not None and sums.slow_hz is not None:
+        left = "; ".join(filter(None, (left, f"at {sums.slow_hz:.3g} Hz: not low-passed")))
     if sums is None or sums.n == 0:
         return SignalComparison(None, None, "not compared", left or why_not)
     rms_diff = math.sqrt(sums.diff / sums.n)
@@ -554,7 +574,13 @@ def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
 
 def _sig(value: float | None) -> float | None:
     """A number at 6 significant figures, never -0; None stays None."""
-    return None if value is None else float(f"{value:.6g}") + 0.0
+    if value is None:
+        return None
+    try:
+        return sig6(value)
+    except ValueError:
+        raise CompareError(f"{value} cannot be written to the comparison: not a finite number"
+                           ) from None
 
 
 def _signal_json(s: SignalComparison) -> dict:

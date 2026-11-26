@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
+from ..formatting import text6
 from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
@@ -47,10 +48,11 @@ def sih_slots(rotors: Sequence[Sequence[float]], whose: str = "the model") -> li
 
 def _fmt(value: float) -> str:
     """A number at 6 significant figures; never -0."""
-    if not math.isfinite(value):
-        raise ExportError(f"{value} cannot be written to a parameter file: not a finite number")
-    text = f"{value:.6g}"
-    return "0" if float(text) == 0.0 else text
+    try:
+        return text6(value)
+    except ValueError:
+        raise ExportError(
+            f"{value} cannot be written to a parameter file: not a finite number") from None
 
 
 def _lag_to_tau(lag_s: float) -> float:

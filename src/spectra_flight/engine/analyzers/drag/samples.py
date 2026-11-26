@@ -70,7 +70,7 @@ def wind_fusion(params: dict[str, float], has_airspeed: bool) -> str | None:
     return None
 
 
-def _stacked(ctx: AnalysisContext, names: list[str]) -> tuple[np.ndarray, np.ndarray] | None:
+def stacked(ctx: AnalysisContext, names: list[str]) -> tuple[np.ndarray, np.ndarray] | None:
     """Times and values (n, len(names)) of canonical signals sampled together, rows with any
     non-finite value left out, sorted, the last of a repeated time kept; None when one is
     missing."""
@@ -135,7 +135,7 @@ def _rotation_rate(
 ) -> tuple[np.ndarray, np.ndarray]:
     """|angular rate| (rad/s) and its times: the measured rate when logged, else the angle
     between consecutive attitude samples over their spacing."""
-    rate = _stacked(ctx, [f"rate.{axis}.measured" for axis in topic_map.AXES])
+    rate = stacked(ctx, [f"rate.{axis}.measured" for axis in topic_map.AXES])
     if rate is not None:
         return rate[0], np.linalg.norm(rate[1], axis=1)
     t, q = att
@@ -157,14 +157,14 @@ def prepare_samples(ctx: AnalysisContext) -> tuple[DragSamples | None, str]:
     local position is missing or every bin rotates too fast."""
     h_min = min_height(ctx)
     no_air = f"no in-air time above {h_min:g} m"
-    att = _stacked(ctx, [f"attitude.q{i}" for i in range(4)])
+    att = stacked(ctx, [f"attitude.q{i}" for i in range(4)])
     if att is None:
         return None, "no attitude"
-    force = _stacked(ctx, [f"specific_force.{axis}" for axis in "xyz"])
+    force = stacked(ctx, [f"specific_force.{axis}" for axis in "xyz"])
     if force is None:
         return None, "no specific force"
-    vel = _stacked(ctx, [f"velocity.{axis}" for axis in "xyz"])
-    height_ned = _stacked(ctx, ["position.z"])
+    vel = stacked(ctx, [f"velocity.{axis}" for axis in "xyz"])
+    height_ned = stacked(ctx, ["position.z"])
     if vel is None or height_ned is None:
         return None, f"{no_air}: the log has no local position"
     spans = air(ctx)
@@ -218,7 +218,7 @@ def prepare_samples(ctx: AnalysisContext) -> tuple[DragSamples | None, str]:
     t = centre[keep]
     v_ned = np.stack([np.interp(t, vel[0], vel[1][:, i]) for i in range(3)], axis=1)
     r_bn = _dcm(_quaternion_at(att[0], att[1], t))
-    rho_sig = _stacked(ctx, ["air.rho"])
+    rho_sig = stacked(ctx, ["air.rho"])
     if rho_sig is not None and np.any(rho_sig[1][:, 0] > 0):
         good = rho_sig[1][:, 0] > 0
         rho = np.interp(t, rho_sig[0][good], rho_sig[1][good, 0])
@@ -227,8 +227,8 @@ def prepare_samples(ctx: AnalysisContext) -> tuple[DragSamples | None, str]:
         rho, rho_source = np.full(len(t), RHO_DEFAULT), "default"
     ref = topic_map.resolve(ctx.log, "specific_force.x")
     accel_source = parse_ref(ref)[1] if ref is not None else "vehicle_acceleration"
-    wind = _stacked(ctx, ["wind.north", "wind.east"])
-    airspeed = _stacked(ctx, ["air.true_airspeed"])  # its rows are finite: there was data
+    wind = stacked(ctx, ["wind.north", "wind.east"])
+    airspeed = stacked(ctx, ["air.true_airspeed"])  # its rows are finite: there was data
     autopilot_wind = None if wind is None else np.stack(
         [np.interp(t, wind[0], wind[1][:, i]) for i in range(2)], axis=1)
 

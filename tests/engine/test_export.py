@@ -36,7 +36,7 @@ from spectra_flight.engine.validation_file import (
 from tests.engine.test_export_physical import _model
 
 MANIFEST_KEYS = ["format", "version", "created", "engine_version", "model", "model_sha256",
-                 "target", "target_version", "values", "assumed", "dropped", "validation"]
+                 "target", "target_version", "values", "assumed", "dropped", "validation", "files"]
 
 
 def _linear(u):
@@ -157,6 +157,7 @@ def test_manifest(fake_target, model_path, tmp_path):
                                                             "nominal"}]
     assert manifest["dropped"][0]["what"] == "transport delay"
     assert manifest["validation"] is None
+    assert manifest["files"] == ["sub/readme.txt", "vehicle.params"]  # sorted, relative
     text = (out / "MANIFEST.md").read_text(encoding="utf-8")
     for note in (*result.assumed, *result.dropped):
         assert note.what in text and note.text in text
@@ -313,3 +314,104 @@ def test_a_file_that_would_leave_the_folder_is_refused(monkeypatch, model_path, 
             write_export(read_model_file(model_path), model_path, "fake", ExportOptions(),
                          tmp_path / "out")
         assert not (tmp_path / "out").exists()
+
+
+def _writing(files: dict[str, str]):
+    def exporter(model, options):
+        return Export("PX4 v1.15.4 FAKE", dict(files), [], [], [])
+
+    return exporter
+
+
+def test_a_reused_folder_keeps_no_stale_file(monkeypatch, model_path, tmp_path):
+    """Review Focus 5: the files a previous export listed and this one does not write are
+    removed (and the folder that leaves empty); a file the user put there is not touched."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    model = read_model_file(model_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(export_module, "exporters", lambda: {
+        "fake": _writing({"a.txt": "a\n", "sub/b.txt": "b\n"})})
+    write_export(model, model_path, "fake", ExportOptions(), out)
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    assert _read_manifest(out)["files"] == ["a.txt", "sub/b.txt"]
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": _writing({"a.txt": "a2\n"})})
+    write_export(model, model_path, "fake", ExportOptions(), out)
+    assert not (out / "sub" / "b.txt").exists() and not (out / "sub").exists()
+    assert (out / "a.txt").read_text(encoding="utf-8") == "a2\n"
+    assert (out / "notes.txt").read_text(encoding="utf-8") == "mine"
+    assert _read_manifest(out)["files"] == ["a.txt"]
+
+
+def test_a_stale_file_in_a_folder_the_user_also_used_leaves_the_folder(monkeypatch, model_path,
+                                                                      tmp_path):
+    from spectra_flight.engine.model_file import read_model_file
+
+    model = read_model_file(model_path)
+    out = tmp_path / "out"
+    monkeypatch.setattr(export_module, "exporters", lambda: {
+        "fake": _writing({"a.txt": "a\n", "sub/b.txt": "b\n"})})
+    write_export(model, model_path, "fake", ExportOptions(), out)
+    (out / "sub" / "mine.txt").write_text("mine", encoding="utf-8")
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": _writing({"a.txt": "a\n"})})
+    write_export(model, model_path, "fake", ExportOptions(), out)
+    assert not (out / "sub" / "b.txt").exists()
+    assert (out / "sub" / "mine.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_version_1_manifest_lists_no_files_and_its_params_goes(monkeypatch, model_path,
+                                                                 tmp_path):
+    from spectra_flight.engine.model_file import read_model_file
+
+    out = tmp_path / "old"
+    out.mkdir()
+    (out / "vehicle.params").write_text("SIH_MASS 1\n", encoding="utf-8")
+    (out / "notes.txt").write_text("mine", encoding="utf-8")
+    (out / "manifest.json").write_text(
+        json.dumps({"format": EXPORT_FORMAT, "version": 1}), encoding="utf-8")
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": _writing({"a.txt": "a\n"})})
+    write_export(read_model_file(model_path), model_path, "fake", ExportOptions(), out)
+    assert not (out / "vehicle.params").exists()
+    assert (out / "notes.txt").exists() and (out / "a.txt").exists()
+    assert _read_manifest(out)["version"] == 2
+    # a version 1 manifest's vehicle.params stays when the new export writes one
+    (out / "manifest.json").write_text(
+        json.dumps({"format": EXPORT_FORMAT, "version": 1}), encoding="utf-8")
+    monkeypatch.setattr(export_module, "exporters", lambda: {
+        "fake": _writing({"vehicle.params": "new\n"})})
+    write_export(read_model_file(model_path), model_path, "fake", ExportOptions(), out)
+    assert (out / "vehicle.params").read_text(encoding="utf-8") == "new\n"
+
+
+def test_a_manifest_cannot_make_the_export_delete_outside_its_folder(monkeypatch, model_path,
+                                                                     tmp_path):
+    from spectra_flight.engine.model_file import read_model_file
+
+    out = tmp_path / "out"
+    out.mkdir()
+    outside = tmp_path / "precious.txt"
+    outside.write_text("keep", encoding="utf-8")
+    (out / "manifest.json").write_text(json.dumps({
+        "format": EXPORT_FORMAT, "version": 2, "files": ["../precious.txt"]}), encoding="utf-8")
+    monkeypatch.setattr(export_module, "exporters", lambda: {"fake": _writing({"a.txt": "a\n"})})
+    write_export(read_model_file(model_path), model_path, "fake", ExportOptions(), out)
+    assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def test_an_exporter_that_cannot_load_is_an_export_error(monkeypatch, model_path, tmp_path):
+    from spectra_flight.engine.model_file import read_model_file
+
+    def broken():
+        raise ImportError("No module named 'sphera_missing'")
+
+    monkeypatch.setattr(export_module, "entry_points", lambda group: [
+        SimpleNamespace(name="sphera", load=broken)])
+    out = tmp_path / "out"
+    with pytest.raises(ExportError, match="the exporter 'sphera' could not be loaded: .*"
+                                          "sphera_missing"):
+        write_export(read_model_file(model_path), model_path, "sphera", ExportOptions(), out)
+    assert not out.exists()
+    monkeypatch.setattr(export_module, "entry_points", lambda group: [])
+    monkeypatch.setitem(export_module._BUILTIN, "sih", "no_such_module_here:export")
+    with pytest.raises(ExportError, match="the exporter 'sih' could not be loaded"):
+        write_export(read_model_file(model_path), model_path, "sih", ExportOptions(), out)

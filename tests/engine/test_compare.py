@@ -381,3 +381,96 @@ def test_comparison_file(tmp_path):
     per = [v["thrust_pct"] for v in c.vertical["per_segment"]]
     low, high = (f"{round(v, 1) + 0.0:+.1f}" for v in (min(per), max(per)))
     assert f"per segment {low} to {high} %" in text, text
+
+
+# --- plan 3, Task 0 -------------------------------------------------------------------------
+
+# compare_logs on replay_pair() as it was when the filters lived in the model fit (pinned
+# before they moved to engine/filters.py)
+_POOLED_NORMALISED = {
+    "roll": 0.06302515946616741,
+    "pitch": 0.067179730213646,
+    "yaw": None,
+    "roll_rate": 0.06201686729140914,
+    "pitch_rate": 0.07062769578330676,
+    "yaw_rate": None,
+}
+
+
+def test_the_filters_did_not_change():
+    c = _compared()
+    assert set(c.signals) == set(_POOLED_NORMALISED)
+    for name, pinned in _POOLED_NORMALISED.items():
+        got = c.signals[name].normalised
+        if pinned is None:
+            assert got is None, name
+        else:
+            assert got == pytest.approx(pinned, abs=1e-12), name
+
+
+def _thinned_to_10_hz(log):
+    """The log with vehicle_angular_velocity cut to 10 Hz (every row whose 0.1 s slot is new)."""
+    key = ("vehicle_angular_velocity", 0)
+    topic = log.topics[key]
+    slot = np.floor(np.asarray(topic["timestamp"], dtype=np.float64) * 10.0 + 1e-6)
+    keep = np.concatenate(([True], np.diff(slot) > 0))
+    return replace(log, topics={**log.topics,
+                                key: {k: np.asarray(v)[keep] for k, v in topic.items()}})
+
+
+def test_a_slow_rate_topic_is_noted():
+    real, sim, plan = _pair()
+    c = compare_logs(build_context(_thinned_to_10_hz(real)), REPLAY_SHA256, build_context(sim),
+                     SIM_SHA, plan)
+    for name in ("roll_rate", "pitch_rate"):
+        assert "at 10 Hz: not low-passed" in c.signals[name].note, c.signals[name]
+        assert "at 10 Hz: not low-passed" in c.per_segment[0][name].note
+    for name in ("roll", "pitch"):
+        assert "low-passed" not in c.signals[name].note
+    plain = _compared()
+    for name in ("roll_rate", "pitch_rate"):
+        assert "low-passed" not in plain.signals[name].note, plain.signals[name]
+
+
+def test_the_simulated_rate_filter_ends_at_what_was_flown():
+    """R-36: the simulated log is in Hold after the span, and its levelling must not leak into
+    the filtered rate: a jump of 1 rad/s at the span's end leaves the last 0.1 s unchanged."""
+    t = np.arange(0.0, 30.0, 0.01)
+    base = 0.3 * np.sin(2.0 * t)
+    t0, t1 = 5.0, 20.0
+    jumped = base + np.where(t > t1, 1.0, 0.0)
+    t_a, y_a = compare._lowpassed((t, base), t0, t1)
+    t_b, y_b = compare._lowpassed((t, jumped), t0, t1)
+    assert t_a[-1] == pytest.approx(t1) and np.array_equal(t_a, t_b)
+    last = t_a > t1 - 0.1
+    assert last.sum() >= 10
+    assert np.max(np.abs(y_a[last] - y_b[last])) < 0.001
+    # the same through the segment's sums: the simulated side ends at what was flown
+    t_real = np.arange(99.0, 125.0, 0.01)
+    t_sim = t_real + 200.0
+    flown = 14.0
+    sim_y = 0.3 * np.sin(2.0 * t_real) + np.where(t_real > 100.0 + flown, 1.0, 0.0)
+    flat = 0.3 * np.sin(2.0 * t_real)
+    with_jump = compare._segment_sums("roll_rate", (t_real, flat), (t_sim, sim_y),
+                                      Placed(0, 100.0, 300.0, flown, ""))
+    without = compare._segment_sums("roll_rate", (t_real, flat), (t_sim, flat),
+                                    Placed(0, 100.0, 300.0, flown, ""))
+    assert with_jump.diff == pytest.approx(without.diff, abs=0.01 * with_jump.n * 1e-3)
+
+
+def test_a_segment_never_flown_with_later_ones_placed():
+    """Three segments, the second absent from the simulated log: it is "not found", the first
+    and third are compared."""
+    real, sim, plan = _pair()
+    second = plan.segments[1]
+    absent = replace(second, roll_deg=[-x - 3.0 for x in second.roll_deg],
+                     pitch_deg=[x + 7.0 for x in reversed(second.pitch_deg)])
+    plan = replace(plan, segments=[plan.segments[0], absent, plan.segments[2]])
+    c = compare_logs(build_context(real), REPLAY_SHA256, build_context(sim), SIM_SHA, plan)
+    assert c.segments[1].t0_sim is None
+    assert c.segments[1].note.startswith("not found in the simulated log"), c.segments[1]
+    assert c.segments[0].t0_sim is not None and c.segments[2].t0_sim is not None
+    assert c.per_segment[1]["roll"].note == "not placed"
+    assert c.per_segment[0]["roll"].rms_diff is not None
+    assert c.per_segment[2]["roll"].rms_diff is not None
+    assert c.signals["roll"].verdict == "agrees", c.signals["roll"]
