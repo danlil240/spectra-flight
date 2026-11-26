@@ -21,7 +21,9 @@ import math
 import sys
 
 REPLAY_ALTITUDE_M, BAND_M, SETTLE_S = 60.0, (15.0, 150.0), 3.0
-REPLAY_HZ = 50.0  # the plan's sample rate (replay.py's REPLAY_HZ; plan.json does not state it)
+# The plan's sample rate, format and version: replay.py's, which this file cannot import
+# (plan.json does not state its rate); tests/test_sitl_gate_scripts.py holds the two together
+REPLAY_HZ = 50.0
 PLAN_FORMAT, PLAN_VERSION = "spectra-flight-replay", 1
 SAMPLE_KEYS = ("roll_deg", "pitch_deg", "yaw_deg", "thrust")
 # fly.py's time limits, which flight_time_s adds up: the climb to REPLAY_ALTITUDE_M, each

@@ -61,6 +61,7 @@ from spectra_flight.engine.replay import (
     controller_params,
     plan_replay,
     read_plan,
+    span_text,
     write_plan,
 )
 from spectra_flight.engine.replay import REQUIRED_TOPICS as REPLAY_TOPICS
@@ -209,10 +210,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
         description="PX4 flight log analysis",
-        epilog="exit codes: 0 no failing finding (model, validate: the file written); 1 at "
-        "least one finding of level fail (a check of level fail that does not hold); 2 usage "
-        "or input error (missing or unreadable log, invalid check, vehicle or model file, a "
-        "log the model cannot use); 3 internal error",
+        epilog="exit codes: 0 no failing finding (model, validate, export, replay-plan, "
+        "compare: the files written); 1 at least one finding of level fail (a check of level "
+        "fail that does not hold); 2 usage or input error (missing or unreadable log, invalid "
+        "check, vehicle or model file, a log the model cannot use, a model that cannot be "
+        "exported to the target, a log with nothing to replay, a plan of another log); 3 "
+        "internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -619,7 +622,7 @@ def format_replay(plan: Plan, notes: list[str], out_dir: Path) -> list[str]:
     rows += [(f"{s.t0:.1f} s", f"{len(s.roll_deg) / REPLAY_HZ:.1f} s") for s in plan.segments]
     lines += ["  " + line for line in _table(rows)]
     lines += ["", "Skipped"]
-    lines += [f"  {s['t0']:.1f}-{s['t1']:.1f} s  {s['reason']}" for s in plan.skipped] or [
+    lines += [f"  {span_text(s['t0'], s['t1'])}  {s['reason']}" for s in plan.skipped] or [
         "  nothing"]
     lines += ["", "Notes"]
     lines += [f"  {note}" for note in [*plan.notes, *notes]] or ["  nothing"]
@@ -699,7 +702,7 @@ def _compare(args: argparse.Namespace) -> int:
     if args.quiet:
         _write(str(out))
     else:
-        for line in [f"Comparison: {out}", *format_comparison(comparison)]:
+        for line in [f"Comparison: {out}", *format_comparison(comparison, args.real, args.sim)]:
             _write(line)
     return EXIT_OK
 

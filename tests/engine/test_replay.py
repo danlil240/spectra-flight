@@ -26,6 +26,7 @@ from spectra_flight.engine.replay import (
     controller_params,
     plan_replay,
     read_plan,
+    span_text,
     write_plan,
 )
 from spectra_flight.engine.rotors import rotor_geometry
@@ -272,7 +273,7 @@ def test_plan_round_trip(tmp_path, hover_log):
     busy = tmp_path / "busy"
     busy.mkdir()
     (busy / "notes.txt").write_text("mine", encoding="utf-8")
-    with pytest.raises(ReplayError, match="busy"):
+    with pytest.raises(ReplayError, match="is not empty and holds no earlier replay plan"):
         write_plan(plan, {}, [], busy)
     assert [p.name for p in busy.iterdir()] == ["notes.txt"]
 
@@ -356,3 +357,45 @@ def test_without_a_height_the_in_air_rule_stands_and_is_noted(hover_log):
     assert not [s for s in plan.skipped if s["reason"].startswith("below")]
     assert len(plan.notes) == 1 and "no height above takeoff" in plan.notes[0]
     assert "3 m" in plan.notes[0]
+
+
+def test_without_normalised_motor_commands_the_saturation_rule_is_noted(hover_log):
+    """Only actuator_motors says a motor was pinned at 0 or 1; a log with PWM outputs alone
+    keeps its saturated stretches, and the plan says so."""
+    motors = hover_log.topics[("actuator_motors", 0)]
+    pwm = {("actuator_outputs", 0): {
+        k.replace("control", "output"): (v if k == "timestamp" else 1000.0 + 1000.0 * v)
+        for k, v in motors.items()}}
+    log = dataclasses.replace(hover_log, topics={
+        **{k: v for k, v in hover_log.topics.items() if k[0] != "actuator_motors"}, **pwm})
+    plan = _plan(log)
+    assert plan.notes == ["the log's motor outputs are not normalised commands "
+                          "(actuator_motors): a saturated motor was not looked for, and a "
+                          "segment may hold one"], plan.notes
+    bare = dataclasses.replace(hover_log, topics={
+        k: v for k, v in hover_log.topics.items() if k[0] != "actuator_motors"})
+    assert _plan(bare).notes == ["the log has no motor outputs: a saturated motor was not "
+                                 "looked for, and a segment may hold one"]
+    assert _plan(hover_log).notes == []
+
+
+def test_a_remnant_under_one_sample_is_not_a_stretch(hover_log):
+    """The 50 Hz grid leaves 16 ms between a segment's end and the setpoints' gap: not a stretch
+    anyone could fly, and not listed as one ("50.0-50.0 s shorter than 4 s")."""
+    plan = _plan(_without_setpoints(hover_log, 50.0, 53.0), segment_s=39.48)
+    assert plan.segments[0].t1 == pytest.approx(49.98)
+    assert all(s["t1"] - s["t0"] >= 1.0 / REPLAY_HZ for s in plan.skipped), plan.skipped
+    assert "no attitude setpoint for 3.0 s" in {s["reason"] for s in plan.skipped}
+
+
+def test_the_log_is_named_where_its_rotors_cannot_go_to_sih():
+    rotors = [(0.2 * math.cos(k * math.pi / 4 + 0.3), 0.2 * math.sin(k * math.pi / 4 + 0.3),
+               0.05 * (-1) ** k) for k in range(8)]
+    params = {**_rotor_params(rotors), "CA_ROTOR_COUNT": 8.0}
+    with pytest.raises(ReplayError, match="the log has 8 rotors"):
+        controller_params(params, rotor_geometry(params, None), "sih")
+
+
+def test_span_text_has_no_negative_zero():
+    assert span_text(-0.005301, 4.73894) == "0.0-4.7 s"
+    assert span_text(-0.1, 10.9) == "-0.1-10.9 s"

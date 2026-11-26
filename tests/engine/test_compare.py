@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import re
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -149,6 +150,59 @@ def test_the_thrust_fit_reads_the_speed_difference_itself():
     assert 0.34 <= eps <= 0.37
 
 
+def _response_as_built(span, mu: float) -> np.ndarray:
+    """The first-order response as Task 7 wrote it, e^(-mu t) * cumsum(inc e^(mu mid)): exact,
+    but it overflows past about 142 s at mu = 5."""
+    mid = 0.5 * (span.t[:-1] + span.t[1:])
+    return np.concatenate([[0.0], np.cumsum(span.inc * np.exp(mu * mid))]) * np.exp(-mu * span.t)
+
+
+def test_the_thrust_response_cannot_overflow():
+    """A span of 290 s (--segment-s is bounded only by --max-s) at the drag's bound: finite and
+    without a warning; on a 15 s span the same value as the form it replaced."""
+    t = np.arange(0.0, 290.0, 1.0 / 50.0)
+    inc = compare.GRAVITY * np.diff(t) * (1.0 + 0.1 * np.sin(t[:-1]))
+    long = compare._VerticalSpan(0, t, np.zeros(len(t)), inc, 0.0)
+    with warnings.catch_warnings(), np.errstate(over="raise", invalid="raise"):
+        warnings.simplefilter("error")
+        x, y = long.response(compare.MAX_DRAG_1_S)  # y's tail underflows to 0, as it should
+    assert np.isfinite(x).all() and np.isfinite(y).all()
+    # settled at a_T / mu, a_T swinging by a tenth
+    assert x[-1] == pytest.approx(compare.GRAVITY / compare.MAX_DRAG_1_S, rel=0.12)
+    short = compare._VerticalSpan(0, t[:750], np.zeros(750), inc[:749], 0.0)
+    for mu in (0.0, 1.0, compare.MAX_DRAG_1_S):
+        assert short.response(mu)[0] == pytest.approx(_response_as_built(short, mu), rel=1e-9,
+                                                      abs=1e-12)
+
+
+def test_nothing_compared_says_why(monkeypatch):
+    """When every placed segment has less than MIN_COMPARED_S to compare, the notes say so, not
+    "not in both logs"."""
+    monkeypatch.setattr(compare, "MIN_COMPARED_S", 100.0)
+    real, sim, plan = _pair()
+    c = compare_logs(build_context(real), REPLAY_SHA256, build_context(sim), SIM_SHA, plan)
+    assert c.compared_s == 0.0
+    for name in SIGNALS:
+        assert c.signals[name].verdict == "not compared"
+        assert c.signals[name].note == "no segment has 100 s or more to compare", c.signals[name]
+    text = "\n".join(format_comparison(c))
+    assert "Vertical: not compared (no segment has 100 s or more to compare)" in text
+    assert "in both logs" not in text
+
+
+def test_a_segment_with_still_setpoints_says_why_it_is_not_found():
+    """A segment whose roll and pitch setpoints do not move cannot be placed by them."""
+    real, sim, plan = _pair()
+    still = replace(plan.segments[1], roll_deg=[0.0] * len(plan.segments[1].roll_deg),
+                    pitch_deg=[1.0] * len(plan.segments[1].pitch_deg))
+    plan = replace(plan, segments=[plan.segments[0], still, *plan.segments[2:]])
+    c = compare_logs(build_context(real), REPLAY_SHA256, build_context(sim), SIM_SHA, plan)
+    assert c.segments[1].t0_sim is None
+    assert c.segments[1].note == ("not found in the simulated log (its roll and pitch setpoints "
+                                  "do not move: nothing to place it by)"), c.segments[1]
+    assert c.segments[2].t0_sim is not None
+
+
 def test_the_same_vehicle_agrees_on_yaw():
     """A yaw doublet of 0.13 rad moves yaw just above QUIET (1.03 deg RMS over the compared
     spans; the default 0.1 rad leaves it at 0.80, not compared); the same vehicle agrees, and
@@ -180,6 +234,33 @@ def test_yaw_is_the_absolute_difference_wrapped():
     sums = compare._segment_sums("yaw", (t_real, np.zeros(len(t_real))), (t_sim, spike),
                                  _placed())
     assert np.sqrt(sums.diff / sums.n) < 1.5  # relative to SKIP_S it would be about 10
+
+
+def test_a_step_inside_the_left_out_samples_is_not_motion():
+    """The kept yaw samples sit on two levels, the step between them entirely inside the
+    samples left out for the feed-forward (stock-1's segment 8: 344 deg before the turn, 358
+    after): the real signal's spread is taken about each contiguous kept run's own mean, so
+    the step does not count as motion and yaw is too quiet to judge."""
+    t_real = np.arange(99.0, 111.0, 0.01)
+    yaw_real = np.where(t_real < 105.5, -16.0, -2.0) + 0.1 * np.sin(3.0 * t_real)
+    t_sim = t_real + 200.0
+    yaw_sim = np.where(t_real < 105.5, -16.0, -2.0) + 0.1 * np.cos(3.0 * t_real)
+
+    def free(times):  # the turn and its settle time left out
+        return (times < 104.5) | (times > 107.0)
+
+    sums = compare._segment_sums("yaw", (t_real, yaw_real), (t_sim, yaw_sim), _placed(), free)
+    assert sums.left_out == pytest.approx(250, abs=2)
+    rms_real = np.sqrt(sums.spread / sums.n)
+    assert rms_real == pytest.approx(0.1 / np.sqrt(2.0), rel=0.15)  # the ripple, not the step
+    judged = compare._judged("yaw", sums, "")
+    assert judged.verdict == "not compared", judged
+    assert judged.note.startswith("too little motion"), judged
+    # with nothing left out the span is one run: its spread is about the segment's mean
+    whole = compare._segment_sums("yaw", (t_real, yaw_real), (t_sim, yaw_sim), _placed())
+    kept = (t_real >= 100.0 + SKIP_S) & (t_real <= 110.0)
+    assert whole.spread == pytest.approx(
+        float(np.sum((yaw_real[kept] - yaw_real[kept].mean()) ** 2)), rel=1e-12)
 
 
 def _with_feed_forward(real, spans):
@@ -287,7 +368,16 @@ def test_comparison_file(tmp_path):
         assert key in data["vertical"]
     assert data["yaw_feed_forward"] == {"min_rad_s": YAW_FF_MIN_RAD_S,
                                         "settle_s": YAW_FF_SETTLE_S}
+    keys = list(data)
+    assert keys[keys.index("skip_s"):keys.index("skip_s") + 3] == [
+        "skip_s", "vertical_skip_s", "max_drag_1_s"]
+    assert data["vertical_skip_s"] == compare.VERTICAL_SKIP_S
+    assert data["max_drag_1_s"] == compare.MAX_DRAG_1_S
     lines = format_comparison(c)
     text = "\n".join(lines)
     assert text.isascii()
     assert "roll_rate" in text and "thrust" in text and "rate.roll.tracking_error_rms" in text
+    # the pooled thrust with its per-segment range beside it
+    per = [v["thrust_pct"] for v in c.vertical["per_segment"]]
+    low, high = (f"{round(v, 1) + 0.0:+.1f}" for v in (min(per), max(per)))
+    assert f"per segment {low} to {high} %" in text, text

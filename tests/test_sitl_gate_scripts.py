@@ -8,6 +8,7 @@ import ast
 import importlib.util
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -141,3 +142,53 @@ def test_run_sitl_syntax():
     result = subprocess.run(["sh", "-n", str(GATE / "run_sitl.sh")], capture_output=True,
                             text=True)
     assert result.returncode == 0, result.stderr
+
+
+# run_sitl.sh's rule for a parameter line (its awk, after "# ..." and a CR are dropped): a NAME
+# of capitals, digits and _, and a VALUE that is a number. Stated once here; the script is the
+# authority, and this test fails if the engine writes what it refuses.
+_RUN_SITL_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_RUN_SITL_VALUE = re.compile(r"^[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?$")
+
+
+def test_the_engine_and_the_gate_agree_on_the_plan_and_the_parameters(tmp_path):
+    """The seam between spectra-flight and the gate, which cannot import it: a plan written by
+    write_plan loads with replay_lib.load_plan, at the rate, format and version the engine
+    writes, and setpoint gives the engine's samples; an SIH export's vehicle.params and a
+    controller.params merge into lines run_sitl.sh accepts."""
+    from spectra_flight.engine import replay
+    from spectra_flight.engine.export import ExportOptions
+    from spectra_flight.engine.export.sih import export
+    from spectra_flight.engine.pipeline import build_context
+    from spectra_flight.engine.rotors import rotor_geometry
+    from tests.engine.test_export_sih import _stock
+    from tests.synth import quad_hover_log
+
+    lib = _replay_lib()
+    assert lib.REPLAY_HZ == replay.REPLAY_HZ
+    assert (lib.PLAN_FORMAT, lib.PLAN_VERSION) == (replay.REPLAY_FORMAT, replay.REPLAY_VERSION)
+
+    log = quad_hover_log()
+    plan = replay.plan_replay(build_context(log), "flight.ulg", "ab" * 32, "sih")
+    controller, notes = replay.controller_params(log.params, rotor_geometry(log.params, None),
+                                                 "sih")
+    replay.write_plan(plan, controller, notes, tmp_path / "plan")
+    loaded = lib.load_plan(str(tmp_path / "plan" / replay.PLAN_FILE))
+    assert loaded["target"] == "sih" and len(loaded["segments"]) == len(plan.segments)
+    for segment, theirs in zip(plan.segments, loaded["segments"], strict=True):
+        assert lib.duration_s(theirs) == pytest.approx(len(segment.roll_deg) / replay.REPLAY_HZ)
+        for k in (0, 1, len(segment.thrust) // 2, len(segment.thrust) - 1):
+            t = (k + 0.5) / replay.REPLAY_HZ  # within the time sample k is held
+            assert lib.setpoint(theirs, t, lib.REPLAY_HZ) == (
+                segment.roll_deg[k], segment.pitch_deg[k], segment.yaw_deg[k],
+                segment.thrust[k]), (segment.t0, k)
+
+    vehicle = export(_stock(), ExportOptions()).files["vehicle.params"]
+    params = (tmp_path / "plan" / replay.PARAMS_FILE).read_text(encoding="utf-8")
+    stock = (GATE / "params" / "stock.params").read_text(encoding="utf-8")
+    merged = lib.merge_params(stock, vehicle, params)
+    lines = merged.splitlines()
+    assert lines and "CA_ROTOR0_PX" in merged and "SIH_T_MAX" in merged and "MC_YAWRATE_P" in merged
+    for line in lines:
+        name, value = line.split()
+        assert _RUN_SITL_NAME.match(name) and _RUN_SITL_VALUE.match(value), line

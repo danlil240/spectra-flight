@@ -1392,7 +1392,7 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
     # per controller tick: the attitude the attitude loop tracks (q_d) and the collective, the
     # mean thrust demand over the rotors before the THR_MDL_FAC inversion
     att_sp: list[tuple[float, float, float, float, float]] = []
-    i_pos =np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
+    i_pos = np.round(_grid(duration, 50.0) * MODEL_SIM_HZ).astype(int)
     need = np.zeros(n_steps, dtype=bool)
     need[i_rate] = need[i_pos] = True
     need = need.tolist()

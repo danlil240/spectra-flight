@@ -987,6 +987,20 @@ def test_export_to_sih_refuses_a_plus_layout_and_writes_nothing(tmp_path, capsys
     assert not out.exists()
 
 
+@pytest.mark.parametrize("option, value", [("--mass-kg", "-1"), ("--mass-kg", "0"),
+                                           ("--thr-mdl-fac", "2")])
+def test_export_options_that_cannot_be_used_exit_2(tmp_path, capsys, option, value):
+    """A mass that is not positive (-1 wrote SIH_MASS -1, 0 divided by zero: exit 3) and a
+    THR_MDL_FAC outside 0 to 1 (read as 1, the note printing 2): exit 2 naming the value."""
+    model = _sih_model(tmp_path, [(0.2, 0.2, 1), (-0.2, -0.2, 1), (0.2, -0.2, -1),
+                                  (-0.2, 0.2, -1)])
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "sih", "--out", str(out), option, value]) == 2
+    err = capsys.readouterr().err
+    assert f"{option} {float(value):g}" in err, err
+    assert not out.exists()
+
+
 # --- replay-plan ----------------------------------------------------------------------------
 
 
@@ -1164,6 +1178,8 @@ def test_compare_writes_the_comparison_beside_the_simulated_log(compare_files, t
     text = capsys.readouterr().out
     assert text.isascii()
     assert str(out) in text
+    # both logs by the paths given (a replay's log is flight.ulg, as often the real one's)
+    assert f"Real: {real} (sha256" in text and f"Simulated: {sim} (sha256" in text
     assert "roll_rate" in text and "agrees" in text  # the signal table
     assert "thrust" in text  # the vertical line
     assert "rate.roll.tracking_error_rms" in text  # the measures table
@@ -1221,3 +1237,10 @@ def test_compare_internal_error_exits_3(compare_files, monkeypatch, capsys):
     monkeypatch.setattr(cli, "compare_logs", _explode)
     assert cli.main(["compare", real, sim, "--plan", plan]) == 3
     assert "internal error" in capsys.readouterr().err
+
+
+def test_the_exit_codes_name_every_command():
+    epilog = cli._build_parser().epilog
+    for command in ("model", "validate", "export", "replay-plan", "compare"):
+        assert command in epilog, command
+    assert "a model that cannot be exported" in epilog

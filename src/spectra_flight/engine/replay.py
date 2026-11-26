@@ -140,6 +140,11 @@ def _sig_down(value: float) -> float:
     return _sig(rounded - _step(value)) if rounded > value else rounded
 
 
+def span_text(t0: float, t1: float) -> str:
+    """A stretch of log time as "4.7-19.7 s", to 0.1 s; never -0.0."""
+    return f"{round(t0, 1) + 0.0:.1f}-{round(t1, 1) + 0.0:.1f} s"
+
+
 def _wrap_deg(angle: float) -> float:
     """An angle in degrees in (-180, 180]."""
     return angle + 360.0 if angle <= -180.0 else angle
@@ -198,21 +203,28 @@ def _covered(t: np.ndarray) -> list[Span]:
     return [(float(a), float(b)) for a, b in zip(starts, ends, strict=True) if b > a]
 
 
-def _saturated(ctx: AnalysisContext) -> list[Span]:
-    """The spans a motor was pinned at 0 or 1 (as the model's samples drop them). Only the
-    normalised commands of actuator_motors say so; PWM outputs are in other units."""
+_NOT_LOOKED_FOR = "a saturated motor was not looked for, and a segment may hold one"
+
+
+def _saturated(ctx: AnalysisContext) -> tuple[list[Span], str | None]:
+    """The spans a motor was pinned at 0 or 1 (as the model's samples drop them), and the plan's
+    note when they could not be looked for. Only the normalised commands of actuator_motors say
+    so; PWM outputs are in other units."""
     ref = topic_map.resolve(ctx.log, "motors.output0")
-    if ref is None or parse_ref(ref)[1] != "actuator_motors":
-        return []
+    if ref is None:
+        return [], f"the log has no motor outputs: {_NOT_LOOKED_FOR}"
+    if parse_ref(ref)[1] != "actuator_motors":
+        return [], ("the log's motor outputs are not normalised commands (actuator_motors): "
+                    + _NOT_LOOKED_FOR)
     raw = ctx.log.params.get("CA_ROTOR_COUNT")
     count = int(raw) if raw is not None and math.isfinite(raw) and 1 <= raw <= _MAX_ROTORS \
         else _MAX_ROTORS
     motors = [topic_map.get(ctx.log, f"motors.output{i}") for i in range(count)]
     motors = [m for m in motors if m is not None and np.isfinite(m.y.astype(np.float64)).any()]
     if not motors or len(motors[0].t) < 2:
-        return []
+        return [], f"the log has no motor outputs: {_NOT_LOOKED_FOR}"
     u = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1)
-    return _saturated_spans(np.asarray(motors[0].t, dtype=np.float64), u)
+    return _saturated_spans(np.asarray(motors[0].t, dtype=np.float64), u), None
 
 
 def _partition(timeline: Sequence[Span], bad: list[tuple[int, list[Span]]]
@@ -330,13 +342,16 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
         f"the log has no height above takeoff (vehicle_local_position.z): the {h_min:g} m "
         "minimum was not applied, only the land detector's in-air time; a segment may hold a "
         "takeoff or a landing"]
+    saturated, saturation_note = _saturated(ctx)
+    if saturation_note is not None:
+        notes.append(saturation_note)
     bad = [
         (_GROUND, _complement([(s.t0, s.t1) for s in flight.in_air], whole)),
         (_LOW, low or []),
         (_ACRO, [(m.t0, m.t1) for m in flight.in_mode("ACRO")]),
         (_NO_SETPOINT, _complement(covered, whole)),
         (_NO_THRUST, [] if thrust_z is not None else [whole]),
-        (_SATURATED, _saturated(ctx)),
+        (_SATURATED, saturated),
     ]
 
     skipped: list[dict] = []
@@ -360,7 +375,8 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
                 n = full if b - t0 >= full / REPLAY_HZ else int(
                     math.floor((b - t0) * REPLAY_HZ + 1e-9))
                 if n < MIN_SEGMENT_S * REPLAY_HZ:
-                    if b - start > 1e-6:  # not the rounding left over
+                    # under one sample is the grid's remainder, not a stretch to fly
+                    if b - start >= 1.0 / REPLAY_HZ:
                         skipped.append(_skip(start, b, _SHORT))
                     break
                 segments.append(_segment(t0, n, t_sp, q_d, thrust_z, heading))
@@ -385,7 +401,7 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
 
     skipped.sort(key=lambda s: s["t0"])
     if not segments:
-        listed = "; ".join(f"{s['t0']:.1f}-{s['t1']:.1f} s: {s['reason']}" for s in skipped)
+        listed = "; ".join(f"{span_text(s['t0'], s['t1'])}: {s['reason']}" for s in skipped)
         raise ReplayError(f"{log_name}: nothing to replay: {listed or 'the log is empty'}")
     return Plan(log=log_name, sha256=sha256, target=target, segments=segments, skipped=skipped,
                 notes=notes)
@@ -429,7 +445,7 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
     rotors = list(zip(geometry.x.tolist(), geometry.y.tolist(), strict=True))
     if target == "sih":
         try:
-            slots = sih_slots(rotors)
+            slots = sih_slots(rotors, whose="the log")
         except ExportError as exc:
             raise ReplayError(str(exc)) from None
         for k, i in enumerate(slots):
