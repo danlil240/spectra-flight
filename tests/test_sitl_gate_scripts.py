@@ -31,13 +31,14 @@ def _segment(n: int = 4) -> dict:
             "roll_deg": [float(k) for k in range(n)],
             "pitch_deg": [-float(k) for k in range(n)],
             "yaw_deg": [30.0 + k for k in range(n)],
-            "thrust": [0.5 + 0.01 * k for k in range(n)]}
+            "thrust": [0.5 + 0.01 * k for k in range(n)],
+            "yaw_rate_deg_s": [2.0 * k for k in range(n)], "min_height_m": 12.0}
 
 
 def _plan(**changes) -> dict:
-    plan = {"format": "spectra-flight-replay", "version": 1, "log": "flight.ulg",
-            "sha256": "0" * 64, "target": "sih", "segments": [_segment(), _segment(6)],
-            "skipped": [], "notes": []}
+    plan = {"format": "spectra-flight-replay", "version": 2, "log": "flight.ulg",
+            "sha256": "0" * 64, "target": "sih", "sample_hz": 50.0, "fit_min_height_m": 3.0,
+            "segments": [_segment(), _segment(6)], "skipped": [], "notes": []}
     plan.update(changes)
     return plan
 
@@ -45,9 +46,9 @@ def _plan(**changes) -> dict:
 def test_setpoint_holds_the_last_sample():
     lib = _replay_lib()
     segment = _segment()
-    assert lib.setpoint(segment, 0.0, 50.0) == (0.0, -0.0, 30.0, 0.5)
-    assert lib.setpoint(segment, 0.039, 50.0) == (1.0, -1.0, 31.0, 0.51)
-    assert lib.setpoint(segment, 5.0, 50.0) == (3.0, -3.0, 33.0, 0.53)
+    assert lib.setpoint(segment, 0.0, 50.0) == (0.0, -0.0, 30.0, 0.5, 0.0)
+    assert lib.setpoint(segment, 0.039, 50.0) == (1.0, -1.0, 31.0, 0.51, 2.0)
+    assert lib.setpoint(segment, 5.0, 50.0) == (3.0, -3.0, 33.0, 0.53, 6.0)
 
 
 def test_merge_params_later_wins():
@@ -83,7 +84,10 @@ def test_load_plan_checks_the_format(tmp_path):
     assert len(plan["segments"]) == 2
     bad = {
         "format": _plan(format="something-else"),
-        "version": _plan(version=2),
+        "version": _plan(version=3),
+        "sample_hz": _plan(sample_hz=0.0),
+        "yaw_rate_deg_s": _plan(segments=[{k: v for k, v in _segment().items()
+                                           if k != "yaw_rate_deg_s"}]),
         "segments": _plan(segments=[]),
         "thrust": _plan(segments=[{k: v for k, v in _segment().items() if k != "thrust"}]),
         "length": _plan(segments=[dict(_segment(), thrust=[0.5])]),
@@ -103,6 +107,8 @@ def test_flight_time_counts_segments_settles_and_returns():
     expected = (lib.TAKEOFF_S + (4 + 6) / 50.0 + 2 * (lib.RETURN_S + lib.SETTLE_S)
                 + lib.RETURN_S + lib.LAND_S)
     assert lib.flight_time_s(plan) == pytest.approx(expected)
+    slow = dict(plan, sample_hz=25.0)  # the rate is the plan's own
+    assert lib.flight_time_s(slow) == pytest.approx(expected + (4 + 6) / 50.0)
 
 
 def test_replay_lib_as_a_script(tmp_path):
@@ -156,6 +162,8 @@ def test_the_engine_and_the_gate_agree_on_the_plan_and_the_parameters(tmp_path):
     write_plan loads with replay_lib.load_plan, at the rate, format and version the engine
     writes, and setpoint gives the engine's samples; an SIH export's vehicle.params and a
     controller.params merge into lines run_sitl.sh accepts."""
+    from dataclasses import replace as dc_replace
+
     from spectra_flight.engine import replay
     from spectra_flight.engine.export import ExportOptions
     from spectra_flight.engine.export.sih import export
@@ -165,23 +173,38 @@ def test_the_engine_and_the_gate_agree_on_the_plan_and_the_parameters(tmp_path):
     from tests.synth import quad_hover_log
 
     lib = _replay_lib()
-    assert lib.REPLAY_HZ == replay.REPLAY_HZ
-    assert (lib.PLAN_FORMAT, lib.PLAN_VERSION) == (replay.REPLAY_FORMAT, replay.REPLAY_VERSION)
+    assert not hasattr(lib, "REPLAY_HZ")  # the rate is the plan's own
+    assert lib.PLAN_FORMAT == replay.REPLAY_FORMAT
+    assert lib.PLAN_VERSIONS == replay.READ_VERSIONS and replay.REPLAY_VERSION in lib.PLAN_VERSIONS
+    assert lib.SAMPLE_KEYS == ("roll_deg", "pitch_deg", "yaw_deg", "thrust", "yaw_rate_deg_s")
 
     log = quad_hover_log()
     plan = replay.plan_replay(build_context(log), "flight.ulg", "ab" * 32, "sih")
     controller, notes = replay.controller_params(log.params, rotor_geometry(log.params, None),
                                                  "sih")
-    replay.write_plan(plan, controller, notes, tmp_path / "plan")
+    replay.write_plan(dc_replace(plan, controller_notes=notes), controller, tmp_path / "plan")
     loaded = lib.load_plan(str(tmp_path / "plan" / replay.PLAN_FILE))
     assert loaded["target"] == "sih" and len(loaded["segments"]) == len(plan.segments)
+    assert loaded["sample_hz"] == plan.sample_hz == 50.0
     for segment, theirs in zip(plan.segments, loaded["segments"], strict=True):
-        assert lib.duration_s(theirs) == pytest.approx(len(segment.roll_deg) / replay.REPLAY_HZ)
+        assert lib.duration_s(theirs, loaded["sample_hz"]) == pytest.approx(
+            len(segment.roll_deg) / replay.REPLAY_HZ)
         for k in (0, 1, len(segment.thrust) // 2, len(segment.thrust) - 1):
             t = (k + 0.5) / replay.REPLAY_HZ  # within the time sample k is held
-            assert lib.setpoint(theirs, t, lib.REPLAY_HZ) == (
+            assert lib.setpoint(theirs, t, loaded["sample_hz"]) == (
                 segment.roll_deg[k], segment.pitch_deg[k], segment.yaw_deg[k],
-                segment.thrust[k]), (segment.t0, k)
+                segment.thrust[k], segment.yaw_rate_deg_s[k]), (segment.t0, k)
+
+    # a version 1 plan loads with the defaults: 50 Hz, no yaw rate, above the fit's 3 m
+    from tests.engine.test_replay import VERSION_1_PLAN
+
+    old = tmp_path / "v1.json"
+    old.write_text(VERSION_1_PLAN, encoding="utf-8")
+    loaded = lib.load_plan(str(old))
+    assert (loaded["sample_hz"], loaded["fit_min_height_m"]) == (50.0, 3.0)
+    (segment,) = loaded["segments"]
+    assert segment["yaw_rate_deg_s"] == [0.0] * 4 and segment["min_height_m"] == 3.0
+    assert lib.setpoint(segment, 0.03, loaded["sample_hz"]) == (1.0, -1.0, 5.0, 0.5, 0.0)
 
     vehicle = export(_stock(), ExportOptions()).files["vehicle.params"]
     params = (tmp_path / "plan" / replay.PARAMS_FILE).read_text(encoding="utf-8")

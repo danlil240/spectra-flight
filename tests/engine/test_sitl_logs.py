@@ -20,10 +20,12 @@ import io
 import json
 import math
 import re
+from unittest import mock
 
 import pytest
 
 from spectra_flight import cli
+from spectra_flight.engine import replay as replay_module
 from tests.conftest import REPO_ROOT
 
 pytestmark = pytest.mark.sitllog
@@ -987,7 +989,10 @@ def replays(sitl_log, tmp_path_factory):
     """run -> the comparison file of compare stock-1 RUN --plan (the plan written here)."""
     out = tmp_path_factory.mktemp("replays")
     plan = out / "plan"
-    with contextlib.redirect_stdout(io.StringIO()):
+    # the runs flew plan 2's plan, cut at 3 m; the engine cuts at 1 m now (plan 3, C-1), so
+    # the plan is made as it was until the runs are flown again
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
+            replay_module, "REPLAY_MIN_HEIGHT_M", 3.0):
         code = cli.main(["replay-plan", str(sitl_log("stock-1")), "--to", "sih", "--out",
                          str(plan)])
     assert code == 0

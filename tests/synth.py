@@ -1682,7 +1682,7 @@ def replay_timeline(plan, cut_short: int | None = None) -> list[tuple[float, flo
 
 
 def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
-                angle_doublets=REPLAY_DOUBLETS):
+                angle_doublets=REPLAY_DOUBLETS, min_height_m: float = 3.0):
     """(real flight, simulated flight, plan): a model flight with angle_doublets (rad: roll,
     pitch, yaw) as the real flight and its replay plan (log "real.ulg", REPLAY_SHA256, sih);
     and a replay of it by the same synthetic vehicle (with sim_overrides on its knobs; the
@@ -1691,13 +1691,19 @@ def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
     altitude loops over the takeoff point) and flies the segment's attitude and thrust samples
     in OFFBOARD (replay_timeline), HOLD again after the last, descends and lands. Its own
     vehicle_attitude_setpoint is logged as the model flight's. cut_short=k ends segment k after
-    _REPLAY_CUT_S. Its gyro noise is another draw (seed + 1): another flight."""
+    _REPLAY_CUT_S. Its gyro noise is another draw (seed + 1): another flight. The plan is cut
+    at min_height_m, 3 m as plan 2 cut it (a test pins this flight's comparison; the engine's
+    1 m would start every segment about 1 s earlier)."""
+    from unittest import mock
+
+    from spectra_flight.engine import replay as replay_module
     from spectra_flight.engine.pipeline import build_context
     from spectra_flight.engine.replay import REPLAY_HZ, plan_replay
 
     real_knobs = _model_knobs({**REPLAY_REAL_KNOBS, "angle_doublets": tuple(angle_doublets)})
     real = _model_flight(real_knobs)
-    plan = plan_replay(build_context(real), "real.ulg", REPLAY_SHA256, "sih")
+    with mock.patch.object(replay_module, "REPLAY_MIN_HEIGHT_M", min_height_m):
+        plan = plan_replay(build_context(real), "real.ulg", REPLAY_SHA256, "sih")
     ticks = _replay_ticks(plan, cut_short)
     descent = (ticks[-1][0] + ticks[-1][1]) / MODEL_CONTROL_HZ + _REPLAY_HOLD_S
     land = descent + _REPLAY_DESCENT_S

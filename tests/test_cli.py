@@ -1072,8 +1072,10 @@ def test_replay_plan_writes_the_plan_and_the_parameters(replay_logs, tmp_path, c
     text = capsys.readouterr().out
     assert text.isascii()
     assert "plan.json" in text and "controller.params" in text
-    assert "10.5 s" in text and "15.0 s" in text  # the first segment: its start and length
-    assert "below 3 m: taking off or landing" in text
+    assert "9.2 s" in text and "15.0 s" in text  # the first segment: its start and length
+    assert "below 1 m: taking off or landing" in text
+    assert "2 of 7 segments go under the fit's 3 m: their thrust is not judged" in text
+    assert "lowest" in text and "1.0 m" in text
     assert "on the ground" in text  # a skipped stretch
     assert "CA_ROTOR" in text  # the notes
 
@@ -1185,7 +1187,7 @@ def compare_files(tmp_path, monkeypatch):
         sim_path.write_bytes(b"sim")
         flights.update({"real.ulg": real, "flight.ulg": simulated if sim is None else sim})
         sha = file_sha256(real_path) if not another_log else "ef" * 32
-        write_plan(replace(plan, sha256=sha), {}, [], tmp_path / "plan")
+        write_plan(replace(plan, sha256=sha), {}, tmp_path / "plan")
         return str(real_path), str(sim_path), str(tmp_path / "plan" / "plan.json")
 
     return make

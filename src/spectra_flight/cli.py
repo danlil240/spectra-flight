@@ -9,6 +9,7 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -54,7 +55,6 @@ from spectra_flight.engine.model_file import (
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log, build_context
 from spectra_flight.engine.replay import (
     MAX_S,
-    REPLAY_HZ,
     SEGMENT_S,
     Plan,
     ReplayError,
@@ -610,22 +610,29 @@ def _export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def format_replay(plan: Plan, notes: list[str], out_dir: Path) -> list[str]:
-    """The plain-text report of a replay plan: the files written, the segments (start, length),
-    the skipped stretches, and the plan's notes and those on the controller parameters."""
-    seconds = sum(len(s.roll_deg) for s in plan.segments) / REPLAY_HZ
+def format_replay(plan: Plan, out_dir: Path) -> list[str]:
+    """The plain-text report of a replay plan: the files written, the segments (start, length,
+    lowest height), how many go under the fit's height, the skipped stretches, and the plan's
+    notes and those on the controller parameters."""
+    seconds = sum(len(s.roll_deg) for s in plan.segments) / plan.sample_hz
     count = f"{len(plan.segments)} segment{'s' if len(plan.segments) != 1 else ''}"
+    under = sum(1 for s in plan.segments
+                if s.min_height_m is not None and s.min_height_m < plan.fit_min_height_m)
     lines = [f"Replay plan: {out_dir} ({count}, {seconds:.1f} s, from {plan.log}, for "
              f"{plan.target})", "Files", f"  {out_dir / 'plan.json'}",
              f"  {out_dir / 'controller.params'}", "", "Segments"]
-    rows = [("start", "length")]
-    rows += [(f"{s.t0:.1f} s", f"{len(s.roll_deg) / REPLAY_HZ:.1f} s") for s in plan.segments]
+    rows = [("start", "length", "lowest")]
+    rows += [(f"{s.t0:.1f} s", f"{len(s.roll_deg) / plan.sample_hz:.1f} s",
+              "-" if s.min_height_m is None else f"{s.min_height_m:.1f} m")
+             for s in plan.segments]
     lines += ["  " + line for line in _table(rows)]
+    lines += [f"  {under} of {len(plan.segments)} segments go under the fit's "
+              f"{plan.fit_min_height_m:g} m: their thrust is not judged"]
     lines += ["", "Skipped"]
     lines += [f"  {span_text(s['t0'], s['t1'])}  {s['reason']}" for s in plan.skipped] or [
         "  nothing"]
     lines += ["", "Notes"]
-    lines += [f"  {note}" for note in [*plan.notes, *notes]] or ["  nothing"]
+    lines += [f"  {note}" for note in [*plan.notes, *plan.controller_notes]] or ["  nothing"]
     return lines
 
 
@@ -647,7 +654,8 @@ def _replay_plan(args: argparse.Namespace) -> int:
         # one did (the physical arms belong to the export)
         controller, notes = controller_params(log.params, rotor_geometry(log.params, None),
                                               args.to)
-        write_plan(plan, controller, notes, args.out)
+        plan = replace(plan, controller_notes=notes)
+        write_plan(plan, controller, args.out)
     except (OSError, InputError, GeometryError, ReplayError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
@@ -658,7 +666,7 @@ def _replay_plan(args: argparse.Namespace) -> int:
     if args.quiet:
         _write(str(args.out))
     else:
-        for line in format_replay(plan, notes, args.out):
+        for line in format_replay(plan, args.out):
             _write(line)
     return EXIT_OK
 

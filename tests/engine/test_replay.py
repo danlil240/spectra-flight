@@ -11,6 +11,7 @@ import math
 import numpy as np
 import pytest
 
+from spectra_flight import __version__
 from spectra_flight.engine.pipeline import build_context
 from spectra_flight.engine.replay import (
     ALLOW,
@@ -19,6 +20,7 @@ from spectra_flight.engine.replay import (
     MIN_SEGMENT_S,
     REPLAY_FORMAT,
     REPLAY_HZ,
+    REPLAY_MIN_HEIGHT_M,
     REPLAY_VERSION,
     SEGMENT_S,
     Plan,
@@ -103,21 +105,24 @@ def test_segments_are_cut_from_the_setpoints(which, request):
 
 
 def test_the_hover_flight_gives_six_full_segments_and_its_remnant(hover_log):
-    """In the air from 8 to 110 s, above 3 m from 10.5 s (the climb: 0.75 m in its 1 s ramp,
-    then 1.5 m/s) to 107.5 s (the descent from 10.5 m at 102 s, the same way down); the logged
-    height is a 50 Hz running sum, its last sample above 3 m at 107.48 s. Six 15 s segments and
-    a 6.98 s remnant; the ground time and the climb and descent are skipped."""
+    """In the air from 8 to 110 s, above 1 m from 9.16 s (the climb: 0.75 m in its 1 s ramp,
+    then 1.5 m/s) to 108.82 s (the descent from 10.5 m at 102 s, the same way down); the logged
+    height is a 50 Hz running sum. Six 15 s segments and a 9.66 s remnant; the ground time and
+    the first and last metre are skipped. The first and the last segment go under the fit's
+    3 m and say so."""
     plan = _plan(hover_log)
     lengths = [len(s.roll_deg) / REPLAY_HZ for s in plan.segments]
-    assert lengths == pytest.approx([15.0] * 6 + [6.98])
-    assert plan.segments[0].t0 == pytest.approx(10.5, abs=0.03)
+    assert lengths == pytest.approx([15.0] * 6 + [9.66])
+    assert plan.segments[0].t0 == pytest.approx(9.16, abs=0.03)
     assert plan.segments[-1].thrust[0] == pytest.approx(0.5)  # the hover throttle
-    below = "below 3 m: taking off or landing"
+    below = "below 1 m: taking off or landing"
     assert [s["reason"] for s in plan.skipped] == [
         "on the ground", below, below, "on the ground"]
     assert [t for s in plan.skipped for t in (s["t0"], s["t1"])] == pytest.approx(
-        [5.0, 8.0, 8.0, 10.5, 107.48, 110.0, 110.0, 112.0])
-    assert plan.notes == []
+        [5.0, 8.0, 8.0, 9.16, 108.82, 110.0, 110.0, 112.0])
+    assert plan.notes == ["2 of 7 segments go under 3 m: their thrust is not judged"]
+    assert [s.min_height_m for s in plan.segments] == pytest.approx(
+        [1.005] + [10.5] * 5 + [1.005], abs=1e-3)
     heading = plan.segments[0].heading_deg
     att = hover_log.topics[("vehicle_attitude", 0)]
     i = np.searchsorted(att["timestamp"], plan.segments[0].t0, side="right") - 1
@@ -153,9 +158,9 @@ def test_segment_and_max_s_options_are_checked(hover_log):
         _plan(hover_log, max_s=0.0)
     with pytest.raises(ReplayError, match="max"):  # not even one segment would fit
         _plan(hover_log, max_s=10.0)
-    # 96.98 s above 3 m (10.5 to 107.48 s): nine 10 s segments and a 6.98 s remnant
+    # 99.66 s above 1 m (9.16 to 108.82 s): nine 10 s segments and a 9.66 s remnant
     short = _plan(hover_log, segment_s=10.0)
-    assert [len(s.roll_deg) for s in short.segments] == [500] * 9 + [349]
+    assert [len(s.roll_deg) for s in short.segments] == [500] * 9 + [483]
     assert not [s for s in short.skipped if s["reason"] == "shorter than 4 s"]
 
 
@@ -187,7 +192,8 @@ def test_controller_params_come_from_the_log(tmp_path, hover_log):
     assert any(n.startswith("IMU_GYRO_DNF_EN") for n in notes)
 
     values, notes = controller_params(params, rotor_geometry(params, None), "sih")
-    write_plan(_plan(hover_log), values, notes, tmp_path / "out")
+    write_plan(dataclasses.replace(_plan(hover_log), controller_notes=notes), values,
+               tmp_path / "out")
     text = (tmp_path / "out" / "controller.params").read_text(encoding="utf-8")
     lines = text.splitlines()
     assert "MC_ROLLRATE_P 0.15" in lines
@@ -249,33 +255,132 @@ def test_a_plus_layout_cannot_go_to_sih():
     assert values["CA_ROTOR2_PY"] == 0.2
 
 
-def test_plan_round_trip(tmp_path, hover_log):
-    plan = _plan(hover_log)
+PLAN_KEYS = ["format", "version", "engine_version", "log", "sha256", "target", "sample_hz",
+             "fit_min_height_m", "segments", "skipped", "notes", "controller_notes"]
+SEGMENT_KEYS = ["t0", "t1", "heading_deg", "min_height_m", "roll_deg", "pitch_deg", "yaw_deg",
+                "yaw_rate_deg_s", "thrust"]
+
+
+def test_plan_file_round_trip(tmp_path, hover_log):
+    plan = dataclasses.replace(_plan(hover_log), controller_notes=["MC_BAT_SCALE_EN: written 0"])
     out = tmp_path / "plan"
-    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, [], out)
+    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, out)
     path = out / "plan.json"
     assert read_plan(path) == plan
+    assert (plan.sample_hz, plan.fit_min_height_m) == (REPLAY_HZ, 3.0)
+    assert plan.engine_version == __version__
     raw = path.read_bytes()
     assert b"\r" not in raw
     data = json.loads(raw.decode("utf-8"))
-    assert list(data) == ["format", "version", "log", "sha256", "target", "segments", "skipped",
-                          "notes"]
+    assert list(data) == PLAN_KEYS
     assert (data["format"], data["version"]) == (REPLAY_FORMAT, REPLAY_VERSION)
-    assert list(data["segments"][0]) == ["t0", "t1", "heading_deg", "roll_deg", "pitch_deg",
-                                         "yaw_deg", "thrust"]
-    for key, value in (("format", "spectra-flight-export"), ("version", 2)):
+    assert REPLAY_VERSION == 2
+    assert data["controller_notes"] == ["MC_BAT_SCALE_EN: written 0"]
+    assert list(data["segments"][0]) == SEGMENT_KEYS
+    assert "# MC_BAT_SCALE_EN: written 0" in (out / "controller.params").read_text("utf-8")
+    for key, value in (("format", "spectra-flight-export"), ("version", 3)):
         bad = tmp_path / f"bad-{key}.json"
         bad.write_text(json.dumps({**data, key: value}), encoding="utf-8")
         with pytest.raises(ReplayError, match=key):
             read_plan(bad)
     # a second plan may go over the first; a folder of something else is refused
-    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, [], out)
+    write_plan(plan, {"MC_ROLLRATE_P": 0.15}, out)
     busy = tmp_path / "busy"
     busy.mkdir()
     (busy / "notes.txt").write_text("mine", encoding="utf-8")
     with pytest.raises(ReplayError, match="is not empty and holds no earlier replay plan"):
-        write_plan(plan, {}, [], busy)
+        write_plan(plan, {}, busy)
     assert [p.name for p in busy.iterdir()] == ["notes.txt"]
+
+
+VERSION_1_PLAN = """{
+  "format": "spectra-flight-replay",
+  "version": 1,
+  "log": "old.ulg",
+  "sha256": "@SHA@",
+  "target": "sih",
+  "segments": [
+    {"t0": 12.0, "t1": 12.08, "heading_deg": 5.0, "roll_deg": [0.0, 1.0, 2.0, 3.0],
+     "pitch_deg": [0.0, -1.0, -2.0, -3.0], "yaw_deg": [5.0, 5.0, 5.0, 5.0],
+     "thrust": [0.5, 0.5, 0.51, 0.52]}
+  ],
+  "skipped": [{"t0": 5.0, "t1": 12.0, "reason": "below 3 m: taking off or landing"}],
+  "notes": ["a note"]
+}
+""".replace("@SHA@", SHA)
+
+
+def test_a_version_1_plan_reads(tmp_path):
+    """Review Focus 1: a version 1 plan has no yaw rate, runs at 50 Hz, and all its segments are
+    above the fit's 3 m; a version 3 plan is refused naming its version."""
+    path = tmp_path / "plan.json"
+    path.write_text(VERSION_1_PLAN, encoding="utf-8")
+    plan = read_plan(path)
+    assert (plan.sample_hz, plan.fit_min_height_m) == (50.0, 3.0)
+    assert (plan.engine_version, plan.controller_notes) == ("", [])
+    assert plan.notes == ["a note"] and plan.log == "old.ulg"
+    (segment,) = plan.segments
+    assert segment.yaw_rate_deg_s == [0.0] * 4 and segment.min_height_m == 3.0
+    assert segment.thrust == [0.5, 0.5, 0.51, 0.52] and segment.t0 == 12.0
+    path.write_text(VERSION_1_PLAN.replace('"version": 1', '"version": 3'), encoding="utf-8")
+    with pytest.raises(ReplayError, match=r"version is 3.*versions 1 and 2"):
+        read_plan(path)
+    path.write_text(VERSION_1_PLAN.replace('"version": 1', '"version": 2'), encoding="utf-8")
+    with pytest.raises(ReplayError, match="not a replay plan"):  # version 2 states its keys
+        read_plan(path)
+
+
+def _with_yaw_rate(log, spans, rate=0.3):
+    """The log with vehicle_attitude_setpoint.yaw_sp_move_rate at rate (rad/s) over spans (log
+    time, s) and NaN elsewhere."""
+    key = ("vehicle_attitude_setpoint", 0)
+    topic = log.topics[key]
+    t = topic["timestamp"]
+    ff = np.full(len(t), np.nan)
+    for t0, t1 in spans:
+        ff[(t >= t0) & (t < t1)] = rate
+    return dataclasses.replace(log, topics={**log.topics, key: {**topic, "yaw_sp_move_rate": ff}})
+
+
+def test_the_yaw_rate_is_the_logs_feed_forward(hover_log):
+    plan = _plan(_with_yaw_rate(hover_log, [(12.0, 15.0)]))
+    first = plan.segments[0]
+    t = first.t0 + np.arange(len(first.thrust)) / REPLAY_HZ
+    rate = np.array(first.yaw_rate_deg_s)
+    inside = (t >= 12.0 + 0.02) & (t < 15.0 - 0.02)
+    assert inside.any() and (t < 12.0 - 0.02).any() and (t > 15.0 + 0.02).any()
+    assert rate[inside] == pytest.approx(17.1887, abs=1e-4)
+    assert (rate[(t < 12.0 - 0.02) | (t > 15.0 + 0.02)] == 0.0).all()
+    assert all(len(s.yaw_rate_deg_s) == len(s.thrust) for s in plan.segments)
+    # a log without the field: zeros
+    for segment in _plan(hover_log).segments:
+        assert segment.yaw_rate_deg_s == [0.0] * len(segment.thrust)
+
+
+def _at_height(log, peak_m):
+    """The log with its heights scaled so that the hover is at peak_m above the takeoff point."""
+    key = ("vehicle_local_position", 0)
+    topic = log.topics[key]
+    factor = peak_m / float((-topic["z"]).max())
+    return dataclasses.replace(log, topics={
+        **log.topics, key: {**topic, "z": topic["z"] * factor, "dist_bottom": topic["dist_bottom"]
+                            * factor}})
+
+
+def test_a_low_flight_is_replayable(hover_log):
+    """Review Focus 3: a flight that hovers at 2 m has segments, each recording a lowest height
+    between 1 and the fit's 3 m, and the plan says their thrust is not judged; at 0.8 m nothing
+    is above the 1 m, and the error says so."""
+    plan = _plan(_at_height(hover_log, 2.0))
+    assert plan.segments and plan.fit_min_height_m == 3.0
+    for segment in plan.segments:
+        assert segment.min_height_m is not None and 1.0 <= segment.min_height_m < 3.0
+    assert f"{len(plan.segments)} of {len(plan.segments)} segments go under 3 m" in " ".join(
+        plan.notes)
+    assert "their thrust is not judged" in plan.notes[-1]
+    assert "below 1 m: taking off or landing" in {s["reason"] for s in plan.skipped}
+    with pytest.raises(ReplayError, match="below 1 m"):
+        _plan(_at_height(hover_log, 0.8))
 
 
 def test_nothing_to_replay():
@@ -333,17 +438,17 @@ def _height(log, t):
 def test_segments_stay_above_the_minimum_height(which, request):
     """The land detector says "in the air" while the ground still holds the vehicle: a takeoff's
     thrust ramp and a touchdown are not replayed. No segment starts before the vehicle is above
-    the model fit's minimum height (3 m without a vehicle file) or ends after it sinks below."""
+    REPLAY_MIN_HEIGHT_M (1 m) or ends after it sinks below."""
     log = request.getfixturevalue(which)
     plan = _plan(log)
     for seg in plan.segments:
         t = seg.t0 + np.arange(len(seg.roll_deg) + 1) / REPLAY_HZ
-        assert _height(log, t).min() >= 3.0 - 1e-9, (seg.t0, seg.t1)
-    below = [s for s in plan.skipped if s["reason"] == "below 3 m: taking off or landing"]
+        assert _height(log, t).min() >= REPLAY_MIN_HEIGHT_M - 1e-9, (seg.t0, seg.t1)
+    below = [s for s in plan.skipped if s["reason"] == "below 1 m: taking off or landing"]
     assert len(below) == 2  # the climb and the descent
     # the first segment starts with the first height sample above the limit
     pos = log.topics[("vehicle_local_position", 0)]
-    above = pos["timestamp"][_height(log, pos["timestamp"]) >= 3.0]
+    above = pos["timestamp"][_height(log, pos["timestamp"]) >= REPLAY_MIN_HEIGHT_M]
     first = above[above > build_context(log).segments.in_air[0].t0][0]
     assert plan.segments[0].t0 == pytest.approx(first, abs=1e-3)
     assert below[0]["t1"] == pytest.approx(first, abs=1e-3)
@@ -356,7 +461,7 @@ def test_without_a_height_the_in_air_rule_stands_and_is_noted(hover_log):
     assert plan.segments[0].t0 == pytest.approx(8.0)  # the land detector's takeoff
     assert not [s for s in plan.skipped if s["reason"].startswith("below")]
     assert len(plan.notes) == 1 and "no height above takeoff" in plan.notes[0]
-    assert "3 m" in plan.notes[0]
+    assert "1 m" in plan.notes[0]
 
 
 def test_without_normalised_motor_commands_the_saturation_rule_is_noted(hover_log):
@@ -369,20 +474,22 @@ def test_without_normalised_motor_commands_the_saturation_rule_is_noted(hover_lo
     log = dataclasses.replace(hover_log, topics={
         **{k: v for k, v in hover_log.topics.items() if k[0] != "actuator_motors"}, **pwm})
     plan = _plan(log)
-    assert plan.notes == ["the log's motor outputs are not normalised commands "
-                          "(actuator_motors): a saturated motor was not looked for, and a "
-                          "segment may hold one"], plan.notes
+    looked = [n for n in plan.notes if "saturated" in n]  # (not the notes on low segments)
+    assert looked == ["the log's motor outputs are not normalised commands "
+                      "(actuator_motors): a saturated motor was not looked for, and a "
+                      "segment may hold one"], plan.notes
     bare = dataclasses.replace(hover_log, topics={
         k: v for k, v in hover_log.topics.items() if k[0] != "actuator_motors"})
-    assert _plan(bare).notes == ["the log has no motor outputs: a saturated motor was not "
-                                 "looked for, and a segment may hold one"]
-    assert _plan(hover_log).notes == []
+    assert [n for n in _plan(bare).notes if "saturated" in n] == [
+        "the log has no motor outputs: a saturated motor was not looked for, and a segment may "
+        "hold one"]
+    assert [n for n in _plan(hover_log).notes if "saturated" in n] == []
 
 
 def test_a_remnant_under_one_sample_is_not_a_stretch(hover_log):
     """The 50 Hz grid leaves 16 ms between a segment's end and the setpoints' gap: not a stretch
     anyone could fly, and not listed as one ("50.0-50.0 s shorter than 4 s")."""
-    plan = _plan(_without_setpoints(hover_log, 50.0, 53.0), segment_s=39.48)
+    plan = _plan(_without_setpoints(hover_log, 50.0, 53.0), segment_s=40.82)
     assert plan.segments[0].t1 == pytest.approx(49.98)
     assert all(s["t1"] - s["t0"] >= 1.0 / REPLAY_HZ for s in plan.skipped), plan.skipped
     assert "no attitude setpoint for 3.0 s" in {s["reason"] for s in plan.skipped}

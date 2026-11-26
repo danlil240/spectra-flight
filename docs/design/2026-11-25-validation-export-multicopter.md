@@ -548,6 +548,24 @@ windows). A stretch without attitude setpoints is skipped with its reason in the
 minimum height (`min_height`, 3 m on SIH); the stretch below is skipped with "below N m: taking
 off or landing". Replaying a takeoff's thrust (0.12 to 0.3 of full against a hover's 0.49) at
 60 m drops the simulated vehicle while the real one stood on the ground.
+2026-11-26, Task 1 of plan 3 (C-1): a flight is replayable above 1 m
+(`REPLAY_MIN_HEIGHT_M = 1.0`), not the fit's 3 m: a flight that never rose above 3 m (the
+SIH hover at 2 m, a low flight of a real vehicle) has a plan. Each segment records its lowest
+height above the takeoff point (`min_height_m`; null when the log has no height), the plan
+records the fit's minimum height (`fit_min_height_m`, `min_height(ctx)`, 3 m by default), and
+the plan's notes say how many segments go under it ("N of M segments go under 3 m: their
+thrust is not judged"). Compare (a later task) keeps a segment that went under the fit's
+minimum height out of the thrust fit.
+2026-11-26, Task 1 of plan 3 (C-3): plan format version 2 keeps degrees: the yaw rate is
+`yaw_rate_deg_s`, beside `yaw_deg`, samples at `sample_hz` of the log's
+`vehicle_attitude_setpoint.yaw_sp_move_rate` held as the controller holds it (0 where NaN or
+absent). The key order is `format`, `version`, `engine_version`, `log`, `sha256`, `target`,
+`sample_hz`, `fit_min_height_m`, `segments` (`t0`, `t1`, `heading_deg`, `min_height_m`,
+`roll_deg`, `pitch_deg`, `yaw_deg`, `yaw_rate_deg_s`, `thrust`), `skipped`, `notes`,
+`controller_notes` (also the comments of `controller.params`). A version 1 plan still reads, as
+one with no yaw rate at 50 Hz (`min_height_m` and `fit_min_height_m` 3, no engine version, no
+controller notes); another version is refused naming it. `replay_lib.py` reads both and takes
+the rate from the plan.
 
 ### Flying a replay
 

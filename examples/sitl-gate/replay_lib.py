@@ -21,11 +21,12 @@ import math
 import sys
 
 REPLAY_ALTITUDE_M, BAND_M, SETTLE_S = 60.0, (15.0, 150.0), 3.0
-# The plan's sample rate, format and version: replay.py's, which this file cannot import
-# (plan.json does not state its rate); tests/test_sitl_gate_scripts.py holds the two together
-REPLAY_HZ = 50.0
-PLAN_FORMAT, PLAN_VERSION = "spectra-flight-replay", 1
-SAMPLE_KEYS = ("roll_deg", "pitch_deg", "yaw_deg", "thrust")
+# The plan's format and versions: replay.py's, which this file cannot import;
+# tests/test_sitl_gate_scripts.py holds the two together. The sample rate is the plan's own
+# (plan["sample_hz"]); a version 1 plan has none and ran at 50 Hz.
+PLAN_FORMAT, PLAN_VERSIONS = "spectra-flight-replay", (1, 2)
+SAMPLE_KEYS = ("roll_deg", "pitch_deg", "yaw_deg", "thrust", "yaw_rate_deg_s")
+V1_HZ, V1_FIT_MIN_HEIGHT_M = 50.0, 3.0
 # fly.py's time limits, which flight_time_s adds up: the climb to REPLAY_ALTITUDE_M, each
 # reposition over the takeoff point (a segment flown at 8 m/s ends about 120 m away), and the
 # return and landing.
@@ -35,8 +36,10 @@ LAND_S = 210.0
 
 
 def load_plan(path: str) -> dict:
-    """The plan of plan.json. ValueError naming what is wrong: not JSON, another format or
-    version, no segments, a segment without a key fly.py uses, or sample lists of unequal or no
+    """The plan of plan.json, a version 1 plan with the defaults of version 2 (50 Hz, no yaw
+    rate, segments above the fit's 3 m, no engine version or controller notes). ValueError naming
+    what is wrong: not JSON, another format or version, no segments, a segment without a key
+    fly.py uses, a sample rate that is not a positive number, or sample lists of unequal or no
     length. A key it does not use is not refused."""
     try:
         with open(path, encoding="utf-8") as f:
@@ -47,13 +50,24 @@ def load_plan(path: str) -> dict:
         raise ValueError(f"{path}: not a replay plan")
     if plan.get("format") != PLAN_FORMAT:
         raise ValueError(f"{path}: format is {plan.get('format')!r}, not {PLAN_FORMAT!r}")
-    if plan.get("version") != PLAN_VERSION:
-        raise ValueError(f"{path}: version is {plan.get('version')!r}, not {PLAN_VERSION}")
+    version = plan.get("version")
+    if isinstance(version, bool) or version not in PLAN_VERSIONS:
+        raise ValueError(f"{path}: version is {version!r}, not one of {list(PLAN_VERSIONS)}")
     if not isinstance(plan.get("target"), str):
         raise ValueError(f"{path}: no target")
     segments = plan.get("segments")
     if not isinstance(segments, list) or not segments:
         raise ValueError(f"{path}: no segments")
+    if version == 1:
+        plan.update(sample_hz=V1_HZ, fit_min_height_m=V1_FIT_MIN_HEIGHT_M, engine_version="",
+                    controller_notes=[])
+        for segment in segments:
+            if isinstance(segment, dict) and isinstance(segment.get("thrust"), list):
+                segment["yaw_rate_deg_s"] = [0.0] * len(segment["thrust"])
+                segment["min_height_m"] = V1_FIT_MIN_HEIGHT_M
+    hz = plan.get("sample_hz")
+    if isinstance(hz, bool) or not isinstance(hz, (int, float)) or not 0.0 < hz < math.inf:
+        raise ValueError(f"{path}: sample_hz is {hz!r}, not a positive number")
     for k, segment in enumerate(segments):
         if not isinstance(segment, dict):
             raise ValueError(f"{path}: segment {k} is not an object")
@@ -75,14 +89,15 @@ def samples(segment: dict) -> int:
     return len(segment["thrust"])
 
 
-def duration_s(segment: dict, hz: float = REPLAY_HZ) -> float:
+def duration_s(segment: dict, hz: float) -> float:
     """The segment's length: its samples, each held 1/hz."""
     return samples(segment) / hz
 
 
-def setpoint(segment: dict, t: float, hz: float) -> tuple[float, float, float, float]:
-    """Roll, pitch, yaw (deg) and thrust (0 to 1) at t seconds into the segment: the sample
-    held at that time (sample k covers k/hz to (k+1)/hz), the last one past the end."""
+def setpoint(segment: dict, t: float, hz: float) -> tuple[float, float, float, float, float]:
+    """Roll, pitch, yaw (deg), thrust (0 to 1) and yaw rate (deg/s) at t seconds into the
+    segment: the sample held at that time (sample k covers k/hz to (k+1)/hz), the last one past
+    the end."""
     k = min(max(int(math.floor(t * hz + 1e-9)), 0), samples(segment) - 1)
     return tuple(float(segment[key][k]) for key in SAMPLE_KEYS)
 
@@ -111,7 +126,8 @@ def merge_params(*texts: str) -> str:
 def flight_time_s(plan: dict) -> float:
     """The replay's flight time at most, from fly.py's limits: the takeoff, each segment with
     its reposition and settle, the return over the takeoff point and the landing."""
-    each = sum(duration_s(s) + RETURN_S + SETTLE_S for s in plan["segments"])
+    hz = plan["sample_hz"]
+    each = sum(duration_s(s, hz) + RETURN_S + SETTLE_S for s in plan["segments"])
     return TAKEOFF_S + each + RETURN_S + LAND_S
 
 

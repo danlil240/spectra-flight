@@ -4,14 +4,16 @@ and the log's own controller parameters, so that the simulated attitude and rate
 real vehicle's.
 
 A plan belongs to a log, never to a model: the same plan is flown against the stock simulator
-and against an export. Replayable time is in the air and above the model fit's minimum height
-(the land detector calls a takeoff's thrust ramp and a touchdown "in the air", while the ground
-still holds the vehicle), with the attitude setpoint logged (no gap over SETPOINT_GAP_S), not in
-ACRO (a rate-controlled stretch has no attitude setpoint to replay) and with no motor saturated;
-every other stretch is skipped with its reason. The setpoints are
-held onto a REPLAY_HZ grid as the controller holds them; the angles are the ZYX Euler angles of
-`q_d` in degrees and the thrust is the collective of `thrust_body`, as flown (the anti-goal:
-no height controller hides a thrust error).
+and against an export. Replayable time is in the air and above REPLAY_MIN_HEIGHT_M (the
+land detector calls a takeoff's thrust ramp and a touchdown "in the air", while the ground
+still holds the vehicle); a segment records its lowest height, and the comparison keeps one that
+went under the model fit's minimum height out of the thrust fit. Also with the attitude setpoint
+logged (no gap over SETPOINT_GAP_S), not in ACRO (a rate-controlled stretch has no attitude
+setpoint to replay) and with no motor saturated; every other stretch is skipped with its reason.
+The setpoints are held onto a REPLAY_HZ grid as the controller holds them; the angles are the
+ZYX Euler angles of `q_d` in degrees, the yaw rate is the log's feed-forward (`yaw_sp_move_rate`)
+in degrees per second, and the thrust is the collective of `thrust_body`, as flown (the
+anti-goal: no height controller hides a thrust error).
 
 This module writes files; it never starts a simulator.
 """
@@ -27,6 +29,8 @@ from pathlib import Path
 
 import numpy as np
 
+from spectra_flight import __version__
+
 from . import topic_map
 from .analyzers.base import AnalysisContext
 from .analyzers.drag.samples import min_height, stacked
@@ -38,7 +42,9 @@ from .model_file import write_text_atomic
 from .rotors import RotorGeometry
 from .signals import parse_ref
 
-REPLAY_FORMAT, REPLAY_VERSION = "spectra-flight-replay", 1
+REPLAY_FORMAT, REPLAY_VERSION = "spectra-flight-replay", 2
+READ_VERSIONS = (1, 2)  # a version 1 plan reads as one with no yaw rate, at 50 Hz
+REPLAY_MIN_HEIGHT_M = 1.0  # a flight is replayable above this height over the takeoff point
 REPLAY_HZ, SEGMENT_S, MAX_S, MIN_SEGMENT_S = 50.0, 15.0, 300.0, 4.0
 SETPOINT_GAP_S = 0.2  # a longer gap between attitude setpoints is not replayed
 TARGET_VERSION = "PX4 v1.15.4"
@@ -48,7 +54,7 @@ _MAX_ROTORS = 12  # motors.output0..11
 REQUIRED_TOPICS: set[str] = topic_map.topics_for([
     *(f"attitude_setpoint.q{i}" for i in range(4)), "attitude_setpoint.thrust_z",
     *(f"attitude.q{i}" for i in range(4)), *(f"motors.output{i}" for i in range(_MAX_ROTORS)),
-    "position.z",
+    "position.z", "attitude_setpoint.yaw_sp_move_rate",
 ])
 
 # The parameters that shape the attitude and rate loops, as exact names and fnmatch patterns.
@@ -105,6 +111,8 @@ class Segment:
     pitch_deg: list[float]
     yaw_deg: list[float]
     thrust: list[float]  # 0..1; sample k is at t0 + k / REPLAY_HZ
+    yaw_rate_deg_s: list[float]  # the log's yaw_sp_move_rate, held; 0 where NaN or absent
+    min_height_m: float | None  # its lowest height above the takeoff point; None: no height
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,10 @@ class Plan:
     segments: list[Segment]
     skipped: list[dict]  # {"t0", "t1", "reason"}
     notes: list[str] = field(default_factory=list)  # what the reader of the plan should know
+    sample_hz: float = REPLAY_HZ
+    fit_min_height_m: float = 3.0  # min_height(ctx): under it a segment's thrust is not judged
+    engine_version: str = ""
+    controller_notes: list[str] = field(default_factory=list)  # controller_params' notes
 
 
 def _sig(value: float) -> float:
@@ -252,16 +264,25 @@ def _partition(timeline: Sequence[Span], bad: list[tuple[int, list[Span]]]
     return pieces
 
 
-def _low(ctx: AnalysisContext, h_min: float) -> list[Span] | None:
-    """The spans below h_min above the takeoff point (as the model's samples apply it: the
-    logged local position's height against its value at the first takeoff), each from the last
-    sample above to the next sample above; None when the log has no height to apply it to."""
+def _heights(ctx: AnalysisContext) -> tuple[np.ndarray, np.ndarray] | None:
+    """(times, height above the takeoff point) of the logged local position, the height against
+    its value at the first takeoff (as the model's samples apply it); None when the log has no
+    height."""
     height_ned = stacked(ctx, ["position.z"])
     if height_ned is None or not ctx.segments.in_air:
         return None
     t, z = height_ned[0], height_ned[1][:, 0]
     z0 = float(np.interp(ctx.segments.in_air[0].t0, t, z))
-    low = -(z - z0) < h_min
+    return t, -(z - z0)
+
+
+def _low(heights: tuple[np.ndarray, np.ndarray] | None, h_min: float) -> list[Span] | None:
+    """The spans below h_min above the takeoff point, each from the last sample above to the
+    next sample above; None when the log has no height to apply it to."""
+    if heights is None:
+        return None
+    t, h = heights
+    low = h < h_min
     edges = np.diff(np.concatenate([[0], low.astype(np.int8), [0]]))
     spans = []
     for i, j in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1), strict=True):
@@ -271,9 +292,19 @@ def _low(ctx: AnalysisContext, h_min: float) -> list[Span] | None:
     return spans
 
 
-def _reason(kind: int, t0: float, t1: float, h_min: float) -> str:
+def _lowest(heights: tuple[np.ndarray, np.ndarray] | None, t0: float, t1: float) -> float | None:
+    """The lowest height over [t0, t1]: the samples inside it and the interpolated ends."""
+    if heights is None:
+        return None
+    t, h = heights
+    inside = h[(t >= t0) & (t <= t1)]
+    ends = np.interp([t0, t1], t, h)
+    return float(min(inside.min(initial=math.inf), ends.min()))
+
+
+def _reason(kind: int, t0: float, t1: float) -> str:
     if kind == _LOW:
-        return f"below {h_min:g} m: taking off or landing"
+        return f"below {REPLAY_MIN_HEIGHT_M:g} m: taking off or landing"
     if kind == _NO_SETPOINT:
         return f"no attitude setpoint for {t1 - t0:.1f} s"
     return _REASONS[kind]
@@ -286,18 +317,41 @@ def _skip(t0: float, t1: float, reason: str) -> dict:
 # --- the plan ----------------------------------------------------------------------------
 
 
+def _yaw_rate(ctx: AnalysisContext) -> tuple[np.ndarray, np.ndarray] | None:
+    """(times, the setpoint's yaw rate in rad/s, NaN, PX4's "none", read as 0); None when the
+    log has no yaw_sp_move_rate."""
+    signal = topic_map.get(ctx.log, "attitude_setpoint.yaw_sp_move_rate")
+    if signal is None or len(signal.t) == 0:
+        return None
+    t = np.asarray(signal.t, dtype=np.float64)
+    ok = np.isfinite(t)
+    return t[ok], np.nan_to_num(np.asarray(signal.y, dtype=np.float64)[ok], posinf=0.0,
+                                neginf=0.0)
+
+
 def _segment(t0: float, n: int, t_sp: np.ndarray, q_d: np.ndarray, thrust_z: np.ndarray,
-             heading: tuple[np.ndarray, np.ndarray]) -> Segment:
+             heading: tuple[np.ndarray, np.ndarray],
+             yaw_rate: tuple[np.ndarray, np.ndarray] | None,
+             heights: tuple[np.ndarray, np.ndarray] | None) -> Segment:
     times = t0 + np.arange(n) / REPLAY_HZ
     i = held(t_sp, times)
     roll, pitch, yaw = euler_deg(q_d[:, i])
     thrust = np.clip(-thrust_z[i], 0.0, 1.0)
     t_att, q_att = heading
     yaw0 = euler_deg(q_att[:, held(t_att, np.array([t0]))])[2][0]
+    if yaw_rate is None or len(yaw_rate[0]) == 0:
+        rate = np.zeros(n)
+    else:
+        t_rate, ff = yaw_rate
+        rate = np.where(times < t_rate[0], 0.0, np.degrees(ff[held(t_rate, times)]))
+    t1 = _sig_down(t0 + n / REPLAY_HZ)
+    lowest = _lowest(heights, t0, t1)
     return Segment(
-        t0=t0, t1=_sig_down(t0 + n / REPLAY_HZ), heading_deg=_wrap_deg(_sig(yaw0)),
+        t0=t0, t1=t1, heading_deg=_wrap_deg(_sig(yaw0)),
         roll_deg=[_sig(v) for v in roll], pitch_deg=[_sig(v) for v in pitch],
-        yaw_deg=[_wrap_deg(_sig(v)) for v in yaw], thrust=[_sig(v) for v in thrust])
+        yaw_deg=[_wrap_deg(_sig(v)) for v in yaw], thrust=[_sig(v) for v in thrust],
+        yaw_rate_deg_s=[_sig(v) for v in rate],
+        min_height_m=None if lowest is None else _sig(lowest))
 
 
 def _activity(segment: Segment) -> float:
@@ -340,12 +394,13 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     whole = (timeline[0][0], timeline[-1][1])
     t_sp, q_d, thrust_z = setpoints(ctx)
     covered = _covered(t_sp)
-    h_min = min_height(ctx)
-    low = _low(ctx, h_min)
+    fit_min = min_height(ctx)
+    heights = _heights(ctx)
+    low = _low(heights, REPLAY_MIN_HEIGHT_M)
     notes = [] if low is not None or not flight.in_air else [
-        f"the log has no height above takeoff (vehicle_local_position.z): the {h_min:g} m "
-        "minimum was not applied, only the land detector's in-air time; a segment may hold a "
-        "takeoff or a landing"]
+        "the log has no height above takeoff (vehicle_local_position.z): the "
+        f"{REPLAY_MIN_HEIGHT_M:g} m minimum was not applied, only the land detector's in-air "
+        "time; a segment may hold a takeoff or a landing"]
     saturated, saturation_note = _saturated(ctx)
     if saturation_note is not None:
         notes.append(saturation_note)
@@ -362,7 +417,7 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     stretches: list[Span] = []
     for t0, t1, kind in _partition(timeline, bad):
         if kind is not None:
-            skipped.append(_skip(t0, t1, _reason(kind, t0, t1, h_min)))
+            skipped.append(_skip(t0, t1, _reason(kind, t0, t1)))
         elif t1 - t0 < MIN_SEGMENT_S:
             skipped.append(_skip(t0, t1, _SHORT))
         else:
@@ -371,6 +426,7 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     segments: list[Segment] = []
     if stretches:
         heading = _attitude(ctx)
+        yaw_rate = _yaw_rate(ctx)
         full = int(round(segment_s * REPLAY_HZ))
         for a, b in stretches:
             start = a
@@ -383,7 +439,8 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
                     if b - start >= 1.0 / REPLAY_HZ:
                         skipped.append(_skip(start, b, _SHORT))
                     break
-                segments.append(_segment(t0, n, t_sp, q_d, thrust_z, heading))
+                segments.append(
+                    _segment(t0, n, t_sp, q_d, thrust_z, heading, yaw_rate, heights))
                 start = t0 + n / REPLAY_HZ
                 if n < full:
                     break
@@ -407,8 +464,13 @@ def plan_replay(ctx: AnalysisContext, log_name: str, sha256: str, target: str,
     if not segments:
         listed = "; ".join(f"{span_text(s['t0'], s['t1'])}: {s['reason']}" for s in skipped)
         raise ReplayError(f"{log_name}: nothing to replay: {listed or 'the log is empty'}")
+    under = sum(1 for s in segments if s.min_height_m is not None and s.min_height_m < fit_min)
+    if under:
+        notes.append(f"{under} of {len(segments)} segments go under {fit_min:g} m: their thrust "
+                     "is not judged")
     return Plan(log=log_name, sha256=sha256, target=target, segments=segments, skipped=skipped,
-                notes=notes)
+                notes=notes, sample_hz=REPLAY_HZ, fit_min_height_m=fit_min,
+                engine_version=__version__)
 
 
 # --- the controller's parameters -----------------------------------------------------------
@@ -493,14 +555,18 @@ def _plan_json(plan: Plan) -> str:
         return f"@@{len(lists) - 1}@@"
 
     data = {
-        "format": REPLAY_FORMAT, "version": REPLAY_VERSION, "log": plan.log,
-        "sha256": plan.sha256, "target": plan.target,
+        "format": REPLAY_FORMAT, "version": REPLAY_VERSION,
+        "engine_version": plan.engine_version, "log": plan.log, "sha256": plan.sha256,
+        "target": plan.target, "sample_hz": plan.sample_hz,
+        "fit_min_height_m": plan.fit_min_height_m,
         "segments": [{"t0": s.t0, "t1": s.t1, "heading_deg": s.heading_deg,
+                      "min_height_m": s.min_height_m,
                       "roll_deg": put(s.roll_deg), "pitch_deg": put(s.pitch_deg),
-                      "yaw_deg": put(s.yaw_deg), "thrust": put(s.thrust)}
+                      "yaw_deg": put(s.yaw_deg), "yaw_rate_deg_s": put(s.yaw_rate_deg_s),
+                      "thrust": put(s.thrust)}
                      for s in plan.segments],
         "skipped": [{"t0": s["t0"], "t1": s["t1"], "reason": s["reason"]} for s in plan.skipped],
-        "notes": list(plan.notes),
+        "notes": list(plan.notes), "controller_notes": list(plan.controller_notes),
     }
     text = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
     for k, values in enumerate(lists):
@@ -508,10 +574,10 @@ def _plan_json(plan: Plan) -> str:
     return text + "\n"
 
 
-def _params_text(plan: Plan, controller: Mapping[str, float], notes: Sequence[str]) -> str:
+def _params_text(plan: Plan, controller: Mapping[str, float]) -> str:
     lines = [f"# {TARGET_VERSION} controller parameters of {plan.log} (sha256 {plan.sha256}), "
              f"for a replay on {plan.target}, written by spectra-flight replay-plan"]
-    lines += [f"# {note}" for note in notes]
+    lines += [f"# {note}" for note in plan.controller_notes]
     lines += [f"{name} {_fmt(value)}" for name, value in controller.items()]
     return "\n".join(lines) + "\n"
 
@@ -534,14 +600,15 @@ def _check_out(out_dir: Path) -> None:
                           f"{PLAN_FILE} of format {REPLAY_FORMAT}): choose another folder")
 
 
-def write_plan(plan: Plan, controller: dict[str, float], notes: list[str], out_dir: Path) -> None:
-    """Write plan.json and controller.params (the notes as comments at the top) to out_dir.
+def write_plan(plan: Plan, controller: dict[str, float], out_dir: Path) -> None:
+    """Write plan.json and controller.params (the plan's controller notes as comments at the
+    top) to out_dir.
     Raises ReplayError when the folder is not empty and holds no earlier plan; nothing is
     written then. OSError when a file cannot be written."""
     out_dir = Path(out_dir)
     _check_out(out_dir)
     plan_text = _plan_json(plan)
-    params_text = _params_text(plan, controller, notes)
+    params_text = _params_text(plan, controller)
     out_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(out_dir / PLAN_FILE, plan_text)
     write_text_atomic(out_dir / PARAMS_FILE, params_text)
@@ -551,6 +618,10 @@ def _floats(values) -> list[float]:
     if not isinstance(values, list):
         raise TypeError("a sample list is not a list")
     return [float(v) for v in values]
+
+
+def _optional(value) -> float | None:
+    return None if value is None else float(value)
 
 
 def read_plan(path: Path) -> Plan:
@@ -565,22 +636,34 @@ def read_plan(path: Path) -> Plan:
         raise ReplayError(f"{path}: not a replay plan")
     if data.get("format") != REPLAY_FORMAT:
         raise ReplayError(f"{path}: format is {data.get('format')!r}, not {REPLAY_FORMAT!r}")
-    if data.get("version") != REPLAY_VERSION:
-        raise ReplayError(f"{path}: version is {data.get('version')!r}; this spectra-flight "
-                          f"reads version {REPLAY_VERSION}")
+    version = data.get("version")
+    if isinstance(version, bool) or version not in READ_VERSIONS:
+        raise ReplayError(f"{path}: version is {version!r}; this spectra-flight reads versions "
+                          f"{' and '.join(str(v) for v in READ_VERSIONS)}")
+    v1 = version == 1
     try:
         segments = [Segment(t0=float(s["t0"]), t1=float(s["t1"]),
                             heading_deg=float(s["heading_deg"]),
                             roll_deg=_floats(s["roll_deg"]), pitch_deg=_floats(s["pitch_deg"]),
-                            yaw_deg=_floats(s["yaw_deg"]), thrust=_floats(s["thrust"]))
+                            yaw_deg=_floats(s["yaw_deg"]), thrust=_floats(s["thrust"]),
+                            yaw_rate_deg_s=[0.0] * len(s["thrust"]) if v1
+                            else _floats(s["yaw_rate_deg_s"]),
+                            min_height_m=3.0 if v1 else _optional(s["min_height_m"]))
                     for s in data["segments"]]
         skipped = [{"t0": float(s["t0"]), "t1": float(s["t1"]), "reason": str(s["reason"])}
                    for s in data["skipped"]]
         notes = data["notes"]
         if not isinstance(notes, list):
             raise TypeError("notes is not a list")
+        controller_notes = [] if v1 else data["controller_notes"]
+        if not isinstance(controller_notes, list):
+            raise TypeError("controller_notes is not a list")
         return Plan(log=str(data["log"]), sha256=str(data["sha256"]),
                     target=str(data["target"]), segments=segments, skipped=skipped,
-                    notes=[str(n) for n in notes])
+                    notes=[str(n) for n in notes],
+                    sample_hz=50.0 if v1 else float(data["sample_hz"]),
+                    fit_min_height_m=3.0 if v1 else float(data["fit_min_height_m"]),
+                    engine_version="" if v1 else str(data["engine_version"]),
+                    controller_notes=[str(n) for n in controller_notes])
     except (KeyError, TypeError, ValueError) as exc:
         raise ReplayError(f"{path}: not a replay plan: {type(exc).__name__}: {exc}") from exc

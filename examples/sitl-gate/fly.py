@@ -531,18 +531,19 @@ async def reposition(drone: System, state: dict, home, heading_deg: float) -> No
         await asyncio.sleep(0.1)
 
 
-async def replay_segment(drone: System, state: dict, number: int, segment: dict) -> None:
-    """Offboard attitude and thrust setpoints through the segment's samples, sent at
-    REPLAY_HZ and paced by the autopilot's clock (the attitude telemetry's timestamp): the
-    sample is the one held at the autopilot's time since the start, never a count of sends.
+async def replay_segment(drone: System, state: dict, number: int, segment: dict,
+                         hz: float) -> None:
+    """Offboard attitude and thrust setpoints through the segment's samples, sent at hz (the
+    plan's sample rate; its yaw rate is not sent yet) and paced by the autopilot's clock (the
+    attitude telemetry's timestamp): the sample is the one held at the autopilot's time since
+    the start, never a count of sends.
     SIH does not keep the wall clock exactly (about 2 % slow in the smoke run), and the log,
     which the comparison reads, is in the autopilot's time. Cut short outside the height band;
     then Hold."""
     import replay_lib as rl
 
-    hz = rl.REPLAY_HZ
     length = rl.duration_s(segment, hz)
-    await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, 0.0, hz)))
+    await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, 0.0, hz)[:4]))
     await drone.offboard.start()  # returns once PX4 has accepted Offboard: the clock starts
     loop = asyncio.get_running_loop()
     start = loop.time()
@@ -561,7 +562,7 @@ async def replay_segment(drone: System, state: dict, number: int, segment: dict)
         if rl.outside_band(height):
             cut = (elapsed, height)
             break
-        await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, elapsed, hz)))
+        await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, elapsed, hz)[:4]))
         tick += 1
         await asyncio.sleep(max(0.0, start + tick / hz - loop.time()))
     await drone.offboard.stop()  # MAVSDK puts PX4 in Hold
@@ -580,7 +581,7 @@ async def fly_replay(drone: System, home, plan: dict) -> None:
     for name, setter in (("attitude", drone.telemetry.set_rate_attitude_euler),
                          ("position", drone.telemetry.set_rate_position)):
         try:
-            await setter(rl.REPLAY_HZ)
+            await setter(plan["sample_hz"])
         except Exception as exc:  # the default rate holds too, if less tightly
             log(f"{name} telemetry rate not set: {exc}")
     tasks = [asyncio.create_task(track_position(drone, state)),
@@ -600,7 +601,7 @@ async def fly_replay(drone: System, home, plan: dict) -> None:
         for number, segment in enumerate(segments):
             await reposition(drone, state, home, float(segment["heading_deg"]))
             await asyncio.sleep(rl.SETTLE_S)
-            await replay_segment(drone, state, number, segment)
+            await replay_segment(drone, state, number, segment, plan["sample_hz"])
         await reposition(drone, state, home, float(segments[-1]["heading_deg"]))
         log("segments done")
     finally:
