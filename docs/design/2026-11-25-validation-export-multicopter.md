@@ -412,7 +412,10 @@ model's `sha256`, the engine version, the target and its version, `values`, `ass
 `dropped`, and the validation summary when `MODEL.validation.json` is beside the model and
 names that `sha256`, else the line "not validated: no hold-out score for this model". It
 prints the assumed and dropped parts on stdout. Exit 0, 2 or 3 as elsewhere; `--list` prints
-the registered targets.
+the registered targets. 2026-11-26, final review: a mass (`--mass-kg` or the model's) or a
+required coefficient that is not a positive number, and a `--thr-mdl-fac` outside 0 to 1, exit
+2 naming the value, nothing written (`--mass-kg -1` wrote `SIH_MASS -1`, 0 was an internal
+error).
 
 **Ratios to physical values** (`physical.py`, shared by both exporters). A simulated vehicle
 moves the same for any mass when every ratio is kept, so a missing measurement is replaced by
@@ -438,6 +441,10 @@ a stated nominal value and the ratios are honoured exactly (Claude's call):
   not the vehicle's; motion is.
 - Measured inertia in the model (`source: measured`) is exported as measured, and the
   effectiveness then fixes `T_max · arm` consistency only through the model's own check.
+  2026-11-26, final review (the [record](2026-11-25-validation-export-multicopter-record.md)'s
+  R-38): only with a given or modelled mass. With the nominal mass every inertia comes from the
+  effectiveness, and a measured one is listed under `assumed` as not used, with its value: with
+  a nominal mass it would break `T_max / I_xx = eff_x`, the ratio the simulation must keep.
 
 **The thrust curve.** Neither target has the model's curve `f(u) = (1 − a)·u + a·u²`. SIH's
 rotor is linear in the command; Gazebo's is `(r₀ + (1 − r₀)·u)²` with `r₀` the ratio of
@@ -572,10 +579,18 @@ In `examples/sitl-gate`:
 - **Alignment.** Each segment is found in the simulated log by its own attitude setpoints
   (the plan's samples against the simulated log's `vehicle_attitude_setpoint` in Offboard
   mode, by cross-correlation within the Offboard span). A segment that cannot be placed, or
-  was cut short, is reported and left out.
+  was cut short, is reported and left out. 2026-11-26, final review (the record's R-39): a
+  segment cut short is reported and compared over what was flown, from 2 s in, when at least
+  3 s of it is left (`MIN_COMPARED_S`); only a segment that cannot be placed, or has less than
+  that, is left out. A segment that left the height band is the thrust result the anti-goal
+  wants reported, not a sample to drop.
 - **Direct difference**, per segment and pooled, after the first 2 s: RMS difference between
   the real and the simulated roll, pitch and yaw (degrees; yaw relative to each segment's
   start; 2026-11-26, Task 7: yaw absolute and wrapped, below) and body rates (rad/s), and each over the RMS of the real signal about its mean.
+  2026-11-26, final review (the record's R-37): where samples are left out (yaw's
+  feed-forward, below), about the mean of each contiguous run of kept samples, so that a turn
+  inside the left-out samples does not count as motion; with nothing left out that is the
+  segment's mean.
   Vertical: the difference in the change of vertical speed over the segment (m/s), and the
   per cent of thrust it corresponds to. This is the closed-loop measure of the thrust model.
 - **Measures side by side.** The tuning job runs on both logs restricted to the compared
@@ -596,6 +611,11 @@ In `examples/sitl-gate`:
   yaw rate, and the signal's note says how many and why: an Offboard attitude replay does not
   carry it, and PX4's yaw loop alone lags a 45°/s turn by 17 to 18° (R-34). On SIH's `stock-1`
   that leaves out 22 % of the samples, and yaw rate is then too quiet to compare.
+  2026-11-26, final review (R-37): so is yaw. Its real motion was taken about each segment's
+  mean, and in one segment the kept samples sit 14° apart on either side of a turn left out;
+  about each kept run's mean the real yaw moves 0.53° RMS, under `QUIET`'s 1°, and yaw is "not
+  compared" in every run of `stock-1`: neither yaw's angle nor its rate is tested in closed
+  loop on that flight.
 - **The body rates** of both logs go through a zero-phase low-pass at 5 Hz before they are
   differenced (the gyros' independent noise made one vehicle differ from itself: 0.59 on roll
   rate unfiltered); the angles are not filtered (R-30, R-36).
@@ -607,9 +627,10 @@ In `examples/sitl-gate`:
   plain difference over a segment cannot give the thrust.
 - **The thresholds** stay at `AGREE` 0.3, `QUIET` 1° and 0.05 rad/s, measured against the two
   floors (R-35): the same vehicle agrees on every compared signal (0.250 at most, roll rate);
-  a vehicle with 1.6, 2 and 2 times the inertia differs on roll and pitch rate (0.542, 0.727)
-  and on the yaw angle (0.470), yaw rate not compared (R-34); its roll and pitch angles still
-  agree (0.243, 0.131).
+  a vehicle with 1.6, 2 and 2 times the inertia differs on roll and pitch rate (0.542, 0.727);
+  its roll and pitch angles still agree (0.243, 0.131). 2026-11-26, final review (R-37): yaw
+  and yaw rate are not compared on this flight (the yaw angle's "differs, 0.470" of Task 7
+  rested on a turn inside the samples left out), so the yaw axis is not judged here.
 
 ### Proof
 
@@ -654,14 +675,18 @@ and aggressive parts):
    same-vehicle floor.
 
 2026-11-26, Task 7 (the [record](2026-11-25-validation-export-multicopter-record.md)'s "Export, replay and compare"): what the runs showed.
-Item 2: thrust and yaw torque within 0.6 %, inertia within 2.5 %, the lag within 4.2 %;
+Item 2: thrust and yaw torque within 0.6 %, inertia within 2.6 % (corrected at the final
+review from 2.5 %: `SIH_IYY` is −2.52 %), the lag within 4.2 %;
 `SIH_KDV` 12.9 and 6.5 % low (the fits' `mu_z`). Item 3: three stock replays agree on every
 compared signal; a vehicle with only its inertia changed (`params/inertia-changed.params`)
-differs on roll rate, pitch rate and the yaw angle; `model-changed.params` (+40 % thrust)
+differs on roll rate and pitch rate (and, Task 7 had it, the yaw angle: not since the final
+review's R-37, below); `model-changed.params` (+40 % thrust)
 differs on the rates and reads +46.2 % thrust (6.2 points over, not explained), no segment cut;
 its export +41.4 % (truth +39.1 %). Item 4: the
 export of the stock fit lands inside the same-vehicle runs' range on every signal, thrust
-+0.62 % (the same vehicle +0.4 to +0.7 %). Yaw rate is not compared on this flight (R-34).
++0.62 % (the same vehicle +0.4 to +0.7 %). Yaw rate is not compared on this flight (R-34);
+2026-11-26, final review (R-37): nor is yaw, so the yaw axis of an export is not checked in
+closed loop by this flight.
 
 **Gazebo:**
 

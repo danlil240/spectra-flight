@@ -343,16 +343,22 @@ Every run flew all ten segments; none was cut short, `replay-changed` included (
 drag holds its +40 % climb near 4 m/s). Pooled, normalised (`agrees` at 0.3 or less), the body
 rates low-passed at 5 Hz:
 
-| run | roll | pitch | yaw | roll rate | pitch rate | thrust |
+| run | roll | pitch | yaw: not compared (RMS difference) | roll rate | pitch rate | thrust |
 |---|---|---|---|---|---|---|
-| the same vehicle (three runs) | 0.131 to 0.135 | 0.050 to 0.052 | 0.135 to 0.162 | 0.241 to 0.250 | 0.173 to 0.193 | +0.4 to +0.7 % |
-| `replay-inertia` | 0.243 | 0.131 | 0.470 differs | 0.542 differs | 0.727 differs | +0.3 % |
-| `replay-changed` (+40 %) | 0.193 | 0.122 | 0.200 | 0.584 differs | 0.801 differs | +46.2 % |
-| `replay-export-stock` | 0.134 | 0.050 | 0.149 | 0.242 | 0.174 | +0.6 % |
-| `replay-export-changed` (+39.1 %) | 0.200 | 0.129 | 0.240 | 0.611 differs | 0.858 differs | +41.4 % |
+| the same vehicle (three runs) | 0.131 to 0.135 | 0.050 to 0.052 | 0.30 to 0.36° | 0.241 to 0.250 | 0.173 to 0.193 | +0.4 to +0.7 % |
+| `replay-inertia` | 0.243 | 0.131 | 1.03° | 0.542 differs | 0.727 differs | +0.3 % |
+| `replay-changed` (+40 %) | 0.193 | 0.122 | 0.44° | 0.584 differs | 0.801 differs | +46.2 % |
+| `replay-export-stock` | 0.134 | 0.050 | 0.33° | 0.242 | 0.174 | +0.6 % |
+| `replay-export-changed` (+39.1 %) | 0.200 | 0.129 | 0.53° | 0.611 differs | 0.858 differs | +41.4 % |
 
 Yaw leaves out the 22 % of samples where `stock-1`'s mission fed yaw forward, which an Offboard
-attitude replay does not carry, and yaw rate is then "not compared" (too little motion). The
-record's "Export, replay and compare"
+attitude replay does not carry. What is left barely turns: about the mean of each stretch of
+kept samples the real yaw moves 0.53° RMS, under the 1° below which a signal is "not compared",
+and its rate 0.014 rad/s, under 0.05. So the yaw axis is not tested in closed loop on this
+flight; the table gives yaw's RMS difference, which a replay that carries the feed-forward would
+judge. (The first version of this table read yaw as 0.135 to 0.162 for the same vehicle and
+0.470, "differs", for `replay-inertia`: its real motion was taken about each segment's mean,
+and in one segment the kept samples sat 14° apart on either side of a turn that was left out.)
+The record's "Export, replay and compare"
 ([docs/design/2026-11-25-validation-export-multicopter-record.md](../../docs/design/2026-11-25-validation-export-multicopter-record.md))
 has the tables per segment, the yaw and thrust investigations and the limits.

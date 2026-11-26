@@ -54,6 +54,9 @@ simulated flights by hand (about 10 minutes each), Task 5 one.
   (`YAW_FF_MIN_RAD_S = 0.01`, `YAW_FF_SETTLE_S = 2.0`); `thrust_pct` and `drag_1_s` one fit of
   the speed difference over all segments from `VERTICAL_SKIP_S = 0.5` s, per segment the
   thrust error at that drag.
+  2026-11-26, final review (the record's R-37): where samples are left out, the real signal's
+  RMS (the denominator, and `QUIET`'s test) is taken about the mean of each contiguous run of
+  kept samples; on `stock-1` yaw is then "not compared" in every run.
 - **Files written by the engine:** UTF-8, LF, POSIX paths inside them, atomic writes, fixed
   key order. Numbers at 6 significant figures.
 - **Tests:** the task's own files while working; the full suite before the commits of Tasks
@@ -611,7 +614,9 @@ def format_comparison(c: Comparison) -> list[str]
   band; the record states how many segments were cut and that this is the expected result.
   2026-11-26 (the record's R-32, R-34): SIH's vertical drag holds the climb near 4 m/s and no
   segment was cut; yaw rate's axis is "not compared" on `stock-1` once the real flight's yaw
-  feed-forward is left out, so the yaw axis is judged on the yaw angle.
+  feed-forward is left out, so the yaw axis is judged on the yaw angle. 2026-11-26, final
+  review (the record's R-37): it is not; yaw is "not compared" too once its motion is taken
+  about each kept run's mean, and the inertia run is caught by roll and pitch rate alone.
 - [ ] **Step 4: Failing `sitllog` tests** with the recorded numbers as bounds.
   - `test_the_same_vehicle_is_the_floor`: both `replay-same` runs: every compared signal
     "agrees"; `thrust_pct` within the recorded band.
