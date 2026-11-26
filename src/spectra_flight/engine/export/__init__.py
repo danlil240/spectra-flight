@@ -4,8 +4,9 @@
 This module holds the dataclasses the exporters share and the error they raise, the registry of
 exporters (this package's own and those other packages register under the entry-point group
 `spectra_flight.exporters`) and `write_export`, which runs one and writes its files with the
-manifest. It imports none of the exporters (`physical`, `curve` and `sih`): they import these
-classes from here, and a built-in target is loaded when it is first called, not when it is listed.
+manifest. It imports none of the exporters (`physical`, `curve`, `sih` and `gazebo`): they
+import these classes from here, and a built-in target is loaded when it is first called, not
+when it is listed.
 """
 
 from __future__ import annotations
@@ -27,7 +28,8 @@ from ..validation_file import ValidationError, read_validation, validation_path
 EXPORT_FORMAT, EXPORT_VERSION = "spectra-flight-export", 2
 _VERSION_1_FILES = ("vehicle.params",)  # a version 1 manifest lists no files: SIH wrote this one
 ENTRY_POINT_GROUP = "spectra_flight.exporters"
-_BUILTIN = {"sih": "spectra_flight.engine.export.sih:export"}
+_BUILTIN = {"sih": "spectra_flight.engine.export.sih:export",
+            "gazebo": "spectra_flight.engine.export.gazebo:export"}
 _RESERVED = ("manifest.json", "MANIFEST.md")
 NOT_VALIDATED = "not validated: no hold-out score for this model"
 

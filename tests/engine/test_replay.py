@@ -255,6 +255,40 @@ def test_a_plus_layout_cannot_go_to_sih():
     assert values["CA_ROTOR2_PY"] == 0.2
 
 
+def test_replay_plan_to_gazebo_writes_an_octorotor_in_the_logs_order(tmp_path, monkeypatch):
+    """`replay-plan --to gazebo` of an 8-rotor log: CA_ROTOR_COUNT 8 and CA_ROTOR0 to 7 with
+    the log's KM, in the log's own order (Gazebo's motors are numbered as the log's)."""
+    from spectra_flight import cli
+    from spectra_flight.engine import pipeline
+
+    # a ring of eight, numbered out of order around it, the spins not alternating
+    angles = [0.4 + k * math.pi / 4 for k in (0, 5, 2, 7, 4, 1, 6, 3)]
+    positions = tuple((round(0.25 * math.cos(a), 4), round(0.25 * math.sin(a), 4))
+                      for a in angles)
+    spins = (1, 1, -1, -1, 1, -1, 1, -1)
+    log = model_flight_log(positions=positions, spins=spins, mass_kg=2.0, duration_s=60.0)
+    assert log.params["CA_ROTOR_COUNT"] == 8.0
+    path = tmp_path / "octo.ulg"
+    path.write_bytes(b"octo")
+    monkeypatch.setattr(pipeline, "load_ulog",
+                        lambda p, topics=None: dataclasses.replace(log, path=p))
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", str(path), "--to", "gazebo", "--out", str(out),
+                     "--quiet"]) == 0
+    lines = (out / "controller.params").read_text(encoding="utf-8").splitlines()
+    data = [line.split() for line in lines if not line.startswith("#")]
+    values = {name: float(value) for name, value in data}
+    assert values["CA_ROTOR_COUNT"] == 8.0
+    for i in range(8):
+        assert values[f"CA_ROTOR{i}_PX"] == pytest.approx(log.params[f"CA_ROTOR{i}_PX"])
+        assert values[f"CA_ROTOR{i}_PY"] == pytest.approx(log.params[f"CA_ROTOR{i}_PY"])
+        assert values[f"CA_ROTOR{i}_KM"] == log.params[f"CA_ROTOR{i}_KM"]
+    rotor_names = [name for name, _ in data if name.startswith("CA_ROTOR")]
+    assert rotor_names == ["CA_ROTOR_COUNT"] + [f"CA_ROTOR{i}_{k}" for i in range(8)
+                                                for k in ("PX", "PY", "KM")]
+    assert "CA_ROTOR8_PX" not in values
+
+
 PLAN_KEYS = ["format", "version", "engine_version", "log", "sha256", "target", "sample_hz",
              "fit_min_height_m", "segments", "skipped", "notes", "controller_notes"]
 SEGMENT_KEYS = ["t0", "t1", "heading_deg", "min_height_m", "roll_deg", "pitch_deg", "yaw_deg",

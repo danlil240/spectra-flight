@@ -507,6 +507,22 @@ allocation normalises its matrix, so what carries over is the arms' proportions.
 Dropped: rotational damping (the motor model has none of its own; stated with the model's
 values); `bcoef_*` and `mu_z`; separate spin-up and spin-down times; the delay as a delay; the
 voltage effect; the thrust curve beyond `THR_MDL_FAC`.
+2026-11-26, Task 6 of plan 3: the rotor mass is `r = min(ROTOR_MASS_KG, 0.01·m, 0.2·I_xx / Σy²,
+0.2·I_yy / Σx², 0.2·I_zz / Σ(x² + y²))` with `ROTOR_MASS_KG` 0.016 kg (the x500's): the
+x500's own where it fits, each rotor never over 1 % of the mass, and small enough that the rotors carry at
+most a fifth of any axis's inertia, so the base link's (`I − r·Σ`) stays positive on a small
+vehicle (a 0.25 kg quad with 0.06 m arms gets 1.7 g). A rotor link is a point at its arm in
+the base's plane plus the inertia of a 1 cm solid sphere of its mass (Gazebo wants a positive
+inertia; 6.4e-07 kg·m² at 16 g, the x500's rotor has 3.8e-07 to 2.6e-05), which the base link
+gives up too and which is in each sum above (it keeps a sum of 0 finite); base plus rotors is
+the model file's mass and inertia. `CA_ROTORn_KM = spin · κ` (spin +1 is `ccw`, PX4's positive
+`KM`); `motorNumber` and `SIM_GZ_EC_FUNC(n+1) = 101 + n` follow the model's rotor order. PX4
+v1.15.4's Gazebo bridge has eight ESC outputs (`SIM_GZ_EC_FUNC1…8`): a model of more rotors is
+refused (exit 2). The motor plugins keep the x500's `commandSubTopic`, `motorType` velocity and
+`rotorVelocitySlowdownSim` 10; the sensors are the x500's base link's (air pressure, IMU,
+navsat; it has no magnetometer of its own), copied as they are into `gazebo_template.sdf`.
+`replay-plan --to gazebo` writes `CA_ROTOR_COUNT` with the log's `CA_ROTORn_PX/PY/KM`, so a
+log of any rotor count replays in the log's own order.
 
 ### Replay plan
 

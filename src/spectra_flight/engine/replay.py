@@ -486,9 +486,9 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
     as PX4 v1.15.4 has them) and its allocation geometry, in file order, with the notes on what
     was changed or left out. For `sih` each of the log's rotors goes to SIH's slot in its
     quadrant, without KM (the SIH airframe's spins are fixed in its code; ReplayError for a
-    layout that is not one rotor per quadrant); for any other target the log's own order with
-    KM. Never the simulator's physics (SIH_*, SIM_*) or THR_MDL_FAC: those belong to the
-    export."""
+    layout that is not one rotor per quadrant); for any other target (`gazebo`) the log's own
+    order with KM, and CA_ROTOR_COUNT, so any rotor count flies. Never the simulator's
+    physics (SIH_*, SIM_*) or THR_MDL_FAC: those belong to the export."""
     values: dict[str, float] = {}
     notes: list[str] = []
     for name in sorted(params):
@@ -525,6 +525,7 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
             + (f"; rotor {', '.join(moved)}" if moved else "")
             + "; CA_ROTORn_KM stays the SIH airframe's")
     else:
+        values["CA_ROTOR_COUNT"] = float(len(rotors))
         for i, (x, y) in enumerate(rotors):
             values[f"CA_ROTOR{i}_PX"] = float(x)
             values[f"CA_ROTOR{i}_PY"] = float(y)
