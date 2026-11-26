@@ -26,10 +26,11 @@ DAMPING_NOTED = 0.01  # per-axis damping is named when one axis is off by more t
 _TINY_LAG_S = 1e-4
 
 
-def sih_slots(rotors: Sequence[Sequence[float]]) -> list[int]:
-    """For each SIH slot, the index of the model's rotor (x, y, ...) in that quadrant."""
+def sih_slots(rotors: Sequence[Sequence[float]], whose: str = "the model") -> list[int]:
+    """For each SIH slot, the index of the rotor (x, y, ...) in that quadrant; whose names
+    where the rotors come from in the error ("the model", "the log")."""
     if len(rotors) != 4:
-        raise ExportError(f"SIH needs one rotor in each quadrant (four rotors): the model has "
+        raise ExportError(f"SIH needs one rotor in each quadrant (four rotors): {whose} has "
                           f"{len(rotors)} rotors")
     slots: list[int] = []
     for sx, sy in SIH_SLOTS:
@@ -91,7 +92,9 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
                                worst_grade([e.grade for e in parts]) if parts else "n/a"))
         return value
 
-    assumed = list(notes)
+    # physical()'s drag note ("taken as 0") is SIH's own here: one constant acts in every
+    # direction, so a drag not determined is not 0 when the other one is written
+    assumed = [n for n in notes if n.what != "drag"]
     dropped: list[Note] = []
 
     put("SIH_MASS", p.mass_kg, "kg", "mass")
@@ -116,7 +119,7 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
     put("SIH_T_TAU", _lag_to_tau(p.lag_s), "s", "lag")
 
     _drag(p, put, assumed, dropped)
-    _damping(p, det, put, dropped)
+    _damping(p, det, put, assumed, dropped)
 
     flown = flown_factor(p, options.thr_mdl_fac)
     fac, diff = sim_thr_mdl_fac(p.a, flown, lambda u: u)
@@ -145,7 +148,8 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
               if v is not None]
     dropped.insert(1, Note("speed-squared drag", (
         f"SIH has only drag linear in the velocity: {', '.join(bcoefs)} kg/m^2 not written"
-        if bcoefs else "SIH has only drag linear in the velocity; the model has none squared")))
+        if bcoefs else "SIH has only drag linear in the velocity; the model determines none "
+        "squared")))
     c = det("c")
     dropped.insert(2, Note("voltage effect", (
         "thrust is exported at the reference voltage; SIH has no battery voltage effect"
@@ -161,9 +165,13 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
 
 
 def _drag(p: Physical, put, assumed: list[Note], dropped: list[Note]) -> None:
-    """SIH_KDV: one constant for all directions, from mcoef, else mu_z, else 0."""
+    """SIH_KDV: one constant for all directions, from mcoef, else mu_z, else 0; the assumed
+    note says what acts where the other is not determined."""
     if p.mcoef is not None:
         put("SIH_KDV", p.mass_kg * p.mcoef, "kg/s", "mass", "mcoef")
+        if p.mu_z is None:
+            assumed.append(Note("drag", "mu_z not determined: SIH_KDV (mass * mcoef) acts in "
+                                "every direction, the vertical included"))
         text = "SIH's drag is one constant for all directions: SIH_KDV is mass * mcoef"
         if p.mu_z is not None:
             gap = 100.0 * abs(p.mu_z - p.mcoef) / p.mcoef if p.mcoef else math.inf
@@ -172,6 +180,8 @@ def _drag(p: Physical, put, assumed: list[Note], dropped: list[Note]) -> None:
         dropped.append(Note("drag", text))
     elif p.mu_z is not None:
         put("SIH_KDV", p.mass_kg * p.mu_z, "kg/s", "mass", "mu_z")
+        assumed.append(Note("drag", "mcoef not determined: SIH_KDV (mass * mu_z, the body-z "
+                            "drag) acts in every direction, the horizontal included"))
         dropped.append(Note("drag", "body-z drag written for all directions: SIH_KDV is mass "
                             "* mu_z, as mcoef (the horizontal drag) is not determined"))
     else:
@@ -180,14 +190,23 @@ def _drag(p: Physical, put, assumed: list[Note], dropped: list[Note]) -> None:
                             "as 0 (no linear drag)"))
 
 
-def _damping(p: Physical, det, put, dropped: list[Note]) -> None:
-    """SIH_KDW: the mean of the determined damp_i * I_i; 0 when none."""
+def _damping(p: Physical, det, put, assumed: list[Note], dropped: list[Note]) -> None:
+    """SIH_KDW: the mean of the determined damp_i * I_i; 0 when none. It acts on every axis,
+    so where some are not determined the assumed note names the damping SIH gives them."""
     axes = [i for i, axis in enumerate("xyz") if det(f"damp_{axis}") is not None]
     if not axes:
         put("SIH_KDW", 0.0, "N m s/rad", source="assumed")
         return
     kdw = sum(p.damping[i] for i in axes) / len(axes)
     put("SIH_KDW", kdw, "N m s/rad", *(f"damping_{'xyz'[i]}" for i in axes))
+    missing = [i for i in range(3) if i not in axes]
+    if missing:
+        names = ", ".join(f"damp_{'xyz'[i]}" for i in missing)
+        rates = ", ".join(f"KDW / I_{'xyz'[i] * 2} {kdw / p.inertia[i]:.4g} 1/s" for i in missing)
+        assumed[:] = [n for n in assumed if n.what != "damping"]
+        assumed.append(Note("damping", (
+            f"{names} not determined: SIH's one constant SIH_KDW {kdw:.4g} N m s/rad acts on "
+            f"{'that axis' if len(missing) == 1 else 'those axes'} too ({rates})")))
     had = {i: float(det(f"damp_{'xyz'[i]}")) for i in axes}
     got = {i: kdw / p.inertia[i] for i in axes}
     off = [abs(got[i] - had[i]) > DAMPING_NOTED * abs(had[i]) for i in axes]

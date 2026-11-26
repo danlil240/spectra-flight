@@ -155,8 +155,9 @@ def _check_out(out_dir: Path) -> None:
 def _check_files(files: dict[str, str]) -> None:
     for name in files:
         path = PurePosixPath(name)
+        # ":" is refused too: on Windows "C:x" is relative to that drive's current folder
         if (not path.parts or path.is_absolute() or ".." in path.parts or "\\" in name
-                or name in _RESERVED):
+                or ":" in name or name in _RESERVED):
             raise ExportError(f"the exporter named a file that cannot be written: {name}")
 
 
@@ -184,8 +185,13 @@ def _manifest_md(manifest: dict, validation_line: str | None) -> str:
     else:
         lines += [f"Scope: {validation['scope']}", ""]
         for axis, s in validation["axes"].items():
-            text = (f"- {axis}: grade {s['grade']}, error {_md_number(s['error'])}, "
-                    f"bias {_md_number(s['bias_pct'])} %, {s['windows']} windows")
+            parts = [f"grade {s['grade']}"]  # a value that is not there is left out
+            if s["error"] is not None:
+                parts.append(f"error {_md_number(s['error'])}")
+            if s["bias_pct"] is not None:
+                parts.append(f"bias {_md_number(s['bias_pct'])} %")
+            parts.append(f"{s['windows']} windows")
+            text = f"- {axis}: {', '.join(parts)}"
             if s["in_sample"]:
                 text += ", in-sample"
             if s["note"]:

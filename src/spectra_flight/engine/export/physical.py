@@ -10,6 +10,7 @@ simulation's `T_max / m`, `T_max / I_xx` and `T_max * kappa / I_zz` are the mode
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..model_file import Coefficient, ModelFile
@@ -44,16 +45,25 @@ def worst_grade(grades: list[str]) -> str:
     return max(ranked, key=_GRADE_ORDER.index) if ranked else "n/a"
 
 
+def _fitted_facs(model: ModelFile) -> list[float]:
+    """THR_MDL_FAC of each flight that shaped the model (`fitted`) and carries it."""
+    return [float(f["thr_mdl_fac"]) for f in model.flights
+            if f.get("fitted", True) and f.get("thr_mdl_fac") is not None]
+
+
 def flown_thr_mdl_fac(model: ModelFile) -> float | None:
     """THR_MDL_FAC of the flights that shaped the model (`fitted`), when they agree to 0.01.
 
     A log held out whole did not shape the model and its vehicle setting may differ.
     """
-    values = [float(f["thr_mdl_fac"]) for f in model.flights
-              if f.get("fitted", True) and f.get("thr_mdl_fac") is not None]
+    values = _fitted_facs(model)
     if not values or max(values) - min(values) > FLOWN_FAC_SPREAD:
         return None
     return sum(values) / len(values)
+
+
+def _positive(value: float) -> bool:
+    return math.isfinite(value) and value > 0.0
 
 
 def _required(model: ModelFile, name: str) -> Coefficient:
@@ -61,6 +71,9 @@ def _required(model: ModelFile, name: str) -> Coefficient:
     if c is None or c.value is None:
         why = c.note if c is not None and c.note else "the model file does not hold it"
         raise ExportError(f"{name} is not determined, and the export needs it: {why}")
+    if not _positive(float(c.value)):
+        raise ExportError(f"{name} is {float(c.value):g} in the model file: not a positive "
+                          "number, and the export divides by it or scales by it")
     return c
 
 
@@ -71,7 +84,9 @@ def physical(model: ModelFile, mass_kg: float | None = None
     req = {name: _required(model, name) for name in REQUIRED}
     exported: list[Exported] = []
     notes: list[Note] = []
-    used = list(REQUIRED)  # the coefficients whose values went out (for the grade C notes)
+    # the coefficients whose values went out (for the grade C notes); an effectiveness joins
+    # when an inertia is made from it
+    used = ["thrust_per_kg", "lag_total"]
 
     def grade_of(*names: str) -> str:
         return worst_grade([co[n].grade for n in names])
@@ -82,15 +97,21 @@ def physical(model: ModelFile, mass_kg: float | None = None
 
     # mass: the nominal one is assumed, and graded n/a like a given one (the ratios hold)
     model_mass = det("mass")
+    nominal_mass = False
     if mass_kg is not None:
+        if not _positive(float(mass_kg)):
+            raise ExportError(f"--mass-kg {float(mass_kg):g}: the mass must be a positive number")
         m, mass_names = float(mass_kg), []
         exported.append(Exported("mass", m, "kg", "--mass-kg", "n/a"))
     elif model_mass is not None:
+        if not _positive(model_mass):
+            raise ExportError(f"mass is {model_mass:g} kg in the model file: the mass must be a "
+                              "positive number (or give --mass-kg)")
         m, mass_names = model_mass, ["mass"]
         used.append("mass")
         exported.append(Exported("mass", m, "kg", "mass", "n/a"))
     else:
-        m, mass_names = NOMINAL_MASS_KG, []
+        m, mass_names, nominal_mass = NOMINAL_MASS_KG, [], True
         notes.append(Note("mass", f"no mass given and none in the model: {NOMINAL_MASS_KG:g} kg "
                           "taken as nominal; forces, torques and energies in this simulation "
                           "are not the vehicle's; motion is"))
@@ -114,16 +135,22 @@ def physical(model: ModelFile, mass_kg: float | None = None
         exported.append(Exported("kappa", kappa, "m", "torque_to_thrust",
                                  grade_of("torque_to_thrust")))
 
-    # inertia: a measured one as it is, else from the effectiveness
+    # inertia: a measured one as it is, else from the effectiveness. With the nominal mass a
+    # measured inertia would break T_max / I = eff: it is not used, and said so
     inertia: list[float] = []
+    unused: list[str] = []
     for axis in "xyz":
         name, eff = f"inertia_{axis}{axis}", f"eff_{axis}"
         c = co.get(name)
-        if c is not None and c.source == "measured" and c.value is not None:
+        measured = c is not None and c.source == "measured" and c.value is not None
+        if measured and nominal_mass:
+            unused.append(f"{name} {float(c.value):g} kg m^2")
+        if measured and not nominal_mass:
             value, source, grade = float(c.value), f"{name} (measured)", c.grade
             used.append(name)
         else:
             e = float(req[eff].value)
+            used.append(eff)
             names = [eff, "thrust_per_kg", *mass_names]
             if axis == "z":
                 value = t_max * kappa / e
@@ -133,6 +160,10 @@ def physical(model: ModelFile, mass_kg: float | None = None
             source, grade = ", ".join(names), grade_of(*names)
         inertia.append(value)
         exported.append(Exported(name, value, "kg m^2", source, grade))
+    if unused:
+        notes.append(Note("inertia", f"{', '.join(unused)} (measured) not used: the mass is "
+                          "nominal, and with it a measured inertia would break the ratios; "
+                          "taken from the effectiveness"))
 
     lag = float(req["lag_total"].value)
     exported.append(Exported("lag", lag, "s", "lag_total", grade_of("lag_total")))
@@ -179,14 +210,17 @@ def physical(model: ModelFile, mass_kg: float | None = None
             exported.append(Exported("a", a_value, "", "THR_MDL_FAC", "n/a"))
         else:
             a_value = 0.0
-            notes.append(Note("thrust curve", "a is not determined and no fitted flight carries "
-                              "THR_MDL_FAC: taken as 0"))
+            facs = _fitted_facs(model)
+            why = ("no fitted flight carries THR_MDL_FAC" if not facs else
+                   f"the fitted flights' THR_MDL_FAC disagree ({', '.join(f'{v:g}' for v in facs)}"
+                   f"; by more than {FLOWN_FAC_SPREAD:g})")
+            notes.append(Note("thrust curve", f"a is not determined and {why}: taken as 0"))
             exported.append(Exported("a", a_value, "", "assumed", "n/a"))
     else:
         used.append("a")
         exported.append(Exported("a", a_value, "", "a", grade_of("a")))
 
-    for name in used:
+    for name in dict.fromkeys(used):
         if co[name].grade == "C":
             notes.append(Note("grade C", f"{name} is graded C: it is exported, but the model "
                               "holds it with little confidence"))

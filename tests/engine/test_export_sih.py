@@ -156,10 +156,22 @@ def test_eight_rotors_are_refused_naming_the_count():
     assert "one rotor in each quadrant" in str(err.value) and "8 rotors" in str(err.value)
 
 
+def _assumed(result: Export) -> dict[str, str]:
+    return {n.what: n.text for n in result.assumed}
+
+
 def test_mu_z_fills_the_drag():
     result = export(_stock(mass=Coefficient(2.0, "kg", "n/a", "vehicle_file")), ExportOptions())
     assert _params(result)["SIH_KDV"] == pytest.approx(2.0)  # mass * mu_z
     assert "body-z drag written for all directions" in _dropped(result)["drag"]
+    # the manifest never says the horizontal drag is 0 where SIH_KDV carries mu_z
+    assert _assumed(result)["drag"] == ("mcoef not determined: SIH_KDV (mass * mu_z, the "
+                                        "body-z drag) acts in every direction, the horizontal "
+                                        "included"), result.assumed
+    assert [n.what for n in result.assumed].count("drag") == 1
+    result = export(_stock(mcoef=_ident(0.5, "1/s"), mu_z=None), ExportOptions())
+    assert _assumed(result)["drag"] == ("mu_z not determined: SIH_KDV (mass * mcoef) acts in "
+                                        "every direction, the vertical included")
     result = export(_stock(mu_z=None), ExportOptions())
     assert _params(result)["SIH_KDV"] == 0.0
     assert any(n.what == "drag" and "SIH_KDV" in n.text for n in result.assumed)
@@ -172,6 +184,18 @@ def test_mcoef_is_written_and_the_unwritten_mu_z_is_compared():
     text = _dropped(result)["drag"]
     assert "mu_z" in text and "100 %" in text  # mu_z 1.0 against mcoef 0.5
     assert "body-z drag written" not in text
+
+
+def test_partly_determined_damping_names_what_sih_applies():
+    """SIH_KDW, the mean of the determined axes' damping, acts on every axis: the manifest
+    names the undetermined ones and the damping SIH gives them."""
+    result = export(_stock(damp_z=None), ExportOptions())
+    assert _params(result)["SIH_KDW"] == pytest.approx(0.025, rel=1e-4)
+    assert _assumed(result)["damping"] == (
+        "damp_z not determined: SIH's one constant SIH_KDW 0.025 N m s/rad acts on that axis "
+        "too (KDW / I_zz 0.8333 1/s)"), result.assumed
+    none = _assumed(export(_stock(damp_x=None, damp_y=None, damp_z=None), ExportOptions()))
+    assert none["damping"].endswith("taken as 0 on those axes")
 
 
 def test_the_dropped_terms_name_what_the_fit_split():

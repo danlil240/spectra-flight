@@ -17,6 +17,7 @@ from collections.abc import Callable
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from . import ExportError
 from .physical import Physical
 
 DEMANDS = np.arange(1, 21) / 20.0  # d = 0.05, 0.10, ..., 1.00
@@ -39,8 +40,11 @@ def _inverse(d: np.ndarray, x: float) -> np.ndarray:
 
 def flown_factor(p: Physical, option: float | None) -> float:
     """The vehicle's THR_MDL_FAC: the option, else the fitted flights' when they agree, else the
-    model's own `a` (a vehicle tuned to its own curve)."""
+    model's own `a` (a vehicle tuned to its own curve). ExportError for an option outside 0 to
+    1, PX4's own range."""
     if option is not None:
+        if not (math.isfinite(option) and 0.0 <= option <= 1.0):
+            raise ExportError(f"--thr-mdl-fac {float(option):g}: THR_MDL_FAC is between 0 and 1")
         return float(option)
     return p.a if p.flown_thr_mdl_fac is None else p.flown_thr_mdl_fac
 

@@ -60,6 +60,14 @@ def test_curve_rule():
     assert s == pytest.approx(1.0, abs=0.01) and worst < 0.005
 
 
+@pytest.mark.parametrize("fac", [-0.1, 2.0, float("nan")])
+def test_a_thr_mdl_fac_outside_0_to_1_is_refused(fac):
+    phys, _, _ = physical(_model())
+    with pytest.raises(ExportError, match="--thr-mdl-fac") as err:
+        flown_factor(phys, fac)
+    assert f"{fac:g}" in str(err.value)
+
+
 def test_flown_factor_order():
     phys, _, _ = physical(_model(flights=[{"log": "x", "sha256": "ab" * 32, "thr_mdl_fac": 0.25,
                                            "fitted": True}]))
@@ -153,7 +161,8 @@ def test_manifest(fake_target, model_path, tmp_path):
     for note in (*result.assumed, *result.dropped):
         assert note.what in text and note.text in text
     assert "not validated: no hold-out score for this model" in text
-    assert "\r" not in text and "\r" not in (out / "manifest.json").read_text(encoding="utf-8")
+    for name in ("MANIFEST.md", "manifest.json", "vehicle.params"):  # bytes: text mode hides \r
+        assert b"\r" not in (out / name).read_bytes(), name
 
 
 def _scores(**override):
@@ -196,6 +205,11 @@ def test_manifest_validation(fake_target, model_path, tmp_path):
     assert "capped at C" in drag_line
     assert "in-sample" not in next(line for line in text.splitlines() if "roll" in line.lower()
                                    and "grade" in line.lower())
+    # a value that is not there is left out, not printed as "-"
+    roll = next(line for line in text.splitlines() if line.startswith("- roll:"))
+    thrust = next(line for line in text.splitlines() if line.startswith("- thrust:"))
+    assert roll == "- roll: grade A, error 0.1, 10 windows", roll
+    assert thrust == "- thrust: grade B, bias -2.5 %, 10 windows", thrust
 
     # another model's file
     _write_validation(model_path, "00" * 32)
@@ -241,7 +255,7 @@ def test_out_folder_rules(fake_target, model_path, tmp_path):
     busy = tmp_path / "busy"
     busy.mkdir()
     (busy / "notes.txt").write_text("mine", encoding="utf-8")
-    with pytest.raises(ExportError, match="busy"):
+    with pytest.raises(ExportError, match="is not empty and holds no earlier export"):
         write_export(model, model_path, "fake", ExportOptions(), busy)
     assert [p.name for p in busy.iterdir()] == ["notes.txt"]
     empty = tmp_path / "empty"
@@ -289,3 +303,13 @@ def test_a_file_that_would_leave_the_folder_is_refused(monkeypatch, model_path, 
         write_export(read_model_file(model_path), model_path, "fake", ExportOptions(),
                      tmp_path / "out")
     assert not (tmp_path / "outside.txt").exists()
+    # a drive-qualified name is relative to that drive's current folder on Windows
+    for name in ("C:x.txt", "sub/c:y.txt"):
+        def drive(model, options, name=name):
+            return Export("v", {name: "x"}, [], [], [])
+
+        monkeypatch.setattr(export_module, "exporters", lambda drive=drive: {"fake": drive})
+        with pytest.raises(ExportError, match="cannot be written"):
+            write_export(read_model_file(model_path), model_path, "fake", ExportOptions(),
+                         tmp_path / "out")
+        assert not (tmp_path / "out").exists()

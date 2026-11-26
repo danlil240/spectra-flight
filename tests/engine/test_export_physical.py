@@ -98,6 +98,20 @@ def test_ratios_survive_a_nominal_mass():
         assert phys.t_max_n / phys.inertia[0] == pytest.approx(co["eff_x"].value, rel=1e-9)
         assert phys.t_max_n * phys.kappa_m / phys.inertia[2] == pytest.approx(
             co["eff_z"].value, rel=1e-9)
+    # a measured inertia with the nominal mass would break T_max / I_xx = eff_x: it is not
+    # used, and the manifest says so with its value
+    measured = _model(mass=None, inertia_xx=Coefficient(0.03, "kg m^2", "n/a", "measured"))
+    phys, exported, notes = physical(measured)
+    assert phys.t_max_n / phys.inertia[0] == pytest.approx(200.0, rel=1e-9)
+    assert next(e for e in exported if e.name == "inertia_xx").source.startswith("eff_x")
+    note = next(n for n in notes if n.what == "inertia")
+    assert note.text == ("inertia_xx 0.03 kg m^2 (measured) not used: the mass is nominal, and "
+                         "with it a measured inertia would break the ratios; taken from the "
+                         "effectiveness"), note
+    # with a mass given or in the model, it is exported as measured
+    for phys, _, notes in (physical(measured, mass_kg=1.5), physical(_model(
+            inertia_xx=Coefficient(0.03, "kg m^2", "n/a", "measured")))):
+        assert phys.inertia[0] == 0.03 and "inertia" not in {n.what for n in notes}
 
 
 def test_a_measured_inertia_is_kept():
@@ -126,6 +140,42 @@ def test_missing_optional_parts_are_assumed():
     by_what = {n.what: n.text for n in notes}
     assert "damp_x" in by_what["damping"] and "damp_z" in by_what["damping"]
     assert all(k in by_what["drag"] for k in ("mcoef", "mu_z", "bcoef_x", "bcoef_y"))
+
+
+def test_the_grade_c_note_names_what_was_exported():
+    """eff_x graded C does not reach the export when a measured inertia replaced it."""
+    model = _model(eff_x=_ident(200.0, grade="C"),
+                   inertia_xx=Coefficient(0.03, "kg m^2", "C", "measured"))
+    c_notes = [n.text for n in physical(model)[2] if n.what == "grade C"]
+    assert c_notes == ["inertia_xx is graded C: it is exported, but the model holds it with "
+                       "little confidence"], c_notes
+
+
+@pytest.mark.parametrize("mass", [-1.0, 0.0, float("nan"), float("inf")])
+def test_a_mass_that_cannot_be_used(mass):
+    with pytest.raises(ExportError, match="mass") as err:
+        physical(_model(), mass_kg=mass)
+    assert f"{mass:g}" in str(err.value) and "--mass-kg" in str(err.value)
+    with pytest.raises(ExportError, match="mass") as err:
+        physical(_model(mass=Coefficient(mass, "kg", "n/a", "vehicle_file")))
+    assert f"{mass:g}" in str(err.value)
+
+
+@pytest.mark.parametrize("name", ["thrust_per_kg", "eff_x", "eff_z", "lag_total"])
+@pytest.mark.parametrize("value", [0.0, -2.0])
+def test_a_required_coefficient_that_is_not_positive(name, value):
+    with pytest.raises(ExportError) as err:
+        physical(_model(**{name: _ident(value)}))
+    assert name in str(err.value) and f"{value:g}" in str(err.value)
+    assert "not a positive number" in str(err.value)
+
+
+def test_the_fitted_flights_that_disagree_are_named():
+    phys, exported, notes = physical(_model(a=None, flights=[_flight(0.3), _flight(0.7)]))
+    assert phys.a == 0.0 and next(e for e in exported if e.name == "a").source == "assumed"
+    note = next(n for n in notes if n.what == "thrust curve")
+    assert note.text == ("a is not determined and the fitted flights' THR_MDL_FAC disagree "
+                         "(0.3, 0.7; by more than 0.01): taken as 0"), note
 
 
 def test_grade_c_and_unvouched_geometry_are_noted():
