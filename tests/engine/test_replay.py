@@ -330,6 +330,20 @@ def test_a_version_1_plan_reads(tmp_path):
         read_plan(path)
 
 
+@pytest.mark.parametrize("key", ["sample_hz", "fit_min_height_m"])
+@pytest.mark.parametrize("value", [0.0, -50.0, math.nan, math.inf])
+def test_a_plan_with_an_unusable_rate_or_height_is_refused(tmp_path, hover_log, key, value):
+    """compare reads the plan's sample times at sample_hz, and judges thrust above
+    fit_min_height_m: zero, negative, NaN or infinite is refused naming the key, as
+    replay_lib.load_plan refuses it."""
+    write_plan(_plan(hover_log), {}, tmp_path / "plan")
+    path = tmp_path / "plan" / "plan.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**data, key: value}), encoding="utf-8")  # NaN, Infinity
+    with pytest.raises(ReplayError, match=f"{key} is .*not a positive number"):
+        read_plan(path)
+
+
 def _with_yaw_rate(log, spans, rate=0.3):
     """The log with vehicle_attitude_setpoint.yaw_sp_move_rate at rate (rad/s) over spans (log
     time, s) and NaN elsewhere."""

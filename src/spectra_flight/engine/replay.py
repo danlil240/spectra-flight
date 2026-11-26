@@ -625,8 +625,9 @@ def _optional(value) -> float | None:
 
 
 def read_plan(path: Path) -> Plan:
-    """Read a plan.json. Raises ReplayError (naming the key) for another format or version, or
-    a file that is not a plan."""
+    """Read a plan.json. Raises ReplayError (naming the key) for another format or version, a
+    sample_hz or fit_min_height_m that is not a positive number, or a file that is not a
+    plan."""
     path = Path(path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -658,7 +659,7 @@ def read_plan(path: Path) -> Plan:
         controller_notes = [] if v1 else data["controller_notes"]
         if not isinstance(controller_notes, list):
             raise TypeError("controller_notes is not a list")
-        return Plan(log=str(data["log"]), sha256=str(data["sha256"]),
+        plan = Plan(log=str(data["log"]), sha256=str(data["sha256"]),
                     target=str(data["target"]), segments=segments, skipped=skipped,
                     notes=[str(n) for n in notes],
                     sample_hz=50.0 if v1 else float(data["sample_hz"]),
@@ -667,3 +668,8 @@ def read_plan(path: Path) -> Plan:
                     controller_notes=[str(n) for n in controller_notes])
     except (KeyError, TypeError, ValueError) as exc:
         raise ReplayError(f"{path}: not a replay plan: {type(exc).__name__}: {exc}") from exc
+    for key in ("sample_hz", "fit_min_height_m"):  # compare reads its samples and heights by them
+        value = getattr(plan, key)
+        if not 0.0 < value < math.inf:
+            raise ReplayError(f"{path}: {key} is {value!r}, not a positive number")
+    return plan

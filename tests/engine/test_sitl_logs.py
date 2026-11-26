@@ -970,9 +970,12 @@ YAW_RMS_DIFF_DEG = {"replay-smoke": (0.32, 0.39), "replay-same-1": (0.27, 0.33),
                     "replay-export-changed": (0.47, 0.58)}
 # The vertical, one fit over the ten segments (R-31): the same vehicle +0.44 to +0.71 % with a
 # drag of 0.65 to 0.77 1/s; 7 N against 5 N per rotor (+40 %) +46.2 % (drag 1.16; segments
-# +42.4 to +49.6), its export (+39.1 %: 6.957 N) +41.4 % (drag 0.98; +33.7 to +44.2)
+# +42.4 to +49.6), its export (+39.1 %: 6.957 N) +41.4 % (drag 0.98; +33.7 to +44.2).
+# With the real vehicle's own drag in the forcing (plan 3's C-5, Task 3; Task 4 rules on it):
+# the same vehicle +0.43 to +0.69 % (drag 0.64 to 0.75), the changed +41.2 % (drag 1.03;
+# +37.9 to +44.2), its export +40.3 % (drag 0.95; +35.2 to +43.1)
 SAME_THRUST_PCT = (0.2, 1.0)
-CHANGED_THRUST_PCT = {"replay-changed": (43.0, 49.0), "replay-export-changed": (38.0, 45.0)}
+CHANGED_THRUST_PCT = {"replay-changed": (38.0, 45.0), "replay-export-changed": (38.0, 45.0)}
 # The exports of the two fits against the truth (Step 1): thrust and yaw torque within 0.6 %,
 # inertia within 2.6 % (SIH_IYY -2.52 %), the lag 4.2 and 1.3 %, the damping 4.2 and 3.1 % low;
 # SIH_KDV from mu_z 12.9 and 6.5 % low (the model record's "mu_z 6 to 14 % low"); each bound a

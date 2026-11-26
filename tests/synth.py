@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 import numpy as np
@@ -1109,6 +1109,11 @@ MODEL_KNOBS: dict[str, object] = {
     # hover_thrust_estimate is the true hover thrust demand (the hover ESC command through
     # THR_MDL_FAC, in actuator_motors' units, as PX4 estimates it) times 1 + this
     "hover_thrust_error": 0.0,
+    # None, or (start s, duration s, rate rad/s): with angle_doublets, the yaw setpoint turns
+    # at rate over that time on top of the doublets, fed forward into the yaw rate setpoint as
+    # PX4's attitude loop does, and vehicle_attitude_setpoint logs yaw_sp_move_rate (the rate in
+    # the turn, 0 elsewhere); the default flight logs no yaw_sp_move_rate
+    "yaw_turn": None,
     "dgyro_cutoff_hz": 30.0,  # IMU_DGYRO_CUTOFF, the xyz_derivative filter
     "wdot_noise": 0.5,  # rad/s^2, white, on the logged xyz_derivative
     # rad/s, white gyro noise per logged sample (a number, or one per axis), which the rate loop
@@ -1260,6 +1265,9 @@ class _Replay:
     segments: list[tuple[int, int, object]]  # (first tick, ticks flown, replay.Segment)
     controller: dict
     sample_hz: float  # the plan's samples per second (REPLAY_HZ)
+    # the plan's yaw rate: None, not flown and no yaw_sp_move_rate logged; True, fed forward
+    # in each segment and logged (0 outside them); False, not flown and logged NaN
+    feed_forward: bool | None = None
 
 
 def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
@@ -1308,12 +1316,16 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
     per = int(round(MODEL_SIM_HZ / MODEL_CONTROL_HZ))
     t_ctrl = np.arange(0, n_steps, per) / MODEL_SIM_HZ
     offboard = None  # per controller tick: the replayed (roll, pitch, yaw, thrust), or None
+    # per controller tick: the yaw rate fed forward (rad/s; None: none) and the logged
+    # yaw_sp_move_rate (None: not logged)
+    ff_ticks = ff_logged = None
     if replay is None:
         height_ref, doublet = _model_references(t_ctrl, ev, bool(o["doublets"]),
                                                 bool(o["vertical_steps"]))
     else:
         height_ref, doublet = replay.height(t_ctrl), np.zeros((3, len(t_ctrl)))
         offboard = [None] * len(t_ctrl)
+        ff_plan = np.zeros(len(t_ctrl))
         ticks_per_sample = int(round(MODEL_CONTROL_HZ / replay.sample_hz))
         for first, flown, segment in replay.segments:
             for jc in range(first, min(first + flown, len(t_ctrl))):
@@ -1321,6 +1333,11 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
                 offboard[jc] = (math.radians(segment.roll_deg[k]),
                                 math.radians(segment.pitch_deg[k]),
                                 math.radians(segment.yaw_deg[k]), segment.thrust[k])
+                ff_plan[jc] = math.radians(segment.yaw_rate_deg_s[k])
+        if replay.feed_forward:
+            ff_ticks = ff_logged = ff_plan.tolist()
+        elif replay.feed_forward is not None:
+            ff_logged = [math.nan] * len(t_ctrl)
     angle_dbl = None  # the attitude doublets (rad, per axis), in place of the rate doublets
     if replay is None and o["angle_doublets"] is not None:
         amplitudes = tuple(float(v) for v in o["angle_doublets"])
@@ -1329,6 +1346,14 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
         angle_dbl = [row.tolist() for row in _model_references(
             t_ctrl, ev, bool(o["doublets"]), False, amplitudes)[1]]
         doublet = np.zeros_like(doublet)
+    turn_yaw = None  # per controller tick: yaw_turn's yaw (rad), added to the yaw doublet
+    if replay is None and o["yaw_turn"] is not None:
+        if angle_dbl is None:
+            raise ValueError("yaw_turn needs angle_doublets")
+        start, length, rate = (float(v) for v in o["yaw_turn"])
+        turn_yaw = (rate * np.clip(t_ctrl - start, 0.0, length)).tolist()
+        ff_ticks = ff_logged = np.where((t_ctrl >= start) & (t_ctrl < start + length), rate,
+                                        0.0).tolist()
     z_ref = (-height_ref).tolist()
     dbl_x, dbl_y, dbl_z = (row.tolist() for row in doublet)
     xs, ys = positions[:, 0], positions[:, 1]
@@ -1439,7 +1464,9 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
                     pitch_d += angle_dbl[1][jc]
                     cr, sr = math.cos(roll_d / 2), math.sin(roll_d / 2)
                     cp, sp = math.cos(pitch_d / 2), math.sin(pitch_d / 2)
-                    cyw, syw = math.cos(angle_dbl[2][jc] / 2), math.sin(angle_dbl[2][jc] / 2)
+                    yaw_d = angle_dbl[2][jc] if turn_yaw is None else (
+                        angle_dbl[2][jc] + turn_yaw[jc])
+                    cyw, syw = math.cos(yaw_d / 2), math.sin(yaw_d / 2)
                     dw = cr * cp * cyw + sr * sp * syw
                     dx = sr * cp * cyw - cr * sp * syw
                     dy = cr * sp * cyw + sr * cp * syw
@@ -1452,6 +1479,8 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
                 sgn = 2.0 if ew >= 0.0 else -2.0
                 sp_rates = (k_ax * sgn * ex + dbl_x[jc], k_ay * sgn * ey + dbl_y[jc],
                             k_az * sgn * ez + dbl_z[jc])
+                if ff_ticks is not None:  # the yaw feed-forward, about the body z axis
+                    sp_rates = (sp_rates[0], sp_rates[1], sp_rates[2] + ff_ticks[jc])
                 # on the gyro's (noisy) rates and their filtered derivative
                 alpha_x = k_rx * (sp_rates[0] - wx - nx) - k_dx * dmeas[0]
                 alpha_y = k_ry * (sp_rates[1] - wy - ny) - k_dy * dmeas[1]
@@ -1583,7 +1612,8 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
         ("vehicle_attitude_setpoint", 0): _topic(
             t_ctrl, **{f"q_d[{i}]": attitude_sp[i] for i in range(4)},
             **{"thrust_body[0]": np.zeros(len(t_ctrl)), "thrust_body[1]": np.zeros(len(t_ctrl)),
-               "thrust_body[2]": -attitude_sp[4]}),
+               "thrust_body[2]": -attitude_sp[4]},
+            **({} if ff_logged is None else {"yaw_sp_move_rate": np.asarray(ff_logged)})),
         ("vehicle_acceleration", 0): _topic(
             t_rate, **{f"xyz[{i}]": force[:, i] for i in range(3)}),
         ("actuator_motors", 0): _topic(
@@ -1682,7 +1712,8 @@ def replay_timeline(plan, cut_short: int | None = None) -> list[tuple[float, flo
 
 
 def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
-                angle_doublets=REPLAY_DOUBLETS, min_height_m: float = 3.0):
+                angle_doublets=REPLAY_DOUBLETS, min_height_m: float = 3.0, yaw_turn=None,
+                sim_feed_forward: bool = True, thrust_scale: tuple[float, ...] = ()):
     """(real flight, simulated flight, plan): a model flight with angle_doublets (rad: roll,
     pitch, yaw) as the real flight and its replay plan (log "real.ulg", REPLAY_SHA256, sih);
     and a replay of it by the same synthetic vehicle (with sim_overrides on its knobs; the
@@ -1693,14 +1724,21 @@ def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
     vehicle_attitude_setpoint is logged as the model flight's. cut_short=k ends segment k after
     _REPLAY_CUT_S. Its gyro noise is another draw (seed + 1): another flight. The plan is cut
     at min_height_m, 3 m as plan 2 cut it (a test pins this flight's comparison; the engine's
-    1 m would start every segment about 1 s earlier)."""
+    1 m would start every segment about 1 s earlier).
+
+    yaw_turn (start s, duration s, rate rad/s): the real flight turns (MODEL_KNOBS' yaw_turn) and
+    its plan carries the yaw rate; the simulated flight feeds the plan's yaw rate forward and
+    logs it (sim_feed_forward), or flies none and logs NaN, as a replay whose feed-forward was
+    not sent. thrust_scale: the simulated flight flies segment k's thrust times thrust_scale[k]
+    (1 past its end), a thrust error per segment; the plan returned is unchanged."""
     from unittest import mock
 
     from spectra_flight.engine import replay as replay_module
     from spectra_flight.engine.pipeline import build_context
     from spectra_flight.engine.replay import REPLAY_HZ, plan_replay
 
-    real_knobs = _model_knobs({**REPLAY_REAL_KNOBS, "angle_doublets": tuple(angle_doublets)})
+    real_knobs = _model_knobs({**REPLAY_REAL_KNOBS, "angle_doublets": tuple(angle_doublets),
+                               **({} if yaw_turn is None else {"yaw_turn": tuple(yaw_turn)})})
     real = _model_flight(real_knobs)
     with mock.patch.object(replay_module, "REPLAY_MIN_HEIGHT_M", min_height_m):
         plan = plan_replay(build_context(real), "real.ulg", REPLAY_SHA256, "sih")
@@ -1716,10 +1754,18 @@ def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
 
     sim_knobs = _model_knobs({
         **real_knobs, **(sim_overrides or {}), "duration_s": land + 3.0, "doublets": False,
-        "angle_doublets": None, "vertical_steps": False, "seed": int(real_knobs["seed"]) + 1})
+        "angle_doublets": None, "yaw_turn": None, "vertical_steps": False,
+        "seed": int(real_knobs["seed"]) + 1})
+
+    def flown(k: int):
+        segment = plan.segments[k]
+        if k >= len(thrust_scale):
+            return segment
+        return replace(segment, thrust=[x * thrust_scale[k] for x in segment.thrust])
+
     replay = _Replay(events=events, height=height,
-                     segments=[(first, flown, plan.segments[k])
-                               for k, (first, flown) in enumerate(ticks)],
+                     segments=[(first, n, flown(k)) for k, (first, n) in enumerate(ticks)],
                      controller={k: real_knobs[k] for k in _CONTROLLER_KNOBS},
-                     sample_hz=REPLAY_HZ)
+                     sample_hz=REPLAY_HZ,
+                     feed_forward=None if yaw_turn is None else bool(sim_feed_forward))
     return real, _model_flight(sim_knobs, replay), plan

@@ -1180,13 +1180,17 @@ def compare_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pipeline, "load_ulog", load)
 
-    def make(cut_short: int | None = None, another_log: bool = False, sim=None):
+    def make(cut_short: int | None = None, another_log: bool = False, sim=None,
+             min_height_m: float | None = None):
         real, simulated, plan = _compare_pair(cut_short)
         real_path, sim_path = tmp_path / "real.ulg", tmp_path / "flight.ulg"
         real_path.write_bytes(b"real")
         sim_path.write_bytes(b"sim")
         flights.update({"real.ulg": real, "flight.ulg": simulated if sim is None else sim})
         sha = file_sha256(real_path) if not another_log else "ef" * 32
+        if min_height_m is not None:  # every segment's lowest height
+            plan = replace(plan, segments=[replace(s, min_height_m=min_height_m)
+                                           for s in plan.segments])
         write_plan(replace(plan, sha256=sha), {}, tmp_path / "plan")
         return str(real_path), str(sim_path), str(tmp_path / "plan" / "plan.json")
 
@@ -1224,6 +1228,35 @@ def test_compare_reports_a_cut_segment_and_exits_0(compare_files, capsys):
     real, sim, plan = compare_files(cut_short=1)
     assert cli.main(["compare", real, sim, "--plan", plan]) == 0
     assert "cut short at 6" in capsys.readouterr().out
+
+
+def test_compare_with_every_segment_low_judges_no_thrust_and_exits_0(compare_files, tmp_path,
+                                                                     capsys):
+    """Review Focus 3: a flight that never went above 3 m: attitude and rates are compared, the
+    thrust line says no segment was high enough, and the file holds no thrust."""
+    real, sim, plan = compare_files(min_height_m=2.0)
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 0
+    text = capsys.readouterr().out
+    assert "thrust: not judged, no segment stayed above 3 m" in text, text
+    assert "agrees" in text
+    data = json.loads((tmp_path / "flight.comparison.json").read_text(encoding="utf-8"))
+    vertical = data["vertical"]
+    assert vertical["thrust_pct"] is None and vertical["drag_1_s"] is None
+    assert len(vertical["left_out"]) == len(data["segments"])
+    assert {e["reason"] for e in vertical["left_out"]} == {
+        "under 3 m: ground effect in its thrust"}
+
+
+def test_compare_reads_the_hover_thrust(compare_files, monkeypatch, capsys):
+    """C-6: the hover thrust estimates are loaded and printed beside the thrust line."""
+    real, sim, plan = compare_files()
+    loaded = []
+    load = pipeline.load_ulog
+    monkeypatch.setattr(pipeline, "load_ulog",
+                        lambda p, topics=None: loaded.append(topics) or load(p, topics))
+    assert cli.main(["compare", real, sim, "--plan", plan]) == 0
+    assert "; hover thrust +0.0 %" in capsys.readouterr().out
+    assert len(loaded) == 2 and all("hover_thrust_estimate" in t for t in loaded)
 
 
 def test_compare_with_no_offboard_span_exits_2(compare_files, tmp_path, capsys):

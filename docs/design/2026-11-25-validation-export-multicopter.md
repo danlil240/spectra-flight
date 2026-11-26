@@ -650,6 +650,33 @@ In `examples/sitl-gate`:
   and yaw rate are not compared on this flight (the yaw angle's "differs, 0.470" of Task 7
   rested on a turn inside the samples left out), so the yaw axis is not judged here.
 
+2026-11-26, Task 3 of plan 3 (the record's R-34, option A): when the plan carries a yaw rate
+(over `YAW_FF_MIN_RAD_S` somewhere in the placed segments) and the simulated log's
+`yaw_sp_move_rate`, read at the plan's sample times, differs from it by an RMS of at most
+`FF_CARRIED = 0.5` of the plan's RMS, the replay carried the feed-forward and no sample is left
+out of yaw and yaw rate (`yaw_feed_forward.replayed` true). Otherwise R-34's rule holds as
+built, and when the plan carried a yaw rate the note adds "the simulated log does not hold the
+plan's yaw feed-forward" (a `fly.py` that did not send it). `comparison.json` version 2 also
+carries `engine_version` and `plan_notes` (the plan's notes, then its controller notes).
+2026-11-26, Task 3 of plan 3 (C-1): a segment whose lowest height (`min_height_m`) is under the
+plan's `fit_min_height_m` (3 m by default) is kept out of the thrust fit, listed in
+`vertical.left_out` with "under 3 m: ground effect in its thrust"; its attitude and rates are
+compared as any other's, and its change of vertical speed stays in `dv_diff_m_s` and
+`per_segment` (its `thrust_pct` there null). A segment with no height is in the fit; a version 1
+plan reads as all at 3 m. With no segment left, `thrust_pct` and `drag_1_s` are null and the
+report reads "thrust: not judged, no segment stayed above 3 m", never a thrust of 0.
+2026-11-26, Task 3 of plan 3 (C-5): the thrust fit's forcing takes the real vehicle's own
+vertical drag, a_T = g − v̇_z,real − μ·v_z,real, at each μ of the search (ε stays linear at each
+μ): the term the fit above left out. On the constructed case of the real vehicle swinging
+±1.5 m/s it reads +40 % within 1.5 points, against +35.5 % without it. Task 4 decides whether it
+stays: kept only if its SIH replays read nearer the truth with it, otherwise reverted and the
+record says what it did.
+2026-11-26, Task 3 of plan 3 (C-6): `vertical.hover_thrust_pct` = 100·(h_real / h_sim − 1), each
+h the median of the log's `hover_thrust_estimate.hover_thrust` where it is valid and the
+vehicle is in the air; null when either log has none. Positive: the simulated vehicle hovers on
+less thrust. A second reading of thrust per kg that needs no fit, printed beside the thrust as
+"hover thrust +N %", with no verdict.
+
 ### Proof
 
 **Synthetic** (`tests/synth.py`'s `model_flight_log`, plus a flight with hover, climb, forward

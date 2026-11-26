@@ -24,15 +24,17 @@ from pathlib import Path
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from spectra_flight import __version__
+
 from . import topic_map
 from .analyzers import tuning
 from .analyzers.base import AnalysisContext, run_analyzers
 from .filters import lowpass, zero_phase
 from .formatting import sig6
 from .model_file import write_text_atomic
-from .replay import REPLAY_HZ, Plan, euler_deg, held, setpoints
+from .replay import Plan, euler_deg, held, setpoints
 
-COMPARISON_FORMAT, COMPARISON_VERSION = "spectra-flight-comparison", 1
+COMPARISON_FORMAT, COMPARISON_VERSION = "spectra-flight-comparison", 2
 SKIP_S, AGREE, MIN_COMPARED_S = 2.0, 0.3, 3.0
 # a real signal's RMS about its mean (about each contiguous run's mean, where samples are left
 # out) under this: "not compared" (too little motion to judge)
@@ -60,6 +62,12 @@ YAW_FF_MIN_RAD_S = 0.01
 YAW_FF_SETTLE_S = 2.0
 FEED_FORWARD_NOTE = ("the real flight's yaw feed-forward, which an Offboard attitude replay "
                      "does not carry")
+# A plan of format version 2 carries the yaw rate, and a replay that sends it as
+# SET_ATTITUDE_TARGET's body yaw rate has it in the simulated log's yaw_sp_move_rate: the replay
+# carried the feed-forward when, read at the plan's sample times, the RMS of their difference is
+# at most this share of the plan's RMS (feed_forward_replayed); then nothing is left out
+FF_CARRIED = 0.5
+FEED_FORWARD_NOT_HELD = "the simulated log does not hold the plan's yaw feed-forward"
 # The thrust fit starts this long after each segment's start: only the first half second, while
 # the simulated vehicle tilts from its hover to the setpoint, is left out
 VERTICAL_SKIP_S = 0.5
@@ -84,7 +92,7 @@ REQUIRED_TOPICS: set[str] = topic_map.topics_for([
     *(f"attitude_setpoint.q{i}" for i in range(4)), "attitude_setpoint.thrust_z",
     "attitude_setpoint.yaw_sp_move_rate",
     *(f"attitude.q{i}" for i in range(4)), *(f"rate.{a}.measured" for a in topic_map.AXES),
-    "velocity.z",
+    "velocity.z", "hover_thrust", "hover_thrust.valid",
 ])
 
 Series = tuple[np.ndarray, np.ndarray]  # (times, values)
@@ -122,21 +130,28 @@ class Comparison:
     signals: dict[str, SignalComparison]  # SIGNALS, pooled over the segments
     per_segment: list[dict[str, SignalComparison]]  # one per entry of segments
     # {"dv_diff_m_s": the mean over the segments, "thrust_pct", "drag_1_s": one fit over all
-    # of them, "per_segment": [{"index", "dv_diff_m_s", "thrust_pct"}]}
+    # of them but those left out (None when none is left), "hover_thrust_pct" (None when a log
+    # has no estimate), "left_out": [{"index", "reason"}] the segments kept out of the fit,
+    # "per_segment": [{"index", "dv_diff_m_s", "thrust_pct" (None when left out)}]}
     vertical: dict
     measures: list[dict]  # {"name", "real", "sim", "difference", "spread"}
+    feed_forward_replayed: bool  # feed_forward_replayed's answer
+    plan_notes: list[str]  # the plan's notes, then its controller notes
+    fit_min_height_m: float  # the plan's: a segment that went under it is not in the thrust fit
+    engine_version: str  # the spectra-flight that compared
 
 
 # --- placing the segments ------------------------------------------------------------------
 
 
-def _match(roll_plan: np.ndarray, pitch_plan: np.ndarray, span: tuple[float, float],
-           t_sp: np.ndarray, roll: np.ndarray, pitch: np.ndarray) -> float | None:
-    """The time the plan's first sample was commanded in the span, by the highest correlation
-    of the roll and pitch setpoints within MATCH_SHIFT_S of the span's start; None when it is
-    under MATCH_MIN or the span is too short to tell."""
-    n = min(len(roll_plan), int(math.floor((span[1] - span[0] - MATCH_SHIFT_S) * REPLAY_HZ)))
-    if n < _MIN_MATCH_S * REPLAY_HZ or len(t_sp) == 0:
+def _match(roll_plan: np.ndarray, pitch_plan: np.ndarray, sample_hz: float,
+           span: tuple[float, float], t_sp: np.ndarray, roll: np.ndarray,
+           pitch: np.ndarray) -> float | None:
+    """The time the plan's first sample was commanded in the span (the plan's samples at
+    sample_hz), by the highest correlation of the roll and pitch setpoints within MATCH_SHIFT_S
+    of the span's start; None when it is under MATCH_MIN or the span is too short to tell."""
+    n = min(len(roll_plan), int(math.floor((span[1] - span[0] - MATCH_SHIFT_S) * sample_hz)))
+    if n < _MIN_MATCH_S * sample_hz or len(t_sp) == 0:
         return None
     a_roll = roll_plan[:n] - roll_plan[:n].mean()
     a_pitch = pitch_plan[:n] - pitch_plan[:n].mean()
@@ -146,7 +161,7 @@ def _match(roll_plan: np.ndarray, pitch_plan: np.ndarray, span: tuple[float, flo
     shifts = np.arange(-MATCH_SHIFT_S, MATCH_SHIFT_S + 0.5 * _SHIFT_STEP_S, _SHIFT_STEP_S)
     # each sample at the middle of the time it is held: a held setpoint then matches over a
     # plateau one sample wide, centred on the true start
-    times = span[0] + shifts[:, None] + (np.arange(n) + 0.5) / REPLAY_HZ
+    times = span[0] + shifts[:, None] + (np.arange(n) + 0.5) / sample_hz
     i = held(t_sp, times)
     b_roll = roll[i] - roll[i].mean(axis=1, keepdims=True)
     b_pitch = pitch[i] - pitch[i].mean(axis=1, keepdims=True)
@@ -183,7 +198,7 @@ def place(plan: Plan, sim: AnalysisContext) -> list[Placed]:
         pitch_plan = np.asarray(segment.pitch_deg, dtype=np.float64)
         found = None
         for m in range(j, len(spans)):
-            t0 = _match(roll_plan, pitch_plan, spans[m], t_sp, roll, pitch)
+            t0 = _match(roll_plan, pitch_plan, plan.sample_hz, spans[m], t_sp, roll, pitch)
             if t0 is not None:
                 found = (m, t0)
                 break
@@ -194,7 +209,7 @@ def place(plan: Plan, sim: AnalysisContext) -> list[Placed]:
             continue
         m, t0 = found
         j = m + 1
-        length = len(segment.roll_deg) / REPLAY_HZ
+        length = len(segment.roll_deg) / plan.sample_hz
         flown = min(length, spans[m][1] - t0)
         note = f"cut short at {flown:.1f} s" if flown < length - CUT_TOL_S else ""
         placed.append(Placed(index, segment.t0, t0, flown, note))
@@ -288,6 +303,49 @@ def _feed_forward_free(ctx: AnalysisContext) -> FreeOf | None:
     return free
 
 
+def _planned_yaw_rates(plan: Plan, placed: list[Placed]) -> list[tuple[Placed, np.ndarray]]:
+    """Each placed segment with the plan's yaw rate (rad/s) over the samples flown."""
+    out = []
+    for p in placed:
+        if p.t0_sim is None:
+            continue
+        rate = np.radians(np.asarray(plan.segments[p.index].yaw_rate_deg_s, dtype=np.float64))
+        out.append((p, rate[:int(math.ceil(p.flown_s * plan.sample_hz - 1e-9))]))
+    return out
+
+
+def _plan_feeds_forward(plan: Plan, placed: list[Placed]) -> bool:
+    """The plan's yaw rate is over YAW_FF_MIN_RAD_S somewhere in the placed segments."""
+    return any(np.any(np.abs(rate) > YAW_FF_MIN_RAD_S)
+               for _, rate in _planned_yaw_rates(plan, placed))
+
+
+def feed_forward_replayed(plan: Plan, sim: AnalysisContext, placed: list[Placed]) -> bool:
+    """Whether the simulated flight carried the plan's yaw feed-forward: the plan's yaw rate is
+    over YAW_FF_MIN_RAD_S somewhere in the placed segments, and the simulated log's
+    yaw_sp_move_rate (NaN, PX4's "none", read as 0), read at the middle of each plan sample's
+    time in the placed segments, differs from it by an RMS of at most FF_CARRIED of the plan's
+    RMS. False when the log has no yaw_sp_move_rate."""
+    if not _plan_feeds_forward(plan, placed):
+        return False
+    signal = topic_map.get(sim.log, "attitude_setpoint.yaw_sp_move_rate")
+    if signal is None:
+        return False
+    t = np.asarray(signal.t, dtype=np.float64)
+    ok = np.isfinite(t)
+    if not ok.any():
+        return False
+    t = t[ok]
+    flown = np.nan_to_num(np.asarray(signal.y, dtype=np.float64)[ok], posinf=0.0, neginf=0.0)
+    planned, held_by_sim = [], []
+    for p, rate in _planned_yaw_rates(plan, placed):
+        times = p.t0_sim + (np.arange(len(rate)) + 0.5) / plan.sample_hz
+        planned.append(rate)
+        held_by_sim.append(flown[held(t, times)])
+    a, b = np.concatenate(planned), np.concatenate(held_by_sim)
+    return bool(np.sqrt(np.mean((b - a) ** 2)) <= FF_CARRIED * np.sqrt(np.mean(a ** 2)))
+
+
 def _lowpassed(series: Series, t0: float, t1: float) -> Series:
     """The series over [t0, t1] through the RATE_LOWPASS_HZ zero-phase low-pass, at its own
     sample rate (unfiltered when the stretch is too short to filter, or the cutoff is at or
@@ -353,11 +411,16 @@ def _segment_sums(name: str, real: Series, sim: Series, p: Placed,
     return _Sums(float(np.sum(diff ** 2)), spread, int(inside.sum()), left_out, slow_hz)
 
 
-def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
+def _judged(name: str, sums: _Sums | None, why_not: str,
+            not_held: bool = False) -> SignalComparison:
+    """The verdict of a signal's sums; not_held: the plan carried the yaw feed-forward the
+    simulated log does not hold, said where samples are left out."""
     left = ""
     if sums is not None and sums.left_out:
         share = 100.0 * sums.left_out / (sums.left_out + sums.n)
         left = f"{share:.0f} % of the samples left out: {FEED_FORWARD_NOTE}"
+        if not_held:
+            left += f"; {FEED_FORWARD_NOT_HELD}"
     if sums is not None and sums.slow_hz is not None:
         left = "; ".join(filter(None, (left, f"at {sums.slow_hz:.3g} Hz: not low-passed")))
     if sums is None or sums.n == 0:
@@ -382,26 +445,30 @@ def _judged(name: str, sums: _Sums | None, why_not: str) -> SignalComparison:
 class _VerticalSpan:
     """One segment's vertical samples from VERTICAL_SKIP_S to its end, at the real log's times
     t (s, from the first): d, the simulated minus the real vertical speed (m/s, down positive),
-    and inc, the real vehicle's vertical thrust acceleration integrated over each sample step,
-    g dt - dv_real; and the change of vertical speed from SKIP_S to the end, simulated minus
-    real."""
+    v, the real vertical speed, and inc, g dt - dv_real over each sample step (the real
+    vehicle's vertical thrust acceleration integrated over it, but for its drag, which depends
+    on the drag fitted); and the change of vertical speed from SKIP_S to the end, simulated
+    minus real."""
 
     index: int
     t: np.ndarray
     d: np.ndarray
+    v: np.ndarray
     inc: np.ndarray
     dv_diff_m_s: float
 
     def response(self, mu: float) -> tuple[np.ndarray, np.ndarray]:
-        """(x, y) at the drag mu: x the thrust acceleration through the first-order lag of the
-        drag, integral_t0^t e^(-mu (t - s)) a_T(s) ds (each step's increment at its middle), y
+        """(x, y) at the drag mu: x the thrust acceleration a_T = g - v_real' - mu v_real
+        through the first-order lag of the drag, integral_t0^t e^(-mu (t - s)) a_T(s) ds (each
+        step's increment, inc - mu v_real dt with v_real at the step's middle, at its middle), y
         the start's speed difference decaying, d(t0) e^(-mu (t - t0)); the model's d is
         y - eps x. x by the recursion x_k+1 = x_k e^(-mu dt) + inc_k e^(-mu dt / 2), whose
         factors are at most 1: the closed form e^(-mu t) sum inc e^(mu s) overflows past about
         142 s at the drag's bound."""
         dt = np.diff(self.t)
         decay = np.exp(-mu * dt).tolist()
-        step = (self.inc * np.exp(-0.5 * mu * dt)).tolist()
+        inc = self.inc - mu * 0.5 * (self.v[:-1] + self.v[1:]) * dt
+        step = (inc * np.exp(-0.5 * mu * dt)).tolist()
         x = [0.0]
         for a, b in zip(decay, step, strict=True):
             x.append(x[-1] * a + b)
@@ -427,11 +494,12 @@ def thrust_fit(spans: list[_VerticalSpan]) -> tuple[float, float]:
 
     Both vehicles obey v_z' = g - a_T - mu v_z (NED), the simulated one with (1 + eps) a_T, so
     d' = -eps a_T - mu d whatever speed each started with. a_T, the real vehicle's vertical
-    thrust acceleration, is taken as g - v_z,real': a thrust error scales the thrust that was
-    commanded, which varies through a flight. It assumes the two have the same vertical drag,
-    and leaves the real vehicle's own drag term (mu v_z,real) out of a_T: small where it holds
-    its height. One fit over all segments, because within one segment the speed difference
-    settles at -eps a_T / mu after about 1 / mu, and only its first second tells eps from mu.
+    thrust acceleration, is taken as g - v_z,real' - mu v_z,real at the mu searched (C-5: its
+    own drag, which a fit without it read +40 % as +35.5 % at +-1.5 m/s; Task 4 of plan 3
+    decides whether it stays): a thrust error scales the thrust that was commanded, which
+    varies through a flight. It assumes the two have the same vertical drag. One fit over all
+    segments, because within one segment the speed difference settles at -eps a_T / mu after
+    about 1 / mu, and only its first second tells eps from mu.
     The model's own d is compared, not the equation's integral form (d(t) - d(t0) = -eps
     integral a_T - mu integral d): there any small mismatch of eps / mu (a slower motor, a drag
     a few per cent off) builds up over the segment, the late samples outweigh the rest and the
@@ -462,19 +530,65 @@ def _vertical_span(real: Series | None, sim: Series | None, p: Placed) -> _Verti
         return float(np.interp(start + p.flown_s, ts, vs) - np.interp(start + SKIP_S, ts, vs))
 
     dv = change(t_s, v_s, p.t0_sim) - change(t_r, v_r, p.t0_real)
-    return _VerticalSpan(p.index, t - t[0], d, inc, dv)
+    return _VerticalSpan(p.index, t - t[0], d, v, inc, dv)
 
 
-def _vertical(spans: list[_VerticalSpan]) -> dict:
-    """The vertical block: the mean change of vertical speed, the pooled thrust error (per
-    cent) and drag, and per segment its change of speed and its thrust error at that drag."""
+def _low_reason(fit_min_height_m: float) -> str:
+    """Why a segment is left out of the thrust fit (C-1)."""
+    return f"under {fit_min_height_m:g} m: ground effect in its thrust"
+
+
+def _vertical(spans: list[_VerticalSpan], left_out: list[dict],
+              hover_thrust_pct: float | None) -> dict:
+    """The vertical block: the mean change of vertical speed over every span, the thrust error
+    (per cent) and drag of one fit over the spans not left out (None when none is left), the
+    hover thrust, the segments left out, and per segment its change of speed and its thrust
+    error at that drag (None when left out)."""
+    out = {"dv_diff_m_s": None, "thrust_pct": None, "drag_1_s": None,
+           "hover_thrust_pct": hover_thrust_pct, "left_out": left_out, "per_segment": []}
     if not spans:
-        return {"dv_diff_m_s": None, "thrust_pct": None, "drag_1_s": None, "per_segment": []}
-    eps, mu = thrust_fit(spans)
-    return {"dv_diff_m_s": float(np.mean([s.dv_diff_m_s for s in spans])),
-            "thrust_pct": 100.0 * eps, "drag_1_s": mu,
-            "per_segment": [{"index": s.index, "dv_diff_m_s": s.dv_diff_m_s,
-                             "thrust_pct": 100.0 * _eps_at([s], mu)[0]} for s in spans]}
+        return out
+    out["dv_diff_m_s"] = float(np.mean([s.dv_diff_m_s for s in spans]))
+    out_of_fit = {e["index"] for e in left_out}
+    fitted = [s for s in spans if s.index not in out_of_fit]
+    mu = None
+    if fitted:
+        eps, mu = thrust_fit(fitted)
+        out.update(thrust_pct=100.0 * eps, drag_1_s=mu)
+    out["per_segment"] = [
+        {"index": s.index, "dv_diff_m_s": s.dv_diff_m_s,
+         "thrust_pct": None if s.index in out_of_fit else 100.0 * _eps_at([s], mu)[0]}
+        for s in spans]
+    return out
+
+
+def _hover_thrust(ctx: AnalysisContext) -> float | None:
+    """The median of the log's hover thrust estimate over the samples where it is valid (all,
+    when the log has no valid flag) and the vehicle in the air; None without an estimate, or
+    without a positive one."""
+    estimate = _series(ctx, "hover_thrust")
+    if estimate is None:
+        return None
+    t, h = estimate
+    keep = np.zeros(len(t), dtype=bool)
+    for span in ctx.segments.in_air:
+        keep |= (t >= span.t0) & (t <= span.t1)
+    valid = _series(ctx, "hover_thrust.valid")
+    if valid is not None:
+        keep &= valid[1][held(valid[0], t)] > 0.5
+    if not keep.any():
+        return None
+    median = float(np.median(h[keep]))
+    return median if median > 0.0 else None
+
+
+def _hover_thrust_pct(real: AnalysisContext, sim: AnalysisContext) -> float | None:
+    """100 (h_real / h_sim - 1): positive when the simulated vehicle hovers on less thrust;
+    None when either log has no hover thrust estimate (C-6)."""
+    h_real, h_sim = _hover_thrust(real), _hover_thrust(sim)
+    if h_real is None or h_sim is None:
+        return None
+    return 100.0 * (h_real / h_sim - 1.0)
 
 
 # --- the measures --------------------------------------------------------------------------
@@ -526,10 +640,15 @@ def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
 
     real_signals, sim_signals = _signals(real), _signals(sim)
     real_vz, sim_vz = _series(real, "velocity.z"), _series(sim, "velocity.z")
-    free = _feed_forward_free(real)
+    # the replay carried the feed-forward: nothing left out; else R-34's rule, and when the
+    # plan carried a yaw rate the simulated log did not hold, the notes say so
+    replayed = feed_forward_replayed(plan, sim, segments)
+    free = None if replayed else _feed_forward_free(real)
+    not_held = not replayed and _plan_feeds_forward(plan, segments)
     pooled = {name: _Sums() for name in SIGNALS}
     per_segment: list[dict[str, SignalComparison]] = []
     vertical: list[_VerticalSpan] = []
+    left_out: list[dict] = []
     real_spans: list[tuple[float, float]] = []
     sim_spans: list[tuple[float, float]] = []
     compared_s = 0.0
@@ -550,23 +669,29 @@ def compare_logs(real: AnalysisContext, real_sha256: str, sim: AnalysisContext,
             sums = None if r is None or s is None else _segment_sums(name, r, s, p, free)
             if sums is not None:
                 pooled[name].add(sums)
-            row[name] = _judged(name, sums, "not in both logs")
+            row[name] = _judged(name, sums, "not in both logs", not_held)
         per_segment.append(row)
         span = _vertical_span(real_vz, sim_vz, p)
         if span is not None:
             vertical.append(span)
+            lowest = plan.segments[p.index].min_height_m
+            if lowest is not None and lowest < plan.fit_min_height_m:  # C-1
+                left_out.append({"index": p.index,
+                                 "reason": _low_reason(plan.fit_min_height_m)})
 
     why_not = "not in both logs" if compared_s > 0.0 else (
         f"no segment has {MIN_COMPARED_S:g} s or more to compare")
-    signals = {name: _judged(name, pooled[name], why_not) for name in SIGNALS}
-    vertical_block = _vertical(vertical)
+    signals = {name: _judged(name, pooled[name], why_not, not_held) for name in SIGNALS}
+    vertical_block = _vertical(vertical, left_out, _hover_thrust_pct(real, sim))
     measures = _side_by_side(_measures(real, real_spans), _measures(sim, sim_spans)) \
         if real_spans else []
     return Comparison(
         real={"log": _log_name(real, plan.log), "sha256": real_sha256},
         sim={"log": _log_name(sim, "simulated log"), "sha256": sim_sha256},
         plan_sha256=plan.sha256, segments=segments, compared_s=compared_s, signals=signals,
-        per_segment=per_segment, vertical=vertical_block, measures=measures)
+        per_segment=per_segment, vertical=vertical_block, measures=measures,
+        feed_forward_replayed=replayed, plan_notes=[*plan.notes, *plan.controller_notes],
+        fit_min_height_m=plan.fit_min_height_m, engine_version=__version__)
 
 
 # --- the file and the report ---------------------------------------------------------------
@@ -591,14 +716,17 @@ def _signal_json(s: SignalComparison) -> dict:
 def _comparison_json(c: Comparison) -> str:
     data = {
         "format": COMPARISON_FORMAT, "version": COMPARISON_VERSION,
+        "engine_version": c.engine_version,
         "real": {"log": c.real["log"], "sha256": c.real["sha256"]},
         "sim": {"log": c.sim["log"], "sha256": c.sim["sha256"]},
         "plan_sha256": c.plan_sha256,
+        "plan_notes": list(c.plan_notes),
         "agree": AGREE, "skip_s": SKIP_S, "vertical_skip_s": VERTICAL_SKIP_S,
         "max_drag_1_s": MAX_DRAG_1_S, "min_compared_s": MIN_COMPARED_S,
         "quiet": {"angle_deg": QUIET["angle_deg"], "rate_rad_s": QUIET["rate_rad_s"]},
         "rate_lowpass_hz": RATE_LOWPASS_HZ,
-        "yaw_feed_forward": {"min_rad_s": YAW_FF_MIN_RAD_S, "settle_s": YAW_FF_SETTLE_S},
+        "yaw_feed_forward": {"min_rad_s": YAW_FF_MIN_RAD_S, "settle_s": YAW_FF_SETTLE_S,
+                             "replayed": c.feed_forward_replayed},
         "compared_s": _sig(c.compared_s),
         "segments": [
             {"index": p.index, "t0_real": _sig(p.t0_real), "t0_sim": _sig(p.t0_sim),
@@ -610,6 +738,9 @@ def _comparison_json(c: Comparison) -> str:
             "dv_diff_m_s": _sig(c.vertical["dv_diff_m_s"]),
             "thrust_pct": _sig(c.vertical["thrust_pct"]),
             "drag_1_s": _sig(c.vertical["drag_1_s"]),
+            "hover_thrust_pct": _sig(c.vertical["hover_thrust_pct"]),
+            "left_out": [{"index": e["index"], "reason": e["reason"]}
+                         for e in c.vertical["left_out"]],
             "per_segment": [{"index": v["index"], "dv_diff_m_s": _sig(v["dv_diff_m_s"]),
                              "thrust_pct": _sig(v["thrust_pct"])}
                             for v in c.vertical["per_segment"]]},
@@ -666,17 +797,27 @@ def format_comparison(c: Comparison, real_path: Path | str | None = None,
     lines += _table(rows)
     v = c.vertical
     lines.append("")
-    if v["thrust_pct"] is None:
+    if v["dv_diff_m_s"] is None:
         why = "no vertical speed in both logs" if c.compared_s > 0.0 else (
             f"no segment has {MIN_COMPARED_S:g} s or more to compare")
-        lines.append(f"Vertical: not compared ({why})")
+        line = f"Vertical: not compared ({why})"
     else:
-        per = [e["thrust_pct"] for e in v["per_segment"]]
-        lines.append(
-            f"Vertical: change of vertical speed, simulated minus real, {v['dv_diff_m_s']:+.3g} "
-            f"m/s (down positive); thrust {_pct(v['thrust_pct'])} % (positive: the simulated "
-            f"vehicle has more thrust; per segment {_pct(min(per))} to {_pct(max(per))} % at "
-            f"that drag); vertical drag {v['drag_1_s']:.3g} 1/s")
+        line = (f"Vertical: change of vertical speed, simulated minus real, "
+                f"{v['dv_diff_m_s']:+.3g} m/s (down positive); ")
+        if v["thrust_pct"] is None:  # every segment left out of the fit (C-1)
+            line += (f"thrust: not judged, no segment stayed above "
+                     f"{c.fit_min_height_m:g} m")
+        else:
+            per = [e["thrust_pct"] for e in v["per_segment"] if e["thrust_pct"] is not None]
+            low = len(v["left_out"])
+            left = f"; {low} under {c.fit_min_height_m:g} m left out" if low else ""
+            line += (f"thrust {_pct(v['thrust_pct'])} % (positive: the simulated vehicle has "
+                     f"more thrust; per segment {_pct(min(per))} to {_pct(max(per))} % at that "
+                     f"drag{left}); vertical drag {v['drag_1_s']:.3g} 1/s")
+    if v["hover_thrust_pct"] is not None:  # C-6: beside the thrust, not judged
+        line += (f"; hover thrust {_pct(v['hover_thrust_pct'])} % (positive: the simulated "
+                 f"vehicle hovers on less)")
+    lines.append(line)
     lines += ["", "Measures (the tuning job on the compared spans; difference: simulated minus "
               "real; spread: the larger _std)"]
     if c.measures:
