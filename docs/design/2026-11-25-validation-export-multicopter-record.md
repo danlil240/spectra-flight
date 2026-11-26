@@ -637,9 +637,10 @@ the feed-forward by the ULog's raw timestamps, 0.284 s off the engine's time bas
 start), and read 0.140 to 0.226 there, 0.017 under `compare` on `replay-changed` and 0.014 on
 `replay-export-changed`; those first numbers went into Task 7's first report, not here.) With the
 feed-forward in, yaw's floor (0.29) and the inertia run (0.36) are too close to set anything on
-and the changed vehicle (0.27) sits under the floor; without it yaw separates the inertia run
-(0.47 against 0.14 to 0.16). Yaw rate off the turns is 0.0137 rad/s RMS, under `QUIET`: on this
-flight yaw's rate is only excited where the replay cannot follow it.
+and the changed vehicle (0.27) sits under the floor; without it Task 7 read yaw as separating the
+inertia run (0.47 against 0.14 to 0.16), a reading the final review withdrew (the next
+paragraph). Yaw rate off the turns is 0.0137 rad/s RMS, under `QUIET`: on this flight yaw's rate
+is only excited where the replay cannot follow it.
 
 **Corrected at the final review (R-37): yaw is not compared on this flight either.** The
 "without" column took the real yaw's spread about the mean of all kept samples of a segment. In
