@@ -1,0 +1,15 @@
+# PX4 v1.15.4 Gazebo x500 (gz_x500, airframe 4001; PX4-gazebo-models d754381a, x500_base and
+# x500 model.sdf): what the model fit needs that the log does not hold. The mass is the whole
+# model's: base_link 2.0 kg and four rotor links of 0.016076923 kg. The rotor positions are the
+# SDF's rotor links at (+-0.174, +-0.174) m, converted from Gazebo's forward-left-up to PX4's
+# forward-right-down and put in the airframe's rotor order (CA_ROTORn; rotor_n is motorNumber
+# n): rotor_0 at (0.174, -0.174) FLU is (0.174, 0.174) FRD. The airframe's own allocation
+# geometry (CA_ROTORn_PX/PY 0.13/0.22 and 0.13/0.20) is not the arm. torque_to_thrust_m is the
+# motor plugin's momentConstant.
+vehicle: gz_x500
+type: multicopter
+mass_kg: 2.0643077            # 2.0 + 4 * 0.016076923
+propulsion:
+  rotor_count: 4
+  rotor_positions_m: [[0.174, 0.174], [-0.174, -0.174], [0.174, -0.174], [-0.174, 0.174]]
+  torque_to_thrust_m: 0.016   # momentConstant

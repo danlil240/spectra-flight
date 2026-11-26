@@ -14,7 +14,8 @@ check. A parameter or firmware change in a vehicle repository can be gated on it
 Files here:
 
 - `run_sitl.sh [PARAM_FILE] [OUT_DIR]`: starts the PX4 development container, builds `px4_sitl`
-  once into a named Docker volume, starts `make px4_sitl sihsim_quadx` headless with
+  once into a named Docker volume, starts `make px4_sitl sihsim_quadx` headless (with
+  `SIM=gz`, Gazebo's x500: see [Gazebo](#gazebo-simgz)) with
   `SDLOG_PROFILE` 17 and the parameter file applied, runs `fly.py`, copies the log to
   `OUT_DIR/flight.ulg` (with `fly.log` and `px4.log`), checks that the log holds the
   parameter file's values (`check_params.py`) and runs the analysis. Needs Docker,
@@ -43,7 +44,9 @@ Files here:
   and its `SET_ATTITUDE_TARGET`, the command that enters Offboard, the height band, merging
   parameter files, the flight's time limit), standard library only.
   `run_sitl.sh` runs it on the host too: `replay_lib.py merge FILE [FILE ...]`,
-  `replay_lib.py flight-time PLAN.json`, `replay_lib.py target PLAN.json`.
+  `replay_lib.py flight-time PLAN.json`, `replay_lib.py target PLAN.json`,
+  `replay_lib.py export-target DIR` (an export's `target`, from its `manifest.json`) and
+  `replay_lib.py export-model DIR` (a Gazebo export's model: the one folder under `model/`).
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
 - `checks.yaml`: the checks, with limits set from the runs below.
 - `params/*.params`: one `NAME VALUE` per line. `stock.params` states the PX4 defaults of the
@@ -51,9 +54,13 @@ Files here:
   `MC_PITCHRATE_P`; `weak_position_gain.params` puts `MPC_XY_P` at a third;
   `drag_kdv015.params` and `drag_kdv030.params` set SIH's drag (`SIH_KDV` 0.15 and 0.30,
   `SIH_MASS` 1.0) for the drag pattern; `model-changed.params` changes SIH's thrust, inertia,
-  yaw torque and motor lag for the model pattern.
+  yaw torque and motor lag for the model pattern; `gz-truth.params` puts the x500's
+  `SIM_GZ_EC_MINn` at 0 (its thrust then `T_max·u²`, the model's curve at `a` = 1) and
+  `MPC_THR_HOVER` at that curve's hover command, 0.77, for the Gazebo truth run.
 - `vehicles/sih-stock.yaml`, `vehicles/sih-changed.yaml`: vehicle data files with SIH's own
-  physics (mass, arms, torque per thrust) for the model pattern's analysis (`VEHICLE`).
+  physics (mass, arms, torque per thrust) for the model pattern's analysis (`VEHICLE`);
+  `vehicles/gz-x500.yaml` the same for Gazebo's x500 (its SDF's whole mass, rotor links and
+  `momentConstant`).
 - `github-workflow.yml`: the same as a GitHub Actions workflow, for a vehicle repository's
   `.github/workflows/`.
 
@@ -73,7 +80,7 @@ Files here:
 |---|---|
 | PX4 | `v1.15.4`, shallow clone, only the submodules `px4_sitl` uses |
 | Container | `px4io/px4-dev-simulation-jammy@sha256:ba6f790b63f8fec427aaf174a7cb6a89950c69083653e7f67543f49b9ce20928` (built 2024-06-12) |
-| Simulator | SIH, `sihsim_quadx` (airframe 10040), 250 Hz, real time |
+| Simulator | SIH, `sihsim_quadx` (airframe 10040), 250 Hz, real time; with `SIM=gz` Gazebo `gz-garden` (`gz sim` 7.7.0, in the container), `gz_x500` (airframe 4001, PX4-gazebo-models `d754381a`), headless, real time |
 | MAVSDK | `mavsdk==3.17.4` (Python, gRPC; `mavsdk` 4 is a different API) |
 | Build volume | `spectra-flight-px4-v1.15.4` |
 
@@ -301,8 +308,9 @@ EXPORT=exports/vehicle PLAN=spike/sitl-logs/plans/stock-1 \
   into `OUT_DIR/applied.params`, which is what PX4 boots with and what `check_params.py` checks
   the log against: a value of the export or of the plan that PX4 did not take fails the run
   with exit 2. Without either, nothing changes and no `applied.params` is written.
-- With `PLAN`, `FLY_ARGS` must be empty, a plan written for another simulator than SIH is
-  refused (exit 2: this script starts `sihsim_quadx` only), `FLY_TIMEOUT` defaults to the
+- With `PLAN`, `FLY_ARGS` must be empty, a plan or an export written for another simulator
+  than `SIM`'s is refused (exit 2, naming both: `SIM=sih` flies `--to sih`, `SIM=gz`
+  `--to gazebo`), `FLY_TIMEOUT` defaults to the
   plan's flight time (`replay_lib.py flight-time`) plus 300 s, and the checks are not run: the
   run exits 0 once the replay was flown with its parameters, 2 and 4 as before.
   The comparison is `spectra-flight compare`'s, run by hand or by the caller.
@@ -408,3 +416,38 @@ thrust before the fit took the real vehicle's own drag (+41.2 % with it).
 The record's "Export, replay and compare" and "Yaw, Gazebo and real flights"
 ([docs/design/2026-11-25-validation-export-multicopter-record.md](../../docs/design/2026-11-25-validation-export-multicopter-record.md))
 have the tables per run and per segment, the yaw and thrust investigations and the limits.
+
+## Gazebo (`SIM=gz`)
+
+`SIM=gz` flies the same flights on Gazebo's x500 (`gz sim` 7.7.0, Garden, installed in the
+container; the `gz_bridge` module is already in the volume's `px4_sitl` build) instead of SIH:
+
+```
+SIM=gz examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/gz-stock-1
+SIM=gz FLY_ARGS="--pattern model" VEHICLE=examples/sitl-gate/vehicles/gz-x500.yaml \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/gz-truth.params spike/sitl-logs/gz-model-2
+SIM=gz EXPORT=exports/x500 PLAN=plans/gz-stock-1 \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params runs/gz-replay-export
+```
+
+- PX4 starts as `make px4_sitl gz_x500` starts it (the binary with `PX4_SIM_MODEL=gz_x500`),
+  with `PX4_SYS_AUTOSTART=4001` (the x500's airframe) and `HEADLESS=1`: Gazebo runs as a server
+  only, at real time, so a flight takes its own length (the gate's in about 4 minutes for the
+  whole run, the drag pattern's 14 minutes in 15). The world is `default` (PX4's home near
+  Zurich, not SIH's).
+- `EXPORT=DIR` of a Gazebo export (`spectra-flight export --to gazebo`): its `vehicle.params` is
+  applied as for SIH, its one model folder `model/<name>` is copied into the container and put
+  on `GZ_SIM_RESOURCE_PATH` (PX4 appends its own models after it), and PX4 starts `gz_<name>` on
+  airframe 4001 (`replay_lib.py export-model` names the folder). An export or a plan for SIH
+  under `SIM=gz`, or a Gazebo one under `SIM=sih`, exits 2 naming both, before Docker starts.
+- The gate's checks were set on SIH and pass on the x500 too (`gz-stock-1`: Hover hold 0.051 m,
+  Mission tracking 0.321 m, no rate overshoot or oscillation, every command answered).
+- The x500's own thrust curve is `(0.15 + 0.85·u)²` of full thrust (`SIM_GZ_EC_MINn` 150 rad/s,
+  `SIM_GZ_EC_MAXn` 1000), which is not of the model's form. `params/gz-truth.params` puts
+  `SIM_GZ_EC_MINn` at 0 so that it is `u²` (`a` = 1), with `FD_ESCS_EN` 0 (a motor at zero speed
+  reads as an ESC not armed, and PX4 disarms) and `MPC_THR_HOVER` 0.77 (that curve's hover
+  command, the model pattern's trim). The truth run's fit against the SDF (thrust per kg
+  −0.33 %, `a` 0.98, yaw effectiveness −1.3 %, roll and pitch +6 and +14 %, no lag at
+  `--holdout-every 5`), the drag (`mcoef` −2.8 % once PX4's wrong air density on Gazebo is
+  taken out) and the acceptance set from them are in the record's "Yaw, Gazebo and real
+  flights" (R-43 to R-45).

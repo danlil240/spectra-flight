@@ -1,0 +1,15 @@
+# The x500 truth run (SIM=gz, PX4 v1.15.4 airframe 4001): the motor command 0 to 1 maps onto
+# 0 to SIM_GZ_EC_MAXn (1000 rad/s) instead of 150 to 1000, so the x500's thrust is
+# motorConstant * (1000 u)^2 = T_max * u^2, the model's curve at a = 1, with no thrust at zero
+# command.
+SIM_GZ_EC_MIN1 0
+SIM_GZ_EC_MIN2 0
+SIM_GZ_EC_MIN3 0
+SIM_GZ_EC_MIN4 0
+# With no speed at zero command, the bridge reports a motor at idle (command 0) as an ESC that is
+# not armed, and PX4's failure detector disarms 0.3 s after arming (fd_esc_arming_failure, the
+# first try of this run, spike/sitl-logs/gz-model): its ESC check is off for this run.
+FD_ESCS_EN 0
+# The hover command on that curve, sqrt(m g / (4 T_max)) = sqrt(2.0643 * 9.80665 / 34.1943) =
+# 0.769 (the airframe's 0.60 is for its own curve): the model pattern's starting trim.
+MPC_THR_HOVER 0.77

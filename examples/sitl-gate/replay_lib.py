@@ -10,6 +10,8 @@ the host for run_sitl.sh: the standard library only.
     replay_lib.py merge FILE [FILE ...]     # the merged NAME VALUE lines, a later file wins
     replay_lib.py flight-time PLAN.json     # the replay's flight time in s (fly.py's timeouts)
     replay_lib.py target PLAN.json          # the simulator the plan was written for
+    replay_lib.py export-target DIR         # the simulator an export was written for
+    replay_lib.py export-model DIR          # a Gazebo export's model: the one folder in model/
 
 Exit 0, or 2 with the reason on stderr when a file cannot be used.
 """
@@ -18,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 
 REPLAY_ALTITUDE_M, BAND_M, SETTLE_S = 60.0, (15.0, 150.0), 3.0
@@ -161,6 +164,37 @@ def flight_time_s(plan: dict) -> float:
     return TAKEOFF_S + each + RETURN_S + LAND_S
 
 
+EXPORT_FORMAT = "spectra-flight-export"  # the engine's export/__init__.py; the tests hold both
+
+
+def export_target(export_dir: str) -> str:
+    """The target of an export (`spectra-flight export`), from its manifest.json. ValueError
+    when the folder holds no export manifest."""
+    path = os.path.join(export_dir, "manifest.json")
+    try:
+        manifest = json.loads(_read(path))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from None
+    if not isinstance(manifest, dict) or manifest.get("format") != EXPORT_FORMAT:
+        raise ValueError(f"{path} is not an export manifest (format {EXPORT_FORMAT})")
+    if not isinstance(manifest.get("target"), str):
+        raise ValueError(f"{path} names no target")
+    return manifest["target"]
+
+
+def export_model(export_dir: str) -> str:
+    """The model of a Gazebo export: the name of the one folder under its model/. ValueError
+    when there is not exactly one."""
+    models = os.path.join(export_dir, "model")
+    try:
+        names = sorted(n for n in os.listdir(models) if os.path.isdir(os.path.join(models, n)))
+    except OSError as exc:
+        raise ValueError(f"no model folder in {export_dir}: {exc}") from None
+    if len(names) != 1:
+        raise ValueError(f"{models} holds {len(names)} model folders, not one: {names}")
+    return names[0]
+
+
 def _read(path: str) -> str:
     with open(path, encoding="utf-8") as f:
         return f.read()
@@ -168,8 +202,9 @@ def _read(path: str) -> str:
 
 def main(argv: list[str]) -> int:
     usage = ("usage: replay_lib.py merge FILE [FILE ...] | flight-time PLAN.json | "
-             "target PLAN.json")
-    if len(argv) < 2 or argv[0] not in ("merge", "flight-time", "target") or (
+             "target PLAN.json | export-target DIR | export-model DIR")
+    commands = ("merge", "flight-time", "target", "export-target", "export-model")
+    if len(argv) < 2 or argv[0] not in commands or (
             argv[0] != "merge" and len(argv) != 2):
         print(usage, file=sys.stderr)
         return 2
@@ -179,6 +214,10 @@ def main(argv: list[str]) -> int:
             sys.stdout.write(merge_params(*(_read(p) for p in argv[1:])))
         elif argv[0] == "flight-time":
             print(math.ceil(flight_time_s(load_plan(argv[1]))))  # whole s, for sh arithmetic
+        elif argv[0] == "export-target":
+            print(export_target(argv[1]))
+        elif argv[0] == "export-model":
+            print(export_model(argv[1]))
         else:
             print(load_plan(argv[1])["target"])
     except (OSError, UnicodeDecodeError, ValueError) as exc:

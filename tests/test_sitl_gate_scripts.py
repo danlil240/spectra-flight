@@ -186,6 +186,97 @@ def test_run_sitl_syntax():
     assert result.returncode == 0, result.stderr
 
 
+def _export_dir(root: Path, target: str, models: tuple[str, ...] = ()) -> Path:
+    """An export folder as `spectra-flight export` writes it: manifest.json, vehicle.params and,
+    for Gazebo, model/<name>/model.sdf."""
+    root.mkdir(parents=True)
+    (root / "manifest.json").write_text(json.dumps(
+        {"format": "spectra-flight-export", "version": 2, "target": target}), encoding="utf-8")
+    (root / "vehicle.params").write_text("CA_ROTOR_COUNT 4\n", encoding="utf-8")
+    for name in models:
+        (root / "model" / name).mkdir(parents=True)
+        (root / "model" / name / "model.sdf").write_text("<sdf/>\n", encoding="utf-8")
+    return root
+
+
+def test_replay_lib_reads_an_exports_target(tmp_path):
+    from spectra_flight.engine.export import EXPORT_FORMAT
+
+    assert _replay_lib().EXPORT_FORMAT == EXPORT_FORMAT
+    script = str(GATE / "replay_lib.py")
+
+    def run(*args):
+        return subprocess.run([sys.executable, script, *args], capture_output=True)
+
+    gazebo = _export_dir(tmp_path / "gz", "gazebo", ("x500_fit",))
+    target = run("export-target", str(gazebo))
+    assert target.returncode == 0 and target.stdout == b"gazebo\n"
+    model = run("export-model", str(gazebo))
+    assert model.returncode == 0 and model.stdout == b"x500_fit\n"
+    sih = _export_dir(tmp_path / "sih", "sih")
+    assert run("export-target", str(sih)).stdout == b"sih\n"
+    none = run("export-model", str(sih))  # no model/ folder
+    assert none.returncode == 2 and b"model" in none.stderr
+    two = _export_dir(tmp_path / "two", "gazebo", ("a", "b"))
+    assert run("export-model", str(two)).returncode == 2
+    missing = run("export-target", str(tmp_path / "nothing"))
+    assert missing.returncode == 2 and b"manifest.json" in missing.stderr
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "manifest.json").write_text('{"format": "x", "target": "sih"}',
+                                                      encoding="utf-8")
+    assert run("export-target", str(tmp_path / "other")).returncode == 2
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="no sh on the PATH")
+def test_run_sitl_refuses_the_wrong_simulator(tmp_path):
+    """Review Focus 5: an SIH plan or export under SIM=gz, or a Gazebo one under SIM=sih, exits
+    2 naming both, before docker is called (here a stub that fails and leaves a mark)."""
+    import os
+
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    mark = tmp_path / "docker-called"
+    (stub / "docker").write_text(f'#!/bin/sh\necho "$@" >> "{mark.as_posix()}"\nexit 1\n',
+                                 encoding="utf-8", newline="\n")
+    (stub / "docker").chmod(0o755)
+    env = dict(os.environ, PATH=str(stub) + os.pathsep + os.environ.get("PATH", ""),
+               PYTHON=Path(sys.executable).as_posix(), SPECTRA_FLIGHT="false")
+    for key in ("EXPORT", "PLAN", "FLY_ARGS", "VEHICLE", "SIM"):
+        env.pop(key, None)
+    sih_plan = tmp_path / "sih-plan"
+    sih_plan.mkdir()
+    (sih_plan / "plan.json").write_text(json.dumps(_plan()), encoding="utf-8")
+    (sih_plan / "controller.params").write_text("MC_ROLLRATE_P 0.15\n", encoding="utf-8")
+    gz_plan = tmp_path / "gz-plan"
+    gz_plan.mkdir()
+    (gz_plan / "plan.json").write_text(json.dumps(_plan(target="gazebo")), encoding="utf-8")
+    (gz_plan / "controller.params").write_text("MC_ROLLRATE_P 0.15\n", encoding="utf-8")
+    gz_export = _export_dir(tmp_path / "gz-export", "gazebo", ("x500_fit",))
+    sih_export = _export_dir(tmp_path / "sih-export", "sih")
+    params = (GATE / "params" / "stock.params").as_posix()
+    cases = {
+        "an SIH plan under gz": ({"SIM": "gz", "PLAN": sih_plan.as_posix()}, "sih"),
+        "an SIH export under gz": ({"SIM": "gz", "EXPORT": sih_export.as_posix()}, "sih"),
+        "a Gazebo export under sih": ({"SIM": "sih", "EXPORT": gz_export.as_posix()}, "gazebo"),
+        "a Gazebo export by default": ({"EXPORT": gz_export.as_posix()}, "gazebo"),
+        "a Gazebo plan under sih": ({"SIM": "sih", "PLAN": gz_plan.as_posix()}, "gazebo"),
+    }
+    for n, (what, (changes, theirs)) in enumerate(cases.items()):
+        out = tmp_path / f"out{n}"
+        result = subprocess.run(["sh", (GATE / "run_sitl.sh").as_posix(), params, out.as_posix()],
+                                env=dict(env, **changes), capture_output=True, text=True)
+        said = result.stdout + result.stderr
+        assert result.returncode == 2, (what, said)
+        simulator = changes.get("SIM", "sih")
+        assert theirs in said and f"SIM={simulator}" in said, (what, said)
+        assert not mark.exists(), (what, mark.read_text())
+    unknown = subprocess.run(["sh", (GATE / "run_sitl.sh").as_posix(), params,
+                              (tmp_path / "out-x").as_posix()],
+                             env=dict(env, SIM="jmavsim"), capture_output=True, text=True)
+    assert unknown.returncode == 2 and "jmavsim" in unknown.stdout + unknown.stderr
+    assert not mark.exists()
+
+
 # run_sitl.sh's rule for a parameter line (its awk, after "# ..." and a CR are dropped): a NAME
 # of capitals, digits and _, and a VALUE that is a number. Stated once here; the script is the
 # authority, and this test fails if the engine writes what it refuses.

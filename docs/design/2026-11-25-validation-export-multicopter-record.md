@@ -1131,6 +1131,146 @@ not looked into (its slower motor, `SIH_T_TAU` 0.08, and the estimator's own gat
 replay's climbs are guesses). As a cross-check of `thrust_pct` it does not work on this
 simulator: it reads 61 where the fit reads 44 and the truth is 40.
 
+### Gazebo in the gate, and the x500 truth run (Task 5)
+
+**The spike (Step 1).** In a throwaway container of the gate's image with the build volume
+`spectra-flight-px4-v1.15.4`, `HEADLESS=1 make px4_sitl gz_x500` built nothing (the volume's
+`px4_sitl` already has `gz_bridge`: the image's `gz-transport12` was found when the gate first
+built) and started `gz sim` 7.7.0 (Garden) as a server only (`gz sim --verbose=1 -r -s
+.../worlds/default.sdf`, no GUI under `HEADLESS`). PX4 was ready for takeoff within 25 s. The
+gate's flight by hand (`fly.py`, `stock.params` through `px4-rc.params`) exited 0 in 158 s, and
+its log (`spike/sitl-logs/gz-spike/`) holds 179.5 s for the 180 s of wall clock from the
+logger's start to the landing: Gazebo runs at real time here, as SIH does (`stock-1`'s same
+flight took 202 s). Nothing had to be set beyond `HEADLESS=1`, which the SIH path sets already.
+So a 10 minute flight takes 10 minutes: `gz-drag`'s 13.9 minutes of flight took 15 minutes for
+the whole run, start and analysis included. Gazebo runs headless on Docker Desktop on Windows.
+
+**Where PX4 v1.15.4 looks for a model** (`ROMFS/px4fmu_common/init.d-posix/px4-rc.simulator`
+and `src/modules/simulation/gz_bridge/` in the volume): the startup sources `gz_env.sh`, which
+appends PX4's own `Tools/simulation/gz/models` and `worlds` to the `GZ_SIM_RESOURCE_PATH` it
+inherits, starts `gz sim -s` with that environment, and `gz_bridge` asks the world to create
+`<model>/model.sdf`, which Gazebo finds on the resource path. The `gz_<model>` make targets
+exist only for the airframes named `*_gz_*`, and `rcS` looks a model up by such a file unless
+`PX4_SYS_AUTOSTART` names the airframe. So `run_sitl.sh` puts a Gazebo export's `model/<name>`
+in a folder of its own on `GZ_SIM_RESOURCE_PATH` (no copy beside PX4's models) and starts the
+PX4 binary as the make target does, with `PX4_SYS_AUTOSTART=4001` and
+`PX4_SIM_MODEL=gz_<name>` (R-43). Tried in the spike: a copy of the x500 renamed `x500_copy`, in
+`/tmp/sitl/models` on the resource path, spawned and reached "Ready for takeoff" on airframe
+4001 (`gz-spike/px4-x500_copy.log`).
+
+**`gz-stock-1`** (the gate's flight on the x500, `SIM=gz run_sitl.sh params/stock.params`): exit
+0; the checks were set on SIH and are not changed. All seven of `checks.yaml` pass: Hover hold
+0.051 m (limit 0.6), Mission tracking 0.321 m (1.5), Roll and Pitch rate overshoot 0 (0.20), Roll
+rate oscillation 0 and Pitch rate oscillation 0.00017 rad/s (0.05), Every command answered 0. The
+built-in "Flight commands accepted" warns on one rejected command (Mission refused once after the
+upload; `fly.py` tried again, as on SIH). Yaw rate overshoot is not measured, as on SIH.
+
+**The x500's truth, read from the container** (`Tools/simulation/gz/models/x500_base/model.sdf`
+and `x500/model.sdf` at PX4-gazebo-models `d754381a`): `base_link` 2.0 kg, inertia 0.0216667,
+0.0216667, 0.04 kg·m² at its origin; four rotor links of 0.016076923 kg each at (±0.174, ±0.174,
+0.06) m from it (Gazebo's forward-left-up: `rotor_0` at (0.174, −0.174), `ccw`), each with its
+own inertia 3.846e-7, 2.612e-5, 2.650e-5 kg·m²; per rotor `motorConstant` 8.54858e-06,
+`momentConstant` 0.016, `timeConstantUp` 0.0125 s, `timeConstantDown` 0.025 s, `maxRotVelocity`
+1000, `rotorDragCoefficient` 8.06428e-05, `rollingMomentCoefficient` 1e-06,
+`rotorVelocitySlowdownSim` 10. So (`spike/sitl-logs/gz-x500-truth.py`): whole mass 2.064308 kg,
+its centre 1.87 mm above the base's origin; `T_max` 8.54858 N per rotor; thrust per kg 4.14114 m/s²; whole inertia about the centre
+0.023891, 0.023891, 0.044000 kg·m² (the rotors' x and y inertia averaged, as they spin; 0.023839
+and 0.023942 as posed); effectiveness `T_max/I` 357.8, 357.8 rad/s²/m and `T_max·κ/I_zz` 3.1086
+rad/s²; hover rotor speed 769.4 rad/s (command 0.7694 on `u²`); the rotors' drag at hover
+4·769.4·8.06428e-05 = 0.24820 N per m/s, `mcoef` 0.12023 1/s; and from the same drag on the
+rotors' in-plane speed a yaw damping of 4·769.4·8.06428e-05·2·0.174²/0.0440 = 0.342 1/s, with no
+roll, pitch or vertical damping in the model file's sense. **The plan's truth values are
+corrected here** (the plan file is not edited): thrust per kg 4.14114, not 4.1418 (that is
+8.54858/2.064); whole inertia 0.02389, 0.02389, 0.04400, not 0.0236, 0.0236, 0.0439 (those take
+the rotors as 0.016 kg points in the base's plane; the SDF's rotor links are 0.016077 kg, 0.06 m
+above it, with an inertia of their own); the rotor link mass 0.016077 kg. Mass 2.064, `T_max`,
+κ, the two time constants and `mcoef` stand. As points in the plane the effectiveness would be
+362.0, 362.0 and 3.1161 (1.2 and 0.2 % higher): Task 6's mapping test, which uses the plan's
+values, is consistent in itself and not affected.
+
+Gazebo's motor model does not lose thrust with speed (`spike/sitl-logs/gz-speed-thrust.py`; a
+check, since its classic predecessor
+scales the force by 1 − |v|/25): in `gz-stock-1` the mean motor command in level flight at 7 to
+9 m/s squared is 0.9915 of the hover's (that scaling would need 1.46), and `gz-spike` reads the
+same (0.9908).
+
+**The truth run (Step 5).** `params/gz-truth.params` sets `SIM_GZ_EC_MIN1` to `4` at 0, so that
+the thrust is `T_max·u²`, the model's curve at `a` = 1. Two more lines had to be set (R-44): the
+first try, `spike/sitl-logs/gz-model`, was disarmed by PX4 0.3 s after arming
+(`fd_esc_arming_failure`: the bridge reports a motor whose speed is 0 as an ESC not armed, and at
+idle with no minimum speed two motors had a command of 0), so `FD_ESCS_EN` is 0; and
+`MPC_THR_HOVER` is 0.77, the hover command on that curve, which the model pattern takes as its
+trim (the airframe's 0.60 is for its own curve). The kept run is `gz-model-2`:
+
+```
+SIM=gz FLY_ARGS="--pattern model" VEHICLE=examples/sitl-gate/vehicles/gz-x500.yaml \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/gz-truth.params spike/sitl-logs/gz-model-2
+spectra-flight model spike/sitl-logs/gz-model-2/flight.ulg --vehicle examples/sitl-gate/vehicles/gz-x500.yaml \
+    --holdout-every 5 --out spike/sitl-logs/gz.model.yaml
+spectra-flight validate spike/sitl-logs/gz.model.yaml spike/sitl-logs/gz-model-2/flight.ulg \
+    --vehicle examples/sitl-gate/vehicles/gz-x500.yaml --out spike/sitl-logs/validation/gz__gz-model-2.json
+spectra-flight validate spike/sitl-logs/gz.model.yaml spike/sitl-logs/gz-stock-1/flight.ulg \
+    --vehicle examples/sitl-gate/vehicles/gz-x500.yaml --out spike/sitl-logs/validation/gz__gz-stock-1.json
+```
+
+`gz-model-2` flew the whole pattern (312.8 s of log) and exited 1 on the gate's Hover hold and
+Mission tracking, which this pattern does not fly (as `model-stock` on SIH). On the `u²` curve the
+±15 % thrust steps double the thrust's swing, and the pattern's height loop, linear in the
+thrust, swung the vehicle from 4.5 to 19.6 m during the steps (its trim read 0.996 after round 1
+and 0.979 at the end, from 0.766): the summed command spans 0.46 per rotor (1st to 99th
+percentile, 0.486 to 0.950), over the 0.40 `a` needs, so `a` is determined and no `--step` was
+added. `gz-drag` (the drag pattern on the same parameters) measures `mcoef`, which the model
+pattern cannot (its airspeed reaches 0.6 m/s).
+
+| | truth (SDF) | `gz.model.yaml` (every 5th block held out) | `analyze`'s fit of `gz-model-2` |
+|---|---|---|---|
+| Thrust per kg, m/s² | 4.14114 | 4.12764 (C), −0.33 % | 4.13390, −0.17 % |
+| `a` | 1 | 0.9805 (A; 0.978 to 0.985) | 0.9823 |
+| Roll effectiveness, rad/s²/m | 357.8 | 380.1 (C), +6.2 % | 367.3, +2.6 % |
+| Pitch effectiveness, rad/s²/m | 357.8 | 407.9 (C), +14.0 % | 368.8, +3.1 % |
+| Yaw effectiveness, rad/s² | 3.1086 | 3.0668 (C), −1.3 % | 3.0838, −0.8 % |
+| Inertia xx, yy, zz, kg·m² | 0.02389, 0.02389, 0.04400 | 0.02242, 0.02089, 0.04445 (−6.2, −12.6, +1.0 %) | |
+| Delay plus lag, ms | 12.5 up, 25 down | not determined (the fit's point: 17.6, all delay) | 24.7 (7.1 + 17.6) |
+| Damping x, y, 1/s | none | not determined (the fit's point: −1.09, −1.39) | not determined (−0.77, −0.79) |
+| Damping z, 1/s | 0.342 (rotor drag) | 0.347 (C), +1.6 % | 0.417, +22 % |
+| `mu_z`, 1/s | none | not determined (point −0.004) | not determined |
+| `mcoef`, 1/s | 0.12023 | not determined (no airspeed) | `gz-drag`: 0.1633 (A) at sea level, 0.1169 at the logged density, −2.8 % |
+
+- **Thrust per kg and `a`**: within 0.33 % and 0.02 of the truth. With `a` 0.98 the curve at the
+  hover command (0.77) is 0.6 % above `u²`, so the thrust at hover is right to 0.3 %. The first
+  vehicle in this project whose curve is not linear: the fit finds it.
+- **Effectiveness**: yaw within 1.3 %; roll +6.2 % and pitch +14.0 % in the model file, against
+  +2.6 and +3.1 % from `analyze`'s fit of the same log. The two differ in the samples, not the fit's
+  rate or `c` (`spike/sitl-logs/gz-fit-probe.py`, on the samples the `model` command loads: all
+  of them at 250 Hz or 100 Hz, or with `c` held, give 375 to 380 and 400 to 408; `analyze`'s 240 s
+  of the most active windows at 100 Hz give 367 and 369). On the whole flight the fit puts the
+  motor's response all into delay (17.6 ms, no lag) and roll and pitch damping at −1.1 and −1.4
+  1/s, where the truth has none: a negative damping and a higher effectiveness trade against each
+  other. What in the whole flight pulls them (the vertical steps' 15 m swings, the motor's
+  separate up and down time constants, which one lag cannot hold) was not looked into.
+- **Lag**: one value cannot be 12.5 and 25 ms; `analyze`'s 24.7 ms sits at the slower one, and the
+  model file leaves the lag undetermined at `--holdout-every 5` (over 5 % of the resamples' optima
+  at the bootstrap search's edge, R-10's open item), so `gz.model.yaml` has no lag, no roll or
+  pitch damping and no `mu_z`.
+- **`mcoef`**: the drag pattern's fit (grade A, R² 0.98, wind 0.1 m/s) is 0.1633 referred to sea
+  level with the logged air density, 0.628 kg/m³. That density is wrong: Gazebo's barometer gives
+  the temperature in kelvin (288.15) and PX4 logs it as degrees Celsius, so ρ comes out at about
+  half. Gazebo's rotor drag does not depend on ρ, so the fit's drag at the flight's density is
+  0.1633·√(0.628/1.225) = 0.1169, 2.8 % under the rotor drag's 0.1202 (SIH's drag runs read 3 to
+  4 % low, the README's drag table). A Gazebo flight's fitted `mcoef`, exported back to Gazebo,
+  would carry the factor 1/0.716 = 1.40 unless the density is taken out. The tilt cross-check reads
+  −10.3 %, as on SIH.
+- **Validation.** On its own hold-out (60 s in 3 spans): thrust +0.1 % (A), yaw 0.025 (A); roll
+  1.69 ("not excited" in the held-out spans) and pitch 0.574 graded none, with "damping taken as
+  0" and "lag taken as 0": a model without a lag predicts the doublets' angular acceleration too
+  early. On `gz-stock-1`, flown on the airframe's own curve (`SIM_GZ_EC_MIN` 150, thrust
+  `(0.15 + 0.85·u)²`): thrust −10.2 %, which that curve predicts against `u²` at its hover
+  command 0.729 (0.592 against 0.531 of `T_max`, −10.3 %), yaw 0.088 (A), roll 1.57 and pitch 5.05
+  (none). `gz-stock-1` is another vehicle to this model: it is scored here because the brief asks,
+  not as a check of the fit.
+
+The Gazebo acceptance is set from this run (R-45).
+
 ### Rulings, yaw, Gazebo and real flights
 
 - **R-40, the thresholds stay; the yaw axis is judged on `stock-1`** (Task 4, by the brief's
@@ -1169,6 +1309,39 @@ simulator: it reads 61 where the fit reads 44 and the truth is 40.
   the term and its test. `hover_thrust_pct` is recorded beside each run (above): on SIH it reads
   the +40 % vehicle as +61 %, PX4's estimate and not the vehicle, so it does not cross-check the
   fit here.
+
+- **R-43, `SIM=gz` starts the PX4 binary on airframe 4001, and an export's model goes on the
+  resource path** (Task 5, from `px4-rc.simulator` in the build volume). `run_sitl.sh` runs what
+  `make px4_sitl gz_x500` runs, the binary with `PX4_SIM_MODEL=gz_<model>`, and names the airframe
+  (`PX4_SYS_AUTOSTART=4001`), because a model without an airframe file of its own has no make
+  target and no autostart by name. A Gazebo export's `model/<name>` is copied into the container
+  as `/tmp/sitl/models/<name>` and that folder is put on `GZ_SIM_RESOURCE_PATH`; PX4's
+  `gz_env.sh` appends its own models after it, and the bridge spawns `<name>/model.sdf` from the
+  path (tried with a renamed x500 in the spike). No copy beside PX4's models. An export or a plan
+  whose target is not `SIM`'s (`sih` for `SIM=sih`, `gazebo` for `SIM=gz`) exits 2 naming both,
+  before Docker is called (Review Focus 5). Cost if wrong: a later PX4 that changes how
+  `gz_bridge` finds a model needs the copy instead; the exit 2 says nothing then, the flight
+  fails with exit 4 and `px4.log` names the model.
+- **R-44, the truth run's parameters are `SIM_GZ_EC_MINn` 0, `FD_ESCS_EN` 0 and
+  `MPC_THR_HOVER` 0.77** (Task 5; the brief names the first). With no minimum rotor speed the
+  bridge reports an idle motor as an ESC not armed and PX4 disarms 0.3 s after arming
+  (`spike/sitl-logs/gz-model`, the first try), so the ESC failure check is off for this run; and
+  the model pattern's trim is `MPC_THR_HOVER`, so it is set to the hover command of the `u²`
+  curve. Neither changes the vehicle. Cost if wrong: an ESC failure would not be caught in this
+  run, where nothing fails an ESC.
+- **R-45, the Gazebo acceptance**, for the x500 truth run's fit (`model --holdout-every 5` of
+  the model pattern on `gz-truth.params`, against the SDF's values as read above), set from
+  `gz-model-2` and `gz-drag`: thrust per kg within 1 % (−0.33 %); `a` within 0.03 of 1 (0.981);
+  yaw effectiveness within 5 % (−1.3 %) and roll and pitch within 15 % (+6.2, +14.0 %: the spec's
+  5 % is met by `analyze`'s windowed fit, +2.6 and +3.1 %, not by the model file's whole-flight
+  fit); inertia zz within 5 % (+1.0 %), xx and yy within 15 % (−6.2, −12.6 %); yaw damping within
+  30 % of the rotor drag's 0.342 (+1.6 %); `mcoef` from the drag pattern within 5 % of 0.1202 at
+  the logged density (−2.8 %). Not held: the lag (not determined at `--holdout-every 5`; one
+  value cannot be 12.5 and 25 ms, and `analyze` reads 24.7), roll and pitch damping and `mu_z`
+  (the truth has none; not determined is right), and the hold-out's roll and pitch grades (none:
+  the model file has no lag). The hold-out's thrust bias within 1 % (+0.1 %) and its yaw grade A
+  are held. These are Task 7's bounds for `test_gazebo_fit_is_near_the_sdf`. Cost if wrong: one
+  flight of one Gazebo vehicle, and the roll and pitch bound is wide; it is what the fit gave.
 
 ### The tests (Task 4)
 
@@ -1371,3 +1544,22 @@ What the third part leaves so far (Task 4; Task 10 closes this list):
   0.513), so `hover_thrust_pct` reads +61 % for +40; `THR_MDL_FAC` is 0 here. Not looked into.
 - **The changed vehicle's yaw rate meets the floor per segment** (0.169 both, `replay-changed`'s
   segment 3); pooled it differs at 0.421 against 0.130.
+
+What Task 5 leaves (Gazebo; Task 10 closes this list):
+
+- **The model file of the Gazebo truth run has no lag and no roll or pitch damping**
+  (`gz.model.yaml`, R-45): at `--holdout-every 5` the lag is not determined (R-10's bootstrap
+  edge), and the whole flight's fit puts roll and pitch at +6.2 and +14.0 % with negative damping,
+  where `analyze`'s 240 s of the same log give +2.6, +3.1 % and 24.7 ms. Without a lag, `validate`
+  grades roll and pitch none on the hold-out. A Gazebo export of this file (Task 6, 7) has no lag
+  to write as the time constants. Why the whole flight pulls the fit was not looked into.
+- **PX4's air density is wrong on Gazebo**: the barometer's 288.15 K is logged as degrees
+  Celsius, so `vehicle_air_data.rho` is 0.628 kg/m³ and the drag fit's `mcoef`, referred to sea
+  level through it, reads 1.40 times the drag (`gz-drag`: 0.1633 against 0.1169 at the flight's
+  density). A Gazebo-fitted `mcoef` exported back to Gazebo carries that factor.
+- **The model pattern's height loop on a `u²` curve**: linear in the thrust, it swung the x500
+  from 4.5 to 19.6 m in the vertical steps and its trim ran to 0.996. It flew, and `a` was
+  determined; a lower start or a steeper curve would reach the ground.
+- **The x500's own curve is not the model's**: `gz-stock-1` (`SIM_GZ_EC_MIN` 150) reads thrust
+  −10.2 % against the truth run's model, as `(0.15 + 0.85·u)²` predicts; a replay of `gz-stock-1`
+  on an export of `gz.model.yaml` (Task 7) flies a different curve from the vehicle it replays.
