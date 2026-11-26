@@ -40,10 +40,12 @@ def cli_command(
     checks: Path | None = None,
     vehicle: Path | None = None,
     mass_kg: float | None = None,
+    model: Path | None = None,
 ) -> tuple[str, list[str]]:
     """The real analysis command: the spectra-flight CLI in this interpreter, with the check
-    file when one is given (the built-in checks otherwise), the vehicle data file and the
-    take-off mass for this log when they are given."""
+    file when one is given (the built-in checks otherwise), the vehicle data file, the
+    take-off mass for this log and the model file to score the log against when they are
+    given."""
     args = ["-m", "spectra_flight.cli", "analyze", str(log_path)]
     if checks is not None:
         args += ["--checks", str(checks)]
@@ -51,6 +53,8 @@ def cli_command(
         args += ["--vehicle", str(vehicle)]
     if mass_kg is not None:
         args += ["--mass-kg", repr(float(mass_kg))]  # repr: the exact float, no rounding
+    if model is not None:
+        args += ["--model", str(model)]
     return sys.executable, [*args, "--out", str(out_dir), "--progress-json"]
 
 
@@ -103,12 +107,13 @@ def cache_dir_for(
     checks: Path | None = None,
     vehicle: Path | None = None,
     mass_kg: float | None = None,
+    model: Path | None = None,
 ) -> Path:
-    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c…][-v…][-m…]/`.
+    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c…][-v…][-m…][-d…]/`.
 
     Changes when the log file changes, (development versions only) when the engine does,
-    with the check file and with the vehicle data file (each by path and content), and with
-    the take-off mass given for this log.
+    with the check file, the vehicle data file and the model file (each by path and
+    content), and with the take-off mass given for this log.
     """
     stat = log_path.stat()
     name = f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
@@ -121,6 +126,8 @@ def cache_dir_for(
         name += f"-v{_file_digest(vehicle, 'vehicle')}"
     if mass_kg is not None:
         name += f"-m{hashlib.sha256(repr(float(mass_kg)).encode()).hexdigest()[:8]}"
+    if model is not None:
+        name += f"-d{_file_digest(model, 'model')}"
     return Path(cache_root) / "results" / name
 
 
@@ -160,16 +167,21 @@ class AnalysisWorker(QObject):
         checks: Path | None = None,
         vehicle: Path | None = None,
         mass_kg: float | None = None,
+        model: Path | None = None,
     ) -> None:
         """`command(log, out_dir)` gives (program, arguments); default runs the real CLI,
         with `checks` as its check file (None: the built-in checks), `vehicle` as its vehicle
-        data file and `mass_kg` as the take-off mass for this log (None: not given)."""
+        data file, `mass_kg` as the take-off mass for this log (None: not given) and `model`
+        as the model file to score the log against (None: none)."""
         super().__init__(parent)
         self._checks = Path(checks) if checks is not None else None
         self._vehicle = Path(vehicle) if vehicle is not None else None
         self._mass_kg = mass_kg
+        self._model = Path(model) if model is not None else None
         self._command = command or (
-            lambda log, out: cli_command(log, out, self._checks, self._vehicle, self._mass_kg)
+            lambda log, out: cli_command(
+                log, out, self._checks, self._vehicle, self._mass_kg, self._model
+            )
         )
         self._directory: Path | None = None
         self._tmp: Path | None = None
@@ -191,7 +203,7 @@ class AnalysisWorker(QObject):
         self._out = self._err = b""
         try:
             directory = cache_dir_for(
-                log_path, self._cache_root, self._checks, self._vehicle, self._mass_kg
+                log_path, self._cache_root, self._checks, self._vehicle, self._mass_kg, self._model
             )
         except OSError as exc:
             self._fail(f"cannot read the log file {log_path}: {exc}")

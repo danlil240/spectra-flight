@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.plot_panel import PlotView
 from spectra_flight.app.window_docks import DocksMixin
+from spectra_flight.app.window_model import ModelMixin
 from spectra_flight.app.window_tasks import TasksMixin
 from spectra_flight.app.window_vehicle import VehicleMixin, vehicle_status
 from spectra_flight.app.worker import AnalysisWorker
@@ -39,7 +40,7 @@ _CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the buil
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
-class MainWindow(DocksMixin, TasksMixin, VehicleMixin, QMainWindow):
+class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
     """Open a log, list its findings, show a finding's plots at its time window.
 
     Attributes for the docks and tools built on top of this window: `plot_view`,
@@ -61,6 +62,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, QMainWindow):
         stored = QSettings().value(_CHECKS_KEY, "", str)
         self._checks_path: Path | None = Path(stored) if stored else None
         self._init_vehicle()
+        self._init_model()
         self._tasks: dict[int, tuple] = {}  # tag -> (task, on_done, on_failed, on_finish)
         self._task_counter = 0
         self._open_generation = 0
@@ -122,6 +124,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, QMainWindow):
         file_menu.addAction(self.default_checks_action)
         file_menu.addSeparator()
         self._build_vehicle_menu(file_menu)
+        self._build_model_menu(file_menu)
         file_menu.addSeparator()
         quit_action = QAction("&Quit", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -192,6 +195,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, QMainWindow):
             checks=self._checks_path,
             vehicle=self._vehicle_path,
             mass_kg=self.log_mass(path),
+            model=self._model_path,
         )
         self._worker = worker
         worker.progress.connect(self._on_progress)

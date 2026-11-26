@@ -407,3 +407,42 @@ def test_an_edit_of_the_same_size_and_mtime_is_a_new_cache_dir(tmp_path):
         path.write_text("mass_kg: 2.3\n")
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))  # one file-time tick
         assert cache_dir_for(log, tmp_path / "c", **{role: path}) != before
+
+
+def test_cli_command_with_a_model(tmp_path):
+    _, args = cli_command(tmp_path / "a.ulg", tmp_path / "out", model=tmp_path / "m.yaml")
+    assert args[args.index("--model") + 1] == str(tmp_path / "m.yaml")
+    assert "--model" not in cli_command(tmp_path / "a.ulg", tmp_path / "out")[1]
+
+
+def test_the_cache_follows_the_model_file(tmp_path):
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    model = tmp_path / "m.yaml"
+    model.write_text("a: 1\n")
+    root = tmp_path / "c"
+    plain = cache_dir_for(log, root)
+    with_model = cache_dir_for(log, root, model=model)
+    assert with_model != plain and with_model.name.startswith(plain.name + "-d")
+    assert cache_dir_for(log, root, model=model) == with_model
+    other = tmp_path / "other.yaml"
+    other.write_text("a: 1\n")
+    assert cache_dir_for(log, root, model=other) != with_model  # another file
+    model.write_text("a: 2\n")  # the same path, other content
+    assert cache_dir_for(log, root, model=model) != with_model
+    assert cache_dir_for(log, root, model=None) == plain
+    # told apart from the other file roles even for one path
+    assert cache_dir_for(log, root, vehicle=model) != cache_dir_for(log, root, model=model)
+
+
+def test_a_worker_passes_the_model_file_on(qtbot, tmp_path, log):
+    model = tmp_path / "m.yaml"
+    model.write_text("a: 1\n")
+    w = AnalysisWorker(tmp_path / "c", model=model)
+    _, args = w._command(log, tmp_path / "out")
+    assert args[args.index("--model") + 1] == str(model)
+    w = AnalysisWorker(tmp_path / "c", command=fake("emit({'done': str(write())})"), model=model)
+    events = collect(w)
+    run(qtbot, w, log, w.finished)
+    (path,) = events["finished"]
+    assert path.parent == cache_dir_for(log, tmp_path / "c", model=model)
