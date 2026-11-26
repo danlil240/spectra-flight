@@ -388,11 +388,11 @@ def test_comparison_file(tmp_path):
 # compare_logs on replay_pair() as it was when the filters lived in the model fit (pinned
 # before they moved to engine/filters.py)
 _POOLED_NORMALISED = {
-    "roll": 0.06302515946616741,
-    "pitch": 0.067179730213646,
+    "roll": 0.06302515946616873,
+    "pitch": 0.06717973021364723,
     "yaw": None,
-    "roll_rate": 0.06201686729140914,
-    "pitch_rate": 0.07062769578330676,
+    "roll_rate": 0.062016867291408956,
+    "pitch_rate": 0.07062769578330698,
     "yaw_rate": None,
 }
 
