@@ -588,6 +588,21 @@ In `examples/sitl-gate`:
   slower than real time, and paced by the wall clock every Offboard span came out 0.31 s short
   of 15 s; by the autopilot's each lasts its segment within 0.04 s. Between segments the vehicle
   repositions over the takeoff point at 60 m facing the segment's start heading, in Hold.
+- 2026-11-26, Task 2 of plan 3 (C-4, the record's option A of R-34): the replay sends the yaw
+  feed-forward. Each sample goes out as `SET_ATTITUDE_TARGET` through MAVSDK's `mavlink_direct`
+  (`type_mask` 3: attitude, body yaw rate and thrust used; `q` the w, x, y, z of the ZYX Euler
+  angles; `body_yaw_rate` the plan's `yaw_rate_deg_s` in rad/s), to system 1, component 1, at
+  the plan's rate; PX4 puts the body yaw rate in `vehicle_attitude_setpoint.yaw_sp_move_rate`.
+  MAVSDK's Offboard plugin is not used for the replay (no yaw rate in its `Attitude`, and it
+  re-sends its own last setpoint). Offboard is entered with the first sample for 0.5 s, then
+  `MAV_CMD_DO_SET_MODE` (176, param1 1, param2 6) as `COMMAND_LONG`; the segment's clock starts
+  at PX4's `COMMAND_ACK` of it, and the reported flight mode must be Offboard within 5 s, else
+  the flight fails (started at the command, every span ran 16 to 24 ms ahead of PX4's switch;
+  started at the 1 Hz `HEARTBEAT`'s report, up to 1 s late). Leaving is `action.hold()`. A
+  telemetry rate that cannot be set fails the flight. On SIH's `stock-1` plan every Offboard
+  span lasted its segment within +0.036 s, and `yaw_sp_move_rate` differed from the plan's yaw
+  rate by an RMS of 0.060 of the plan's (0.002 to 0.108 per span with a turn; single samples
+  at the 45°/s steps); `compare` reads it as carried and yaw agrees at 0.39° RMS.
 
 ### Compare
 

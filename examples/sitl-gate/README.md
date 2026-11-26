@@ -39,8 +39,9 @@ Files here:
   that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern); `model`:
   see [The model pattern](#the-model-pattern); `replay`: see
   [Flying a replay](#flying-a-replay).
-- `replay_lib.py`: the replay pattern's helpers (reading a plan, the setpoint held at a time,
-  the height band, merging parameter files, the flight's time limit), standard library only.
+- `replay_lib.py`: the replay pattern's helpers (reading a plan, the setpoint held at a time
+  and its `SET_ATTITUDE_TARGET`, the command that enters Offboard, the height band, merging
+  parameter files, the flight's time limit), standard library only.
   `run_sitl.sh` runs it on the host too: `replay_lib.py merge FILE [FILE ...]`,
   `replay_lib.py flight-time PLAN.json`, `replay_lib.py target PLAN.json`.
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
@@ -307,29 +308,63 @@ EXPORT=exports/vehicle PLAN=spike/sitl-logs/plans/stock-1 \
   The comparison is `spectra-flight compare`'s, run by hand or by the caller.
 - `fly.py --pattern replay --plan plan.json`: take off to 60 m; for each segment a reposition
   over the takeoff point at 60 m facing the segment's start heading (Hold, arrived within 3 m
-  and 5°, or flown on after 60 s, logged), 3 s to settle, then Offboard attitude and thrust
-  setpoints (`Attitude`, 50 Hz) through the segment's samples, then Hold. The thrust is the
-  plan's as flown, with no height controller of any kind: a simulated vehicle that climbs or
-  sinks is the result the comparison reports. A segment is cut short when the height above the
-  takeoff point leaves 15 to 150 m. `fly.log` has one line per segment, numbered from 0 as in
-  `plan.json`: `segment 3: flown 15.0 s` or `segment 3: cut short at 9.4 s, height 14.8 m`.
-  Then back over the takeoff point, return and land.
+  and 5°, or flown on after 60 s, logged), 3 s to settle, then Offboard attitude, yaw rate and
+  thrust setpoints at the plan's rate (`sample_hz`, 50 Hz) through the segment's samples, then
+  Hold (`action.hold`). The thrust is the plan's as flown, with no height controller of any
+  kind: a simulated vehicle that climbs or sinks is the result the comparison reports. A
+  segment is cut short when the height above the takeoff point leaves 15 to 150 m. `fly.log`
+  has one line per segment, numbered from 0 as in `plan.json`: `segment 3: flown 15.0 s` or
+  `segment 3: cut short at 9.4 s, height 14.8 m`. Then back over the takeoff point, return and
+  land.
 - **Paced by the autopilot's clock.** The sample sent is the one held at the time since the
   segment started, never a count of sends, and that time is the autopilot's (the attitude
   telemetry's timestamp), not the wall clock's: SIH here runs about 2 % slower than real time.
   Paced by the wall clock, every Offboard span in the log came out 0.31 s short of its 15 s
   segment; paced by the autopilot, each lasts its segment's length within 0.04 s of log time.
+- **The yaw feed-forward goes out with the attitude.** Each sample is sent as
+  `SET_ATTITUDE_TARGET` through MAVSDK's `mavlink_direct` plugin (`replay_lib.attitude_target`:
+  `type_mask` 3, so the body roll and pitch rates are ignored and the attitude, the yaw rate and
+  the thrust are used; `q` the w, x, y, z of the ZYX Euler angles; `body_yaw_rate` the plan's
+  `yaw_rate_deg_s` in rad/s), to PX4's autopilot (system 1, component 1). PX4 puts the body yaw
+  rate in `vehicle_attitude_setpoint.yaw_sp_move_rate`, the attitude controller's yaw
+  feed-forward, as the real flight's mission and manual turns had it. MAVSDK's Offboard plugin
+  is not used for the replay: its `Attitude` has no yaw rate, and it re-sends its own last
+  setpoint. Offboard is entered by hand: the first sample for 0.5 s (`OFFBOARD_PRIME_S`), then
+  `MAV_CMD_DO_SET_MODE` (176, param1 1, param2 6: PX4's Offboard main mode) as `COMMAND_LONG`,
+  the first sample on until PX4's `COMMAND_ACK` (read through `mavlink_direct` too; PX4's
+  commander sends it as it switches). The segment's clock starts at that acknowledgement, and
+  the flight mode MAVSDK reports must be Offboard within 5 s of it; a refusal, or no
+  acknowledgement or Offboard within 5 s, fails the flight. The flight mode comes with PX4's
+  1 Hz `HEARTBEAT`: started when it is reported, a segment would hold its first sample up to
+  1 s longer; started at the command, every segment ran 16 to 24 ms ahead of PX4's Offboard
+  span (the commander's switch). MAVSDK prints "Received ack for not-existing command: 176" on
+  each segment: its own command sender sees an acknowledgement it did not ask for. A
+  telemetry rate that cannot be set fails the flight too, since the pacing reads the attitude's
+  timestamps.
+- **What the yaw feed-forward run gave** (`spike/sitl-logs/replay-smoke`, the `stock-1` plan of
+  format version 2, 2026-11-26): all ten segments flown, each Offboard span in the log within
+  +0.012 to +0.036 s of its segment's length. `yaw_sp_move_rate` follows the plan's yaw rate:
+  read at the middle of each plan sample from the span's start, the RMS of the difference is
+  0.0102 rad/s against the plan's 0.170 rad/s (0.060 of it) over the ten spans, 0.002 to 0.108
+  per span with a turn (the misses are single samples at the 45°/s steps of the mission's
+  turns, the span's start in the log being quantised to the commander's cycle; each span
+  shifted by its best lag within ±12 ms reads 0.005 or less). `spectra-flight compare` reads
+  the feed-forward as carried (`yaw_feed_forward.replayed` true), so no yaw sample is left
+  out, and yaw agrees at 0.393° RMS (normalised 0.052), yaw rate at 0.124.
 
-The `stock-1` plan has 10 segments (nine of 15 s and one of 6.6 s, 46.0 to 187.6 s of the
-log); the replay of it takes about 6 minutes in the air and 8 for the whole run. Every segment
-was flown, none cut short: the height changed by −4.2 to +6.6 m over a segment.
+The `stock-1` plan has 10 segments (nine of 15 s and one of 12.2 s, 44.3 to 191.5 s of the
+log, above 1 m; the plan 2 version, above 3 m, had one of 6.6 s and ran 46.0 to 187.6 s); the
+replay of it takes about 6 minutes in the air and 8 for the whole run. Every segment was
+flown, none cut short: the height changed by −4.2 to +6.6 m over a segment (plan 2's runs).
 
 ### The replay runs and what `compare` gives on them
 
-Seven replays of that plan, each run like the commands above into `spike/sitl-logs/<run>`
-(`spike/sitl-logs/replay-batch.sh RUN...` flies them one at a time), compared with
-`spectra-flight compare spike/sitl-logs/stock-1/flight.ulg spike/sitl-logs/RUN/flight.ulg --plan
-spike/sitl-logs/plans/stock-1/plan.json`:
+Seven replays of plan 2's version of that plan (format version 1, no yaw rate sent), each run
+like the commands above into `spike/sitl-logs/<run>` (`spike/sitl-logs/replay-batch.sh RUN...`
+flew them one at a time), compared with `spectra-flight compare spike/sitl-logs/stock-1/flight.ulg
+spike/sitl-logs/RUN/flight.ulg --plan spike/sitl-logs/plans/stock-1/plan.json`. They are kept,
+moved before the yaw feed-forward runs: the runs (and `replay-batch.sh`) to
+`spike/sitl-logs/replay-v1/`, the plan to `spike/sitl-logs/plans-v1/`.
 
 | run | parameter file | `EXPORT` |
 |---|---|---|

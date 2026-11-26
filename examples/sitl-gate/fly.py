@@ -24,10 +24,12 @@ doublets, the thrust on the summed command's spread.
 
 `--pattern replay --plan FILE`: fly a replay plan (`spectra-flight replay-plan`, plan.json)
 from 60 m: for each segment, a reposition over the takeoff point at 60 m and the segment's
-start heading (Hold), 3 s to settle, then Offboard attitude and thrust setpoints (`Attitude`,
-50 Hz) through the segment's samples, paced by the autopilot's clock (the attitude telemetry's
-timestamp: SIH runs a little slower than the wall clock), the sample chosen by the time since
-the segment started; then Hold. The thrust is the plan's as flown: no height controller
+start heading (Hold), 3 s to settle, then Offboard attitude, yaw rate and thrust setpoints
+(SET_ATTITUDE_TARGET through MAVSDK's mavlink_direct, at the plan's rate: the yaw rate is the
+real flight's feed-forward, which the Offboard plugin's `Attitude` cannot carry) through the
+segment's samples, paced by the autopilot's clock (the attitude telemetry's timestamp: SIH runs
+a little slower than the wall clock), the sample chosen by the time since the segment started;
+then Hold. The thrust is the plan's as flown: no height controller
 (a climb or sink is the result). A segment is cut short when the height leaves 15 to 150 m.
 One line per segment ("segment 3: flown 15.0 s", or "segment 3: cut short at 9.4 s, height
 14.8 m"); then back over the takeoff point, return and land. The helpers are replay_lib.py's,
@@ -48,14 +50,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import json
 import math
 import os
 import sys
 import time
 
 from mavsdk import System
+from mavsdk.mavlink_direct import MavlinkMessage
 from mavsdk.mission import MissionError, MissionItem, MissionPlan, MissionResult
-from mavsdk.offboard import Attitude, AttitudeRate, VelocityNedYaw
+from mavsdk.offboard import AttitudeRate, VelocityNedYaw
 from mavsdk.telemetry import FlightMode
 
 ADDRESS = "udpin://0.0.0.0:14540"
@@ -106,6 +110,13 @@ YAW_KP = 2.0
 # yaw, deg); the rest of its constants are replay_lib.py's.
 REPLAY_ARRIVE_M = 3.0
 REPLAY_ARRIVE_DEG = 5.0
+# PX4 must report Offboard within this of the command that asks for it, or the flight fails.
+REPLAY_OFFBOARD_S = 5.0
+# The replay's messages go to PX4's autopilot (SITL's first instance: MAV_SYS_ID 1, component
+# MAV_COMP_ID_AUTOPILOT1), named both as mavlink_direct's target and in the message's own
+# target_system and target_component.
+PX4_SYSTEM_ID, PX4_COMPONENT_ID = 1, 1
+MAV_RESULT_ACCEPTED = 0
 
 
 def log(text: str) -> None:
@@ -494,6 +505,26 @@ async def track_position(drone: System, state: dict) -> None:
         state["pos"] = pos
 
 
+async def track_mode(drone: System, state: dict) -> None:
+    """The latest flight mode in state["mode"] (from PX4's HEARTBEAT, 1 Hz), until
+    cancelled."""
+    async for mode in drone.telemetry.flight_mode():
+        state["mode"] = mode
+
+
+async def track_acks(drone: System, state: dict) -> None:
+    """PX4's acknowledgement of MAV_CMD_DO_SET_MODE, read through mavlink_direct, in
+    state["ack"] as (MAV_RESULT, the attitude telemetry's timestamp when it came) once
+    replay_segment has cleared it to None, until cancelled."""
+    import replay_lib as rl
+
+    async for message in drone.mavlink_direct.message("COMMAND_ACK"):
+        fields = json.loads(message.fields_json)
+        if state.get("ack", 0) is None and fields.get("command") == rl.DO_SET_MODE \
+                and "att" in state:
+            state["ack"] = (fields.get("result"), state["att"].timestamp_us)
+
+
 async def until(predicate, timeout_s: float, what: str) -> None:
     """Poll predicate() at 10 Hz until it holds, or a TimeoutError."""
     loop = asyncio.get_running_loop()
@@ -531,29 +562,67 @@ async def reposition(drone: System, state: dict, home, heading_deg: float) -> No
         await asyncio.sleep(0.1)
 
 
+async def send_direct(drone: System, name: str, fields: dict) -> None:
+    """A MAVLink message to PX4's autopilot through MAVSDK's mavlink_direct (MavlinkDirectError
+    when it cannot be sent)."""
+    fields = dict(fields, target_system=PX4_SYSTEM_ID, target_component=PX4_COMPONENT_ID)
+    await drone.mavlink_direct.send_message(MavlinkMessage(
+        name, 0, 0, PX4_SYSTEM_ID, PX4_COMPONENT_ID, json.dumps(fields)))
+
+
 async def replay_segment(drone: System, state: dict, number: int, segment: dict,
                          hz: float) -> None:
-    """Offboard attitude and thrust setpoints through the segment's samples, sent at hz (the
-    plan's sample rate; its yaw rate is not sent yet) and paced by the autopilot's clock (the
-    attitude telemetry's timestamp): the sample is the one held at the autopilot's time since
-    the start, never a count of sends.
+    """Offboard attitude, yaw rate and thrust setpoints through the segment's samples, sent as
+    SET_ATTITUDE_TARGET through mavlink_direct at hz (the plan's sample rate) and paced by the
+    autopilot's clock (the attitude telemetry's timestamp): the sample is the one held at the
+    autopilot's time since the start, never a count of sends.
     SIH does not keep the wall clock exactly (about 2 % slow in the smoke run), and the log,
-    which the comparison reads, is in the autopilot's time. Cut short outside the height band;
-    then Hold."""
+    which the comparison reads, is in the autopilot's time.
+    Entering: the first sample for OFFBOARD_PRIME_S (PX4 takes Offboard only with setpoints
+    coming), then MAV_CMD_DO_SET_MODE to Offboard, the first sample on until PX4 acknowledges
+    it. The clock starts at the acknowledgement (track_acks: PX4's commander sends it as it
+    switches), as MAVSDK's Offboard plugin's start() did; started at the command, each segment
+    ran 16 to 24 ms ahead of PX4's Offboard span. The flight mode MAVSDK reports, which comes
+    with PX4's 1 Hz HEARTBEAT, must then be Offboard within REPLAY_OFFBOARD_S: started when that
+    reports it, each segment would be held at its first sample up to 1 s longer. A refusal, or
+    no acknowledgement or Offboard within REPLAY_OFFBOARD_S, fails the flight. The Offboard
+    plugin is not used: it re-sends its own last setpoint, without the yaw rate. Cut short
+    outside the height band; then Hold."""
     import replay_lib as rl
 
     length = rl.duration_s(segment, hz)
-    await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, 0.0, hz)[:4]))
-    await drone.offboard.start()  # returns once PX4 has accepted Offboard: the clock starts
     loop = asyncio.get_running_loop()
+    first_sample = rl.attitude_target(*rl.setpoint(segment, 0.0, hz))
+    primed = loop.time()
+    tick = 0
+    while loop.time() - primed < rl.OFFBOARD_PRIME_S:
+        await send_direct(drone, "SET_ATTITUDE_TARGET", first_sample)
+        tick += 1
+        await asyncio.sleep(max(0.0, primed + tick / hz - loop.time()))
+    state["ack"] = None
+    await send_direct(drone, "COMMAND_LONG", rl.offboard_command())
+    asked = loop.time()
+    while state["ack"] is None:
+        if loop.time() - asked > REPLAY_OFFBOARD_S:
+            raise TimeoutError(f"segment {number}: no acknowledgement of Offboard "
+                               f"{REPLAY_OFFBOARD_S:.0f} s after the command")
+        await send_direct(drone, "SET_ATTITUDE_TARGET", first_sample)
+        tick += 1
+        await asyncio.sleep(max(0.0, primed + tick / hz - loop.time()))
+    result, start_us = state["ack"]
+    if result != MAV_RESULT_ACCEPTED:
+        raise RuntimeError(f"segment {number}: PX4 refused Offboard (MAV_RESULT {result})")
     start = loop.time()
-    start_us = state["att"].timestamp_us
     tick = 0
     cut = None
     while True:
         elapsed = (state["att"].timestamp_us - start_us) / 1e6
         if elapsed >= length:
             break
+        if state.get("mode") != FlightMode.OFFBOARD \
+                and loop.time() - start > REPLAY_OFFBOARD_S:
+            raise TimeoutError(f"segment {number}: mode {state.get('mode')}, not Offboard "
+                               f"{REPLAY_OFFBOARD_S:.0f} s after PX4 acknowledged it")
         if loop.time() - start > 2.0 * length + 5.0:
             raise TimeoutError(f"segment {number}: the autopilot's clock (attitude timestamp) "
                                f"is at {elapsed:.1f} s of {length:.1f} s after "
@@ -562,10 +631,14 @@ async def replay_segment(drone: System, state: dict, number: int, segment: dict,
         if rl.outside_band(height):
             cut = (elapsed, height)
             break
-        await drone.offboard.set_attitude(Attitude(*rl.setpoint(segment, elapsed, hz)[:4]))
+        await send_direct(drone, "SET_ATTITUDE_TARGET",
+                          rl.attitude_target(*rl.setpoint(segment, elapsed, hz)))
         tick += 1
         await asyncio.sleep(max(0.0, start + tick / hz - loop.time()))
-    await drone.offboard.stop()  # MAVSDK puts PX4 in Hold
+    if state.get("mode") != FlightMode.OFFBOARD:  # over before PX4 reported Offboard
+        raise TimeoutError(f"segment {number}: mode {state.get('mode')} at its end "
+                           f"({elapsed:.1f} s), not Offboard")
+    await drone.action.hold()
     if cut is None:
         log(f"segment {number}: flown {length:.1f} s")
     else:
@@ -573,8 +646,9 @@ async def replay_segment(drone: System, state: dict, number: int, segment: dict,
 
 
 async def fly_replay(drone: System, home, plan: dict) -> None:
-    """The replay flight: each segment of the plan flown in Offboard attitude and thrust from
-    a hover over the takeoff point at REPLAY_ALTITUDE_M."""
+    """The replay flight: each segment of the plan flown in Offboard attitude, yaw rate and
+    thrust from a hover over the takeoff point at REPLAY_ALTITUDE_M. A telemetry rate that
+    cannot be set fails the flight: the pacing reads the attitude's timestamps."""
     import replay_lib as rl
 
     state: dict = {}
@@ -582,13 +656,16 @@ async def fly_replay(drone: System, home, plan: dict) -> None:
                          ("position", drone.telemetry.set_rate_position)):
         try:
             await setter(plan["sample_hz"])
-        except Exception as exc:  # the default rate holds too, if less tightly
-            log(f"{name} telemetry rate not set: {exc}")
+        except Exception as exc:  # the pacing and the height band read these at the plan's rate
+            raise RuntimeError(f"{name} telemetry rate not set: {exc}") from exc
     tasks = [asyncio.create_task(track_position(drone, state)),
-             asyncio.create_task(track_attitude(drone, state))]
+             asyncio.create_task(track_attitude(drone, state)),
+             asyncio.create_task(track_mode(drone, state)),
+             asyncio.create_task(track_acks(drone, state))]
     try:
-        # one subscription each: wait for both trackers' first samples
-        await until(lambda: "pos" in state and "att" in state, 10, "position and attitude")
+        # one subscription each: wait for the trackers' first samples
+        await until(lambda: "pos" in state and "att" in state and "mode" in state, 10,
+                    "position, attitude and flight mode")
         await asyncio.sleep(1.0)
         await drone.action.set_takeoff_altitude(rl.REPLAY_ALTITUDE_M)
         await drone.action.arm()

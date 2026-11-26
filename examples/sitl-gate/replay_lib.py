@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The pure helpers of the replay pattern (`fly.py --pattern replay`) and of `run_sitl.sh`'s
 `EXPORT` and `PLAN`: reading a replay plan (`spectra-flight replay-plan`), the setpoint held at
-a time into a segment, the height band that ends a segment early, merging parameter files and
-the flight's time limit.
+a time into a segment and its SET_ATTITUDE_TARGET, the command that enters Offboard, the height
+band that ends a segment early, merging parameter files and the flight's time limit.
 
 It runs inside the PX4 container beside fly.py, where spectra-flight is not installed, and on
 the host for run_sitl.sh: the standard library only.
@@ -27,6 +27,12 @@ REPLAY_ALTITUDE_M, BAND_M, SETTLE_S = 60.0, (15.0, 150.0), 3.0
 PLAN_FORMAT, PLAN_VERSIONS = "spectra-flight-replay", (1, 2)
 SAMPLE_KEYS = ("roll_deg", "pitch_deg", "yaw_deg", "thrust", "yaw_rate_deg_s")
 V1_HZ, V1_FIT_MIN_HEIGHT_M = 50.0, 3.0
+# The replay's setpoints, sent through MAVSDK's mavlink_direct: SET_ATTITUDE_TARGET with the
+# body roll and pitch rates ignored (bits 1 and 2; the attitude, the yaw rate and the thrust
+# used), after OFFBOARD_PRIME_S of them MAV_CMD_DO_SET_MODE to PX4's Offboard main mode.
+ATTITUDE_MASK = 3
+DO_SET_MODE, PX4_OFFBOARD_MODE = 176, 6
+OFFBOARD_PRIME_S = 0.5
 # fly.py's time limits, which flight_time_s adds up: the climb to REPLAY_ALTITUDE_M, each
 # reposition over the takeoff point (a segment flown at 8 m/s ends about 120 m away), and the
 # return and landing.
@@ -100,6 +106,30 @@ def setpoint(segment: dict, t: float, hz: float) -> tuple[float, float, float, f
     the end."""
     k = min(max(int(math.floor(t * hz + 1e-9)), 0), samples(segment) - 1)
     return tuple(float(segment[key][k]) for key in SAMPLE_KEYS)
+
+
+def attitude_target(roll_deg: float, pitch_deg: float, yaw_deg: float, thrust: float,
+                    yaw_rate_deg_s: float) -> dict:
+    """SET_ATTITUDE_TARGET's fields for a sample: the attitude as the quaternion (w, x, y, z) of
+    the ZYX Euler angles, the body yaw rate (rad/s; PX4 puts it in the attitude setpoint's
+    yaw_sp_move_rate, its yaw feed-forward) and the thrust (0 to 1); type_mask ATTITUDE_MASK, so
+    the roll and pitch rates are ignored. JSON as it is (mavlink_direct's fields)."""
+    r, p, y = (math.radians(a) / 2.0 for a in (roll_deg, pitch_deg, yaw_deg))
+    cr, cp, cy = math.cos(r), math.cos(p), math.cos(y)
+    sr, sp, sy = math.sin(r), math.sin(p), math.sin(y)
+    q = [cr * cp * cy + sr * sp * sy, sr * cp * cy - cr * sp * sy,
+         cr * sp * cy + sr * cp * sy, cr * cp * sy - sr * sp * cy]
+    return {"time_boot_ms": 0, "type_mask": ATTITUDE_MASK, "q": q, "body_roll_rate": 0.0,
+            "body_pitch_rate": 0.0, "body_yaw_rate": math.radians(yaw_rate_deg_s),
+            "thrust": float(thrust)}
+
+
+def offboard_command() -> dict:
+    """COMMAND_LONG's fields for MAV_CMD_DO_SET_MODE to PX4's Offboard: param1 1 (custom mode),
+    param2 6 (PX4's Offboard main mode). JSON as it is (mavlink_direct's fields)."""
+    return {"command": DO_SET_MODE, "confirmation": 0, "param1": 1.0,
+            "param2": float(PX4_OFFBOARD_MODE), "param3": 0.0, "param4": 0.0, "param5": 0.0,
+            "param6": 0.0, "param7": 0.0}
 
 
 def outside_band(height_m: float) -> bool:

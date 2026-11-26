@@ -135,12 +135,48 @@ def test_replay_lib_as_a_script(tmp_path):
     assert run("nonsense").returncode == 2
 
 
+def test_attitude_target():
+    from scipy.spatial.transform import Rotation
+
+    lib = _replay_lib()
+    assert lib.OFFBOARD_PRIME_S == 0.5
+    message = lib.attitude_target(0.0, 0.0, 90.0, 0.6, 0.0)
+    assert message["q"] == pytest.approx([0.707107, 0.0, 0.0, 0.707107], abs=1e-6)
+    assert message["type_mask"] == 3
+    assert (message["time_boot_ms"], message["body_roll_rate"], message["body_pitch_rate"]) == (
+        0, 0.0, 0.0)
+    assert message["thrust"] == 0.6
+    x, y, z, w = Rotation.from_euler("ZYX", [30.0, -5.0, 10.0], degrees=True).as_quat()
+    assert lib.attitude_target(10.0, -5.0, 30.0, 0.5, 0.0)["q"] == pytest.approx(
+        [w, x, y, z], abs=1e-9)
+    turning = lib.attitude_target(0.0, 0.0, 0.0, 0.5, 57.2958)
+    assert turning["body_yaw_rate"] == pytest.approx(1.0, abs=1e-6)
+    assert json.loads(json.dumps(turning)) == turning
+
+
+def test_offboard_command():
+    command = _replay_lib().offboard_command()
+    assert (command["command"], command["param1"], command["param2"]) == (176, 1, 6)
+    assert json.loads(json.dumps(command)) == command
+
+
 def test_fly_py_parses():
     tree = ast.parse((GATE / "fly.py").read_text(encoding="utf-8"))
     patterns = next(node.value for node in ast.walk(tree)
                     if isinstance(node, ast.Assign)
                     and any(isinstance(t, ast.Name) and t.id == "PATTERNS" for t in node.targets))
     assert "replay" in {key.value for key in patterns.keys}
+    # the replay sends its setpoints through mavlink_direct, never the Offboard plugin, which
+    # re-sends its own last setpoint (without the yaw feed-forward)
+    replay = {"reposition", "send_direct", "replay_segment", "track_mode", "track_acks",
+              "fly_replay"}
+    functions = {node.name: node for node in ast.walk(tree)
+                 if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)}
+    assert replay <= set(functions)
+    for name in replay:
+        for node in ast.walk(functions[name]):
+            assert not (isinstance(node, ast.Attribute) and node.attr == "offboard"), (
+                name, ast.unparse(node))
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="no sh on the PATH")
