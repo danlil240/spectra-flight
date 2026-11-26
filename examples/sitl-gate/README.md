@@ -359,12 +359,11 @@ flown, none cut short: the height changed by −4.2 to +6.6 m over a segment (pl
 
 ### The replay runs and what `compare` gives on them
 
-Seven replays of plan 2's version of that plan (format version 1, no yaw rate sent), each run
-like the commands above into `spike/sitl-logs/<run>` (`spike/sitl-logs/replay-batch.sh RUN...`
-flew them one at a time), compared with `spectra-flight compare spike/sitl-logs/stock-1/flight.ulg
-spike/sitl-logs/RUN/flight.ulg --plan spike/sitl-logs/plans/stock-1/plan.json`. They are kept,
-moved before the yaw feed-forward runs: the runs (and `replay-batch.sh`) to
-`spike/sitl-logs/replay-v1/`, the plan to `spike/sitl-logs/plans-v1/`.
+Seven replays of that plan (format version 2, the yaw feed-forward sent), each run like the
+commands above into `spike/sitl-logs/<run>`: `replay-smoke` above, the other six one at a time
+by `spike/sitl-logs/replay-batch.sh RUN...` (2026-11-26), compared with `spectra-flight compare
+spike/sitl-logs/stock-1/flight.ulg spike/sitl-logs/RUN/flight.ulg --plan
+spike/sitl-logs/plans/stock-1/plan.json`:
 
 | run | parameter file | `EXPORT` |
 |---|---|---|
@@ -375,25 +374,37 @@ moved before the yaw feed-forward runs: the runs (and `replay-batch.sh`) to
 | `replay-export-changed` | `params/stock.params` | the same for `changed.model.yaml` |
 
 Every run flew all ten segments; none was cut short, `replay-changed` included (SIH's vertical
-drag holds its +40 % climb near 4 m/s). Pooled, normalised (`agrees` at 0.3 or less), the body
-rates low-passed at 5 Hz:
+drag holds its +40 % climb near 4 m/s), and `compare` reads the feed-forward as carried in each,
+so no yaw sample is left out. Pooled, normalised (`agrees` at 0.3 or less), the body rates
+low-passed at 5 Hz; the thrust over the eight segments above 3 m:
 
-| run | roll | pitch | yaw: not compared (RMS difference) | roll rate | pitch rate | thrust |
-|---|---|---|---|---|---|---|
-| the same vehicle (three runs) | 0.131 to 0.135 | 0.050 to 0.052 | 0.30 to 0.36° | 0.241 to 0.250 | 0.173 to 0.193 | +0.4 to +0.7 % |
-| `replay-inertia` | 0.243 | 0.131 | 1.03° | 0.542 differs | 0.727 differs | +0.3 % |
-| `replay-changed` (+40 %) | 0.193 | 0.122 | 0.44° | 0.584 differs | 0.801 differs | +46.2 % |
-| `replay-export-stock` | 0.134 | 0.050 | 0.33° | 0.242 | 0.174 | +0.6 % |
-| `replay-export-changed` (+39.1 %) | 0.200 | 0.129 | 0.53° | 0.611 differs | 0.858 differs | +41.4 % |
+| run | roll | pitch | yaw | roll rate | pitch rate | yaw rate | thrust |
+|---|---|---|---|---|---|---|---|
+| the same vehicle (three runs) | 0.071 to 0.076 | 0.028 to 0.030 | 0.050 to 0.053 | 0.238 to 0.250 | 0.141 to 0.151 | 0.123 to 0.130 | +0.17 to +0.20 % |
+| `replay-inertia` | 0.439 differs | 0.142 | 0.461 differs | 0.538 differs | 0.703 differs | 0.780 differs | +0.16 % |
+| `replay-changed` (+40 %) | 0.231 | 0.122 | 0.196 | 0.564 differs | 0.739 differs | 0.421 differs | +44.1 % |
+| `replay-export-stock` | 0.072 | 0.027 | 0.049 | 0.246 | 0.140 | 0.122 | +0.39 % |
+| `replay-export-changed` (+39.1 %) | 0.245 | 0.130 | 0.207 | 0.592 differs | 0.793 differs | 0.445 differs | +43.6 % |
 
-Yaw leaves out the 22 % of samples where `stock-1`'s mission fed yaw forward, which an Offboard
-attitude replay does not carry. What is left barely turns: about the mean of each stretch of
-kept samples the real yaw moves 0.53° RMS, under the 1° below which a signal is "not compared",
-and its rate 0.014 rad/s, under 0.05. So the yaw axis is not tested in closed loop on this
-flight; the table gives yaw's RMS difference, which a replay that carries the feed-forward would
-judge. (The first version of this table read yaw as 0.135 to 0.162 for the same vehicle and
-0.470, "differs", for `replay-inertia`: its real motion was taken about each segment's mean,
-and in one segment the kept samples sat 14° apart on either side of a turn that was left out.)
-The record's "Export, replay and compare"
+The yaw axis is now tested in closed loop: the same vehicle agrees on yaw and yaw rate and the
+vehicle with twice the yaw inertia differs on both. `replay-inertia`'s roll reads "differs"
+through its yaw error: roll and pitch are Euler angles about each vehicle's own heading, and 5°
+of yaw lag at 31° of pitch is about 3° of roll while its tilt is within 0.5°. The same vehicle's
+roll and pitch are half plan 2's, for the same reason the other way round: plan 2's replays
+lagged the mission's turns by 17° in yaw. `hover thrust`, printed beside the thrust, reads +1 %
+for the stock vehicle and +61 % for the +40 % one: PX4's hover thrust estimate on SIH, not the
+vehicle (its motors hover at 0.351, what 7 N gives), so it is not a check of the thrust here.
+
+Plan 2's seven runs of its version of that plan (format version 1, above 3 m, no yaw rate sent)
+are kept: the runs (and their `replay-batch.sh`) in `spike/sitl-logs/replay-v1/`, the plan in
+`spike/sitl-logs/plans-v1/`, compared with `spectra-flight compare
+spike/sitl-logs/stock-1/flight.ulg spike/sitl-logs/replay-v1/RUN/flight.ulg --plan
+spike/sitl-logs/plans-v1/stock-1/plan.json`. There yaw leaves out the 22 % of samples where
+`stock-1`'s mission fed yaw forward, and what is left barely turns (0.53° RMS, under the 1°
+below which a signal is "not compared"), so neither yaw nor yaw rate is compared; the same
+vehicle read roll 0.131 to 0.135, pitch 0.050 to 0.052, roll rate 0.241 to 0.250 and pitch rate
+0.173 to 0.193, `replay-inertia` 0.542 and 0.727 on the rates, and the +40 % vehicle +46.2 %
+thrust before the fit took the real vehicle's own drag (+41.2 % with it).
+The record's "Export, replay and compare" and "Yaw, Gazebo and real flights"
 ([docs/design/2026-11-25-validation-export-multicopter-record.md](../../docs/design/2026-11-25-validation-export-multicopter-record.md))
-has the tables per segment, the yaw and thrust investigations and the limits.
+have the tables per run and per segment, the yaw and thrust investigations and the limits.

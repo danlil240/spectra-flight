@@ -19,14 +19,11 @@ import contextlib
 import io
 import json
 import math
-import re
-from unittest import mock
 
 import pytest
 
 from spectra_flight import cli
-from spectra_flight.engine import replay as replay_module
-from tests.conftest import REPO_ROOT
+from tests.conftest import REPO_ROOT, sitl_log_dir
 
 pytestmark = pytest.mark.sitllog
 
@@ -940,42 +937,42 @@ def test_validation_stays_in_budget(sih_validation, sitl_log, tmp_path):
     assert took["with"] - took["without"] < 5.0, took
 
 
-# --- export, replay and compare on SIH (the record's "The SIH replays", R-30 to R-36) -------
+# --- export, replay and compare on SIH (the record's "The SIH replays", R-30 to R-39, and
+# "Yaw, Gazebo and real flights", R-40 on) ----------------------------------------------------
 #
-# stock-1's plan (replay-plan stock-1 --to sih: 10 segments, 46.0 to 187.6 s) flown by
-# run_sitl.sh with PLAN into spike/sitl-logs/<run> (spike/sitl-logs/replay-batch.sh): stock
-# physics three times (replay-smoke, replay-same-1, replay-same-2), params/inertia-changed.params
-# (replay-inertia), params/model-changed.params (replay-changed), and with EXPORT the SIH exports
-# of the stock and changed models (replay-export-stock, replay-export-changed). The plan, the
-# exports and the comparisons are made here, in a temporary folder, from the kept logs.
+# stock-1's plan (replay-plan stock-1 --to sih, format version 2: 10 segments, 44.3 to 191.5 s,
+# above 1 m, segments 0 and 9 under 3 m and out of the thrust fit; the yaw feed-forward in every
+# sample) flown by run_sitl.sh with PLAN into spike/sitl-logs/<run> (spike/sitl-logs/
+# replay-batch.sh; fly.py sends SET_ATTITUDE_TARGET with the yaw rate): stock physics three times
+# (replay-smoke, replay-same-1, replay-same-2), params/inertia-changed.params (replay-inertia),
+# params/model-changed.params (replay-changed), and with EXPORT the SIH exports of the stock and
+# changed models (replay-export-stock, replay-export-changed). The plan, the exports and the
+# comparisons are made here, in a temporary folder, from the kept logs. Plan 2's runs of its
+# version 1 plan (above 3 m, no yaw rate sent) are kept in spike/sitl-logs/replay-v1/ and
+# plans-v1/.
 SAME_VEHICLE = ("replay-smoke", "replay-same-1", "replay-same-2")
-# The same vehicle, pooled, as measured (R-30, R-35): roll rate 0.241 to 0.250 and pitch rate
-# 0.173 to 0.193 at 5 Hz (under AGREE 0.3 by 0.05: the gyro's noise against this flight's small
-# roll), roll 0.131 to 0.135, pitch 0.050 to 0.052. Each bound leaves the largest measured value
-# at least a tenth of the bound below it
-FLOOR_AT_MOST = {"roll": 0.16, "pitch": 0.06, "roll_rate": 0.28, "pitch_rate": 0.22}
-# replay-inertia (inertia 0.04, 0.05, 0.06 against 0.025, 0.025, 0.03): roll rate 0.542 and
-# pitch rate 0.727 differ; its roll and pitch angles, 0.243 and 0.131, still agree
-INERTIA_AT_LEAST = {"roll_rate": 0.45, "pitch_rate": 0.6}
-# Yaw and yaw rate are "not compared" in every run (R-34, R-37): without the 22 % of samples
-# where the real flight fed yaw forward, and its motion taken about each kept run's mean, the
-# real yaw moves 0.534 deg RMS (QUIET 1 deg) and its rate 0.0136 rad/s (QUIET 0.05). Yaw's RMS
-# difference is still in the file, pinned per run (deg; measured 0.355, 0.2985, 0.2976, 1.033,
-# 0.4402, 0.3272, 0.5277), each band a tenth either side: it is what the yaw axis would be
-# judged on once the replay carries the feed-forward (R-34's option A)
-YAW_REAL_RMS_DEG = (0.48, 0.59)
-YAW_RMS_DIFF_DEG = {"replay-smoke": (0.32, 0.39), "replay-same-1": (0.27, 0.33),
-                    "replay-same-2": (0.27, 0.33), "replay-inertia": (0.93, 1.14),
-                    "replay-changed": (0.40, 0.48), "replay-export-stock": (0.29, 0.36),
-                    "replay-export-changed": (0.47, 0.58)}
-# The vertical, one fit over the ten segments (R-31): the same vehicle +0.44 to +0.71 % with a
-# drag of 0.65 to 0.77 1/s; 7 N against 5 N per rotor (+40 %) +46.2 % (drag 1.16; segments
-# +42.4 to +49.6), its export (+39.1 %: 6.957 N) +41.4 % (drag 0.98; +33.7 to +44.2).
-# With the real vehicle's own drag in the forcing (plan 3's C-5, Task 3; Task 4 rules on it):
-# the same vehicle +0.43 to +0.69 % (drag 0.64 to 0.75), the changed +41.2 % (drag 1.03;
-# +37.9 to +44.2), its export +40.3 % (drag 0.95; +35.2 to +43.1)
-SAME_THRUST_PCT = (0.2, 1.0)
-CHANGED_THRUST_PCT = {"replay-changed": (38.0, 45.0), "replay-export-changed": (38.0, 45.0)}
+# The same vehicle, pooled, as measured (R-40): roll 0.0708 to 0.0764, pitch 0.0279 to 0.0299,
+# yaw 0.0499 to 0.0535, roll rate 0.238 to 0.250, pitch rate 0.142 to 0.151, yaw rate 0.123 to
+# 0.130; yaw and yaw rate compared whole (the feed-forward replayed, nothing left out). Each
+# bound is a tenth or more over the largest measured
+FLOOR_AT_MOST = {"roll": 0.085, "pitch": 0.033, "yaw": 0.059, "roll_rate": 0.28,
+                 "pitch_rate": 0.17, "yaw_rate": 0.145}
+# replay-inertia (inertia 0.04, 0.05, 0.06 against 0.025, 0.025, 0.03): roll rate 0.538, pitch
+# rate 0.703, yaw 0.461 and yaw rate 0.780 differ (each bound a tenth or more under); its pitch,
+# 0.142, agrees; its roll, 0.439, differs, but through its yaw error (5 to 6 deg RMS in segments
+# 4 to 6, flown at 31 deg of pitch) read in the Euler angles: its tilt error there is 0.43 to
+# 0.47 deg (R-41)
+INERTIA_AT_LEAST = {"roll_rate": 0.48, "pitch_rate": 0.63, "yaw": 0.41, "yaw_rate": 0.70}
+COMPARED_S = 127.2  # nine segments of 15 s and one of 12.2, each from SKIP_S (2 s)
+# The vertical, one fit over the eight segments above 3 m (R-31, C-1), with the real vehicle's
+# own drag in the forcing (C-5, kept: R-42): the same vehicle +0.17 to +0.20 % (drag 0.40 to
+# 0.43), replay-inertia +0.16 %, replay-export-stock +0.39 %; 7 N against 5 N per rotor (+40 %)
+# +44.1 % (drag 1.09; segments +41.7 to +47.3), its export (+39.1 %: 6.957 N) +43.6 % (drag
+# 1.04; segments +40.6 to +47.0). Without the drag term: +46.5 and +44.9 %. The same vehicle's
+# band leaves a tenth of it over the largest (+0.39 %); the changed runs' bands are a tenth of
+# the value either side
+SAME_THRUST_PCT = (0.0, 0.5)
+CHANGED_THRUST_PCT = {"replay-changed": (39.7, 48.5), "replay-export-changed": (39.2, 48.0)}
 # The exports of the two fits against the truth (Step 1): thrust and yaw torque within 0.6 %,
 # inertia within 2.6 % (SIH_IYY -2.52 %), the lag 4.2 and 1.3 %, the damping 4.2 and 3.1 % low;
 # SIH_KDV from mu_z 12.9 and 6.5 % low (the model record's "mu_z 6 to 14 % low"); each bound a
@@ -987,15 +984,21 @@ EXPORT_KDV = {"stock": (0.86, 0.88), "changed": (0.93, 0.94)}
 TRUTH_RUN = {"stock": "stock-1", "changed": "model-changed"}
 
 
+def _compare(real, sim, plan, out):
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["compare", str(real), str(sim), "--plan", str(plan), "--out", str(out),
+                         "--quiet"])
+    assert code == 0
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
 @pytest.fixture(scope="module")
 def replays(sitl_log, tmp_path_factory):
-    """run -> the comparison file of compare stock-1 RUN --plan (the plan written here)."""
+    """run -> the comparison file of compare stock-1 RUN --plan (the plan written here, the one
+    the runs flew: above 1 m, with the yaw rate)."""
     out = tmp_path_factory.mktemp("replays")
     plan = out / "plan"
-    # the runs flew plan 2's plan, cut at 3 m; the engine cuts at 1 m now (plan 3, C-1), so
-    # the plan is made as it was until the runs are flown again
-    with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(
-            replay_module, "REPLAY_MIN_HEIGHT_M", 3.0):
+    with contextlib.redirect_stdout(io.StringIO()):
         code = cli.main(["replay-plan", str(sitl_log("stock-1")), "--to", "sih", "--out",
                          str(plan)])
     assert code == 0
@@ -1003,83 +1006,65 @@ def replays(sitl_log, tmp_path_factory):
 
     def get(run):
         if run not in done:
-            path = out / f"{run}.comparison.json"
-            with contextlib.redirect_stdout(io.StringIO()):
-                code = cli.main(["compare", str(sitl_log("stock-1")), str(sitl_log(run)),
-                                 "--plan", str(plan / "plan.json"), "--out", str(path),
-                                 "--quiet"])
-            assert code == 0
-            done[run] = json.loads(path.read_text(encoding="utf-8"))
+            done[run] = _compare(sitl_log("stock-1"), sitl_log(run), plan / "plan.json",
+                                 out / f"{run}.comparison.json")
         return done[run]
 
     return get
 
 
 def _flown_in_full(c):
+    """Every segment flown in full, none cut, the yaw feed-forward carried and nothing left out
+    of yaw; the two segments under 3 m out of the thrust fit."""
     assert [s["note"] for s in c["segments"]] == [""] * 10, c["segments"]
-    assert c["compared_s"] == pytest.approx(121.6, abs=0.2)
-
-
-def _yaw_not_compared(c, run):
-    """Yaw and yaw rate "not compared" on stock-1 (R-34, R-37), yaw's RMS difference in its
-    band."""
-    yaw, rate = c["signals"]["yaw"], c["signals"]["yaw_rate"]
-    assert yaw["verdict"] == rate["verdict"] == "not compared", (yaw, rate)
-    assert yaw["normalised"] is None and rate["normalised"] is None
-    real = float(re.match(r"too little motion: ([0-9.]+) deg RMS", yaw["note"]).group(1))
-    assert YAW_REAL_RMS_DEG[0] <= real <= YAW_REAL_RMS_DEG[1], yaw
-    assert "; 22 % of the samples left out" in yaw["note"], yaw
-    assert rate["note"].startswith("too little motion"), rate
-    low, high = YAW_RMS_DIFF_DEG[run]
-    assert low <= yaw["rms_diff"] <= high, (run, yaw)
+    assert c["compared_s"] == pytest.approx(COMPARED_S, abs=0.2)
+    assert c["yaw_feed_forward"]["replayed"] is True, c["yaw_feed_forward"]
+    for name in ("yaw", "yaw_rate"):
+        assert "left out" not in c["signals"][name]["note"], c["signals"][name]
+    assert [x["index"] for x in c["vertical"]["left_out"]] == [0, 9], c["vertical"]
 
 
 @pytest.mark.parametrize("run", SAME_VEHICLE)
 def test_the_same_vehicle_is_the_floor(replays, run):
     """Three flights of the stock vehicle against the real one: every segment flown in full,
-    every compared signal agrees, under the bounds measured; yaw and yaw rate too quiet to
-    compare once the samples where the real flight fed yaw forward (22 %) are left out."""
+    the feed-forward carried, every signal agrees under the bounds measured, yaw and yaw rate
+    included; the thrust within its band."""
     c = replays(run)
     _flown_in_full(c)
     for name, at_most in FLOOR_AT_MOST.items():
         s = c["signals"][name]
         assert s["verdict"] == "agrees" and s["normalised"] <= at_most, (name, s)
-    _yaw_not_compared(c, run)
     low, high = SAME_THRUST_PCT
     assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
 
 
 def test_a_changed_vehicle_is_caught(replays):
-    """replay-inertia differs on roll rate and pitch rate with every segment flown in full, each
-    at least twice the largest the same vehicle's three runs give (roll rate 0.542 against
-    0.250, pitch rate 0.727 against 0.193); its roll and pitch angles still agree (on roll and
-    pitch the rates separate), and its yaw is not compared on this flight (R-37). replay-changed
-    (+40 % thrust) is flown in full too, none cut (the simulated drag holds its climb near
-    4 m/s: R-32), and its thrust reads within its band; so does its export's."""
+    """replay-inertia differs on roll rate, pitch rate, yaw and yaw rate with every segment flown
+    in full, each at least twice the largest the same vehicle's three runs give; its pitch still
+    agrees, and its roll differs only through its yaw error (R-41). replay-changed (+40 % thrust)
+    and its export are flown in full too, none cut (the simulated drag holds the climb near
+    4 m/s: R-32), their thrust within their bands and their rates differing."""
     c = replays("replay-inertia")
     _flown_in_full(c)
-    _yaw_not_compared(c, "replay-inertia")
     for name, at_least in INERTIA_AT_LEAST.items():
         s = c["signals"][name]
         floor = max(replays(run)["signals"][name]["normalised"] for run in SAME_VEHICLE)
         assert s["verdict"] == "differs" and s["normalised"] >= at_least, (name, s)
         assert s["normalised"] >= 2.0 * floor, (name, s, floor)
-    for name in ("roll", "pitch"):
-        assert c["signals"][name]["verdict"] == "agrees", c["signals"][name]
+    assert c["signals"]["pitch"]["verdict"] == "agrees", c["signals"]["pitch"]
     assert 0.0 <= c["vertical"]["thrust_pct"] <= SAME_THRUST_PCT[1], c["vertical"]
     for run, (low, high) in CHANGED_THRUST_PCT.items():
         c = replays(run)
         _flown_in_full(c)
         assert low <= c["vertical"]["thrust_pct"] <= high, (run, c["vertical"])
         assert 0.9 <= c["vertical"]["drag_1_s"] <= 1.3, (run, c["vertical"])  # truth 1.0
-        _yaw_not_compared(c, run)
-        for name in ("roll_rate", "pitch_rate"):
+        for name in ("roll_rate", "pitch_rate", "yaw_rate"):
             assert c["signals"][name]["verdict"] == "differs", (run, name, c["signals"][name])
 
 
 def test_the_exported_fit_flies_like_the_vehicle(replays):
-    """The round trip: the export of the stock fit, flown, agrees on every signal that agrees at
-    the floor, within 0.03 of the floor's range, and its thrust within the floor's band."""
+    """The round trip: the export of the stock fit, flown, agrees on every signal, yaw and yaw
+    rate included, within 0.03 of the floor's range, and its thrust within the floor's band."""
     c = replays("replay-export-stock")
     _flown_in_full(c)
     floors = [replays(run)["signals"] for run in SAME_VEHICLE]
@@ -1088,9 +1073,32 @@ def test_the_exported_fit_flies_like_the_vehicle(replays):
         values = [f[name]["normalised"] for f in floors]
         assert s["verdict"] == "agrees", (name, s)
         assert min(values) - 0.03 <= s["normalised"] <= max(values) + 0.03, (name, s, values)
-    _yaw_not_compared(c, "replay-export-stock")
     low, high = SAME_THRUST_PCT
     assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+
+
+def test_a_replay_flown_before_still_compares(sitl_log, tmp_path):
+    """Review Focus 1: plan 2's replay-same-1 with plan 2's version 1 plan (both kept, in
+    replay-v1/ and plans-v1/) compares as it did: yaw and yaw rate "not compared", "22 % of the
+    samples left out" for the feed-forward it did not carry, roll, pitch and their rates as
+    plan 2 recorded them (0.132, 0.052, 0.250, 0.193)."""
+    plan = sitl_log_dir() / "plans-v1" / "stock-1" / "plan.json"
+    if not plan.is_file():
+        pytest.skip(f"plan 2's plan not found: {plan}")
+    c = _compare(sitl_log("stock-1"), sitl_log("replay-v1/replay-same-1"), plan,
+                 tmp_path / "v1.comparison.json")
+    assert c["yaw_feed_forward"]["replayed"] is False
+    assert c["compared_s"] == pytest.approx(121.6, abs=0.2)
+    for name in ("yaw", "yaw_rate"):
+        s = c["signals"][name]
+        assert s["verdict"] == "not compared" and s["normalised"] is None, s
+        assert s["note"].startswith("too little motion"), s
+        assert "; 22 % of the samples left out" in s["note"], s
+        assert "does not hold" not in s["note"], s  # a version 1 plan carries no yaw rate
+    for name, value in {"roll": 0.1324, "pitch": 0.0524, "roll_rate": 0.2495,
+                        "pitch_rate": 0.1930}.items():
+        assert c["signals"][name]["normalised"] == pytest.approx(value, abs=0.001), name
+    assert c["signals"]["yaw"]["rms_diff"] == pytest.approx(0.2985, abs=0.001)
 
 
 @pytest.fixture(scope="module")

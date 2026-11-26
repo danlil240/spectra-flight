@@ -685,7 +685,10 @@ vertical drag, a_T = g − v̇_z,real − μ·v_z,real, at each μ of the search
 μ): the term the fit above left out. On the constructed case of the real vehicle swinging
 ±1.5 m/s it reads +40 % within 1.5 points, against +35.5 % without it. Task 4 decides whether it
 stays: kept only if its SIH replays read nearer the truth with it, otherwise reverted and the
-record says what it did.
+record says what it did. 2026-11-26, Task 4 of plan 3 (the record's R-42): kept. On the same
+runs every +40 % reading is nearer its truth with the term than without it (`replay-changed`
++44.1 against +46.5 %, `replay-export-changed` +43.6 against +44.9 % for +39.1; plan 2's runs
++41.2 against +46.2 and +40.3 against +41.4), and the same vehicle stays within +1 %.
 2026-11-26, Task 3 of plan 3 (C-6): `vertical.hover_thrust_pct` = 100·(h_real / h_sim − 1), each
 h the median of the log's `hover_thrust_estimate.hover_thrust` where it is valid and the
 vehicle is in the air; null when either log has none. Positive: the simulated vehicle hovers on
@@ -747,6 +750,16 @@ export of the stock fit lands inside the same-vehicle runs' range on every signa
 +0.62 % (the same vehicle +0.4 to +0.7 %). Yaw rate is not compared on this flight (R-34);
 2026-11-26, final review (R-37): nor is yaw, so the yaw axis of an export is not checked in
 closed loop by this flight.
+2026-11-26, Task 4 of plan 3 (the record's "Yaw, Gazebo and real flights", R-40 to R-42): with
+the yaw feed-forward replayed and the plan above 1 m, the seven runs flown again. Item 3: the
+stock replays agree on every signal, yaw (0.050 to 0.053) and yaw rate (0.123 to 0.130)
+included; the inertia-only vehicle differs on roll rate, pitch rate, yaw and yaw rate (0.538,
+0.703, 0.461, 0.780; its roll angle too, 0.439, through its yaw error: R-41);
+`model-changed.params` differs on the three rates and reads +44.1 % thrust, its export +43.6 %
+(+39.1), no segment cut. Item 4: the export of the stock fit agrees on every signal, yaw
+included, inside the same-vehicle runs' range or under it by 0.0015 at most, thrust +0.39 % (the
+same vehicle +0.17 to +0.20 %).
+The thresholds do not move (R-40).
 
 **Gazebo:**
 
