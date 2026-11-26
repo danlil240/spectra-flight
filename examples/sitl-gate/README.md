@@ -459,9 +459,13 @@ SIM=gz EXPORT=spike/sitl-logs/exports/gz-step-2 PLAN=spike/sitl-logs/plans/gz-st
   flights" (R-43 to R-45).
 - That fit has no lag, so it cannot be exported. The fit that is exported is `gz-model-step`'s,
   the model pattern with `--step 0.2` (above): its lag is 23.2 ms, between the motor's 12.5 ms
-  up and 25 ms down. On the `u²` curve the pattern's height loop swings the vehicle from 0.6 to
-  22.7 m in 20 % steps, and it touched the ground twice at about 3 m/s and flew on (no sample
-  under 3 m is fitted); a wider step would go into the ground harder.
+  up and 25 ms down. The steps are not ±20 % as flown: each is taken from the height loop's
+  current trim, and its integrator runs on while the thrust is clipped at 0.95, so the trim at
+  the steps swung from 0.57 to 0.79; eight of the ten up steps were clipped at 0.95 and the down
+  steps went 29 to 40 % under the hover command. The vehicle swung from 0.6 to 22.7 m and touched
+  the ground twice at about 3 m/s, after the deepest down steps, and flew on (no sample under
+  3 m is fitted). The "trim thrust" `fly.py` logs at a round's start is the integrator at that
+  moment, not the trim the steps are taken from.
 - An export's `vehicle.params` sets `FD_ESCS_EN` 0 beside `SIM_GZ_EC_MINn` 0: a motor idling at
   0 rad/s reads as an ESC not armed, and PX4 would disarm right after arming.
 - Replays on Gazebo: the x500 against itself agrees on every signal, near or under SIH's floor

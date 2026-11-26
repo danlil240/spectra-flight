@@ -1294,11 +1294,26 @@ spectra-flight model spike/sitl-logs/gz-model-step/flight.ulg --vehicle examples
 ```
 
 It flew the whole pattern (317.7 s of log) and exited 1 on the gate's Hover hold and Mission
-tracking, as `gz-model-2` did, and on the built-in Pitch rate step response. The pattern's height
-loop swung the vehicle from 0.6 to 22.7 m in the 20 % steps (4.4 to 19.6 m at 15 % on
-`gz-model-2`; the trim read 1.147 after round 1, 0.996 there), and it touched the ground twice,
-at 153.5 and 288.2 s of the log, coming down at 3.5 and 3.1 m/s (the accelerometer's z reads
-−447 m/s² at the second); the land detector did not trip and the pattern flew on. The model fit
+tracking, as `gz-model-2` did, and on the built-in Pitch rate step response. The steps it flew
+were not ±20 % of the hover command (`spike/sitl-logs/gz-replay/steps.py`, `steps.txt`: a step is
+the only span where the thrust setpoint is held constant). `fly.py` takes each step from the
+height loop's trim at that moment (`trim·(1 ± step)`, the output clipped to 0.05 to 0.95), and
+that trim swings: after each down step the loop's command sits at the 0.95 clip for 1.6 to 2.6 s
+while the vehicle is below its target, the integrator runs on (it has no anti-wind-up) and winds
+up, the vehicle overshoots to 18 to 23 m, and the integrator winds down again over the 4 s hold.
+So in each round the first up step was 0.897 and 0.944 and the other eight were clipped at 0.95,
+and the down steps were 0.545, 0.510, 0.491, 0.460, 0.501 (round 1) and 0.537, 0.526, 0.509, 0.484,
+0.459 (round 2): 29 to 40 % under the hover command 0.77, from trims of 0.57 to 0.68 (on
+`gz-model-2`, at 15 %: 0.539 to 0.608, 21 to 30 % under, the up steps clipped the same way). The
+"trim thrust 1.147" `fly.log` prints at round 2's start (0.996 on `gz-model-2`) is the
+integrator's value right after round 1's last recovery (0.95 for 2.4 s from 162.6 s), next to its
+±0.5 g clamp; it unwound in round 2's 75 s of doublets, and round 2's first step was taken from a
+trim of 0.787. The vehicle swung from 0.6 to 22.7 m in the steps (4.4 to 19.6 m on `gz-model-2`)
+and touched the ground twice, each time after the deepest down step of its round (0.460 at
+151.6 s, 0.459 at 286.2 s): at 153.5 and 288.2 s of the log, coming down at 3.5 and 3.1 m/s (the
+accelerometer's z reads −447 m/s² at the second); the land detector did not trip and the pattern
+flew on. `gz-export-model` flew the same way (down steps 0.487 to 0.548) and touched once, at
+287.5 s, after its deepest (0.487 at 285.2 s). The model fit
 takes no sample under 3 m (the drag job's minimum height), so neither touch is in the fit.
 
 `gz-step.model.yaml` has the lag: 23.15 ms (20.7 to 25.0, grade A), split into a delay of 5.64 ms
@@ -1311,9 +1326,9 @@ bootstrap on the samples of the doublets only, of the vertical steps only, and o
 
 | run | both (the model file's samples) | the steps only | the doublets only |
 |---|---|---|---|
-| `gz-model-2` (15 % steps) | not determined (point 17.6 ms, all delay) | 23.5 ms (21.1 to 24.8) | 27.5 ms (26.9 to 28.5) |
-| `gz-model-step` (20 %) | 23.1 ms (21.1 to 24.8) | not determined (point 17.6) | 27.7 ms (26.5 to 29.0) |
-| `gz-export-model` (20 %, the export: one 23.15 ms lag per motor) | not determined (point 28.1) | | |
+| `gz-model-2` (steps of 0.15, the default) | not determined (point 17.6 ms, all delay) | 23.5 ms (21.1 to 24.8) | 27.5 ms (26.9 to 28.5) |
+| `gz-model-step` (`--step` 0.2) | 23.1 ms (21.1 to 24.8) | not determined (point 17.6) | 27.7 ms (26.5 to 29.0) |
+| `gz-export-model` (`--step` 0.2, the export: one 23.15 ms lag per motor) | not determined (point 28.1) | | |
 
 So the lag is determined on one model-pattern flight of three, and on the third, the export,
 whose motors have the one lag the model assumes, it is not. The wider step is not shown to be
@@ -1484,9 +1499,9 @@ segments of ten and yaw in five.
 | roll, pitch effectiveness within 15 % | +6.2, +14.0 % | +3.5, +4.0 % | +9.4, +9.5 % (405.3, 407.2) | yes |
 | inertia zz within 5 %, xx and yy within 15 % | +1.0; −6.2, −12.6 % | +0.3; −3.7, −4.1 % | −1.4; −8.8, −8.8 % | yes |
 | yaw damping within 30 % of 0.342 | +1.6 % | +21.8 % | none found (the export has none) | yes |
-| `mcoef` within 5 % of 0.1202, at the flight's air density | `gz-drag`: 0.1169 (−2.8 %) | no new drag run | | yes |
+| `mcoef` within 5 % of 0.1202, at the flight's air density | `gz-drag`: 0.1169 (−2.8 %) | no new drag run | | yes (tested since the fix round) |
 | the lag | not determined | 23.15 ms, between 12.5 and 25 | not determined (point 28.1; the export's 23.15) | held now when determined (R-48) |
-| hold-out thrust bias within 1 %, yaw grade A | +0.1 %, A | +0.2 %, A | | yes |
+| hold-out thrust bias within 1 %, yaw grade A | +0.1 %, A | +0.16 %, A; yaw 0.039, A | | yes (tested since the fix round) |
 | hold-out roll and pitch grades | none | none (damping taken as 0) | | not held |
 
 `gz-export-model`'s fit: thrust per kg 4.124 (C), `a` 0.988, effectiveness 405.3, 407.2 and 3.130
@@ -1575,10 +1590,15 @@ two time constants, not from a reading.
   (0.2) gives `gz-step.model.yaml` with a lag of 23.15 ms (A), which is exported; `gz.model.yaml`
   stays as it was and both fits are in the table above. The lag is determined on one
   model-pattern flight of three (`gz-model-2` and `gz-export-model` not), and the wider step is
-  not shown to be the cause (`probe.py`). Cost: at 0.2 the pattern's height loop put the x500 on
-  the ground twice (`gz-model-step`) and the export once (`gz-export-model`) at about 3 m/s; the
-  samples under 3 m are not fitted, and a wider step would go into the ground harder. If the lag
-  had not come out, the export steps would not have been flown.
+  not shown to be the cause (`probe.py`). Nor was the step 20 % as flown: `fly.py` takes each
+  step from the height loop's current trim, and the loop's integrator, which runs on while its
+  output is clipped at 0.95, swung that trim from 0.57 to 0.79 at the steps, so eight of ten up
+  steps were clipped at 0.95 and the down steps went 29 to 40 % under the hover command
+  (`steps.py`; 21 to 30 % on `gz-model-2` at 15 %). Cost: the x500 touched the ground twice
+  (`gz-model-step`) and the export once (`gz-export-model`) at about 3 m/s, each after the
+  deepest down step of a round (0.459 to 0.487); the samples under 3 m are not fitted. The
+  pattern's height loop, not the step size alone, sets how deep a step goes; it is recorded, not
+  changed here. If the lag had not come out, the export steps would not have been flown.
 - **R-47, a Gazebo export turns PX4's ESC check off** (Task 7, P-6: the defect the first flight
   of an export showed). With `SIM_GZ_EC_MINn` 0 a motor at idle turns at 0 rad/s, which PX4
   v1.15.4's bridge reports as an ESC not armed; `gz-export-arming` (the gate's flight on
@@ -1596,7 +1616,14 @@ two time constants, not from a reading.
   between the motor's 12.5 ms up and 25 ms down when the fit determines it (`gz-model-step`
   23.15 ms; `analyze` 24.0 and 24.7 ms): a bound from the truth, not from a reading. `mcoef` is
   compared at the flight's air density (0.1169 against 0.1202, `gz-drag`, Task 5; no drag run
-  here). Cost: the roll and pitch bound is still wide; it is what the fits without a lag give.
+  here). R-45's two hold-out bounds and its drag bound are tested now and none fails on the kept
+  runs: `gz-step.model.yaml` on its own hold-out (60 s in 3 spans, 95 windows) has a thrust bias
+  of +0.16 % graded A (within 1 %) and yaw 0.039 graded A
+  (`test_gazebo_fit_holds_its_holdout`); `gz-drag`'s `mcoef`, 0.16326 1/s referred to sea level
+  through PX4's logged density (0.6277 kg/m³), is 0.16326·√(0.6277/1.225) = 0.11686 at the
+  flight's density, −2.8 % of 0.12023 (within 5 %;
+  `test_gazebo_drag_gives_mcoef_at_the_flights_density`). Cost: the roll and pitch bound is
+  still wide; it is what the fits without a lag give.
 - **R-49, the thresholds stay on Gazebo** (Task 7, by the brief's Step 3). `AGREE` 0.3, `QUIET`,
   `RATE_LOWPASS_HZ`, `YAW_FF_MIN_RAD_S`, `YAW_FF_SETTLE_S`, `FF_CARRIED` and `VERTICAL_SKIP_S`
   are not moved. Gazebo's two same-vehicle floors are under SIH's on every signal but
@@ -1662,6 +1689,10 @@ from `gz-stock-1` and `gz-truth-gate`, the comparisons and fits made there from 
   R-45's bounds (R-48).
 - `test_gazebo_fit_lag_and_curve`: the truth run's lag determined and between 12.5 and 25 ms
   (23.15), `a` within 0.03 of 1 on both runs, and no yaw damping found on the export's flight.
+- `test_gazebo_fit_holds_its_holdout` (R-45's hold-out bounds, R-48): the truth run's fit,
+  validated on its own hold-out, thrust bias within 1 % graded A (+0.16 %), yaw graded A (0.039).
+- `test_gazebo_drag_gives_mcoef_at_the_flights_density` (R-45's drag bound, R-48): `gz-drag`'s
+  `mcoef` at the density PX4 logged (0.628 kg/m³) within 5 % of 0.12023 (0.11686, −2.8 %).
 
 `tests/test_sitl_gate_scripts.py::test_fly_py_model_pattern_step` (fly.py loaded with MAVSDK
 stubbed): `--step` reaches the model pattern, 0.15 by default, refused outside (0, 0.5].
@@ -1875,9 +1906,15 @@ What Task 7 leaves (Gazebo, closed loop; Task 10 closes this list):
   (0.071 against 0.027, every segment above), the likeliest cause, not tested. Fitting the drag
   pattern into the same model file would bring `mcoef` at PX4's wrong air density on Gazebo, 1.40
   times the drag (Task 5's item).
-- **The model pattern's 20 % steps reach the ground** on the `u²` curve (`gz-model-step` twice,
-  `gz-export-model` once, at about 3 m/s): the height loop, linear in thrust, swings 0.6 to 22.7 m.
-  Task 5's item, worse with `--step`.
+- **The model pattern's height loop sets the steps' depth, and they reach the ground**
+  (`gz-model-step` twice, `gz-export-model` once, at about 3 m/s, each after the deepest down step
+  of a round). Each step is taken from the loop's current trim, and its integrator runs on while
+  the output is clipped at 0.95 (no anti-wind-up): the trim at the steps swung from 0.57 to 0.79,
+  so with `--step 0.2` eight of ten up steps were clipped at 0.95 and the down steps went 29 to
+  40 % under the hover command (21 to 30 % at 15 % on `gz-model-2`), and the vehicle swung from
+  0.6 to 22.7 m. The `fly.log` line "round 2: trim thrust 1.147" is the integrator just after
+  round 1's last recovery, not the trim round 2's steps were taken from (0.57 to 0.79;
+  `steps.py`). Task 5's item, with its mechanism; `fly.py` is not changed here.
 - **The x500's own curve cannot be exported**: the exporter takes Gazebo's `r₀` as 0, so an
   export flies `u²` whatever the vehicle flew; a replay of a flight on `(0.15 + 0.85·u)²` reads the
   curves' difference (−10.9 % for −9.8 %, `gz-replay-export`).

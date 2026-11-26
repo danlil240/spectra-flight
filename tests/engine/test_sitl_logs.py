@@ -1194,6 +1194,16 @@ GZ_WITHIN = {"thrust_per_kg": 0.01, "eff_x": 0.15, "eff_y": 0.15, "eff_z": 0.05,
              "inertia_xx": 0.15, "inertia_yy": 0.15, "inertia_zz": 0.05, "damp_z": 0.30}
 # R-48: the lag, one value for Gazebo's 12.5 ms up and 25 ms down, between the two
 GZ_LAG_S = (0.0125, 0.025)
+# R-45's hold-out bounds (R-48): the truth run's fit on its own hold-out, thrust bias within 1 %
+# and yaw graded A (gz-model-step: +0.16 %, A; yaw 0.039, A)
+GZ_HOLDOUT_THRUST_BIAS_PCT = 1.0
+# R-45's drag bound (R-48): gz-drag (the drag pattern, params/gz-truth.params), mcoef at the
+# flight's air density within 5 % of the rotor drag's 4 * 769.4 * 8.06428e-05 / 2.064308 =
+# 0.12023 1/s. The fit refers its mcoef to sea level through PX4's logged density, 0.628 kg/m^3
+# on Gazebo (its barometer's 288.15 K logged as degrees C); Gazebo's rotor drag does not depend
+# on the density, so the drag the fit found is mcoef * sqrt(rho / 1.225): 0.1169 (-2.8 %)
+GZ_MCOEF = 0.12023
+GZ_MCOEF_WITHIN = 0.05
 
 
 @pytest.fixture(scope="module")
@@ -1277,7 +1287,7 @@ def gz_fit(sitl_log, tmp_path_factory):
     and gz-export.model.yaml (gz-export-model)."""
     from spectra_flight.engine.model_file import read_model_file
 
-    done = {}
+    done, paths = {}, {}
 
     def get(run):
         if run not in done:
@@ -1287,9 +1297,14 @@ def gz_fit(sitl_log, tmp_path_factory):
                                  str(VEHICLES / "gz-x500.yaml"), "--holdout-every", "5",
                                  "--out", str(out), "--quiet"])
             assert code == 0
-            done[run] = read_model_file(out)
+            done[run], paths[run] = read_model_file(out), out
         return done[run]
 
+    def path(run):
+        get(run)
+        return paths[run]
+
+    get.path = path
     return get
 
 
@@ -1313,3 +1328,32 @@ def test_gazebo_fit_lag_and_curve(gz_fit):
     lag = gz_fit("gz-model-step").coefficients["lag_total"]
     assert lag.value is not None, lag.note
     assert GZ_LAG_S[0] <= lag.value <= GZ_LAG_S[1], lag
+
+
+def test_gazebo_fit_holds_its_holdout(gz_fit, sitl_log, tmp_path):
+    """R-45's hold-out bounds (R-48): the truth run's fit, validated on its own hold-out, has a
+    thrust bias within 1 % graded A and its yaw graded A."""
+    out = tmp_path / "gz-step__gz-model-step.json"
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["validate", str(gz_fit.path("gz-model-step")),
+                         str(sitl_log("gz-model-step")), "--vehicle",
+                         str(VEHICLES / "gz-x500.yaml"), "--out", str(out), "--quiet"])
+    assert code == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["scope"] == "holdout" and report["logs"][0]["scope"] == "holdout"
+    thrust, yaw = report["axes"]["thrust"], report["axes"]["yaw"]
+    assert _graded(thrust) and _graded(yaw), (thrust, yaw)
+    assert abs(thrust["bias_pct"]) <= GZ_HOLDOUT_THRUST_BIAS_PCT and thrust["grade"] == "A", thrust
+    assert yaw["grade"] == "A", yaw
+
+
+def test_gazebo_drag_gives_mcoef_at_the_flights_density(drag_run):
+    """R-45's drag bound (R-48): gz-drag's mcoef, at the air density PX4 logged on the flight
+    (0.628 kg/m^3), within 5 % of the x500's rotor drag over its mass, 0.1202 1/s."""
+    code, results, findings, _, params, rho = drag_run("gz-drag")
+    assert code in (0, 1)
+    assert params["SIM_GZ_EC_MIN1"] == 0.0  # flown on params/gz-truth.params
+    assert rho == pytest.approx(0.628, abs=0.002)  # 288.15 K read as degrees C
+    mcoef = _drag_measure(results, findings, "drag.mcoef")
+    at_flight = mcoef * math.sqrt(rho / RHO_SEA_LEVEL)
+    assert at_flight == pytest.approx(GZ_MCOEF, rel=GZ_MCOEF_WITHIN), (mcoef, at_flight)
