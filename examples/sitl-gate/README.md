@@ -231,8 +231,8 @@ FLY_ARGS="--pattern model" VEHICLE=vehicles/sih-changed.yaml \
   most about 11°) between the manoeuvres: 10 s to settle the trim, then five doublets on each
   of roll, pitch and yaw rate (0.5 s at +A, 0.5 s at −A, the axis open loop; A is 40°/s on
   roll and pitch, which tilts the vehicle about 20°, and 60°/s on yaw) and five vertical steps
-  (the thrust 15 % above the trim for 1 s, then 15 % below), each followed by 4 s of hold; the
-  whole set twice. Then Position mode, 5 s, and land. About 5 minutes in the air and 8 minutes
+  (the thrust 15 % above the trim for 1 s, then 15 % below; `--step FRACTION` in `FLY_ARGS`
+  sets another size, at most 0.5), each followed by 4 s of hold; the whole set twice. Then Position mode, 5 s, and land. About 5 minutes in the air and 8 minutes
   for the whole run.
 - The checks of `checks.yaml` fail Hover hold and Mission tracking (this flight has neither),
   so the run exits 1; the model findings are what it is for.
@@ -424,10 +424,16 @@ container; the `gz_bridge` module is already in the volume's `px4_sitl` build) i
 
 ```
 SIM=gz examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/gz-stock-1
-SIM=gz FLY_ARGS="--pattern model" VEHICLE=examples/sitl-gate/vehicles/gz-x500.yaml \
-    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/gz-truth.params spike/sitl-logs/gz-model-2
-SIM=gz EXPORT=exports/x500 PLAN=plans/gz-stock-1 \
-    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params runs/gz-replay-export
+SIM=gz FLY_ARGS="--pattern model --step 0.2" VEHICLE=examples/sitl-gate/vehicles/gz-x500.yaml \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/gz-truth.params spike/sitl-logs/gz-model-step
+spectra-flight model spike/sitl-logs/gz-model-step/flight.ulg --vehicle examples/sitl-gate/vehicles/gz-x500.yaml \
+    --holdout-every 5 --out spike/sitl-logs/gz-step.model.yaml
+spectra-flight export spike/sitl-logs/gz-step.model.yaml --to gazebo --out spike/sitl-logs/exports/gz-step-2
+spectra-flight replay-plan spike/sitl-logs/gz-stock-1/flight.ulg --to gazebo --out spike/sitl-logs/plans/gz-stock-1
+SIM=gz PLAN=spike/sitl-logs/plans/gz-stock-1 \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/gz-replay-same
+SIM=gz EXPORT=spike/sitl-logs/exports/gz-step-2 PLAN=spike/sitl-logs/plans/gz-stock-1 \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/gz-replay-export
 ```
 
 - PX4 starts as `make px4_sitl gz_x500` starts it (the binary with `PX4_SIM_MODEL=gz_x500`),
@@ -451,3 +457,17 @@ SIM=gz EXPORT=exports/x500 PLAN=plans/gz-stock-1 \
   `--holdout-every 5`), the drag (`mcoef` −2.8 % once PX4's wrong air density on Gazebo is
   taken out) and the acceptance set from them are in the record's "Yaw, Gazebo and real
   flights" (R-43 to R-45).
+- That fit has no lag, so it cannot be exported. The fit that is exported is `gz-model-step`'s,
+  the model pattern with `--step 0.2` (above): its lag is 23.2 ms, between the motor's 12.5 ms
+  up and 25 ms down. On the `u²` curve the pattern's height loop swings the vehicle from 0.6 to
+  22.7 m in 20 % steps, and it touched the ground twice at about 3 m/s and flew on (no sample
+  under 3 m is fitted); a wider step would go into the ground harder.
+- An export's `vehicle.params` sets `FD_ESCS_EN` 0 beside `SIM_GZ_EC_MINn` 0: a motor idling at
+  0 rad/s reads as an ESC not armed, and PX4 would disarm right after arming.
+- Replays on Gazebo: the x500 against itself agrees on every signal, near or under SIH's floor
+  (`gz-replay-same`: roll rate 0.169 the largest, thrust −0.22 %; on a plan of the same flight
+  flown on `gz-truth.params`, 0.063 and −0.16 %). The export agrees on every signal: on that
+  `u²` plan in full with thrust −0.06 % and its yaw rate 2.6 times the floor's (it has no rotor
+  drag, so no yaw damping); on `gz-stock-1`'s plan it reads −10.9 % thrust, the x500's own
+  curve against the `u²` it was fitted and exported on, and sinks out of the band in nine
+  segments of ten. The numbers are in the record's "Gazebo, closed loop".

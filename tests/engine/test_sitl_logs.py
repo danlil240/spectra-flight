@@ -1138,3 +1138,178 @@ def test_the_exported_parameters_are_near_the_truth(sih_exports, sitl_log, name)
     low, high = EXPORT_KDV[name]
     assert low <= exported["SIH_KDV"] <= high and truth["SIH_KDV"] == 1.0
     assert exported["THR_MDL_FAC"] == 0.0
+
+
+# --- Gazebo, closed loop (the record's "Gazebo, closed loop", R-46 on) --------------------------
+#
+# Two real flights give a plan (replay-plan --to gazebo, made here; the log's own CA_ROTOR
+# geometry): gz-stock-1 (the gate's flight on the x500, params/stock.params: its own curve,
+# (0.15 + 0.85 u)^2) and gz-truth-gate (the same flight on params/gz-truth.params: u^2, the
+# curve the truth run was fitted on). run_sitl.sh with SIM=gz and PLAN flew each on the vehicle
+# that flew it (gz-replay-same, gz-replay-truth-same: the floors) and with
+# EXPORT=exports/gz-step-2, the export of gz-step.model.yaml (gz-replay-export,
+# gz-replay-truth-export: the round trips). The truth run is gz-model-step
+# (FLY_ARGS="--pattern model --step 0.2", params/gz-truth.params, VEHICLE=vehicles/gz-x500.yaml);
+# gz-export-model is the same pattern flown on the export.
+GZ_PLANS = {"gz-replay-same": "gz-stock-1", "gz-replay-export": "gz-stock-1",
+            "gz-replay-truth-same": "gz-truth-gate", "gz-replay-truth-export": "gz-truth-gate"}
+# Each signal's bound, a tenth or more over the run's own pooled value. The floors (R-49):
+# gz-replay-same roll 0.0634, pitch 0.0363, yaw 0.0115, roll rate 0.169, pitch rate 0.118, yaw
+# rate 0.0468; gz-replay-truth-same 0.0215, 0.0210, 0.0066, 0.0634, 0.0589, 0.0274; all under
+# AGREE and SIH's floor but gz-replay-same's pitch (SIH 0.028 to 0.030). The round trip on
+# gz-truth-gate's plan (R-50): 0.0432, 0.0253, 0.0153, 0.0817, 0.0476, 0.0711 (yaw rate 2.6
+# times its floor: the export has no rotor drag)
+GZ_AT_MOST = {
+    "gz-replay-same": {"roll": 0.07, "pitch": 0.04, "yaw": 0.013, "roll_rate": 0.19,
+                       "pitch_rate": 0.13, "yaw_rate": 0.052},
+    "gz-replay-truth-same": {"roll": 0.024, "pitch": 0.024, "yaw": 0.0075, "roll_rate": 0.07,
+                             "pitch_rate": 0.065, "yaw_rate": 0.031},
+    "gz-replay-truth-export": {"roll": 0.048, "pitch": 0.028, "yaw": 0.017, "roll_rate": 0.09,
+                               "pitch_rate": 0.053, "yaw_rate": 0.079},
+}
+# nine segments of 15 s and the last of 5.24 s (gz-stock-1) or 7.04 s, each from SKIP_S (2 s)
+GZ_COMPARED_S = {"gz-stock-1": 120.2, "gz-truth-gate": 122.0}
+# The vertical: gz-replay-same -0.22 % (fitted drag 0.044 1/s), gz-replay-truth-same -0.16 %
+# (0.42), gz-replay-truth-export -0.06 % (0.000): Gazebo has no vertical drag; the band leaves a
+# tenth of the largest
+GZ_SAME_THRUST_PCT = (-0.25, 0.0)
+# gz-replay-export: the export flies the truth run's curve (u^2), the plan's x500 its own: on
+# the plan's demands the export gives 9.8 % less thrust, so it sinks out of the band in every
+# segment but the last (9.2 to 9.9 s flown); it reads -10.88 % (segments -10.1 to -11.7); the
+# band is a tenth of it either side
+GZ_EXPORT_THRUST_PCT = (-11.97, -9.79)
+GZ_EXPORT_COMPARED_S = 71.6
+# The truth (the record's Task 5: the x500's SDF, the whole model about its centre)
+X500_TRUTH = {"thrust_per_kg": 4.14114, "eff_x": 357.8, "eff_y": 357.8, "eff_z": 3.1086,
+              "inertia_xx": 0.023891, "inertia_yy": 0.023891, "inertia_zz": 0.044000,
+              "damp_z": 0.342}
+# The export of gz-step.model.yaml (exports/gz-step-2: its model.sdf, base plus rotor links), the
+# truth gz-export-model flew; it has no rotor drag (mcoef not determined), so no yaw damping
+EXPORT_TRUTH = {"thrust_per_kg": 4.12959, "eff_x": 370.333, "eff_y": 371.975,
+                "eff_z": 3.08999, "inertia_xx": 0.0230191, "inertia_yy": 0.0229175,
+                "inertia_zz": 0.0441413}
+GZ_FITS = {"gz-model-step": X500_TRUTH, "gz-export-model": EXPORT_TRUTH}
+# R-45 (re-read in R-48): the relative error allowed per coefficient, `a` within 0.03 of 1
+GZ_WITHIN = {"thrust_per_kg": 0.01, "eff_x": 0.15, "eff_y": 0.15, "eff_z": 0.05,
+             "inertia_xx": 0.15, "inertia_yy": 0.15, "inertia_zz": 0.05, "damp_z": 0.30}
+# R-48: the lag, one value for Gazebo's 12.5 ms up and 25 ms down, between the two
+GZ_LAG_S = (0.0125, 0.025)
+
+
+@pytest.fixture(scope="module")
+def gz_replays(sitl_log, tmp_path_factory):
+    """run -> the comparison file of compare REAL RUN --plan (REAL's plan, written here)."""
+    out = tmp_path_factory.mktemp("gz-replays")
+    plans, done = {}, {}
+
+    def get(run):
+        real = GZ_PLANS[run]
+        if real not in plans:
+            plans[real] = out / real
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["replay-plan", str(sitl_log(real)), "--to", "gazebo",
+                                 "--out", str(plans[real])])
+            assert code == 0
+        if run not in done:
+            done[run] = _compare(sitl_log(real), sitl_log(run), plans[real] / "plan.json",
+                                 out / f"{run}.comparison.json")
+        return done[run]
+
+    return get
+
+
+def _gz_flown_in_full(c, real):
+    assert [s["note"] for s in c["segments"]] == [""] * 10, c["segments"]
+    assert c["compared_s"] == pytest.approx(GZ_COMPARED_S[real], abs=0.2)
+    assert c["yaw_feed_forward"]["replayed"] is True
+    assert [x["index"] for x in c["vertical"]["left_out"]] == [0, 9], c["vertical"]
+
+
+def _gz_agrees_under(c, bounds):
+    for name, at_most in bounds.items():
+        s = c["signals"][name]
+        assert s["verdict"] == "agrees" and s["normalised"] <= at_most, (name, s)
+        assert "left out" not in s["note"], s
+
+
+@pytest.mark.parametrize("run", ["gz-replay-same", "gz-replay-truth-same"])
+def test_gazebo_same_vehicle(gz_replays, run):
+    """Each x500 flight replayed on the vehicle that flew it: every segment flown in full, the
+    feed-forward carried, every signal agrees under the bounds measured (all under AGREE), the
+    thrust within its band."""
+    c = gz_replays(run)
+    _gz_flown_in_full(c, GZ_PLANS[run])
+    _gz_agrees_under(c, GZ_AT_MOST[run])
+    low, high = GZ_SAME_THRUST_PCT
+    assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+
+
+def test_gazebo_export_flies_like_the_x500(gz_replays):
+    """The round trip. On gz-truth-gate's plan (the curve the fit was made on) the export of the
+    truth run's fit flies in full, agrees on every signal under the bounds measured, and its
+    thrust is in the floor's band; its yaw rate is the farthest from the floor (no rotor drag,
+    so no yaw damping). On gz-stock-1's plan (the x500's own curve) it agrees on every signal
+    and reads the curve it flies: -10.9 %, every segment but the last cut short by the sink."""
+    c = gz_replays("gz-replay-truth-export")
+    _gz_flown_in_full(c, "gz-truth-gate")
+    _gz_agrees_under(c, GZ_AT_MOST["gz-replay-truth-export"])
+    low, high = GZ_SAME_THRUST_PCT
+    assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+    floor = gz_replays("gz-replay-truth-same")["signals"]
+    assert c["signals"]["yaw_rate"]["normalised"] >= 2.0 * floor["yaw_rate"]["normalised"]
+
+    c = gz_replays("gz-replay-export")
+    notes = [s["note"] for s in c["segments"]]
+    assert all(n.startswith("cut short") for n in notes[:9]) and notes[9] == "", notes
+    assert c["compared_s"] == pytest.approx(GZ_EXPORT_COMPARED_S, abs=0.2)
+    for name in GZ_AT_MOST["gz-replay-same"]:
+        assert c["signals"][name]["verdict"] == "agrees", (name, c["signals"][name])
+    low, high = GZ_EXPORT_THRUST_PCT
+    assert low <= c["vertical"]["thrust_pct"] <= high, c["vertical"]
+    per_segment = [p["thrust_pct"] for p in c["vertical"]["per_segment"]
+                   if p["thrust_pct"] is not None]
+    assert len(per_segment) == 8 and max(per_segment) < 0.0, per_segment
+
+
+@pytest.fixture(scope="module")
+def gz_fit(sitl_log, tmp_path_factory):
+    """run -> spectra-flight model on it, as the record made gz-step.model.yaml (gz-model-step)
+    and gz-export.model.yaml (gz-export-model)."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    done = {}
+
+    def get(run):
+        if run not in done:
+            out = tmp_path_factory.mktemp("gz-fit") / f"{run}.model.yaml"
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(["model", str(sitl_log(run)), "--vehicle",
+                                 str(VEHICLES / "gz-x500.yaml"), "--holdout-every", "5",
+                                 "--out", str(out), "--quiet"])
+            assert code == 0
+            done[run] = read_model_file(out)
+        return done[run]
+
+    return get
+
+
+@pytest.mark.parametrize(("run", "key"), [(r, k) for r, truth in GZ_FITS.items()
+                                          for k in GZ_WITHIN if k in truth])
+def test_gazebo_fit_is_near_the_sdf(gz_fit, run, key):
+    """The truth run's fit against the x500's SDF, and the export's model-pattern flight's fit
+    against the export's SDF, within R-45's acceptance (as re-read in R-48)."""
+    coefficient = gz_fit(run).coefficients[key]
+    assert coefficient.value is not None, coefficient.note
+    assert coefficient.value == pytest.approx(GZ_FITS[run][key], rel=GZ_WITHIN[key])
+
+
+def test_gazebo_fit_lag_and_curve(gz_fit):
+    """The truth run's fit has a lag (the one gz.model.yaml lacked) between the motor's up and
+    down time constants, and `a` within 0.03 of the u^2 curve's 1 on both runs; the export's
+    flight, of a vehicle with no yaw damping, finds none."""
+    for run in GZ_FITS:
+        assert abs(gz_fit(run).coefficients["a"].value - 1.0) <= 0.03, run
+    assert gz_fit("gz-export-model").coefficients["damp_z"].value is None
+    lag = gz_fit("gz-model-step").coefficients["lag_total"]
+    assert lag.value is not None, lag.note
+    assert GZ_LAG_S[0] <= lag.value <= GZ_LAG_S[1], lag

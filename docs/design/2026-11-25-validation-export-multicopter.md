@@ -523,6 +523,9 @@ refused (exit 2). The motor plugins keep the x500's `commandSubTopic`, `motorTyp
 navsat; it has no magnetometer of its own), copied as they are into `gazebo_template.sdf`.
 `replay-plan --to gazebo` writes `CA_ROTOR_COUNT` with the log's `CA_ROTORn_PX/PY/KM`, so a
 log of any rotor count replays in the log's own order.
+2026-11-27, Task 7 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-47): `vehicle.params` also writes `FD_ESCS_EN` 0.
+With `SIM_GZ_EC_MINn` 0 a motor at idle turns at 0 rad/s, which PX4 v1.15.4's bridge reports as an ESC not
+armed, and PX4 disarmed the first export flown right after arming (`spike/sitl-logs/gz-export-arming`).
 
 ### Replay plan
 
@@ -788,6 +791,17 @@ The thresholds do not move (R-40).
 2. Export that fit to Gazebo, fly the model pattern and a replay of the stock x500 flight
    with it, compare.
 
+2026-11-27, Task 7 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s "Gazebo, closed loop", R-46 to R-50): what the
+runs showed. Item 1: the 15 % steps' fit (`gz-model-2`) has no lag, so it cannot be exported;
+one more truth run with 20 % steps (`fly.py --step 0.2`, `gz-model-step`) gives 23.15 ms, between
+the motor's 12.5 and 25 ms, thrust per kg −0.28 %, effectiveness +3.5, +4.0 and −0.6 %, and that
+fit is exported. Item 2: the x500 replayed on itself agrees on every signal, under SIH's floor
+but for one pitch (roll rate 0.169 and 0.063 on two plans, the largest); the export agrees on every signal, on a
+plan of its own `u²` curve in full with thrust −0.06 % (yaw rate 0.071 against the floor's
+0.027: it has no rotor drag), and on the stock x500's plan reads −10.9 % thrust, the stock
+curve against `u²` (−9.8 %), cut short in nine segments of ten. The model pattern on the export
+gives effectiveness within 9.5 % of the export's and no lag. The thresholds do not move (R-49).
+
 **Real flights** (no truth, recorded). None of the seven public logs fits well enough to
 export (What was checked first), so the real-flight case starts with a search **(Daniel)**:
 
@@ -841,6 +855,11 @@ goes to the record as not done (Claude's call).
 - **Vertical drag in Gazebo.** The motor model's drag acts across the rotor axis only, so
   `mu_z` has no home there and a Gazebo replay drifts vertically more than an SIH one for the
   same thrust error.
+  2026-11-27, Task 7 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s "Gazebo, closed loop"): it does. With no vertical
+  drag on either side, the fit's drag reads 0 to 0.42 1/s and `thrust_pct` is not moved by it (the
+  same vehicle −0.22 and −0.16 %); an export 9.8 % low sinks out of the band after 9.2 to 9.9 s
+  in nine segments of ten, where SIH's +40 % vehicle stayed in. A real vehicle on a Gazebo
+  export was not flown.
 - **The setpoints carry the real flight's disturbances.** In a position-controlled flight the
   attitude setpoints fought the real wind. Replayed without wind the simulated vehicle
   translates differently, which is why only attitude, rate and the vertical speed change are
@@ -850,6 +869,10 @@ goes to the record as not done (Claude's call).
 - **Thresholds from one simulator.** The grade and agreement thresholds come from SIH, whose
   noise and physics are simple. The public logs and Gazebo show whether they hold; the record
   says what they showed.
+  2026-11-27, Task 7 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-49): on Gazebo they hold. Its same-vehicle
+  floors are under SIH's on every signal but one pitch (0.036 against 0.028 to 0.030; roll rate
+  0.169 and 0.063 pooled, against 0.238 to 0.250); per segment one roll rate reaches 0.334 (`gz-replay-same`'s segment 6), the per-segment
+  limit as on SIH.
 
 ## Left to the builder
 

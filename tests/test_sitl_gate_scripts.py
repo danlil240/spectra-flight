@@ -179,6 +179,42 @@ def test_fly_py_parses():
                 name, ast.unparse(node))
 
 
+def _fly_py(monkeypatch):
+    """fly.py loaded by path with MAVSDK stubbed out (it is the container's, not this venv's)."""
+    import types
+
+    for name in ("mavsdk", "mavsdk.mavlink_direct", "mavsdk.mission", "mavsdk.offboard",
+                 "mavsdk.telemetry"):
+        module = types.ModuleType(name)
+        module.__getattr__ = lambda attr: type(attr, (), {})
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location("fly", GATE / "fly.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fly_py_model_pattern_step(monkeypatch, capsys):
+    """--step sets the model pattern's vertical steps (Task 7's truth run, wider than 15 %):
+    passed to the flight, 0.15 by default, refused outside (0, 0.5]."""
+    fly = _fly_py(monkeypatch)
+    flown = []
+
+    async def fake_fly(address, pattern, plan=None, step=fly.MODEL_STEP):
+        flown.append((pattern, step))
+
+    monkeypatch.setattr(fly, "fly", fake_fly)
+    assert fly.main(["fly.py", "--pattern", "model", "--step", "0.25"]) == 0
+    assert fly.main(["fly.py", "--pattern", "model"]) == 0
+    assert flown == [("model", 0.25), ("model", 0.15)]
+    assert "steps of 25 %" in capsys.readouterr().out
+    for bad in ("0", "-0.1", "0.6"):
+        with pytest.raises(SystemExit) as exc:
+            fly.main(["fly.py", "--pattern", "model", "--step", bad])
+        assert exc.value.code == 2
+    assert "--step" in capsys.readouterr().err
+
+
 @pytest.mark.skipif(shutil.which("sh") is None, reason="no sh on the PATH")
 def test_run_sitl_syntax():
     result = subprocess.run(["sh", "-n", str(GATE / "run_sitl.sh")], capture_output=True,

@@ -17,10 +17,10 @@ position between the manoeuvres: 10 s of trim hover, then five doublets on each 
 and yaw rate (0.5 s at +A, then 0.5 s at -A, open loop on that axis; 40 deg/s on roll and
 pitch, which tilts the vehicle about 20 deg, each started once the tilt is under 5 deg or after
 10 s; 60 deg/s on yaw) and five vertical steps (the thrust at +15 % of the trim for 1 s, then
-at -15 %), each followed by 4 s of hold; the whole set twice. Then Position mode and land.
-About 5 minutes. A tilt over 28 deg stops the pattern: the vehicle lands and fly.py exits 1.
-It is the flight the model fit (`model`) needs: the rotational parts are graded on the
-doublets, the thrust on the summed command's spread.
+at -15 %; `--step FRACTION` sets another size), each followed by 4 s of hold; the whole set
+twice. Then Position mode and land. About 5 minutes. A tilt over 28 deg stops the pattern: the
+vehicle lands and fly.py exits 1. It is the flight the model fit (`model`) needs: the
+rotational parts are graded on the doublets, the thrust on the summed command's spread.
 
 `--pattern replay --plan FILE`: fly a replay plan (`spectra-flight replay-plan`, plan.json)
 from 60 m: for each segment, a reposition over the takeoff point at 60 m and the segment's
@@ -38,8 +38,8 @@ beside this file (run_sitl.sh copies both in with PLAN).
 Centred sticks are sent at 20 Hz from before the first mode change to the landing, so that no
 mode sees manual control lost.
 
-    python3 fly.py [--pattern gate|drag|model|replay] [--plan FILE] [ADDRESS]
-                                                       # default udpin://0.0.0.0:14540
+    python3 fly.py [--pattern gate|drag|model|replay] [--plan FILE] [--step FRACTION]
+                   [ADDRESS]                           # default udpin://0.0.0.0:14540
 
 Exits 0 when the vehicle landed and disarmed after the whole flight, 1 on any MAVSDK error or
 a step that did not finish in time.
@@ -93,7 +93,8 @@ MODEL_DOUBLETS = 5  # per axis and round; also the vertical steps per round
 MODEL_HALF_S = 0.5  # each sign of a doublet
 MODEL_SETTLE_S = 4.0  # hold after each doublet and each half of a vertical step
 MODEL_RATE_DEG_S = {"roll": 40.0, "pitch": 40.0, "yaw": 60.0}  # 40 deg/s for 0.5 s: 20 deg
-MODEL_STEP = 0.15  # the vertical steps: the thrust at (1 +- this) times the trim
+MODEL_STEP = 0.15  # the vertical steps: the thrust at (1 +- this) times the trim (--step)
+MODEL_STEP_MAX = 0.5
 MODEL_STEP_S = 1.0
 MODEL_LEVEL_DEG = 5.0  # a roll or pitch doublet starts only once the tilt is under this ...
 MODEL_LEVEL_TIMEOUT_S = 10.0  # ... or after this long holding (then flown anyway, and logged)
@@ -413,9 +414,9 @@ async def track_attitude(drone: System, state: dict) -> None:
         state["att"] = att
 
 
-async def fly_model(drone: System, home) -> None:
-    """The model flight: doublets on each axis and vertical steps, in Offboard body-rate and
-    thrust mode."""
+async def fly_model(drone: System, home, step: float = MODEL_STEP) -> None:
+    """The model flight: doublets on each axis and vertical steps (the thrust at 1 +- `step`
+    times the trim), in Offboard body-rate and thrust mode."""
     state: dict = {}
     for name, setter in (("attitude", drone.telemetry.set_rate_attitude_euler),
                          ("position", drone.telemetry.set_rate_position_velocity_ned)):
@@ -469,11 +470,11 @@ async def fly_model(drone: System, home) -> None:
                         await holder.fly(MODEL_HALF_S, {axis: -rate})
                         await holder.fly(MODEL_SETTLE_S)
                 log(f"round {round_}: {MODEL_DOUBLETS} vertical steps of "
-                    f"{100 * MODEL_STEP:.0f} % thrust")
+                    f"{100 * step:.0f} % thrust")
                 for _ in range(MODEL_DOUBLETS):
                     for sign in (1.0, -1.0):
-                        step = holder.trim() * (1.0 + sign * MODEL_STEP)
-                        await holder.fly(MODEL_STEP_S, thrust=step)
+                        thrust = holder.trim() * (1.0 + sign * step)
+                        await holder.fly(MODEL_STEP_S, thrust=thrust)
                         await holder.fly(MODEL_SETTLE_S)
             log(f"manoeuvres done, trim thrust {holder.trim():.3f}")
         except PatternAborted as exc:
@@ -691,7 +692,8 @@ async def fly_replay(drone: System, home, plan: dict) -> None:
 PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model, "replay": fly_replay}
 
 
-async def fly(address: str, pattern: str, plan: dict | None = None) -> None:
+async def fly(address: str, pattern: str, plan: dict | None = None,
+              step: float = MODEL_STEP) -> None:
     drone = System()
     await drone.connect(system_address=address)
     await first(drone.core.connection_state(), lambda s: s.is_connected, 60, "connection")
@@ -707,6 +709,8 @@ async def fly(address: str, pattern: str, plan: dict | None = None) -> None:
     flight = PATTERNS[pattern]
     if plan is not None:  # the replay pattern's plan; the others take (drone, home) only
         flight = functools.partial(flight, plan=plan)
+    if pattern == "model":
+        flight = functools.partial(flight, step=step)
     sticks = asyncio.create_task(centred_sticks(drone))
     try:
         await flight(drone, home)
@@ -722,8 +726,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--plan", metavar="FILE",
                         help="the replay plan (plan.json): required with --pattern replay, "
                              "ignored by the other patterns")
+    parser.add_argument("--step", metavar="FRACTION", type=float, default=MODEL_STEP,
+                        help=f"the model pattern's vertical steps: the thrust at 1 +- this times "
+                             f"the trim (default {MODEL_STEP:g}, more than 0, at most "
+                             f"{MODEL_STEP_MAX:g}); ignored by the other patterns")
     parser.add_argument("address", nargs="?", default=ADDRESS)
     args = parser.parse_args(argv[1:])
+    if not 0.0 < args.step <= MODEL_STEP_MAX:
+        parser.error(f"--step {args.step:g}: more than 0 and at most {MODEL_STEP_MAX:g}")
     plan = None
     if args.pattern == "replay":
         if args.plan is None:
@@ -734,9 +744,10 @@ def main(argv: list[str]) -> int:
             plan = replay_lib.load_plan(args.plan)
         except ValueError as exc:
             parser.error(str(exc))
-    log(f"pattern {args.pattern}{f' {args.plan}' if plan is not None else ''}")
+    log(f"pattern {args.pattern}{f' {args.plan}' if plan is not None else ''}"
+        f"{f', steps of {100 * args.step:.0f} %' if args.pattern == 'model' else ''}")
     try:
-        asyncio.run(fly(args.address, args.pattern, plan))
+        asyncio.run(fly(args.address, args.pattern, plan, args.step))
     except Exception as exc:  # any MAVSDK error or timeout ends the flight with exit 1
         log(f"FAILED: {type(exc).__name__}: {exc}")
         return 1
