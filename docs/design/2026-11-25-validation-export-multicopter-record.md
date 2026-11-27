@@ -2117,6 +2117,13 @@ At the third plan's close (Task 10, 2026-11-27, with the kept logs in `spike/log
 which fails the same on plan 2's code on this machine (the bootstrap's edge, in "Not done, and
 open").
 
+2026-11-27, before the merge, on the machine the earlier plans were built on (a Ryzen 9
+9950X3D), with the third plan's runs copied into its `spike/sitl-logs` (561 files, each of the
+size it has on the 12900): 1636 passed, 3 skipped, none failed, in 14 minutes, one process with
+two BLAS threads. The `gui` tests run there, and `test_stock_1_gives_the_thrust_and_grades_the_rest`
+passes (the processor, in "Not done, and open"). So every test passes on one of the two
+machines, and all of them on this one.
+
 ## Not done, and open
 
 What the three plans leave, as of the third plan's close (2026-11-27). The third plan closed
@@ -2201,8 +2208,9 @@ open on purpose.
   the grades were pinned on (a Ryzen 9 9950X3D): the test passes there at `81f347b` with the
   same Python 3.12.10, numpy 2.5.5 and scipy 1.18.1 (OpenBLAS 0.3.34), so it is not the
   libraries' versions either. What differs is the processor. OpenBLAS picks its kernels by
-  processor (SkylakeX's on the Ryzen; the 12900K's were not read), so the likely cause is
-  rounding that differs between kernels and moves a resample across the search's edge. Not
+  processor (SkylakeX's on the Ryzen, Haswell's on the 12900K, which has no AVX-512; each read
+  with `OPENBLAS_VERBOSE=2`), so the likely cause is rounding that differs between kernels and
+  moves a resample across the search's edge. Not
   confirmed: forcing another kernel on the Ryzen (`OPENBLAS_CORETYPE`) crashes in OpenBLAS. As
   it stands, `stock-1`'s grades depend on the machine that fits it. And `34d336ff`'s lag prints an interval,
   35.851 to 35.942 ms, that does not hold its value, 35.792 ms (Task 8): found, not looked into.
