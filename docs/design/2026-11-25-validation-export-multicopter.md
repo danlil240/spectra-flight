@@ -805,6 +805,17 @@ plan of its own `u²` curve in full with thrust −0.06 % (yaw rate 0.071 agains
 0.027: it has no rotor drag), and on the stock x500's plan reads −10.9 % thrust, the stock
 curve against `u²` (−9.8 %), cut short in nine segments of ten. The model pattern on the export
 gives effectiveness within 9.5 % of the export's and no lag. The thresholds do not move (R-49).
+2026-11-27, Task 10 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-44, R-45 and R-48): the Gazebo
+acceptance, set from the truth run as item 1 says and re-read on Task 7's runs without a bound moving, for
+`model --holdout-every 5` of the model pattern against the SDF's whole-model values: thrust per kg within 1 %,
+`a` within 0.03 of 1, yaw effectiveness within 5 % and roll and pitch within 15 % (5 % is met by `analyze`'s
+windowed fit, not by the model file's whole-flight fit, which puts them high where it has no lag), inertia zz
+within 5 % and xx and yy within 15 %, yaw damping within 30 % of the rotor drag's 0.342 1/s, `mcoef` from the
+drag pattern within 5 % of 0.1202 1/s at the flight's air density, the lag, when the fit determines it,
+between the motor's 12.5 ms up and 25 ms down, and on the fit's own hold-out a thrust bias within 1 % and yaw
+at grade A. The hold-out's roll and pitch grades are not held (their damping is fitted negative). The truth
+run also needs `FD_ESCS_EN` 0 and `MPC_THR_HOVER` 0.77 beside `SIM_GZ_EC_MINn` 0 (R-44): with no minimum
+rotor speed PX4 disarms an idle motor as an ESC not armed, and the model pattern trims on `MPC_THR_HOVER`.
 
 **Real flights** (no truth, recorded). None of the seven public logs fits well enough to
 export (What was checked first), so the real-flight case starts with a search **(Daniel)**:
@@ -854,11 +865,17 @@ The thresholds do not move (R-55).
 Steps 1 to 6 stand alone as a milestone if Gazebo does not run headless in the container.
 In that case step 8's exporter still ships with its mapping tests, and its closed-loop run
 goes to the record as not done (Claude's call).
+2026-11-27, Task 10 of plan 3: steps 1 to 10 are built. Gazebo ran headless, so step 8's closed-loop run was
+flown; step 9's search was not made (C-7), and its fallback, the octorotor `34d336ff`, ended at an export
+Gazebo cannot load (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-53, R-54).
 
 ## Risks
 
 - **Gazebo in Docker Desktop.** Not tried. The server needs no rendering for the x500 (no
   camera), but the lockstep with PX4 and the run time are unknown.
+  2026-11-27, Task 10 of plan 3 (Task 5's spike, the [record](2026-11-25-validation-export-multicopter-record.md)'s R-43): it runs. `gz sim`
+  7.7.0 (Garden) starts headless as a server only in the pinned container on Docker Desktop on Windows, with
+  nothing set beyond `HEADLESS=1`, at real time: a 10 minute flight takes 10 minutes.
 - **Replay drift.** A thrust error of 3 % moves the simulated vehicle about 33 m in 15 s. The
   60 m start, the height band and the 15 s segments are sized for that; a model whose thrust is
   about 4 % low or 8 % high (before drag slows it) cuts segments short, and that is reported
@@ -887,6 +904,9 @@ goes to the record as not done (Claude's call).
   floors are under SIH's on every signal but one pitch (0.036 against 0.028 to 0.030; roll rate
   0.169 and 0.063 pooled, against 0.238 to 0.250); per segment one roll rate reaches 0.334 (`gz-replay-same`'s segment 6), the per-segment
   limit as on SIH.
+  2026-11-27, Task 10 of plan 3 (the record's R-55): the public logs' replays cannot show it. They fly other
+  vehicles' setpoints on SIH's stock quadrotor, with no floor of the same vehicle and no changed one to set a
+  threshold between, and no real flight was replayed on a model of its own vehicle (R-54).
 
 ## Left to the builder
 

@@ -475,3 +475,32 @@ SIM=gz EXPORT=spike/sitl-logs/exports/gz-step-2 PLAN=spike/sitl-logs/plans/gz-st
   drag, so no yaw damping); on `gz-stock-1`'s plan it reads −10.9 % thrust, the x500's own
   curve against the `u²` it was fitted and exported on, and sinks out of the band in nine
   segments of ten. The numbers are in the record's "Gazebo, closed loop".
+
+## Replays of public logs
+
+A replay plan is flown the same way for any log `replay-plan` gives one for. The four
+quadrotor logs of `spike/logs` were flown on the stock SIH vehicle (2026-11-27), each as:
+
+```
+spectra-flight replay-plan spike/logs/<log>.ulg --to sih --out spike/sitl-logs/plans/public-<id>
+PLAN=spike/sitl-logs/plans/public-<id> \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/public-<id>
+spectra-flight compare spike/logs/<log>.ulg spike/sitl-logs/public-<id>/flight.ulg \
+    --plan spike/sitl-logs/plans/public-<id>/plan.json
+```
+
+- Each plan's `controller.params` carries that log's own attitude and rate gains, and each
+  flew SIH's quadrotor through every segment (1 to 20 segments, 12.2 to 298.7 s), none cut
+  short, every segment starting within 12 ms of its Offboard span and the yaw feed-forward
+  carried where the plan had one. `compare`'s "differs" on these runs is SIH's quadrotor
+  against another vehicle, which nobody expects to be alike: the runs test the replay, not a
+  model.
+- An 8-rotor log gets no SIH plan (exit 2: SIH needs one rotor in each quadrant). `--to
+  gazebo` gives one, which only a Gazebo export of that vehicle's own model can fly. The one
+  tried, the octorotor `34d336ff`'s grade C fit, gave a base link inertia Gazebo cannot load
+  (`public-34d336ff-gz`: "invalid inertia" in `px4.log`, the vehicle came up without its
+  sensors, exit 4); `spectra-flight export --to gazebo` now refuses such a model (exit 2,
+  naming the moments).
+- Every public log here flew with `MC_BAT_SCALE_EN` 0, the value every plan writes.
+
+The per-log numbers are in the record's "The public logs replayed, and the real-flight case".

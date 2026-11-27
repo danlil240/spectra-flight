@@ -11,7 +11,9 @@ plan are R-n below, each with its reason. Export, replay and compare are the nex
 built in eight tasks on the branch `export-replay-compare` (build order steps 4 to 6) and
 recorded in the second part, "Export, replay and compare" (R-22 to R-36, and the whole-branch
 review's R-37 to R-39). The third plan's, yaw in the replay, Gazebo and real flights, is
-recorded in the third part, "Yaw, Gazebo and real flights" (R-40 on).
+recorded in the third part, "Yaw, Gazebo and real flights" (its calls C-1 to C-8 and the
+rulings R-40 to R-55; build order steps 7 to 10). "Not done, and open", at the end, is what
+the three plans leave.
 
 **The headline.** The roll, pitch and yaw grades are a scale by meaning (R-11): A ≤ 0.1,
 B ≤ 0.2, C ≤ 0.3, "about 10, 20, 30 % off"; the thrust keeps the spec's 2, 5, 10 % (R-12).
@@ -662,7 +664,7 @@ in segment 8 (`replay-same-1`). So "the same vehicle agrees on yaw" passed becau
 weak, and "the inertia run's yaw differs (0.470)" was judged on the same inflated base. The yaw
 axis is not tested in closed loop on `stock-1` at all, its angle or its rate; the inertia run is
 caught by roll and pitch rate; R-34's option A (the feed-forward in the replay) is the first
-thing plan 3 needs for yaw. Regenerated with the drivers here: of `run-5hz-skip0.5.txt`,
+thing plan 3 needs for yaw (done there: R-40, yaw and yaw rate judged on `stock-1`). Regenerated with the drivers here: of `run-5hz-skip0.5.txt`,
 `run-8hz-skip0.5.txt`, `run-10hz-skip0.5.txt`, `run-5hz-skip0.txt` and `run-5hz-skip1.txt`
 (the earlier ones kept in `replay/before-final/`), only the pooled yaw and yaw rate entries
 (yaw "not compared"; the real yaw rate's RMS 0.0136 rad/s, not 0.0137) and segment 8's yaw
@@ -706,8 +708,9 @@ d(t₀) e^(−μτ) − ε ∫ e^(−μ(t−s)) a_T ds, where such a mismatch st
 "it reads closer to 40" (0 s does, for `replay-changed`). It is a limit: from 0 to 0.5 s
 `replay-changed` moves 5.9 points (13 % of its value) and `replay-export-changed` 4.3 (11 %),
 more than a tenth. The same vehicle reads +0.3 to +0.7 % at every start, a small positive bias
-not explained here (the real vehicle's own drag term, left out of a_T, is one candidate:
-probes below). The fitted drag on the same vehicle (0.49 to 0.81) is not SIH's 1.0: with the
+not explained here (the real vehicle's own drag term, left out of a_T, is one candidate,
+probed and kept in the third plan, C-5 and R-42, after which the same vehicle reads +0.17 to
++0.20 %). The fitted drag on the same vehicle (0.49 to 0.81) is not SIH's 1.0: with the
 two vehicles alike the speed difference barely moves, and μ is weakly determined; it does not
 matter to ε there.
 
@@ -970,9 +973,99 @@ text, the paths printed; the gate's contract test above.
 2026-11-26. The third plan
 ([docs/plans/2026-11-26-yaw-gazebo-real-flights.md](../plans/2026-11-26-yaw-gazebo-real-flights.md)):
 the yaw feed-forward in the replay, low flights, the Gazebo target, the public logs and real
-flights, and the app's model file. Built on the branch `yaw-gazebo-real-flights`. The plan's
-calls C-1 to C-8 are Claude's, made while writing the plan; the rulings taken while building it
-are numbered on from R-40. This part is filled in as the tasks land; Task 10 closes it.
+flights, and the app's model file. Built in eleven tasks (0 to 10) on the branch
+`yaw-gazebo-real-flights`, each reviewed; Task 10 (2026-11-27) closed this part. The plan's
+calls C-1 to C-8 are Claude's, made while writing the plan ("The plan's calls, and what the
+runs showed" below); the rulings taken while building it are R-40 to R-55.
+
+**The headline.** The yaw axis is tested in closed loop now: with the real flight's yaw
+feed-forward sent as `SET_ATTITUDE_TARGET` (C-4), three SIH replays of `stock-1` on the stock
+vehicle agree on yaw (0.050 to 0.053) and yaw rate (0.123 to 0.130), and the vehicle with twice
+the yaw inertia differs on both (0.461, 0.780), with no overlap pooled (R-40). Flights are
+replayable above 1 m (C-1): four of the seven public logs get an SIH plan (two did at 3 m), and
+two of the three 8-rotor ones a Gazebo plan (C-2). Gazebo runs headless at real time in the gate
+(R-43); the x500's truth run (`gz-model-step`) fits its SDF's thrust per kg to −0.28 % and its
+roll, pitch and yaw effectiveness to +3.5, +4.0 and −0.6 %, with one lag of 23.15 ms between the
+motor's 12.5 ms up and 25 ms down; the x500 replayed on itself agrees on every signal, under
+SIH's floor on all but one pitch; its export agrees on every signal on a plan of the curve it
+holds (thrust −0.06 %, yaw rate 2.6 times its floor: no rotor drag) and reads the x500's own
+curve as −10.9 % on the stock flight's plan (R-50). The real vehicle's vertical drag in the
+thrust fit is kept (C-5, R-42): the +40 % SIH vehicle reads +44.1 % (plan 2: +46.2), its export
++43.6 % for +39.1; the over-read is smaller and not explained, and on Gazebo, with no vertical
+drag at all, −10.9 % for −9.8 says it is not the drag. PX4's hover thrust estimate reads the
++40 % vehicle as +61 % (C-6), so it does not cross-check the fit. The four quadrotor public logs
+flew on SIH with their own gains, every segment placed within 12 ms (R-51); the search for a log
+at grade B was not made (C-7, R-52), and the fallback, the octorotor `34d336ff` at grade C, gave
+an inertia Gazebo cannot load (R-53): no real flight has been replayed on a model of its own
+vehicle (R-54). No threshold, grade limit or Gazebo bound moved on any of these flights (R-40,
+R-48, R-49, R-55). The app scores the open log against a model file.
+
+### What was built
+
+- **Shared helpers and the small open items** (Task 0, `af2d9e0`, `b7cde38`): `engine/filters.py`
+  (`lowpass`, `zero_phase`, moved out of the model fit with their bodies unchanged: `compare` on
+  the synthetic pair gives the values pinned before the move to 1e-12); `replay.euler_deg`,
+  `held` and `setpoints`, `drag.samples.stacked` and `model.samples.saturated_spans` public;
+  `formatting.sig6` and `text6` behind the five copies of the six-figure formatter (a number
+  that is not finite now raises there); `manifest.json` version 2 lists its `files`, and an
+  export into a reused folder removes what the previous manifest listed and this one does not
+  write, nothing else; an exporter that fails to load exits 2 naming it; a rate topic at 10 Hz
+  or less, left unfiltered, says "at N Hz: not low-passed".
+- **Plan format version 2 and low flights** (Task 1, `93db244`; C-1, C-3): per segment
+  `yaw_rate_deg_s` (the log's `yaw_sp_move_rate`, held, 0 where NaN or absent) and
+  `min_height_m`; per plan `sample_hz`, `fit_min_height_m`, `engine_version` and
+  `controller_notes`; replayable above `REPLAY_MIN_HEIGHT_M` 1.0, with the note "N of M
+  segments go under 3 m: their thrust is not judged"; a version 1 plan reads (no yaw rate,
+  50 Hz, every segment at 3 m), another version is refused naming it, and so (Task 3) is a
+  `sample_hz` or `fit_min_height_m` that is not a positive number; `replay_lib.py` reads both
+  versions and takes the rate from the plan; `replay-plan` prints each segment's lowest height.
+- **`compare` version 2** (Task 3, `f6da382`; R-34's option A, C-1, C-5, C-6):
+  `feed_forward_replayed` (the plan's yaw rate found in the simulated log's `yaw_sp_move_rate`
+  within `FF_CARRIED` 0.5 of its RMS: then nothing is left out of yaw; otherwise R-34's rule,
+  and the note says the simulated log does not hold the feed-forward); segments under the
+  plan's `fit_min_height_m` out of the thrust fit (`vertical.left_out`; with none left "thrust:
+  not judged, no segment stayed above 3 m", never 0); the forcing with the real vehicle's own
+  vertical drag; `vertical.hover_thrust_pct`; `comparison.json` version 2 with `engine_version`
+  and `plan_notes`; the synthetic pair (`tests/synth.py`'s `replay_pair`) with a yaw turn, a
+  feed-forward flown or not, and a thrust scale per segment, its default output unchanged.
+- **The app's "Model file..."** (Task 9, `647f8ff`): `app/window_model.py`'s `ModelMixin`, in
+  the shape of the vehicle file's: the choice remembered (QSettings `model_file`), the open log
+  analysed again with `--model`, the results cached per model file (`-d<digest>`), a file the
+  CLI refuses shown by the window's failure path and kept chosen, "No model file" beside it.
+- **The yaw feed-forward flown** (Task 2, `5306800`; C-4): `fly.py`'s replay sends each sample
+  as `SET_ATTITUDE_TARGET` through MAVSDK 3.17.4's `mavlink_direct` (`type_mask` 3, to system
+  1, component 1) and never touches MAVSDK's Offboard plugin; Offboard is entered with
+  `MAV_CMD_DO_SET_MODE` after 0.5 s of the first sample, the segment's clock starts at PX4's
+  `COMMAND_ACK` and Offboard must be reported within 5 s; a telemetry rate that cannot be set
+  fails the flight. `replay-smoke`: every Offboard span within +0.012 to +0.036 s of its
+  segment, `yaw_sp_move_rate` off the plan's yaw rate by an RMS of 0.060 of the plan's
+  (`ff_check.txt` in the run). Plan 2's plan and runs moved to `spike/sitl-logs/plans-v1/` and
+  `replay-v1/`; the gate's own flight after the change (`stock-check`) passed.
+- **The SIH replays with yaw** (Task 4, `ee8e53e`, `247da70`): the seven runs below, the
+  `sitllog` tests moved onto them; R-40 to R-42.
+- **Gazebo in the gate** (Task 5, `57d9004`): `run_sitl.sh`'s `SIM=gz` (R-43);
+  `replay_lib.py export-target` and `export-model`; an export or a plan for the other simulator
+  exits 2 naming both, before Docker starts; `params/gz-truth.params` (R-44) and
+  `vehicles/gz-x500.yaml`; the x500 truth run and R-45.
+- **The Gazebo exporter** (Task 6, `068a70f`): `engine/export/gazebo.py` and
+  `gazebo_template.sdf` (the x500 base link's air pressure, IMU and navsat sensors, copied as
+  read at PX4-gazebo-models `d754381a`): `model/<name>/model.sdf` (a base link, and a link,
+  joint and `MulticopterMotorModel` per rotor, the frame converted once), `model.config`,
+  `vehicle.params` (`CA_ROTOR*`, `SIM_GZ_EC_*`, `THR_MDL_FAC` for Gazebo's `u²`) and a
+  `README.md`; the rotor mass rule and the eight outputs (the spec's dated line);
+  `replay-plan --to gazebo` writes the log's `CA_ROTOR_COUNT` and geometry in the log's order.
+- **Gazebo, closed loop** (Task 7, `6ff182e`, `0d9e4f5`, `d4faa40`): `fly.py --step` for the
+  model pattern (R-46); a Gazebo export's `vehicle.params` writes `FD_ESCS_EN` 0 (R-47); the
+  flights below; R-46 to R-50.
+- **The public logs and the real-flight case** (Task 8, `2c1f31a`, `8c82a0d`): the replays
+  below; a Gazebo export refuses an inertia no rigid body has (R-53); R-51 to R-55.
+- **The close** (Task 10): the README's "Export, replay and compare (multicopter)", with one
+  output of each command re-run on 2026-11-27 into `spike/sitl-logs/readme-outputs/` (the
+  stock fit's SIH export, its `vehicle.params` the same as `exports/stock`'s to the byte;
+  `replay-plan` of `stock-1`, its `plan.json` and `controller.params` the same as
+  `plans/stock-1`'s; `compare` of `replay-same-1`, every value as in the table below); this
+  part's calls, tests and the open list; the spec's last dated lines; `design.md`'s export
+  order.
 
 ### The SIH replays with yaw (Task 4)
 
@@ -1300,7 +1393,8 @@ the only span where the thrust setpoint is held constant). `fly.py` takes each s
 height loop's trim at that moment (`trim·(1 ± step)`, the output clipped to 0.05 to 0.95), and
 that trim swings: after each down step the loop's command sits at the 0.95 clip for 1.6 to 2.6 s
 while the vehicle is below its target, the integrator runs on (it has no anti-wind-up) and winds
-up, the vehicle overshoots to 18 to 23 m, and the integrator winds down again over the 4 s hold.
+up, the vehicle overshoots to 18 to 23 m (15.1 and 15.2 m after each round's last step), and the
+integrator winds down again over the 4 s hold.
 So in each round the first up step was 0.897 and 0.944 and the other eight were clipped at 0.95,
 and the down steps were 0.545, 0.510, 0.491, 0.460, 0.501 (round 1) and 0.537, 0.526, 0.509, 0.484,
 0.459 (round 2): 29 to 40 % under the hover command 0.77, from trims of 0.57 to 0.68 (on
@@ -1350,7 +1444,7 @@ flight.
 | `mcoef`, 1/s | 0.1202 | not determined | not determined (no airspeed) | | |
 
 Validation of `gz-step.model.yaml` (`spike/sitl-logs/validation/gz-step__*.json`): on its own
-hold-out (60 s in 3 spans) thrust +0.2 % (A), yaw 0.039 (A), roll 1.37 (none, "not excited") and
+hold-out (60 s in 3 spans) thrust +0.16 % (A), yaw 0.039 (A), roll 1.37 (none, "not excited") and
 pitch 0.50 (none); on all of `gz-model-2` thrust −0.1 % (A), yaw 0.038 (A), roll 0.513 and pitch
 0.54 (none); on `gz-stock-1` thrust −10.2 % (the x500's own curve, as Task 5 found), yaw 0.092
 (A), roll 1.47 and pitch 4.6 (none). The lag did not lift roll and pitch to a grade: the fit
@@ -1556,7 +1650,8 @@ spike/sitl-logs/public-<id>/flight.ulg --plan spike/sitl-logs/plans/public-<id>/
 No segment was cut short and none went unplaced. Each log's own gains flew the stock SIH
 vehicle through every segment, so no flight was repeated with a `controller.params` of comments
 only. Each segment starts within 12 ms of its Offboard span and each span outlasts its segment
-by 12 to 44 ms, as Task 2 measured on `stock-1`'s plan (+0.012 to +0.036 s).
+by 12 to 44 ms, near what Task 2 measured on `stock-1`'s plan (+0.012 to +0.036 s; `bf15f2d3`'s
++0.044 s is over it).
 
 What `compare` reads (pooled, normalised, the body rates low-passed at 5 Hz; `d` differs, `a`
 agrees; thrust over the segments above 3 m):
@@ -1596,7 +1691,8 @@ spectra-flight model spike/logs/34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg --holdo
     --out spike/sitl-logs/public-34d336ff.model.yaml                                 # exit 0
 spectra-flight validate spike/sitl-logs/public-34d336ff.model.yaml spike/logs/34d336ff-...ulg  # exit 0
 spectra-flight export spike/sitl-logs/public-34d336ff.model.yaml --to gazebo \
-    --out spike/sitl-logs/exports/public-34d336ff                                    # exit 0, then 2 (R-53)
+    --out spike/sitl-logs/exports/public-34d336ff                                    # exit 0 (before R-53's check;
+    # with it, the same into exports/public-34d336ff-fixed exits 2 and writes nothing)
 spectra-flight replay-plan spike/logs/34d336ff-...ulg --to gazebo --out spike/sitl-logs/plans/public-34d336ff-gz
 SIM=gz EXPORT=spike/sitl-logs/exports/public-34d336ff PLAN=spike/sitl-logs/plans/public-34d336ff-gz \
     examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/public-34d336ff-gz  # exit 4
@@ -1649,6 +1745,72 @@ SIM=gz EXPORT=spike/sitl-logs/exports/public-34d336ff PLAN=spike/sitl-logs/plans
 So the real-flight case is: a grade C model of one octorotor, whose hold-out grades its thrust A
 and no axis of its rotation, and whose export Gazebo cannot load. No real flight has been
 replayed on a model of its own vehicle. No threshold or bound moves on these flights (R-55).
+
+### The plan's calls, and what the runs showed
+
+The plan's calls C-1 to C-8 (Claude's, made while writing the plan; each that changed the spec
+has its dated line there), then the rulings taken while building, R-40 to R-55.
+
+- **C-1, a flight is replayable above 1 m, and the thrust is judged above the fit's height**
+  (Task 1, Task 3). Built as called (`REPLAY_MIN_HEIGHT_M` 1.0; a segment under the plan's
+  `fit_min_height_m`, 3 m, is compared on attitude and rates and kept out of the thrust fit).
+  `stock-1`'s plan now runs 44.3 to 191.5 s (46.0 to 187.6 at 3 m), its segments 0 and 9 going
+  down to 1.01 m; on them most signals read "not compared" (too little motion) and roll rate is
+  compared (Task 4). Of the public logs, `bf15f2d3` (3 segments) and `fe53b4ce` (1) got the SIH
+  plans they lacked at 3 m, every segment of both under 3 m, so their thrust is not judged;
+  `0e913883`'s one segment (from 14.8 s) goes down to 2.4 m, so its thrust is not judged
+  either (Task 8). `5bb11f24` never rises above 1 m (0.7 m at most) and has no plan
+  on either target. Nothing in the runs gave 1 m a reason to move.
+- **C-2, a log SIH cannot fly is not replayed on SIH** (Task 8, R-51). Of the three 8-rotor
+  logs, `5bb11f24` has nothing to replay; `e8a25ffb` has a Gazebo plan (1 segment of 7.7 s) and
+  was not flown, there being no Gazebo vehicle of its layout without a model of it; `34d336ff`
+  has a Gazebo plan (20 segments, 300 s), and its replay on its own export did not fly: Gazebo
+  could not load the export (R-53). The spec's sentence is "every public log SIH can fly".
+- **C-3, plan format version 2 keeps degrees** (Task 1). Built as called. Plan 2's kept runs
+  with their version 1 plan still compare as they did (yaw "not compared", "22 % of the samples
+  left out", roll, pitch and their rates to 0.001: `test_a_replay_flown_before_still_compares`).
+- **C-4, the feed-forward goes out through `mavlink_direct`** (Task 2). The plugin could send it
+  in the container (`MavlinkMessage(name, system, component, target system, target component,
+  fields as JSON)`), so the stop condition was not reached. PX4 took it: on `replay-smoke` the
+  logged `yaw_sp_move_rate` is off the plan's yaw rate by an RMS of 0.060 of the plan's, and
+  `compare` reads it as carried in every SIH and Gazebo replay with a yaw rate in its plan.
+  One deviation from the plan's wording: the segment's clock starts at PX4's `COMMAND_ACK`,
+  not at the reported flight mode, which comes with the 1 Hz `HEARTBEAT` (the spec's dated
+  line in "Flying a replay").
+- **C-5, the thrust fit gets the real vehicle's own vertical drag** (Task 3, Task 4: R-42).
+  Kept: on the same runs every +40 % reading is nearer its truth with the term than without
+  it (by 1.1 to 5.0 points, four readings on two plans), and the same vehicle stays within
+  +1 %. The +40 % vehicle reads +44.1 % and its export +43.6 % (+39.1 true); the over-read is
+  smaller and still there, and the plan's own test against plan 2's +41.4 % is not met by the
+  export's run, whose reading moved by the flight, not the term. On Gazebo, where neither side
+  has vertical drag, the term moves no reading by more than 0.006 points (Task 7).
+- **C-6, hover thrust is reported beside `thrust_pct`, not judged** (Task 3). It reads +1.05 to
+  +1.29 % for the stock SIH vehicle and its export, but +61.46 and +59.38 % for the +40 %
+  vehicle and its export: PX4's estimate reads that vehicle 11 to 13 % under its motors (R-42).
+  On Gazebo it reads −0.34 % on the x500 replayed on itself, +0.52 and +0.66 % on the
+  same-vehicle and round-trip replays of the `u²` plan, and −4.78 % where the export flies 9.8 % less thrust (`gz-replay-export`; the fit reads
+  −10.88). So where the thrust differs it is far from the truth on both simulators; reported,
+  never a check.
+- **C-7, the search for public logs is Daniel's** (Task 8, R-52). `spike/logs/candidates/` did
+  not exist when Task 8 started; no log was looked for or fetched, and the spec's fallback (the
+  octorotor `34d336ff`) was taken.
+- **C-8, not in this plan.** None of its items was taken up; each stays in "Not done, and open"
+  with what this plan's runs added to it: the bootstrap's edge on the delay (on Gazebo the lag
+  is determined on one model-pattern flight of three, R-46; this machine's
+  `test_stock_1_gives_the_thrust_and_grades_the_rest`), `QUIET` absolute (Gazebo's segments 0,
+  1 and 9 and `47d788e6`'s calm hover are under it), per-segment verdicts (Gazebo's same-vehicle
+  roll rate reaches 0.334 in one segment; the changed SIH vehicle's yaw rate meets the floor at
+  0.169 in another), `--max-s` ranking by yaw (the turns it favours are compared now, not left
+  out).
+
+Other calls that changed the plan but not the spec: `comparison.json`'s `engine_version` is the
+comparing engine's (the plan's is in the plan); hover thrust takes every in-air sample of a
+log that has no `valid` flag (PX4 logs one); a low segment's change of vertical speed stays in
+`dv_diff_m_s` and `per_segment`, its thrust there null; `replay_pair` keeps its default output
+by planning above 3 m unless asked (`min_height_m`, Task 1); Task 2's first flight, with the
+clock at the command (`replay-smoke-command-clock`, a ratio of 0.103), and plan 2's gate flight
+(`stock-check-v1`) are kept beside the new runs; Task 7 flew three runs beyond its brief's four
+(R-50); `e8a25ffb`'s Gazebo plan was not flown (C-2).
 
 ### Rulings, yaw, Gazebo and real flights
 
@@ -1820,6 +1982,64 @@ replayed on a model of its own vehicle. No threshold or bound moves on these fli
   (no floor and no changed vehicle to put a threshold between), and the octorotor's chain gave no
   comparison. Cost: none on the method; the thresholds rest on R-40 and R-49 as they did.
 
+### The tests (Tasks 0 to 3, 5, 6 and 9)
+
+None needs a simulator or a kept log.
+
+- **Task 0**: `test_six_figures` (`text6` never prints −0, raises on NaN); in `test_compare.py`
+  `test_the_filters_did_not_change` (every pooled `normalised` of the default synthetic pair to
+  1e-12 of the values before the move), `test_a_slow_rate_topic_is_noted`,
+  `test_the_simulated_rate_filter_ends_at_what_was_flown` (R-36: a jump of 1 rad/s at the
+  span's end moves its last 0.1 s by under 0.001) and
+  `test_a_segment_never_flown_with_later_ones_placed` (the last two pass on plan 2's code too:
+  they pin its behaviour); in `test_export.py` `test_a_reused_folder_keeps_no_stale_file`, a
+  stale file in a folder the user also used, a version 1 manifest, a manifest that names a path
+  outside its folder (not obeyed) and `test_an_exporter_that_cannot_load_is_an_export_error`;
+  in `test_cli.py` `test_an_exporter_that_cannot_load_exits_2`.
+- **Task 1**, `test_replay.py`: `test_the_yaw_rate_is_the_logs_feed_forward` (0.3 rad/s is
+  17.1887°/s, 0 elsewhere and without the field), `test_a_low_flight_is_replayable` (a hover at
+  2 m has segments between 1 and 3 m and the note; at 0.8 m, "below 1 m"),
+  `test_a_version_1_plan_reads`, `test_plan_file_round_trip` (key order, LF); the gate's
+  contract test extended (both versions through `replay_lib.load_plan`, five values from
+  `setpoint`); the CLI's lowest-height column.
+- **Task 3**, `test_compare.py`: `test_a_replayed_feed_forward_is_compared` (nothing left out,
+  yaw 0.034 and yaw rate 0.197, `replayed` true), `test_a_feed_forward_not_flown_is_left_out`
+  (38 % of the segment's samples, the note naming the missing feed-forward),
+  `test_a_version_1_plan_compares_as_before`, `test_low_segments_are_not_in_the_thrust_fit`
+  (+5 % read within 4 to 6 beside a +20 % segment at 2 m left out, +9.6 % with it in; both low:
+  null and "not judged"), `test_hover_thrust_reads_the_ratio` (0.50 against 0.45: +11.1 %),
+  `test_hover_thrust_takes_only_the_valid_samples_in_the_air`,
+  `test_the_thrust_fit_holds_the_real_vehicles_drag` (C-5: ε 0.4 read within 0.015 with the
+  real vehicle swinging ±1.5 m/s, 0.355 without the term); in `test_replay.py`
+  `test_a_plan_with_an_unusable_rate_or_height_is_refused` (eight values); in `test_cli.py`
+  `test_compare_with_every_segment_low_judges_no_thrust_and_exits_0` and
+  `test_compare_reads_the_hover_thrust`.
+- **Task 2**, `tests/test_sitl_gate_scripts.py` (no Docker): `test_attitude_target` (yaw 90°
+  gives q (0.707107, 0, 0, 0.707107); roll 10°, pitch −5°, yaw 30° against SciPy's ZYX
+  rotation; 57.2958°/s gives a body yaw rate of 1.0), `test_offboard_command` (176, 1, 6), and
+  `test_fly_py_parses` extended: no replay function names `drone.offboard`.
+- **Task 5**: `test_replay_lib_reads_an_exports_target` and
+  `test_run_sitl_refuses_the_wrong_simulator` (an SIH plan under `SIM=gz` and a Gazebo export
+  under `SIM=sih` exit 2 before a stub `docker`, which fails, is called; skipped without `sh`).
+- **Task 6**, `test_export_gazebo.py`: `test_x500_truth_exports_the_x500` (the x500's
+  `motorConstant`, `momentConstant`, base mass and inertia and `rotorDragCoefficient` to 1e-3),
+  `test_the_frame_is_converted_once` (the x500's own layout), `test_small_and_odd_vehicles` (a
+  0.25 kg quad, a hexarotor, no mass: the SDF parses, every mass and inertia positive, base plus
+  rotors the model's mass and inertia), `test_the_rotor_mass_rule`,
+  `test_the_parameters_are_a_gate_parameter_file`,
+  `test_more_rotors_than_gazebos_outputs_are_refused`, `test_a_linear_vehicle_gets_a_curve_near_1`,
+  `test_what_gazebo_cannot_hold_is_said`, `test_the_files_are_named_for_the_vehicle` (the
+  manifest lists the four files), `test_the_template_brings_the_x500s_sensors`,
+  `test_the_registry_loads_this_exporter`; in `test_replay.py`
+  `test_replay_plan_to_gazebo_writes_an_octorotor_in_the_logs_order`.
+- **Task 9**: in `tests/app/test_worker.py` `test_cli_command_with_a_model`,
+  `test_the_cache_follows_the_model_file` and `test_a_worker_passes_the_model_file_on`; in
+  `tests/app/test_main_window_model.py` (marker `gui`, skipped where Spectra cannot be loaded,
+  as on this machine; run once with Spectra's loader stubbed, all six passed)
+  `test_choosing_a_model_analyses_again`, `test_the_model_file_is_remembered`,
+  `test_no_model_file_clears_it`, `test_the_model_dialog_sets_the_file`,
+  `test_a_refused_model_file_is_said` and `test_validation_findings_show_with_the_others`.
+
 ### The tests (Task 4)
 
 `tests/engine/test_sitl_logs.py` (marker `sitllog`), moved onto this plan's runs: the plan is
@@ -1889,231 +2109,281 @@ stubbed): `--step` reaches the model pattern, 0.15 by default, refused outside (
   a model with iyy over ixx + izz exits with the moments named; iyy twice ixx, within the sum,
   exports.
 
+### The full suite
+
+At the third plan's close (Task 10, 2026-11-27, with the kept logs in `spike/logs` and
+`spike/sitl-logs`, so the `sitllog` and `reallog` tests ran): 1525 passed, 107 skipped (the
+`gui` tests among them: Spectra cannot be loaded on this machine), 1 failed, in 28 minutes. The one failure is `test_stock_1_gives_the_thrust_and_grades_the_rest`,
+which fails the same on plan 2's code on this machine (the bootstrap's edge, in "Not done, and
+open").
+
 ## Not done, and open
 
-- **"Not excited" relative to the log's noise.** The spec's rule is "below its noise"; as built
-  it is an absolute 0.05 rad/s. A per-log, per-axis estimate of the rate's noise in the band
-  would let a weakly moved axis (R-13) say "not excited" without making a quiet axis ungraded.
-  The noise-relative excitation test for rotation is the next plans'.
+What the three plans leave, as of the third plan's close (2026-11-27). The third plan closed
+what is listed first, taken off the lists below; the rest is open, grouped by where it bites,
+each item with what the third plan learned about it. C-8 names the items the third plan left
+open on purpose.
+
+### Closed by the third plan
+
+- **The yaw feed-forward in the replay** (R-34's option A): sent as `SET_ATTITUDE_TARGET`
+  through `mavlink_direct` (C-4); yaw and yaw rate are compared on `stock-1` and judge the yaw
+  axis (R-40).
+- **A changed inertia caught by the roll and pitch rates only, its doubled yaw inertia "not
+  judged at all on this flight: yaw is not compared"** (the second part's item): `replay-inertia`
+  differs on yaw (0.461) and yaw rate (0.780) as well, and the changed vehicle, with 25 % less
+  yaw effectiveness, on yaw rate (0.421); its yaw angle agrees (0.196): on yaw, as on roll and
+  pitch, the rate separates and the angle the loop holds does not (R-40).
+- **The real vehicle's own vertical drag, "the first thing to probe"** for the same vehicle's
+  +0.3 to +0.7 % and one of the "candidates not checked" for the +40 % vehicle's over-read:
+  probed and kept (C-5, R-42). The same vehicle reads +0.17 to +0.20 %; the over-read is
+  smaller and stays open (below).
+- **Hover thrust compared directly**: reported beside the thrust since Task 3 (C-6); it does not
+  cross-check the thrust (below).
+- **The Gazebo target** (build order 7 and 8): `SIM=gz` runs headless at real time (R-43), the
+  x500 truth run and its acceptance (R-44, R-45, R-48), the exporter, and its closed-loop runs
+  (R-46 to R-50).
+- **Most public logs cannot get a plan** (the final review; R-26's cost). With C-1's 1 m and
+  C-2's Gazebo plans (Task 8's table):
+
+  | log | rotors | in the air | highest | above 3 m | `replay-plan --to sih`, plan 2 (3 m) | the third plan (1 m) |
+  |---|---|---|---|---|---|---|
+  | `47d788e6` | 4 | 1276.4 s | 9.9 m | 99 % | 20 segments, 294.6 s | 20 segments, 298.7 s |
+  | `0e913883` | 4 | 26.2 s | 6.9 m | 58 % | 1 segment, 15.0 s | 1 segment, 15.0 s (lowest 2.4 m) |
+  | `bf15f2d3` | 4 | 59.1 s | 2.5 m | 0 % | exit 2, nothing to replay | 3 segments, 30.9 s |
+  | `fe53b4ce` | 4 | 25.3 s | 3.4 m | 11 % | exit 2, nothing to replay | 1 segment, 12.2 s |
+  | `5bb11f24` | 8 | 22.2 s | 0.7 m | 0 % | exit 2, nothing to replay | exit 2 on both targets: nothing above 1 m |
+  | `e8a25ffb` | 8 | 36.3 s | 3.1 m | 1 % | exit 2, nothing to replay | `--to sih` exit 2 (8 rotors); `--to gazebo` 1 segment, 7.7 s |
+  | `34d336ff` | 8 | 884.7 s | 5.4 m | 95 % | exit 2: "SIH needs one rotor in each quadrant (four rotors): the log has 8 rotors" | `--to sih` the same; `--to gazebo` 20 segments, 300.0 s |
+
+  The four quadrotor logs were replayed on SIH (R-51); of the 8-rotor ones none was flown
+  (below).
+- **The plan and comparison files' format change**: `plan.json` version 2 states its
+  `sample_hz` and `engine_version` and keeps the controller's notes; `comparison.json` version 2
+  carries `engine_version` and the plan's notes (Tasks 1 and 3).
+- **`run_sitl.sh` checks the plan's target, not the export's**: it checks both, and a mismatch
+  with `SIM` exits 2 naming both (Task 5).
+- **Private helpers across modules** and the six-figure formatter written five times (Task 0:
+  `filters`, `formatting`, the helpers public).
+- **A rate topic at 10 Hz or less left unfiltered with no note**: "at N Hz: not low-passed"
+  (Task 0).
+- **The smaller items of plan 2's task reviews**: stale files in a reused `--out` folder and a
+  manifest that lists no files (the manifest lists them, and the next export removes what it
+  does not write again); an exporter that fails to load (exit 2); a telemetry rate that cannot
+  be set (it fails the flight, Task 2); R-36's unit test; a segment never flown with later ones
+  placed (tested). Task 0's, but for the telemetry rate.
+- **The public logs' replay and the app's "Model file..."** (build order 9 and 10): done (R-51;
+  Task 9). The search for public logs is not (below).
+
+### Open: the fit and validation
+
+- **"Not excited" relative to the log's noise** (C-8). The spec's rule is "below its noise"; as
+  built it is an absolute 0.05 rad/s. A per-log, per-axis estimate of the rate's noise in the
+  band would let a weakly moved axis (R-13) say "not excited" without making a quiet axis
+  ungraded.
 - **The drag's excitation as built** (R-18) is the drag job's absolute 3 m/s on the air speed's
   95th percentile, not the size of the drag signal against the accelerometer's noise; a windy
   hover reaches it on the wind alone (the synthetic drag flight at 0.3 m/s in a 3.6 m/s wind is
   flown, and grades A).
-- **The bootstrap's edge on the delay** (R-10): at `--holdout-every 4` on `model-stock` the
+- **The bootstrap's edge on the delay** (R-10; C-8). At `--holdout-every 4` on `model-stock` the
   delay's resamples reach the search's edge and the lag is not determined, where the point
-  estimate is right. The model milestone's bootstrap (`fit._bootstrap`) is where to look.
-- **One grade table for every axis and regime.** The changed model still grades C in eight
+  estimate is right; the model milestone's bootstrap (`fit._bootstrap`) is where to look. The
+  third plan met it three times more. On Gazebo the model pattern's fit determines the lag on
+  one flight of three: `gz-model-step` gives 23.15 ms (A), `gz-model-2` (point 17.6 ms, all
+  delay; "the interval is 1824 % of the value wide") and `gz-export-model` (point 28.1 ms, on
+  an export whose motors have the model's one lag) do not, while the steps or the doublets of
+  each run alone give 23 to 28 ms (R-46, `probe.py`); the Gazebo export rests on the one flight
+  that gave it. On this machine (numpy 2.5.5, scipy 1.18.1)
+  `test_stock_1_gives_the_thrust_and_grades_the_rest` fails, on plan 2's code as on this plan's:
+  `stock-1`'s fit grades thrust C, the lag none, and the effectiveness and damping C, where the
+  test pins C, B, A, A, B, A, A, B, with the note "the bootstrap search's edge cut short
+  tau_d". The bootstrap is seeded, so it is the libraries, not chance; the versions on the
+  machine the grades were pinned on were not compared. And `34d336ff`'s lag prints an interval,
+  35.851 to 35.942 ms, that does not hold its value, 35.792 ms (Task 8): found, not looked into.
+- **One grade table for every axis and regime** (C-8). The changed model still grades C in eight
   regime sets (roll in "other" and one hover, yaw in hover and one "other"), and `stock-1`'s
   roll over all windows sits on the C limit at 0.2998: the scale reads an error's size, not how
   far it is from that axis's and regime's floor, which differs by a factor 4 between yaw and
   roll and between regimes. Per regime roll's floor and ceiling overlap. Whether the scale holds
-  on a quieter gyro is for the public logs and Gazebo (the design's "Thresholds from one
-  simulator" risk).
+  on a quieter gyro the third plan did not answer: on Gazebo the truth run's hold-out grades
+  roll and pitch none for another reason (their damping, next item), and the public octorotor's
+  hold-out grades no axis of rotation.
+- **Roll and pitch damping fitted negative on Gazebo** (Tasks 5 and 7). `gz.model.yaml` and
+  `gz-step.model.yaml` leave roll and pitch damping not determined (negative) where the x500 has
+  none, and `validate` takes it as 0 and grades their hold-out none even with the lag in the
+  model (`gz-step.model.yaml`: roll 1.37, "not excited", pitch 0.50). The whole flight's fit
+  puts roll and pitch effectiveness high where it has no lag (+6.2 and +14.0 % on `gz-model-2`,
+  +9.4 and +9.5 % on `gz-export-model` against the export's) against +2.6 and +3.1 % from
+  `analyze`'s 240 s of `gz-model-2`: a negative damping and a higher effectiveness trade against
+  each other. What in the whole flight pulls them (the vertical steps' swings, the motor's two
+  time constants, which one lag cannot hold) was not looked into; R-45's 15 % on roll and pitch
+  is wide because of it.
+- **PX4's air density is wrong on Gazebo**: the barometer's 288.15 K is logged as degrees
+  Celsius, so `vehicle_air_data.rho` is 0.628 kg/m³ and the drag fit's `mcoef`, referred to sea
+  level through it, reads 1.40 times the drag (`gz-drag`: 0.1633 against 0.1169 at the flight's
+  density). A Gazebo-fitted `mcoef` exported back to Gazebo would carry that factor.
 - **The tripled-gain flight's floor**: 0.15 and 0.18 on roll and pitch with noise-free rates,
   against 0.02 to 0.06 on the stock-gain flights, so more than half of its logged 0.26 is a
   model miss, not noise. What the model misses there was not looked into (its oscillation near
   the fit's band, brief motor saturation, are guesses).
-- **Drag validation on SIH**: no model run has drag; the drag runs (`drag-kdv015`,
+- **Drag validation on SIH** (C-8): no model run has drag; the drag runs (`drag-kdv015`,
   `drag-kdv030`) were not fitted into a model and validated. The drag's grade table is the
   spec's starting values.
 - **The thrust's level 1 is not graded** and on SIH is 0.7 to 1.0 for the right model (the 20 Hz
   specific force's noise, the model record's R-9): the bias carries the thrust grade.
-- **The kept model files** for the next plan: `spike/sitl-logs/stock.model.yaml` (every 5th
-  block, the one the tables rest on, with its lag), `changed.model.yaml` (every 4th), and
-  `stock-every4.model.yaml` (the plan's command, no lag; not for export), regenerated after the
-  final review (with `fitted`). The per-log validation files are in
-  `spike/sitl-logs/validation/` (and `pool.json`, the stock model on `stock-1` and `stock-2`);
-  `stock.model.validation.json` and `changed.model.validation.json` beside the models pool each
-  model's own run and the five gate flights (the changed one with `sih-changed.yaml`, which
-  scores the same as `sih-stock.yaml` here, R-15).
 
-What export, replay and compare leave (the second part; plan 3 is written from this list):
+### Open: replay and compare
 
-- **The yaw feed-forward in the replay (option A of R-34).** What it takes, as read in the pinned
-  build: PX4 v1.15.4's `handle_message_set_attitude_target` (`mavlink_receiver.cpp:1582`) sets
-  `yaw_sp_move_rate = body_yaw_rate` when SET_ATTITUDE_TARGET gives the attitude and does not
-  set the yaw-rate ignore bit (roll and pitch rates ignored, so no rate setpoint is published);
-  the attitude controller then feeds it forward about the world z axis, as in the real flight.
-  MAVSDK 3.17.4's offboard plugin cannot send it (`set_attitude` takes roll, pitch, yaw and
-  thrust only); its `mavlink_direct` plugin, installed in the container, can send the message
-  whole. The work: the plan gains a per-sample yaw rate (from the real log's
-  `yaw_sp_move_rate`, 0 where NaN), a plan format change; `fly.py` sends every setpoint of a
-  segment through `mavlink_direct` and takes the offboard plugin out of the loop, because the
-  plugin re-sends its last `set_attitude` on its own and would interleave a stale attitude with
-  no feed-forward, so the switch to Offboard needs another route (a mode command through the
-  same plugin); then every replay is flown again and `compare` stops leaving those samples out
-  for a plan that carries it. Until then, on `stock-1` the yaw axis is not tested in closed
-  loop at all, neither its angle nor its rate (R-37: off the turns, 78 % of the samples, the
-  real yaw moves 0.53° RMS). On the two public logs that give a plan, `compare`'s own rule
-  leaves out 1 % of `47d788e6`'s compared yaw samples and 49 % of `0e913883`'s (one segment),
-  against `stock-1`'s 22 % (`replay/public_logs.py`, `public_logs.txt`); whether what is left
-  moves enough to compare is not known until they are flown.
-  Done in the third plan (Tasks 1 to 4; "The SIH replays with yaw", R-40): yaw and yaw rate
-  are judged on `stock-1`.
-- **`AGREE` rests on one flight of one simulator.** The same vehicle's roll rate is 0.250 at
-  most, 0.05 under 0.3, and that floor is the gyro's noise against `stock-1`'s small roll motion
-  (0.19 rad/s RMS) through the 5 Hz low-pass; a quieter gyro or a livelier flight moves it.
-  Gazebo and the public logs' replays show whether 0.3 holds. Whether the 50 Hz hold of the
-  replayed setpoint (half a sample, 10 ms, of delay) is part of that floor is a hypothesis the
-  final review raised, not measured. `AGREE` was measured through the model fit's own filter
-  helpers (`fit._lowpass`, `_zero_phase`): a change there moves it.
-- **Per-segment verdicts overlap.** Per segment the same vehicle's roll rate reaches 0.65 and
-  the inertia run's falls to 0.44; only the pooled verdict separates them. A per-segment
-  verdict is reported but means little on its own.
-- **A changed inertia is caught by the roll and pitch rates only.** Roll and pitch angles agree
-  for a vehicle with 1.6 and 2 times the inertia (0.243, 0.131); the closed loop gives most of
-  it back. Its doubled yaw inertia, and the changed vehicle's 25 % less yaw effectiveness, are
-  not judged at all on this flight: yaw is not compared (R-37; the RMS differences, 1.03° and
-  0.440° against the same vehicle's 0.298 to 0.355°, are in the table).
-- **The vertical measure's start.** `thrust_pct` moves by 11 to 13 % of its value between a
-  start of 0 and 0.5 s on the two +40 % runs (`replay-changed` +40.3 and +46.2 %); 0.5 s is
-  kept, not chosen. The same vehicle reads +0.3 to +0.7 % at every start, unexplained; the real
-  vehicle's own vertical drag, left out of a_T, is the first thing to probe (a constructed case
-  with the real vehicle swinging ±1.5 m/s reads 0.355 for 0.4). The fitted drag is weakly
-  determined where the two vehicles are alike (0.5 to 0.8 for SIH's 1.0).
-- **The thrust's systematic over-read on SIH, unexplained.** Smaller since the third plan's
-  C-5 (R-42: +44.1 and +43.6 % on its runs), still there. The +40 % vehicle reads +46.2 %
-  (every segment over 40: +42.4 to +49.6) with a fitted drag of 1.16 against SIH's 1.0; its
-  export (+39.1 %) +41.4 % with 0.98. Candidates not checked: the changed vehicle's slower
-  motor (`SIH_T_TAU` 0.08 against 0.05), the real vehicle's own drag term left out of a_T, the
-  two vehicles' tilt differing in the climb. The item on the start (above) does not cover it.
-  Observed at the final review, not explained either: the ratio of the two fitted values on
-  `replay-changed`, ε/μ = 0.462 / 1.16 = 0.398, is SIH's 0.4 / 1.0 to half a per cent (the
-  steady speed difference is right; ε and μ are each high together), and from a 0 s start the
-  fit reads +40.3 % with a drag of 1.01 (the table above).
-- **Hover thrust compared directly.** The simulated vehicle hovers in Hold before every
-  segment, the real one in its level, unaccelerated stretches, and both log
-  `hover_thrust_estimate`: their ratio is a measure of thrust per kg that needs no drag and no
-  fit, and would cross-check `thrust_pct`.
-  Reported since the third plan (C-6); on SIH it reads the +40 % vehicle as +61 %, PX4's
-  estimate under its motors ("The SIH replays with yaw").
-- **The synthetic pair at large thrust errors.** It reads +40 % as +30.7 % (+33 % with no drag)
-  and +20 % as +16.4: its Offboard thrust is not 1 + ε times the real one's there, and 11 % of
-  its motor samples sit at 1. Not looked into; the synthetic tests stay at +5 %.
-- **The EXPORT path's limits on SIH.** The exporter is checked on two vehicles that SIH's own
-  model produced (thrust within 0.6 %, inertia within 2.6 %); `SIH_KDV` carries `mu_z`'s 6 to
-  13 % low, the lag is the fit's; per-axis damping, speed-squared drag, the thrust curve beyond
-  `THR_MDL_FAC`, the voltage effect and the delay as a delay are dropped (the manifest says so);
-  a vehicle with a real thrust curve, real drag or a nominal mass has not been exported and
-  flown.
-- **The Gazebo target**: the exporter, `SIM=gz` and the x500 truth run (build order 7 and 8) are
-  not built; whether `gz_x500` runs headless in the container is the first thing plan 3 tries.
-- **The public logs** (build order 9): the search, the fits, `replay-plan` and a replay on the
-  stock SIH vehicle of every public log, and the app's "Model file…" item (build order 10).
-- **Most public logs cannot get a plan** (the final review; R-26's cost corrected). `replay-plan
-  --to sih` on the seven logs in `spike/logs` (`replay/public_logs.py`, `public_logs.txt`; the
-  height above the takeoff point over the land detector's in-air time):
+- **`AGREE` rests on two simulators' floors.** On SIH the same vehicle's roll rate is 0.250 at
+  most, 0.05 under 0.3: the gyro's noise against `stock-1`'s small roll motion (0.19 rad/s RMS)
+  through the 5 Hz low-pass; a quieter gyro or a livelier flight moves it. Gazebo's floors are
+  under SIH's on every signal but one pitch (roll rate 0.169 and 0.063, R-49). The public logs'
+  replays could say nothing on it: they fly other vehicles on SIH's quadrotor (R-55). Whether
+  the 50 Hz hold of the replayed setpoint (half a sample, 10 ms, of delay) is part of the floor
+  is a hypothesis, not measured. `AGREE` was measured through `filters.lowpass` and
+  `zero_phase` (the model fit's, moved in Task 0 with their bodies unchanged): a change there
+  moves it.
+- **The two Gazebo floors differ 2.7 times on roll rate** (0.169 on `gz-stock-1`'s plan, 0.063
+  on `gz-truth-gate`'s; `gz-replay-same`'s segment 6 alone 0.334): two flights, two thrust
+  curves, two plans. Not looked into.
+- **Per-segment verdicts overlap** (C-8). Per segment the same SIH vehicle's roll rate reaches
+  0.587 (0.65 on plan 2's runs) and `replay-inertia`'s falls to 0.485, 4 of its 10 segments at
+  or under the floor's highest; the changed vehicle's lowest yaw rate (0.169, `replay-changed`'s
+  segment 3) equals the floor's highest to the third digit; on Gazebo the x500's roll rate
+  reaches 0.334 in one segment ("differs"). Only the pooled verdict separates them; a
+  per-segment verdict is reported but means little on its own.
+- **A yaw error reads as roll** (R-41). The roll and pitch angles are ZYX Euler angles about
+  each vehicle's own heading; `replay-inertia`'s 5° of yaw lag at 31° of pitch reads as 1.9 to
+  2.8° of roll while its tilt is 0.43 to 0.47° off. Comparing the tilt (the body z axis) and the
+  heading would put each error on its axis; it changes `compare`'s signals and every recorded
+  number.
+- **The thrust's over-read, not explained.** With C-5 (R-42) the +40 % SIH vehicle reads
+  +44.1 % (every segment over 40: +41.7 to +47.3) with a fitted drag of 1.09 against SIH's 1.0,
+  and its export (+39.1 %) +43.6 % (+40.6 to +47.0): 4.1 and 4.5 points over, 10 and 12 % of
+  the truth. These runs read 0.3 and 3.5 points higher than plan 2's without the term, for
+  reasons not known (the 1 m plan's other segment bounds, the yaw now followed in the turns, the
+  flights' spread). The ratio ε/μ stays near the truth's 0.4 (0.403 on `replay-changed`, 0.420
+  on `replay-export-changed` against 0.391): ε and μ come out high together and the steady speed
+  difference is right. On Gazebo, with no vertical drag on either side, the export with 9.8 %
+  less thrust reads −10.9 % (11 % over in size, `gz-replay-export`): so the vertical drag is not
+  the cause. Candidates not checked: the changed SIH vehicle's slower motor (`SIH_T_TAU` 0.08
+  against 0.05), the two vehicles' tilt differing in the climb; the third the second part
+  named, the real vehicle's own drag, was checked and kept (C-5).
+- **The vertical measure's start.** `thrust_pct` moved by 11 to 13 % of its value between a
+  start of 0 and 0.5 s on plan 2's two +40 % runs (`replay-changed` +40.3 and +46.2 % then);
+  0.5 s is kept, not chosen, and was not measured again on the third plan's runs (R-40). The
+  fitted drag is weakly determined where the two vehicles are alike (0.40 to 0.50 1/s for SIH's
+  1.0 on the third plan's runs; 0.044 and 0.42 on Gazebo's two same-vehicle replays, where
+  there is none). The vertical entry needs `MIN_COMPARED_S` past `SKIP_S`.
+- **PX4's hover thrust estimate does not cross-check the thrust** (C-6). On SIH it reads the
+  +40 % vehicle and its export as +61.46 and +59.38 %: the estimate reads that vehicle 11 to
+  13 % under its motors (0.305 over the flight, 0.313 hovering in Hold, the motors 0.351; the
+  stock vehicle 0.488 against 0.513), and `THR_MDL_FAC` is 0 in every log there, so a reading
+  through `THR_MDL_FAC` does not explain it. On Gazebo it reads −4.78 % where the fit reads
+  −10.88 and the curves differ by 9.8 % (`gz-replay-export`). Why the estimator reads so (SIH's
+  slower motor, its gating in the replay's climbs) was not looked into.
+- **`QUIET` is absolute** (1°, 0.05 rad/s; C-8); the spec says "the real signal's RMS under its
+  noise". On Gazebo the x500 holds its hover so tightly that segments 0, 1 and 9 are under it
+  on every signal (0.3° and 0.015 rad/s RMS), and `47d788e6`'s calm hover leaves roll, pitch and
+  the three rates "not compared" on SIH.
+- **`--max-s` ranks by summed setpoint variance with yaw unwrapped** (C-8), so turns dominate
+  the choice. Since the feed-forward is replayed the turns are compared, not left out; what
+  stays is that a long flight's plan leans to its turns.
+- **A span under about 2 s reads "not found", not "cut short"** (C-8).
+- **The synthetic pair at large thrust errors** (C-8). It reads +40 % as +30.7 % (+33 % with no
+  drag) and +20 % as +16.4: its Offboard thrust is not 1 + ε times the real one's there, and
+  11 % of its motor samples sit at 1. Not looked into; the synthetic tests stay at +5 %.
 
-  | log | rotors | in the air | highest | above 3 m | `replay-plan --to sih` |
-  |---|---|---|---|---|---|
-  | `47d788e6` | 4 | 1276.4 s | 9.9 m | 99 % | 20 segments, 294.6 s |
-  | `0e913883` | 4 | 26.2 s | 6.9 m | 58 % | 1 segment, 15.0 s |
-  | `bf15f2d3` | 4 | 59.1 s | 2.5 m | 0 % | exit 2, nothing to replay |
-  | `fe53b4ce` | 4 | 25.3 s | 3.4 m | 11 % | exit 2, nothing to replay |
-  | `5bb11f24` | 8 | 22.2 s | 0.7 m | 0 % | exit 2, nothing to replay |
-  | `e8a25ffb` | 8 | 36.3 s | 3.1 m | 1 % | exit 2, nothing to replay |
-  | `34d336ff` | 8 | 884.7 s | 5.4 m | 95 % | exit 2: "SIH needs one rotor in each quadrant (four rotors): the log has 8 rotors" |
+### Open: export and Gazebo
 
-  For four of the seven the 3 m rule (the fit's ground-effect rule, R-26) leaves nothing, and a
-  log that is not a one-per-quadrant quadrotor cannot get a `--to sih` plan at all, although
-  the spec's Proof asks for a replay of every public log on the stock SIH vehicle. Open, for
-  plan 3: what "replayable" means for a low flight, and what replays a non-quadrotor log. The
-  rule is not changed here.
-- **The plan and comparison files for plan 3's format change.** `plan.json` does not state its
-  sample rate (`sample_hz`; the gate's contract test holds the two copies of 50 Hz together
-  meanwhile), and neither it nor `comparison.json` carries an `engine_version`. Both note lists
-  are lost on the way: the controller's notes live only as comments in `controller.params`,
-  which `merge_params` drops, and `compare` does not echo `plan.notes`. With the per-sample yaw
-  rate of R-34's option A these go into one format change.
-- **`--max-s` ranks by summed setpoint variance with yaw unwrapped**, so turns dominate the
-  choice, and turns are what `compare` then leaves out (R-34).
-- **`run_sitl.sh` checks the plan's target, not the export's** (`manifest.json`'s `target`): it
-  matters once a Gazebo export exists.
-- **Private helpers across modules.** `compare.py` imports `_lowpass` and `_zero_phase` (the
-  model fit's), `_euler_deg`, `_held` and `_setpoints` (`replay.py`'s); `replay.py` imports
-  `_stacked` and `_saturated_spans`; the six-figure formatter is written five times
-  (`export/__init__.py`, `sih.py`, `replay.py` twice, `compare.py`). To promote and merge before
-  the Gazebo exporter adds another.
-- **`QUIET` is absolute** (1°, 0.05 rad/s); the spec says "the real signal's RMS under its
-  noise". With R-37 it decides yaw on `stock-1`.
-- **A rate topic at 10 Hz or less is left unfiltered** while the other log's is filtered, with
-  no note.
-- **Smaller, from the task reviews**: stale files of an earlier export stay in a reused `--out`
-  folder, and the manifest lists no files (it will matter for the Gazebo export's
-  `model/<name>/`); an exporter entry point that fails to load exits 3, not 2 naming the target;
-  a failed attitude telemetry rate is only logged although the replay's pacing depends on it
-  (make it fatal when plan 3 flies again); R-36 has no unit test.
-- **`MC_BAT_SCALE_EN` on a real flight.** The replay writes it 0 (the simulators have no sag);
-  what the replayed thrust means for a real flight flown with it on was not looked at: no such
-  log was flown.
-- **Compare's own gaps from Task 6's review**: no test of a segment never flown with later ones
-  placed; a span under about 2 s reads "not found", not "cut short"; the vertical entry needs
-  `MIN_COMPARED_S` past `SKIP_S`. (The notes when nothing was compared now say so: the final
-  review's M-3.)
-
-What the third part leaves so far (Task 4; Task 10 closes this list):
-
-- **A yaw error reads as roll** (R-41). The roll and pitch angles are ZYX Euler angles about each
-  vehicle's own heading; `replay-inertia`'s 5° of yaw lag at 31° of pitch reads as 1.9 to 2.8° of
-  roll while its tilt is 0.43 to 0.47° off. Comparing the tilt (the body z axis) and the heading
-  would put each error on its axis; it changes `compare`'s signals and every recorded number.
-- **The thrust's over-read on SIH**: +4.1 and +4.5 points on the third plan's +40 % runs with
-  C-5, every segment over; the new runs read 0.3 and 3.5 points higher than plan 2's before C-5,
-  for reasons not known.
-- **PX4's hover thrust estimate reads the +40 % vehicle 11 to 13 % under its motors** (0.305
-  over the flight, 0.313 hovering in Hold, the motors 0.351; the stock vehicle 0.488 against
-  0.513), so `hover_thrust_pct` reads +61 % for +40; `THR_MDL_FAC` is 0 here. Not looked into.
-- **The changed vehicle's yaw rate meets the floor per segment** (0.169 both, `replay-changed`'s
-  segment 3); pooled it differs at 0.421 against 0.130.
-
-What Task 5 leaves (Gazebo; Task 10 closes this list):
-
-- **The model file of the Gazebo truth run has no lag and no roll or pitch damping**
-  (`gz.model.yaml`, R-45): at `--holdout-every 5` the lag is not determined (R-10's bootstrap
-  edge), and the whole flight's fit puts roll and pitch at +6.2 and +14.0 % with negative damping,
-  where `analyze`'s 240 s of the same log give +2.6, +3.1 % and 24.7 ms. Without a lag, `validate`
-  grades roll and pitch none on the hold-out. A Gazebo export of this file (Task 6, 7) has no lag
-  to write as the time constants. Why the whole flight pulls the fit was not looked into.
-- **PX4's air density is wrong on Gazebo**: the barometer's 288.15 K is logged as degrees
-  Celsius, so `vehicle_air_data.rho` is 0.628 kg/m³ and the drag fit's `mcoef`, referred to sea
-  level through it, reads 1.40 times the drag (`gz-drag`: 0.1633 against 0.1169 at the flight's
-  density). A Gazebo-fitted `mcoef` exported back to Gazebo carries that factor.
-- **The model pattern's height loop on a `u²` curve**: linear in the thrust, it swung the x500
-  from 4.5 to 19.6 m in the vertical steps and its trim ran to 0.996. It flew, and `a` was
-  determined; a lower start or a steeper curve would reach the ground.
-- **The x500's own curve is not the model's**: `gz-stock-1` (`SIM_GZ_EC_MIN` 150) reads thrust
-  −10.2 % against the truth run's model, as `(0.15 + 0.85·u)²` predicts; a replay of `gz-stock-1`
-  on an export of `gz.model.yaml` (Task 7) flies a different curve from the vehicle it replays.
-
-What Task 7 leaves (Gazebo, closed loop; Task 10 closes this list):
-
-- **The lag is determined flight to flight** (R-46, R-10's bootstrap edge): on `gz-model-step`
-  (23.15 ms) and not on `gz-model-2` or `gz-export-model`, whose motors have the model's one lag;
-  the steps or the doublets alone give 23 to 28 ms on every run (`probe.py`). The export rests on
-  the one flight that gave it.
+- **The export's reach.** The SIH exporter is checked on two vehicles that SIH's own model
+  produced (thrust within 0.6 %, inertia within 2.6 %); `SIH_KDV` carries `mu_z`'s 6 to 13 %
+  low, the lag is the fit's; per-axis damping, speed-squared drag, the thrust curve beyond
+  `THR_MDL_FAC`, the voltage effect and the delay as a delay are dropped (the manifest says so).
+  A vehicle with a thrust curve that is not linear has been exported and flown on Gazebo (the
+  x500 on `u²`, `a` 0.983: R-50); on SIH none with a real curve or real drag has. An export with
+  a nominal mass has been written (`34d336ff`, to Gazebo) and never flown (R-53).
 - **A model-pattern fit has no `mcoef`, so its Gazebo export has no rotor drag**: no yaw damping
   (the x500's 0.342 1/s) and no horizontal drag. The round trip's yaw rate is 2.6 times its floor
   (0.071 against 0.027, every segment above), the likeliest cause, not tested. Fitting the drag
   pattern into the same model file would bring `mcoef` at PX4's wrong air density on Gazebo, 1.40
-  times the drag (Task 5's item).
-- **The model pattern's height loop sets the steps' depth, and they reach the ground**
-  (`gz-model-step` twice, `gz-export-model` once, at about 3 m/s, each after the deepest down step
-  of a round). Each step is taken from the loop's current trim, and its integrator runs on while
-  the output is clipped at 0.95 (no anti-wind-up): the trim at the steps swung from 0.57 to 0.79,
-  so with `--step 0.2` eight of ten up steps were clipped at 0.95 and the down steps went 29 to
-  40 % under the hover command (21 to 30 % at 15 % on `gz-model-2`), and the vehicle swung from
-  0.6 to 22.7 m. The `fly.log` line "round 2: trim thrust 1.147" is the integrator just after
-  round 1's last recovery, not the trim round 2's steps were taken from (0.57 to 0.79;
-  `steps.py`). Task 5's item, with its mechanism; `fly.py` is not changed here.
+  times the drag (above).
 - **The x500's own curve cannot be exported**: the exporter takes Gazebo's `r₀` as 0, so an
-  export flies `u²` whatever the vehicle flew; a replay of a flight on `(0.15 + 0.85·u)²` reads the
-  curves' difference (−10.9 % for −9.8 %, `gz-replay-export`).
-- **The thrust's over-read without any vertical drag**: −10.9 % read for −9.8 % (11 % in size), as
-  SIH's +44.1 for +40 with drag; not the vertical drag, not explained.
-- **The two Gazebo floors differ 2.7 times on roll rate** (0.169 on `gz-stock-1`'s plan, 0.063 on
-  `gz-truth-gate`'s; `gz-replay-same`'s segment 6 alone 0.334): not looked into.
-- **Roll and pitch still grade none on the hold-out** with the lag in the model: their damping is
-  fitted negative and taken as 0 (`gz-step.model.yaml`: roll 1.37, pitch 0.50).
-- **`hover_thrust_pct`** reads −4.78 % where the thrust fit reads −10.9 % (`gz-replay-export`) and
-  +0.52 and +0.66 % where it reads −0.16 and −0.06: PX4's estimate again, not judged.
-- **Not flown**: `gz-replay-sih-plan` (optional); a real vehicle on a Gazebo export.
+  export flies `u²` whatever the vehicle flew; a replay of a flight on `(0.15 + 0.85·u)²` reads
+  the curves' difference (−10.9 % for −9.8 %, `gz-replay-export`, cut short in nine segments of
+  ten).
+- **The model pattern's height loop sets the steps' depth, and they reach the ground**
+  (`gz-model-step` twice, `gz-export-model` once, at about 3 m/s, each after the deepest down
+  step of a round). Each step is taken from the loop's current trim, and its integrator runs on
+  while the output is clipped at 0.95 (no anti-wind-up): the trim at the steps swung from 0.57
+  to 0.79, so with `--step 0.2` eight of ten up steps were clipped at 0.95 and the down steps
+  went 29 to 40 % under the hover command (21 to 30 % at 15 % on `gz-model-2`), and the vehicle
+  swung from 0.6 to 22.7 m. `fly.py`'s "trim thrust" line at a round's start is the integrator
+  just then, not the trim that round's steps were taken from. `fly.py` is not changed.
+- **A model whose inertia is no rigid body's cannot fly on Gazebo** (R-53): the export refuses
+  it, and nothing is assumed in its place. The refusal names the fit's roll and pitch as the
+  cause, as on `34d336ff`; near the bound the rotors' share of the inertia could tip it instead
+  (the review's note), and it is tested in the engine, not through the CLI's exit 2.
+- **Not flown**: `gz-replay-sih-plan` (optional in Task 7); a real vehicle on a Gazebo export
+  (R-53, R-54).
+
+### Open: real flights
+
+- **No real flight has been replayed on a model of its own vehicle** (R-54). The search for a
+  public log that fits at grade B or better on thrust and all three axes (the spec's Real
+  flights item 1, Daniel's: C-7) was not made (R-52). The fallback, `34d336ff` at grade C, holds
+  its thrust on its hold-out (A, +0.3 %) and none of its rotation (yaw 0.435, roll and pitch over
+  1), and its export cannot be loaded by Gazebo (R-53). The method is proven in closed loop on
+  simulated vehicles only (SIH and Gazebo, R-40 to R-50). `e8a25ffb`'s Gazebo plan (1 segment of
+  7.7 s) waits for a model of its vehicle, which its log cannot give ("not applicable" in the
+  model record), and the replay is tested on two quadrotors of public logs, not on an 8-rotor one
+  (R-51).
+- **`MC_BAT_SCALE_EN` on a real flight.** The replay writes it 0 (the simulators have no sag).
+  All seven public logs flew with it at 0, so the question did not arise there; a log flown
+  with it on has not been replayed. `47d788e6`'s thrust reads within 1 % at its start and rises
+  with the flight's time to +1.99 % at 1230.7 s while its battery falls from 23.2 to 19.3 V: the
+  real vehicle's thrust per command falling with its voltage, against SIH's, which has no
+  battery, would read so; not tested.
+
+### Smaller, from the third plan's task reviews
+
+- `replay-plan` prints the count of segments under the fit's height twice (under the segments
+  and in the notes).
+- `compare`: hover thrust takes every in-air sample of a log with no `valid` flag;
+  `vertical.left_out` lists only the segments that gave a vertical span; the note "the simulated
+  log does not hold the plan's yaw feed-forward" is on the signals with samples left out only.
+- `fly.py`: PX4's system and component ids are fixed at 1 and 1; the acknowledgement is matched
+  on the command's id only; MAVSDK prints "Received ack for not-existing command: 176" on each
+  segment.
+- The Gazebo exporter: on a layout that is not symmetric the rotors' mass moves the centre of
+  gravity by r·Σ(x, y)/m; `replay-plan --to gazebo` writes a `CA_ROTOR_COUNT` over 8 where the
+  export refuses one; the comments in `gazebo.py` and its test cite R-44 and R-46 for the ESC
+  check, which is R-47.
+- The app: a refused model file shows the window's generic failure status beside the CLI's
+  message; `window_model.py` mirrors `window_vehicle.py`'s set and choose code (one helper if a
+  third file appears).
+- The `sitllog` tests: `test_a_changed_vehicle_is_caught` does not assert `replay-inertia`'s
+  roll (it differs, R-41); `replay-changed`'s thrust band ends at 48.5 where a tenth over 44.13
+  is 48.54; the Gazebo floors' thrust band (−0.25 to 0 %) is one-sided;
+  `test_fly_py_model_pattern_step` does not test `--step`'s way into the pattern, and `--step`
+  is range-checked for every pattern though only the model pattern uses it.
+- `test_public_logs_run_in_the_time_budget` can fail on a loaded machine (a timing test; it
+  passes alone).
+
+### The kept files
+
+All under `spike/sitl-logs/` (git-ignored, R-29). The model files: plan 1's `stock.model.yaml`
+(every 5th block, with its lag; the one the SIH tables and exports rest on), `changed.model.yaml`
+(every 4th) and `stock-every4.model.yaml` (the plan's command, no lag; not for export),
+regenerated after plan 1's final review (with `fitted`); the third plan's `gz.model.yaml`
+(`gz-model-2`, no lag), `gz-step.model.yaml` (`gz-model-step`, the one exported, into
+`exports/gz-step-2`), `gz-both.model.yaml` (both runs), `gz-export.model.yaml` (the export's
+own flight) and `public-34d336ff.model.yaml`. The per-log validation files are in
+`validation/` (and `pool.json`, the stock model on `stock-1` and `stock-2`), and
+`stock.model.validation.json`, `changed.model.validation.json` and
+`public-34d336ff.model.validation.json` beside their models (the changed one with
+`sih-changed.yaml`, which scores the same as `sih-stock.yaml` here, R-15). The plans are in
+`plans/` (plan 2's in `plans-v1/`), the exports in `exports/`, each comparison in its run's
+folder (`RUN.comparison.json`; plan 2's runs in `replay-v1/`), and the drivers with their
+outputs in `replay/`, `replay-yaw/`, `gz-replay/`, `gz-lag-probe/` and `public-logs/`. The
+README's three outputs are in `readme-outputs/`.
