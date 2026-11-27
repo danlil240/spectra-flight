@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import re
 
 import yaml
 
@@ -71,3 +72,35 @@ def test_github_workflows_are_valid_yaml():
     assert "spectra_flight.__version__" in rel_text
     assert "pypa/gh-action-pypi-publish" in rel_text
     assert rel["jobs"]["publish-pypi"]["permissions"]["id-token"] == "write"
+
+
+def test_docs_and_readme_links():
+    """Review Focus 5: README is concise with absolute GitHub links (PyPI-safe) that all exist,
+    four user guides exist under docs/guide/, and CHANGELOG.md has a [0.1.0] entry."""
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [0.1.0]" in changelog
+
+    guides = (
+        "getting-started.md",
+        "checks-and-ci.md",
+        "drag-and-model.md",
+        "export-and-replay.md",
+    )
+    for name in guides:
+        path = REPO_ROOT / "docs" / "guide" / name
+        assert path.is_file() and path.stat().st_size > 500, path
+
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    lines = readme.splitlines()
+    assert 100 <= len(lines) <= 260, f"README.md has {len(lines)} lines"
+    assert "pip install spectra-flight" in readme
+    assert 'pip install "spectra-flight[app]"' in readme
+    # No relative repo links in README (PyPI does not resolve relative Markdown links)
+    assert not re.search(r"\]\((?:docs|examples|src|LICENSE|CHANGELOG)", readme)
+    # Every GitHub blob/tree link to this repository must point to a real path
+    prefix = "https://github.com/danlil240/spectra-flight/"
+    urls = re.findall(r"https://github\.com/danlil240/spectra-flight/(?:blob|tree)/main/([^)#\s]+)",
+                      readme)
+    assert urls, f"expected full {prefix} links in README.md"
+    for rel_path in urls:
+        assert (REPO_ROOT / rel_path).exists(), f"broken README link: {rel_path}"

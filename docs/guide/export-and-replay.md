@@ -1,0 +1,186 @@
+# Export, replay & compare (multicopter)
+
+`spectra-flight` exports a version 2 model file to PX4 simulators with a full provenance
+manifest, builds setpoint replay plans from any flight log, and compares a real log against
+its closed-loop simulated replay. The engine itself never starts Docker or a simulator;
+[`examples/sitl-gate/`](../../examples/sitl-gate/README.md) runs real PX4 v1.15.4 in the loop.
+
+```bash
+spectra-flight export MODEL.yaml --to sih|gazebo --out EXPORT/ \
+                      [--mass-kg KG] [--thr-mdl-fac F] [--name NAME] [--list] [--quiet]
+spectra-flight replay-plan LOG --to sih|gazebo --out PLAN/ \
+                           [--segment-s S] [--max-s S] [--quiet]
+spectra-flight compare REAL.ulg SIM.ulg --plan PLAN/plan.json [--out FILE] [--quiet]
+```
+
+Exit codes for all three: `0` files written (`differs` in `compare` is a result, not a
+non-zero exit code), `2` unusable input/model/target, `3` internal error.
+
+---
+
+## Exporting a model (`spectra-flight export`)
+
+`export --list` prints every registered target (`gazebo`, `sih`, plus any installed third-party
+plug-ins). Running `export` writes the simulator files alongside `manifest.json` and
+`MANIFEST.md`, documenting:
+
+- Every exported value, which model coefficients it came from, and their worst grade.
+- Every assumption (nominal mass/κ, grade-C inputs, rotor mass split).
+- Every physics term the target simulator cannot represent (with its magnitude).
+- The model's hold-out validation grades when `MODEL.validation.json` sits beside `MODEL.yaml`
+  (otherwise `not validated: no hold-out score for this model`).
+
+Missing required coefficients (`thrust_per_kg`, `eff_x`, `eff_y`, `eff_z`, or `lag_total`),
+unsupported rotor counts, or non-physical inertias fail cleanly with exit `2` and write
+nothing.
+
+### Nominal mass and κ
+
+A rigid body's motion is invariant when mass, thrust, and inertia all scale together. If the
+model has no mass (and `--mass-kg` is not passed), `export` uses a nominal **1.0 kg** (and
+nominal **κ = 0.016 m** if missing) while preserving `T_max/m`, `T_max/I`, and `T_max·κ/I_zz`
+exactly. The manifest states under `assumed`: *"1 kg taken as nominal; forces, torques and
+energies in this simulation are not the vehicle's; motion is."* A measured inertia is never
+mixed with a nominal mass.
+
+### Built-in targets (PX4 v1.15.4)
+
+**PX4 SIH (`--to sih`, quadrotors only — one rotor per quadrant):**
+- Writes `vehicle.params` (`SIH_MASS`, `SIH_T_MAX`, `SIH_Q_MAX`, `SIH_L_ROLL`, `SIH_L_PITCH`,
+  `SIH_IXX/IYY/IZZ`, `SIH_T_TAU` with Euler-step correction, `SIH_KDV`, `SIH_KDW`,
+  `THR_MDL_FAC`, and `CA_ROTOR0..3_PX/PY` in SIH's fixed slot order).
+- *Dropped:* transport delay as a delay (folded into `SIH_T_TAU`), per-axis rotational damping
+  (collapsed to one `SIH_KDW`), speed-squared drag (`bcoef_*`), horizontal vs vertical drag
+  difference (`mcoef` if determined, else `mu_z`), thrust curve beyond `THR_MDL_FAC`, battery
+  voltage effect, non-rectangular rotor spread.
+
+**Gazebo (`--to gazebo`, gz-garden, 1 to 8 rotors):**
+- Writes `model/<name>/model.sdf`, `model/<name>/model.config`, `vehicle.params`
+  (`CA_ROTOR_COUNT`, `CA_ROTORn_PX/PY/KM`, `SIM_GZ_EC_FUNC/MIN/MAX`, `THR_MDL_FAC`,
+  `FD_ESCS_EN 0`), and `README.md` with launch instructions (`PX4_SYS_AUTOSTART=4001`,
+  `PX4_SIM_MODEL=gz_<name>`, `GZ_SIM_RESOURCE_PATH`).
+- Converts PX4 body FRD positions `(x, y)` to Gazebo FLU `(x, −y)` once, splits rotor link
+  mass/inertia off the base link so total mass and inertia match the model file, and refuses
+  inertias that violate the rigid-body triangle inequality (which Gazebo cannot load).
+- *Dropped:* rotational damping (no term in `MulticopterMotorModel`), speed-squared drag and
+  body-z drag (`rotorDragCoefficient` represents `mcoef` across the rotor plane only),
+  separate spin-up/spin-down times, transport delay as a delay, voltage effect, and thrust
+  curve beyond `THR_MDL_FAC` (Gazebo idle speed taken as `0`). Assumes `maxRotVelocity`
+  1000 rad/s.
+
+### Example SIH export output
+
+```text
+$ spectra-flight export stock.model.yaml --to sih --out export-stock
+Export: export-stock (PX4 v1.15.4 SIH)
+Files
+  export-stock/vehicle.params
+  export-stock/manifest.json
+  export-stock/MANIFEST.md
+
+Assumed
+  grade C: thrust_per_kg is graded C: it is exported, but the model holds it with little confidence
+  ...
+Dropped
+  transport delay: folded into the lag: SIH_T_TAU carries lag_total 0.0501 s
+  speed-squared drag: SIH has only drag linear in the velocity; the model determines none squared
+  voltage effect: thrust is exported at the reference voltage; SIH has no battery voltage effect (c 0)
+  per-axis damping: SIH has one rotational damping constant ...
+```
+
+### Custom exporter plug-ins
+
+Exporters register via Python entry points under `spectra_flight.exporters`, so private or
+custom simulator exporters can ship in a separate package that reads the public model file:
+
+```toml
+[project.entry-points."spectra_flight.exporters"]
+my_sim = "my_pkg.exporter:export"
+```
+
+The callable takes `(model: ModelFile, options: ExportOptions) -> Export` (see
+`spectra_flight.engine.export`).
+
+---
+
+## Replay plan (`spectra-flight replay-plan`)
+
+Turns any multicopter log into closed-loop attitude replay segments:
+
+- Keeps in-air stretches above **1 m** where attitude setpoints exist and no motor is
+  saturated, cut into 15 s segments (`--segment-s`), keeping up to 300 s (`--max-s`) of the
+  most active segments in time order.
+- Writes `plan.json` (version 2: 50 Hz roll/pitch/yaw setpoints in degrees, yaw feed-forward
+  rate `yaw_rate_deg_s`, collective thrust, and per-segment `min_height_m`) and
+  `controller.params` (the log's attitude/rate loop gains and allocation geometry in the
+  target's rotor order, with `MC_BAT_SCALE_EN 0`).
+- Segments that dip below the fit's ground-effect floor (3 m by default) are still flown and
+  compared on attitude and rates, and excluded from the thrust fit.
+
+Fly a plan with real PX4 v1.15.4 using [`examples/sitl-gate/run_sitl.sh`](../../examples/sitl-gate/README.md#flying-a-replay):
+
+```bash
+# Stock simulator floor (SIH or Gazebo):
+PLAN=plans/stock-1 examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params runs/same
+
+# Exported model round trip (SIH or SIM=gz):
+EXPORT=exports/stock PLAN=plans/stock-1 examples/sitl-gate/run_sitl.sh \
+    examples/sitl-gate/params/stock.params runs/export
+```
+
+`fly.py --pattern replay` takes off to 60 m, aligns heading before each segment, streams
+`SET_ATTITUDE_TARGET` with yaw feed-forward paced by the autopilot's clock (thrust open-loop,
+no height controller), and cuts a segment short if altitude leaves 15–150 m.
+
+---
+
+## Comparing real vs simulated logs (`spectra-flight compare`)
+
+Matches every segment in the simulated log by its setpoints, skips the first 2 s settling
+transient, and compares roll, pitch, yaw, and 5 Hz low-passed body rates:
+
+- **Verdict:** `agrees` when normalised RMS difference ≤ `0.3`, `differs` above `0.3`,
+  `not compared` when the real signal moves less than `1°` or `0.05 rad/s` RMS.
+- **Yaw feed-forward:** automatically verifies whether the simulated log carried the plan's
+  `yaw_sp_move_rate`; if not (e.g., an older replay), yaw samples during yaw turns are left
+  out and noted.
+- **Vertical / thrust:** fits one pooled relative thrust error (`thrust_pct`, positive =
+  simulated vehicle has more thrust) and vertical drag over segments that stayed above 3 m.
+- **Tuning measures:** prints the tuning job's measures side by side over the compared spans.
+
+```text
+Signals over 127.2 s compared, from 2 s into each segment, the body rates low-passed at 5 Hz (agrees at a normalised difference of 0.3 or less)
+  signal      RMS difference  normalised  verdict  note
+  roll        0.231 deg       0.073       agrees
+  pitch       0.17 deg        0.0279      agrees
+  yaw         0.405 deg       0.0535      agrees
+  roll_rate   0.0431 rad/s    0.242       agrees
+  pitch_rate  0.0243 rad/s    0.141       agrees
+  yaw_rate    0.018 rad/s     0.13        agrees
+
+Vertical: change of vertical speed, simulated minus real, +0.135 m/s (down positive); thrust +0.2 % ...
+```
+
+### How far the closed loop is proven
+
+- **PX4 SIH:** three same-vehicle replays agree on all six signals (roll rate 0.238–0.250,
+  thrust +0.17 to +0.20 %); 1.6–2× inertia differs clearly on rates and yaw (0.46–0.78);
+  +40 % thrust vehicle differs and reads +44.1 % thrust; exported stock fit lands on the floor
+  (+0.39 % thrust).
+- **Gazebo (`gz_x500`):** same-vehicle replays agree on all six signals (largest normalised
+  error 0.169, thrust −0.22 to −0.16 %); exported fit agrees on all six signals on its thrust
+  curve (thrust −0.06 %, yaw rate 2.6× floor because a model-pattern flight carries no rotor
+  drag).
+- **Real flights:** four public quadrotor logs replay cleanly on SIH with their own gains
+  (every segment placed within 12 ms), proving the replay pipeline; no real vehicle has yet
+  been replayed on a model of itself because none of the seven bundled public test logs fits
+  at grade B+ on all axes.
+
+### Known limits of `compare`
+
+- Per-segment verdicts can overlap between a right and wrong vehicle; trust the pooled verdict.
+- Roll and pitch are ZYX Euler angles about each vehicle's own heading, so a large yaw error
+  during steep pitch also reads as roll error.
+- Large thrust differences over-read by ~10–12 % of their size (+44.1 % for +40 %, −10.9 %
+  for −9.8 %); PX4's `hover_thrust_estimate` is shown for reference only and does not
+  cross-check large thrust mismatches.
