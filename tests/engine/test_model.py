@@ -480,3 +480,19 @@ def test_public_logs_run_in_the_time_budget(
                 path.name, f.id)
         for value in out.measures.values():
             assert math.isfinite(value), path.name
+
+
+@pytest.mark.reallog
+def test_public_octorotor_lag_lies_inside_its_interval(octo_log_path):
+    """On the public octorotor 34d336ff (whose fitted tau_m sits at 0), every finite coefficient
+    with an interval must hold its own point value (never a fabricated positive lower bound)."""
+    from spectra_flight.engine.analyzers.model.build import build_model
+
+    model_file, _ = build_model([octo_log_path], None)
+    for name, coeff in model_file.coefficients.items():
+        if coeff.value is not None and coeff.interval is not None:
+            lo, hi = coeff.interval
+            assert lo - 1e-12 <= coeff.value <= hi + 1e-12, (name, coeff.value, (lo, hi))
+    lag = model_file.coefficients["lag_total"]
+    assert lag.value is not None and lag.interval is not None
+    assert lag.interval[0] - 1e-12 <= lag.value <= lag.interval[1] + 1e-12

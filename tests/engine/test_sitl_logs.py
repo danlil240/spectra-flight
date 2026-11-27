@@ -1357,3 +1357,39 @@ def test_gazebo_drag_gives_mcoef_at_the_flights_density(drag_run):
     mcoef = _drag_measure(results, findings, "drag.mcoef")
     at_flight = mcoef * math.sqrt(rho / RHO_SEA_LEVEL)
     assert at_flight == pytest.approx(GZ_MCOEF, rel=GZ_MCOEF_WITHIN), (mcoef, at_flight)
+
+
+def test_model_stock_every_4_determines_the_lag(sitl_log, tmp_path):
+    """After fixing _bootstrap's floating-point early exit, model-stock --holdout-every 4
+    determines lag_total within 10 ms of SIH's lag with no stencil-edge caveat."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    path = sitl_log("model-stock")
+    out = tmp_path / "stock-every4.model.yaml"
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["model", str(path), "--vehicle", str(VEHICLES / "sih-stock.yaml"),
+                         "--holdout-every", "4", "--out", str(out), "--quiet"])
+    assert code == 0
+    lag = read_model_file(out).coefficients["lag_total"]
+    assert lag.value is not None and lag.grade in ("A", "B", "C"), lag
+    assert "edge" not in (lag.note or ""), lag
+    assert abs(lag.value - sih_truth(_params(path))["lag_total"]) <= LAG_WITHIN_S, lag
+
+
+def test_gazebo_model_runs_determine_the_lag(gz_fit, sitl_log, tmp_path):
+    """Both gz-model-2 (escaping the tau_m = 0 boundary) and gz-export-model determine
+    lag_total with no stencil-edge caveat."""
+    from spectra_flight.engine.model_file import read_model_file
+
+    out = tmp_path / "gz-model-2.model.yaml"
+    with contextlib.redirect_stdout(io.StringIO()):
+        code = cli.main(["model", str(sitl_log("gz-model-2")), "--vehicle",
+                         str(VEHICLES / "gz-x500.yaml"), "--out", str(out), "--quiet"])
+    assert code == 0
+    lag_2 = read_model_file(out).coefficients["lag_total"]
+    assert lag_2.value is not None and "edge" not in (lag_2.note or ""), lag_2
+    assert 0.012 <= lag_2.value <= 0.030, lag_2
+
+    lag_exp = gz_fit("gz-export-model").coefficients["lag_total"]
+    assert lag_exp.value is not None and "edge" not in (lag_exp.note or ""), lag_exp
+    assert abs(lag_exp.value - 0.02315) <= LAG_WITHIN_S, lag_exp

@@ -2214,6 +2214,30 @@ open on purpose.
   confirmed: forcing another kernel on the Ryzen (`OPENBLAS_CORETYPE`) crashes in OpenBLAS. As
   it stands, `stock-1`'s grades depend on the machine that fits it. And `34d336ff`'s lag prints an interval,
   35.851 to 35.942 ms, that does not hold its value, 35.792 ms (Task 8): found, not looked into.
+  **Closed 2026-11-27** (pre-release fixes for `0.1.0`, `docs/plans/2026-11-27-prerelease-model-fit-fixes.md`):
+  probing the five logs found three bugs in `engine/analyzers/model/fit.py`.
+  (1) In `_bootstrap`, setting `wanted = 3.0 * step` when `low | high` held and checking
+  `ratio < 3` with `ratio = wanted / step` broke early whenever IEEE 754 rounded `(3.0 * x) / x`
+  to `2.9999999999999996 < 3.0`, which differed across OpenBLAS kernels and stopped
+  `model-stock --holdout-every 4` and `stock-1` (on the 12900K) on pass 1 while `high > 0.05`.
+  (2) In `_outer_fit`, bounds-by-clipping inside `cost` collapsed Nelder-Mead's simplex onto
+  the flat `tau_m = 0` or `c = 0` plane (`gz-model-2` stalled at `tau_d = 17.6 ms, tau_m = 0`,
+  cost `7.09488`, missing `tau_d = 6.8 ms, tau_m = 16.9 ms`, cost `7.031`).
+  (3) At `tau_m = 0` (`34d336ff`), fitting a parabola to `[0, 0.2, 0.4] ms` inside the flat
+  `exp(-dt / tau_m)` dead zone placed a spurious interior vertex near `0.1 ms` for every
+  resample. Fixing all three (native `bounds=` + constant-lag diagonal boundary-escape polish
+  and `_NO_LAG` zero canonicalization in `_outer_fit`; exact `can_grow` check, `_STENCIL_PASSES
+  = 5`, discrete-lag step floor near `tau_m = 0`, and lower-boundary monotone clamp in
+  `_bootstrap`): `stock-1` grades `C, B, A, A, B, A, A, B` with zero dependence on `(3*x)/x`;
+  `model-stock --holdout-every 4` determines `lag_total = 50.15 ms (48.2 to 51.9 ms)` C with no
+  edge caveat; `gz-model-2` jumps to grade A across thrust, `a`, `lag_total = 23.72 ms`,
+  `eff_x = 366.4` (+2.4 %), `eff_y = 368.7` (+3.0 %), `eff_z = 3.082` (−0.9 %), `damp_z = 0.417`;
+  `gz-export-model` determines `lag_total = 28.06 ms (26.0 to 29.9 ms)` grade A with no edge
+  caveat; and on `34d336ff` every coefficient holds its own value inside its interval
+  (`tau_m = 0.0` at bound, `lag_total = 39.49 ms`, interval `39.49 to 39.54 ms`). Slow
+  calibration (`SPECTRA_FLIGHT_SLOW=1`): quadratic surrogate matches exact Nelder-Mead on every
+  resample (PASS); 20-seed Monte Carlo has 12 of 13 keys at 15 to 20 of 20 inside (`eff_z`
+  14 of 20 with `se/sd = 0.78`, `bias/sd = 0.02`, one draw on the 90 % binomial edge).
 - **One grade table for every axis and regime** (C-8). The changed model still grades C in eight
   regime sets (roll in "other" and one hover, yaw in hover and one "other"), and `stock-1`'s
   roll over all windows sits on the C limit at 0.2998: the scale reads an error's size, not how
