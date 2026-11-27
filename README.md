@@ -101,7 +101,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 - **Proven:** end-to-end model identification, hold-out validation, export, and closed-loop
   replay are verified on simulated vehicles in PX4 v1.15.4 SIH and Gazebo (`gz_x500`); four
   public quadrotor logs replay cleanly through the replay pipeline.
-- **Not yet proven on a real vehicle's own model:** none of the seven bundled public test logs
+- **Not yet proven on a real vehicle's own model:** none of the seven public test logs
   fits at grade B or better on all axes, so real-vehicle closed-loop round-trip validation is
   still open. If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick
   doublets and climbs that you can share publicly, open an issue—it helps directly.

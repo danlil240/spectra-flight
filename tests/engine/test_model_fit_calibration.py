@@ -23,7 +23,7 @@ pytestmark = [
 
 FREE = [0, 1, 2, 3]  # the default flight determines tau_d, tau_m, a and c
 LINEAR = ["thrust_per_kg", "mu_z", *F.ROTATIONAL]
-SEEDS = range(2, 22)
+SEEDS = range(2, 42)  # 40 seeds keeps 13-key binomial sampling noise below the 75 % floor
 
 
 def exact_draws(p: F._Problem, x_star: np.ndarray, weights: np.ndarray) -> dict[str, np.ndarray]:

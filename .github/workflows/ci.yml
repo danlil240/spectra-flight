@@ -58,11 +58,30 @@ jobs:
           pip install build twine
           python -m build
           twine check dist/*
-      - name: Smoke-test installed wheel outside repository
+      - name: Audit sdist contents and smoke-test installed wheel outside repository
         run: |
+          python - <<'PY'
+          import glob, tarfile
+          sdist = glob.glob("dist/*.tar.gz")[0]
+          with tarfile.open(sdist, "r:gz") as tf:
+              names = tf.getnames()
+          forbidden = ("/spike/", "/graphify-out/", "/.claude/", "/.superpowers/", ".ulg", "/docs/design/")
+          bad = [n for n in names if any(f in n for f in forbidden)]
+          assert not bad, f"Forbidden entries in sdist: {bad}"
+          for req in ("LICENSE", "README.md", "CHANGELOG.md", "checks_default.yaml", "gazebo_template.sdf"):
+              assert any(n.endswith(req) for n in names), f"Missing {req} in sdist"
+          PY
           python -m venv /tmp/smoke-venv
           /tmp/smoke-venv/bin/pip install dist/*.whl
           cd /tmp
           /tmp/smoke-venv/bin/spectra-flight --version
           /tmp/smoke-venv/bin/spectra-flight measures > /dev/null
           /tmp/smoke-venv/bin/spectra-flight export --list
+          /tmp/smoke-venv/bin/python - <<'PY'
+          import importlib.resources
+          from spectra_flight.engine.checks import default_checks
+          from spectra_flight.engine.export import gazebo
+          assert default_checks(), "checks_default.yaml failed to load from wheel"
+          assert "<sensor" in gazebo._sensors(), "gazebo_template.sdf failed to load from wheel"
+          assert importlib.resources.files("spectra_flight.engine.export").joinpath("gazebo_template.sdf").is_file()
+          PY

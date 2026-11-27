@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.resources
 import re
 
+import pytest
 import yaml
 
 try:
@@ -54,6 +55,8 @@ def test_sitl_gate_workflow_uses_pip_install():
 
 
 def test_github_workflows_are_valid_yaml():
+    if not (REPO_ROOT / ".github").is_dir():
+        pytest.skip(".github/ is not packaged in sdist")
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
     ci_text = ci_path.read_text(encoding="utf-8")
@@ -65,6 +68,8 @@ def test_github_workflows_are_valid_yaml():
     assert "ruff check src tests" in ci_text
     assert "pytest" in ci_text
     assert "python -m build" in ci_text and "twine check" in ci_text
+    assert "default_checks" in ci_text and "gazebo_template.sdf" in ci_text
+    assert "tarfile" in ci_text and "/spike/" in ci_text
 
     # PyYAML 1.1 parses bare `on:` as boolean True
     triggers = rel.get("on", rel.get(True))
@@ -102,5 +107,8 @@ def test_docs_and_readme_links():
     urls = re.findall(r"https://github\.com/danlil240/spectra-flight/(?:blob|tree)/main/([^)#\s]+)",
                       readme)
     assert urls, f"expected full {prefix} links in README.md"
+    has_design_docs = (REPO_ROOT / "docs" / "design").is_dir()
     for rel_path in urls:
+        if rel_path.startswith("docs/design/") and not has_design_docs:
+            continue
         assert (REPO_ROOT / rel_path).exists(), f"broken README link: {rel_path}"

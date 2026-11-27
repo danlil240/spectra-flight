@@ -173,7 +173,7 @@ Vertical: change of vertical speed, simulated minus real, +0.135 m/s (down posit
   drag).
 - **Real flights:** four public quadrotor logs replay cleanly on SIH with their own gains
   (every segment placed within 12 ms), proving the replay pipeline; no real vehicle has yet
-  been replayed on a model of itself because none of the seven bundled public test logs fits
+  been replayed on a model of itself because none of the seven public test logs fits
   at grade B+ on all axes.
 
 ### Known limits of `compare`

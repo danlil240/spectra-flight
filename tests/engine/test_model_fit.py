@@ -514,3 +514,17 @@ def test_bootstrap_at_zero_tau_m_includes_zero_in_interval():
     lo, hi = fit.intervals["tau_m"]
     assert lo == 0.0 and lo <= fit.values["tau_m"] <= hi, (fit.values["tau_m"], (lo, hi))
     assert "tau_m" in fit.at_bound
+
+
+def test_bootstrap_at_zero_tau_d_preserves_smooth_interior_resamples():
+    """Smooth parameters (like tau_d) at their lower bound must NOT have genuine interior
+    resamples in (0, 0.5 * step) suppressed by the tau_m super-quadratic clamp."""
+    samples, geometry = flight(tau_d=0.0, tau_m=0.04, duration_s=120.0)
+    p = fit_module._Problem([(samples, geometry)])
+    p.iv = (True, True, True)
+    x_star = np.array([0.0, 0.04, samples.thr_mdl_fac, 1.0])
+    weights = fit_module._resample_weights(p, 40, np.random.default_rng(0))
+    draws, cut = fit_module._bootstrap(p, x_star, [0], weights, ["thrust_per_kg"])
+    assert cut == {}, cut
+    # Resamples of a smooth parameter at tau_d = 0 with noise spread into positive tau_d
+    assert np.nanpercentile(draws["tau_d"], 95) > 0.0, draws["tau_d"]

@@ -22,7 +22,7 @@ PX4 simulation (SITL) writes a ULog for every armed flight under
 `build/px4_sitl_default/rootfs/log/<date>/<time>.ulg`. Fly the same scripted flight each time,
 so the numbers of two runs can be compared. For the step-response checks the flight needs stick
 or setpoint steps on each axis that is checked, and the high-rate logging profile
-(`SDLOG_PROFILE` with bit 4 set); see "Logging for tuning" in the main README.
+(`SDLOG_PROFILE` with bit 4 set); see [Logging for tuning and system identification](../../docs/guide/getting-started.md#logging-for-tuning-and-system-identification).
 
 This example does not start the simulation. That step depends on the simulator and the mission.
 
