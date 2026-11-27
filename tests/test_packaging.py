@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.resources
 
+import yaml
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10
@@ -48,3 +50,24 @@ def test_sitl_gate_workflow_uses_pip_install():
     )
     assert "pip install spectra-flight" in workflow
     assert "repository: danlil240/spectra-flight" not in workflow
+
+
+def test_github_workflows_are_valid_yaml():
+    ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+    rel_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+    ci_text = ci_path.read_text(encoding="utf-8")
+    rel_text = rel_path.read_text(encoding="utf-8")
+    ci = yaml.safe_load(ci_text)
+    rel = yaml.safe_load(rel_text)
+
+    assert {"lint", "test", "package"} <= set(ci["jobs"])
+    assert "ruff check src tests" in ci_text
+    assert "pytest" in ci_text
+    assert "python -m build" in ci_text and "twine check" in ci_text
+
+    # PyYAML 1.1 parses bare `on:` as boolean True
+    triggers = rel.get("on", rel.get(True))
+    assert "v*" in triggers["push"]["tags"]
+    assert "spectra_flight.__version__" in rel_text
+    assert "pypa/gh-action-pypi-publish" in rel_text
+    assert rel["jobs"]["publish-pypi"]["permissions"]["id-token"] == "write"
