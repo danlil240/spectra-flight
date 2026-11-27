@@ -72,6 +72,24 @@ def rotor_mass_kg(p: Physical) -> float:
     return min(bounds)
 
 
+def _check_inertia(inertia: tuple[float, ...]) -> None:
+    """Gazebo loads a link only when each principal moment of its inertia is at most the sum
+    of the other two, as a rigid body's is ("A link named base_link has invalid inertia"
+    otherwise, and the model comes up without its sensors). The base link's is checked as it
+    is written (6 significant figures). ExportError naming the moments when it is not."""
+    written = [float(_fmt(i)) for i in inertia]
+    names = ("ixx", "iyy", "izz")
+    for k in range(3):
+        a, b = ((k + 1) % 3, (k + 2) % 3) if k != 1 else (0, 2)
+        if written[k] > written[a] + written[b]:
+            raise ExportError(
+                f"the base link's inertia is not a rigid body's, and Gazebo does not load it "
+                f"(\"invalid inertia\"): {names[k]} {_fmt(written[k])} kg m^2 is more than "
+                f"{names[a]} + {names[b]}, {_fmt(written[a])} + {_fmt(written[b])}; the inertia "
+                "comes from the model's eff_x, eff_y, eff_z, thrust_per_kg, mass and "
+                "torque_to_thrust")
+
+
 def model_name(options: ExportOptions, model: ModelFile) -> str:
     """The exported model's name: `options.name`, else the model's vehicle name, as lower-case
     letters, digits and `_` (a run of anything else is one `_`)."""
@@ -144,6 +162,7 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
         put(f"base_link i{axis}{axis}", p.inertia[k] - r * arms - n * j, "kg m^2",
             f"inertia_{axis}{axis}", extra=["rotor mass"])
         for k, (axis, arms) in enumerate(zip("xyz", (sy, sx, sx + sy), strict=True)))
+    _check_inertia(base_inertia)
     assumed.append(Note("rotor mass", (
         f"{r:.4g} kg per rotor (the x500's {ROTOR_MASS_KG:g} kg, at most "
         f"{100 * ROTOR_MASS_SHARE:g} % of the mass and small enough that the rotors carry at "

@@ -331,3 +331,21 @@ def test_the_template_brings_the_x500s_sensors():
 def test_the_registry_loads_this_exporter():
     result = exporters()["gazebo"](_x500(), ExportOptions())
     assert isinstance(result, Export) and "vehicle.params" in result.files
+
+
+def test_an_inertia_gazebo_cannot_load_is_refused():
+    """Gazebo loads a link only when each principal moment of its inertia is at most the sum
+    of the other two (a rigid body's). The octorotor 34d336ff's fit (eff_x 4.89, eff_y 1.91)
+    gave the base link iyy 1.649 over ixx + izz 0.669 kg m^2; Gazebo said "A link named
+    base_link has invalid inertia", spawned the model without its sensors and PX4 never got
+    ready to arm (the record's R-53: spike/sitl-logs/public-34d336ff-gz). The export now
+    refuses it, naming the moments."""
+    # T_max 5 N: ixx 5/200 = 0.025, iyy 5/50 = 0.1, izz 5*0.02/3.33333 = 0.03; the base link's
+    # each less the rotors' share
+    model = _model(eff_y=_ident(50.0))
+    with pytest.raises(ExportError, match=r"iyy 0\.0995984 kg m\^2 is more than ixx \+ izz, "
+                       r"0\.0245984 \+ 0\.0291984") as e:
+        export(model, ExportOptions())
+    assert "invalid inertia" in str(e.value) and "eff_x, eff_y, eff_z" in str(e.value)
+    # iyy twice ixx (0.05, under ixx + izz 0.055) exports
+    export(_model(eff_y=_ident(100.0)), ExportOptions())
