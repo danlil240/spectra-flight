@@ -526,6 +526,10 @@ log of any rotor count replays in the log's own order.
 2026-11-27, Task 7 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-47): `vehicle.params` also writes `FD_ESCS_EN` 0.
 With `SIM_GZ_EC_MINn` 0 a motor at idle turns at 0 rad/s, which PX4 v1.15.4's bridge reports as an ESC not
 armed, and PX4 disarmed the first export flown right after arming (`spike/sitl-logs/gz-export-arming`).
+2026-11-27, Task 8 of plan 3 (the [record](2026-11-25-validation-export-multicopter-record.md)'s R-53): an inertia that is not a
+rigid body's is refused (exit 2, naming the moments). Gazebo loads a link only when each principal moment
+of its inertia is at most the sum of the other two; the octorotor `34d336ff`'s fit gave the base link
+iyy 1.649 over ixx + izz 0.669 kg·m², and Gazebo refused it ("invalid inertia") and the vehicle never armed.
 
 ### Replay plan
 
@@ -819,6 +823,16 @@ export (What was checked first), so the real-flight case starts with a search **
 In either case every public log gets `replay-plan` and a replay on the stock SIH vehicle as a
 test of the replay itself (segments placed, flown and aligned), which says nothing about those
 vehicles' models.
+2026-11-27, Task 8 of plan 3 (C-2; the [record](2026-11-25-validation-export-multicopter-record.md)'s "The public logs replayed,
+and the real-flight case", R-51 to R-55): every public log SIH can fly gets the replay on the stock SIH
+vehicle; a log SIH cannot fly (no SIH allocation for 8 rotors) gets a Gazebo plan, flown when there is a
+Gazebo vehicle of its own to fly it on, and is recorded as not replayed otherwise. What the runs showed:
+the four quadrotor logs flew on SIH with their own gains, every segment flown, placed within 12 ms of its
+Offboard span, the yaw feed-forward carried where the plan has one; of the 8-rotor ones `5bb11f24` has
+nothing above 1 m, `e8a25ffb` has no model to export and was not flown, and `34d336ff` (item 3; the search
+of item 1 was not made, C-7) fits grade C, grades thrust A and no rotational axis on its hold-out, and its
+Gazebo export could not be loaded (R-53), so no real flight was replayed on a model of its own vehicle.
+The thresholds do not move (R-55).
 
 ## Build order
 

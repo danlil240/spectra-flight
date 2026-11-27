@@ -1512,6 +1512,144 @@ roll and pitch high, as on `gz-model-2` (+6.2, +14.0). No R-45 bound moves on th
 readings of the same bound overlap across runs, and only the lag gets one, from the truth's own
 two time constants, not from a reading.
 
+### The public logs replayed, and the real-flight case (Task 8)
+
+2026-11-27. The seven public logs in `spike/logs` and nothing else: no log was searched for or
+fetched. Every flight below was flown by `run_sitl.sh` from the repository root, one at a time,
+into `spike/sitl-logs/<run>/`; the plans are in `spike/sitl-logs/plans/public-<id>` (SIH) and
+`plans/public-<id>-gz` (Gazebo), and the outputs of every command, the flight script
+(`fly-sih.sh`) and the comparison driver (`run.py`: `compare` as built, then where each segment
+was placed) in `spike/sitl-logs/public-logs/`.
+
+**The plans.** `replay-plan LOG --to sih --out spike/sitl-logs/plans/public-<id>` on the seven
+logs, and `--to gazebo` on the three 8-rotor ones (C-2). They are Task 1's measurement again,
+to the segment:
+
+| log | rotors | `--to sih` | `--to gazebo` |
+|---|---|---|---|
+| `47d788e6` | 4 | exit 0: 20 segments, 298.7 s (nineteen of 15 s, one of 13.7 s), 15.7 to 1259.8 s of the log; segment 0 under 3 m (lowest 1.0 m), the others 4.8 to 9.2 m | |
+| `0e913883` | 4 | exit 0: 1 segment of 15.0 s at 14.8 s, lowest 2.4 m | |
+| `bf15f2d3` | 4 | exit 0: 3 segments, 30.9 s (15.0, 10.8 and 5.1 s at 9.7, 24.7 and 70.2 s), each lowest 1.0 m | |
+| `fe53b4ce` | 4 | exit 0: 1 segment of 12.2 s at 121.8 s, lowest 1.0 m | |
+| `5bb11f24` | 8 | exit 2: "nothing to replay" (on the ground, then below 1 m: taking off or landing) | exit 2, the same |
+| `e8a25ffb` | 8 | exit 2: "SIH needs one rotor in each quadrant (four rotors): the log has 8 rotors" | exit 0: 1 segment of 7.7 s at 15.4 s, lowest 1.0 m |
+| `34d336ff` | 8 | exit 2, the same | exit 0: 20 segments of 15 s, 300.0 s, 458.1 to 1482.1 s; lowest 3.4 to 5.2 m, none under 3 m |
+
+Every one of the seven logs flew with `MC_BAT_SCALE_EN` 0 (its initial parameters, not changed
+in the log), so the 0 every plan writes is the log's own, and Step 3's open question (what the
+replayed thrust means when the real vehicle scaled it by its battery) does not arise for them.
+
+**Step 1: the replay itself, on every public log SIH can fly.** Four logs, four flights, each
+`PLAN=spike/sitl-logs/plans/public-<id> examples/sitl-gate/run_sitl.sh
+examples/sitl-gate/params/stock.params spike/sitl-logs/public-<id>` (the stock SIH vehicle, the
+plan's `controller.params`: the log's own attitude and rate gains and its rotor positions in
+SIH's slots), compared with `spectra-flight compare spike/logs/<log>.ulg
+spike/sitl-logs/public-<id>/flight.ulg --plan spike/sitl-logs/plans/public-<id>/plan.json`:
+
+| run | exit | `fly.log` | placed by `compare` | where (the start against the Offboard span's; the span against the segment) | the yaw feed-forward |
+|---|---|---|---|---|---|
+| `public-0e913883` | 0 | 1 of 1 flown, 15.0 s | 1 of 1, 15.0 s flown, 13.0 s compared | −0.005 s; +0.012 s | in the plan (16.2°/s at most), replayed; nothing left out |
+| `public-fe53b4ce` | 0 | 1 of 1 flown, 12.2 s | 1 of 1, 12.2 s, 10.2 s compared | −0.005 s; +0.020 s | none in the plan (the real flight fed none forward): `replayed` false, and nothing to leave out |
+| `public-bf15f2d3` | 0 | 3 of 3 flown, 15.0, 10.8 and 5.1 s | 3 of 3, in full, 24.9 s compared | −0.001 to +0.005 s; +0.012 to +0.044 s | in segment 2 only (1.8°/s at most), replayed; nothing left out |
+| `public-47d788e6` | 0 | 20 of 20 flown (nineteen 15.0 s, one 13.7 s) | 20 of 20, in full, 258.7 s compared | −0.012 to +0.003 s; +0.012 to +0.036 s | in segment 17 only (39.6°/s at most), replayed; nothing left out |
+
+No segment was cut short and none went unplaced. Each log's own gains flew the stock SIH
+vehicle through every segment, so no flight was repeated with a `controller.params` of comments
+only. Each segment starts within 12 ms of its Offboard span and each span outlasts its segment
+by 12 to 44 ms, as Task 2 measured on `stock-1`'s plan (+0.012 to +0.036 s).
+
+What `compare` reads (pooled, normalised, the body rates low-passed at 5 Hz; `d` differs, `a`
+agrees; thrust over the segments above 3 m):
+
+| run | roll | pitch | yaw | roll rate | pitch rate | yaw rate | vertical |
+|---|---|---|---|---|---|---|---|
+| `public-0e913883` | 0.635 d | 0.237 a | 0.600 d | 0.846 d | 0.456 d | 1.04 d | thrust not judged (its one segment under 3 m); Δv +1.37 m/s; hover thrust +9.7 % |
+| `public-fe53b4ce` | 0.257 a | 0.335 d | 1.16 d | 0.648 d | 0.357 d | 1.08 d | not judged; Δv −0.089 m/s; hover −1.1 % |
+| `public-bf15f2d3` | 0.266 a | 0.346 d | 0.842 d | 0.537 d | 0.508 d | 1.08 d | not judged (three under 3 m); Δv −0.342 m/s; hover +2.1 % |
+| `public-47d788e6` | not compared (0.386° RMS) | not compared (0.345°) | 0.248 a | not compared (0.0148 rad/s) | not compared (0.0129) | not compared (0.0438) | thrust +0.74 % (19 segments; −0.24 to +1.99 % each), drag 4.5e-5 1/s; Δv −0.19 m/s; hover +22.6 % |
+
+**What these say, and what they do not.** They test the replay: on four logs of two vehicles
+(`0e913883`, `bf15f2d3` and `fe53b4ce` are one quadrotor, `47d788e6` another), plans of 1 to 20
+segments, 12.2 to 298.7 s, from 1.0 m up, were flown in full on SIH with each log's own gains,
+placed and aligned as on `stock-1`'s plan, the feed-forward carried where the plan has one. They
+say nothing about those vehicles' models: no model of them was fitted, exported or flown; the
+vehicle flown is SIH's stock quadrotor, and the "differs" above is SIH's quadrotor against each
+real vehicle, which no one expected to be alike. `47d788e6`'s calm hover moved roll, pitch and
+the rates too little to compare (under `QUIET`); its yaw agrees. Its thrust reads within 1 % at
+the start and rises with the flight's time (−0.24 % at 60.7 s, +0.98 at 660.7 s, +1.99 at
+1230.7 s) while the log's battery fell from 23.2 to 19.3 V (`battery_status` at 20 and 1250 s)
+with `MC_BAT_SCALE_EN` 0: the real vehicle's thrust per command falling with its voltage, against
+SIH's, which has no battery, would read so; not tested further. That the first segments read
+within 1 % is two vehicles' thrust per command lying close, not a fit. `hover thrust` is PX4's
+estimate (R-42).
+
+**Step 2: the candidates (C-7).** `spike/logs/candidates/` did not exist when this task started.
+The search for public logs is Daniel's (the spec marks it so) and was not made: no candidate was
+fitted and there is no candidate row. **Step 3** (a log at grade B or better on thrust and all
+three axes) was therefore not reached.
+
+**Step 4: the octorotor `34d336ff`, grade C.** The real-flight case rests on a grade C model of
+one vehicle, and goes no further than its export:
+
+```
+spectra-flight model spike/logs/34d336ff-3d61-4b6f-a03f-a285c1ffca82.ulg --holdout-every 4 \
+    --out spike/sitl-logs/public-34d336ff.model.yaml                                 # exit 0
+spectra-flight validate spike/sitl-logs/public-34d336ff.model.yaml spike/logs/34d336ff-...ulg  # exit 0
+spectra-flight export spike/sitl-logs/public-34d336ff.model.yaml --to gazebo \
+    --out spike/sitl-logs/exports/public-34d336ff                                    # exit 0, then 2 (R-53)
+spectra-flight replay-plan spike/logs/34d336ff-...ulg --to gazebo --out spike/sitl-logs/plans/public-34d336ff-gz
+SIM=gz EXPORT=spike/sitl-logs/exports/public-34d336ff PLAN=spike/sitl-logs/plans/public-34d336ff-gz \
+    examples/sitl-gate/run_sitl.sh examples/sitl-gate/params/stock.params spike/sitl-logs/public-34d336ff-gz  # exit 4
+```
+
+- **The fit** (`public-34d336ff.model.yaml`, no vehicle file: no mass, inertia or torque per
+  thrust; 215 s held out in 11 spans): thrust per kg 3.163 m/s² (C); `a` held at the log's
+  `THR_MDL_FAC` 0 (not determined: the summed command spans 0.05 of its range, 0.40 needed);
+  `c` 0 (C); the lag 35.79 ms (C), all of it delay; effectiveness 4.894 (roll), 1.915 (pitch)
+  rad/s²/m and 1.548 rad/s² (yaw), all C, roll and pitch with the note that the rate setpoints are
+  weak instruments (first-stage F 69.9 and 33.4, 100 needed); yaw damping 0.386 1/s (C), roll
+  and pitch damping not determined (negative), no `mu_z`, no drag. These are the model record's
+  numbers for this log (thrust 3.17, roll 4.14, pitch 1.77, yaw 1.55, 35.8 ms, all C). The lag's
+  printed interval, 35.851 to 35.942 ms, does not hold its value, 35.792 ms; found, not looked
+  into.
+- **Validation on its hold-out** (378 windows, all hover or "other"; none aggressive, climbing
+  or forward): thrust +0.3 % (A; hover +0.5 %, other +0.1 %, body z drag taken as 0); yaw 0.435
+  (none; hover 0.339, other 0.535); roll 1.35 (none, "not excited") and pitch 1.09 (none), their
+  damping taken as 0. The model holds the octorotor's thrust and none of its rotation.
+- **The export, as first written** (exit 0): `assumed` — the mass, 1 kg nominal ("forces,
+  torques and energies in this simulation are not the vehicle's; motion is"); torque per thrust,
+  0.016 m nominal; grade C for thrust per kg, the lag, the three effectivenesses and the yaw
+  damping; the geometry from the log's parameters (eight rotors at ±0.35 m, two at each corner,
+  `airframe_12001`); rotor mass 0.003336 kg; `maxRotVelocity` 1000 rad/s; no rotor drag (`mcoef`
+  not determined); `FD_ESCS_EN` 0. `dropped` — the delay folded into the lag (both time
+  constants 35.8 ms), separate spin-up and spin-down, the yaw damping (0.386 1/s; the motor
+  model has none), speed-squared and body-z drag, the voltage effect. `THR_MDL_FAC` 1 (the curve
+  rule for `a` 0 on Gazebo's `u²`). The base link's inertia: ixx 0.643092, iyy 1.64894, izz
+  0.0261574 kg·m².
+- **The flight** (exit 4): Gazebo refused the model's base link, "Error Code 19: A link named
+  base_link has invalid inertia" (`px4.log`); the bridge found `airframe_12001` and spawned it
+  without its sensors, PX4's preflight checks reported accelerometer, gyro, barometer and
+  compass missing and EKF2 without data, and `fly.py` failed with "ready to arm: not within 180
+  s". There is no log, so nothing to compare. The run folder is kept.
+- **Why** (R-53): iyy 1.649 is more than ixx + izz, 0.669, and no rigid body's principal moments
+  do that. The fit puts pitch 2.56 times harder to turn than roll (eff_x over eff_y) on a frame
+  whose rotors sit at ±0.35 m on both axes, and izz, from the nominal torque per thrust, is small.
+  Only izz could close it: the base link's would have to be 1.006 kg·m² or more, a torque per thrust
+  of about 0.5 m at the fitted yaw effectiveness, which no propeller has. So it is the fit's roll and
+  pitch, the axes its own notes flag, not the nominal values. The export now refuses such an
+  inertia (exit 2, naming the moments: `export ... --out spike/sitl-logs/exports/public-34d336ff-fixed`
+  exits 2 and writes nothing), and the chain stops there.
+- **`e8a25ffb`**, the other 8-rotor log with a plan (`--to gazebo`, 1 segment of 7.7 s, under
+  3 m), was not flown: a Gazebo replay needs an 8-rotor Gazebo vehicle of that log's layout,
+  which only an export of its own model would give, and its log has no model (the model record:
+  "not applicable", no stretch of at least 1 s to fit); the brief does not ask for one. Flying it
+  on another vehicle's export would replay one vehicle's commands on another's model. Per C-2 it
+  is recorded as not replayed. `5bb11f24` has nothing to replay on either target.
+
+So the real-flight case is: a grade C model of one octorotor, whose hold-out grades its thrust A
+and no axis of its rotation, and whose export Gazebo cannot load. No real flight has been
+replayed on a model of its own vehicle. No threshold or bound moves on these flights (R-55).
+
 ### Rulings, yaw, Gazebo and real flights
 
 - **R-40, the thresholds stay; the yaw axis is judged on `stock-1`** (Task 4, by the brief's
@@ -1641,6 +1779,46 @@ two time constants, not from a reading.
   (`gz-replay-truth-same`) and on the export (`gz-replay-truth-export`): the round trip proper,
   every segment in full, every signal agreeing, the thrust −0.06 %. Both are recorded and
   tested. Cost: three more flights (25 minutes); none changes a threshold or a bound.
+- **R-51, every public log SIH can fly is replayed on SIH; the others are recorded** (Task 8, by
+  the plan's C-2). The spec's Proof asked for a replay of every public log on the stock SIH
+  vehicle; its sentence is now "every public log SIH can fly" (a dated line there). The four
+  quadrotor logs were flown on SIH (`public-47d788e6`, `public-0e913883`, `public-bf15f2d3`,
+  `public-fe53b4ce`), every segment flown and placed. Of the three 8-rotor logs, which have no
+  SIH allocation: `5bb11f24` has nothing to replay on either target (below 1 m throughout);
+  `e8a25ffb` has a Gazebo plan and was not flown (no 8-rotor Gazebo vehicle of its layout: its
+  log has no model to export); `34d336ff`'s Gazebo replay on its own export did not fly (R-53).
+  Each log's own gains flew SIH, so no comments-only `controller.params` was needed. Cost: the
+  replay is tested on two quadrotors of public logs, not on an 8-rotor one.
+- **R-52, the search was not made** (Task 8, by C-7). `spike/logs/candidates/` did not exist
+  when the task started; the search is Daniel's, and none was made here. No log was looked for
+  or fetched, and the spec's fallback (Step 4) was taken. Cost: the real-flight case below is the
+  fallback's, a grade C model, and stays so until a log at grade B or better is found.
+- **R-53, a Gazebo export refuses an inertia that is not a rigid body's** (Task 8: the defect the
+  first flight of a real vehicle's export showed). Gazebo loads a link only when each principal
+  moment of its inertia is at most the sum of the other two. `34d336ff`'s export wrote the base
+  link at iyy 1.649 over ixx + izz 0.669 kg·m² (exit 0); Gazebo refused the link ("invalid
+  inertia"), the model came up without its sensors and PX4 never got ready to arm
+  (`public-34d336ff-gz`, exit 4). `export --to gazebo` now exits 2 naming the moments, checked
+  on the base link's values as written (commit "Export: Gazebo refuses an inertia that is not a
+  rigid body's"; `test_an_inertia_gazebo_cannot_load_is_refused`, which fails without it). No
+  inertia is assumed or adjusted in its place, and `physical()` is not changed: the moments are
+  the fit's (its roll and pitch effectiveness 2.56 apart on a square frame, both weak instruments)
+  and no nominal torque per thrust under about 0.5 m makes them a rigid body's. The SIH exporter
+  is not changed (SIH takes any three moments). Cost: a model whose roll, pitch and yaw do not
+  make a rigid body cannot be flown on Gazebo at all, where before it was written and failed in
+  the simulator with exit 4 and a line in `px4.log`.
+- **R-54, the real-flight case rests on a grade C model of one vehicle** (Task 8, by the spec's
+  Real flights item 3). `34d336ff` fitted with `--holdout-every 4` grades C on thrust, the lag
+  and the three effectivenesses; on its hold-out its thrust grades A (+0.3 %) and no rotational
+  axis grades (yaw 0.435, roll and pitch over 1). Its export cannot be loaded by Gazebo (R-53),
+  so no real flight was replayed on a model of its own vehicle and there is no comparison of
+  one. The public logs' SIH replays (R-51) say nothing about those vehicles' models. Cost: the
+  method is proven in closed loop on simulated vehicles only (SIH and Gazebo, R-40 to R-50).
+- **R-55, nothing moves on these flights** (Task 8). No threshold of `compare` (`AGREE`,
+  `QUIET`, `RATE_LOWPASS_HZ`, the feed-forward and vertical constants) and no grade limit or
+  Gazebo bound is changed: the public logs' replays are of other vehicles on SIH's quadrotor
+  (no floor and no changed vehicle to put a threshold between), and the octorotor's chain gave no
+  comparison. Cost: none on the method; the thresholds rest on R-40 and R-49 as they did.
 
 ### The tests (Task 4)
 
@@ -1698,6 +1876,18 @@ from `gz-stock-1` and `gz-truth-gate`, the comparisons and fits made there from 
 stubbed): `--step` reaches the model pattern, 0.15 by default, refused outside (0, 0.5].
 `tests/engine/test_export_gazebo.py::test_the_esc_check_is_off_for_a_motor_that_idles_at_zero`
 (R-47).
+
+### The tests (Task 8)
+
+- `tests/engine/test_replay.py::test_the_public_logs_plans` (marker `reallog`; skipped where the
+  public logs are absent): per log and target the exit code and segment count of `replay-plan`
+  as recorded above, with what a refusal names: `--to sih` 1, 20, 3 and 1 segments for
+  `0e913883`, `47d788e6`, `bf15f2d3` and `fe53b4ce`; exit 2 for the three 8-rotor logs ("nothing
+  to replay" for `5bb11f24`, "the log has 8 rotors" for `e8a25ffb` and `34d336ff`); `--to
+  gazebo` exit 2 for `5bb11f24`, 1 segment for `e8a25ffb`, 20 for `34d336ff`.
+- `tests/engine/test_export_gazebo.py::test_an_inertia_gazebo_cannot_load_is_refused` (R-53):
+  a model with iyy over ixx + izz exits with the moments named; iyy twice ixx, within the sum,
+  exports.
 
 ## Not done, and open
 

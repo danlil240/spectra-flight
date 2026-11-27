@@ -554,3 +554,39 @@ def test_the_log_is_named_where_its_rotors_cannot_go_to_sih():
 def test_span_text_has_no_negative_zero():
     assert span_text(-0.005301, 4.73894) == "0.0-4.7 s"
     assert span_text(-0.1, 10.9) == "-0.1-10.9 s"
+
+
+# The seven public logs' replay plans as Task 8 of plan 3 recorded them (2026-11-27; the record's
+# "The public logs replayed"): per log and target, the exit code and the segment count (None for
+# exit 2) with what the refusal names. An 8-rotor log has no SIH allocation (C-2); its plan is
+# for Gazebo.
+PUBLIC_PLANS = [
+    ("fifo_unstable_path", "sih", 0, 1, None),  # 0e913883
+    ("quad_log_path", "sih", 0, 20, None),  # 47d788e6
+    ("fifo_clean_path", "sih", 0, 3, None),  # bf15f2d3
+    ("fifo_vibrating_path", "sih", 0, 1, None),  # fe53b4ce
+    ("fifo_octo_quiet_path", "sih", 2, None, "nothing to replay"),  # 5bb11f24
+    ("fifo_octo_quiet_path", "gazebo", 2, None, "nothing to replay"),
+    ("fifo_octo_path", "sih", 2, None, "the log has 8 rotors"),  # e8a25ffb
+    ("fifo_octo_path", "gazebo", 0, 1, None),
+    ("octo_log_path", "sih", 2, None, "the log has 8 rotors"),  # 34d336ff
+    ("octo_log_path", "gazebo", 0, 20, None),
+]
+
+
+@pytest.mark.reallog
+@pytest.mark.parametrize(("log_fixture", "target", "code", "segments", "refusal"), PUBLIC_PLANS)
+def test_the_public_logs_plans(log_fixture, target, code, segments, refusal, request, tmp_path,
+                               capsys):
+    from spectra_flight import cli
+
+    path = request.getfixturevalue(log_fixture)
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", str(path), "--to", target, "--out", str(out),
+                     "--quiet"]) == code
+    if code:
+        assert refusal in capsys.readouterr().err
+        assert not (out / "plan.json").exists()
+        return
+    plan = read_plan(out / "plan.json")
+    assert plan.target == target and len(plan.segments) == segments
