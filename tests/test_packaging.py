@@ -30,8 +30,8 @@ def test_license_and_pyproject_metadata():
     assert project.get("authors") and project.get("classifiers") and project.get("keywords")
     app_deps = project["optional-dependencies"]["app"]
     assert "spectra-plot>=0.4.2; sys_platform == 'linux'" in app_deps
-    sdist_include = data["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]
-    assert "src/" in sdist_include and "LICENSE" in sdist_include
+    sdist_include = data["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]
+    assert "src" in sdist_include and "LICENSE" in sdist_include
     assert not any("spike" in entry for entry in sdist_include)
 
 

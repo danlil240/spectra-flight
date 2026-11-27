@@ -396,6 +396,8 @@ Follow-ups in Spectra: merge the decimated-line fix ([PR 197](https://github.com
 
 After the app shell, show it to a few PX4 users and ask for logs. If nobody wants to try it by the first release, keep it as a personal tool and stop adding scope.
 
+**First release (`0.1.0`) prepared, 2026-11-27** ([design](2026-11-27-first-release-multicopter.md)): pre-release model-optimizer and block-bootstrap fixes landed, `pip` packaging (`spectra-plot>=0.4.2` bundled in `[app]` on Linux), CI and PyPI Trusted Publishing workflows, user guides under `docs/guide/`, `CHANGELOG.md`, and the 2-minute demo script and PX4 forum draft (`docs/release/0.1.0-demo-and-launch.md`) are ready for tagging `v0.1.0`.
+
 Later, in no fixed order: HTML report export, comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made
