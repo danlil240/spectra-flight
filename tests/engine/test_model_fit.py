@@ -447,3 +447,36 @@ def test_predict_takes_v_ref(default_flight):
     higher = predict(samples, geometry, values, v_ref=1.05 * median)
     ratio = np.sqrt(np.mean(higher.predicted["z"] ** 2) / np.mean(at_median.predicted["z"] ** 2))
     assert ratio == pytest.approx(0.95, abs=0.005)
+
+
+# --- outer optimizer and bootstrap robustness (0.1.0 pre-release fixes) --------------------
+
+
+def test_outer_fit_escapes_collapsed_boundary_plane(default_flight, default_fit, monkeypatch):
+    """When Nelder-Mead starts near tau_m = 0 (where exp(-dt / tau_m) is flat), bounded
+    optimization with boundary-escape polish must reach the same interior optimum as the
+    default grid instead of collapsing onto tau_m = 0."""
+    # Seed the coarse grid on the flat tau_m = 0 boundary (the failure mode seen on gz-model-2)
+    monkeypatch.setitem(fit_module._GRID, "tau_d", (0.04, 0.055))
+    monkeypatch.setitem(fit_module._GRID, "tau_m", (0.0, 0.0002))
+    fit = fit_model([default_flight], bootstrap=0)
+    assert fit.values["tau_m"] == pytest.approx(default_fit.values["tau_m"], abs=0.002)
+    assert fit.values["tau_d"] == pytest.approx(default_fit.values["tau_d"], abs=0.002)
+    assert fit.values["lag_total"] == pytest.approx(default_fit.values["lag_total"], abs=0.001)
+    # No small inward step around x_star may achieve a lower cost
+    p = fit_module._Problem([default_flight])
+    p.iv = tuple(fit.method[ch] == "instruments" for ch in ("x", "y", "yaw"))
+    x_star = np.array([fit.values[k] for k in fit_module._OUTER])
+    c0 = float(p.cost(p.solve(x_star)))
+    for d_td, d_tm in ((-0.002, 0.0), (0.002, 0.0), (0.0, -0.002), (0.0, 0.002)):
+        cand = fit_module._clip(x_star + np.array([d_td, d_tm, 0.0, 0.0]))
+        assert float(p.cost(p.solve(cand))) >= c0 - 1e-6
+
+
+def test_outer_fit_keeps_genuine_boundary_optimum():
+    """Review Focus 2: boundary-escape polish must leave a true boundary optimum at 0."""
+    samples, geometry = flight(volt_exp=-1.0, duration_s=120.0)
+    fit = fit_model([(samples, geometry)], bootstrap=0)
+    true = truth(volt_exp=-1.0)
+    assert fit.values["c"] == 0.0
+    assert fit.values["lag_total"] == pytest.approx(true["lag_total"], abs=0.008)

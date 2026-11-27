@@ -123,8 +123,8 @@ _OUTER = ("tau_d", "tau_m", "a", "c")  # indices 0..3 of an outer point
 _A = 2
 _GRID = {"tau_d": (0.0, 0.02, 0.05), "tau_m": (0.01, 0.05, 0.15), "c": (0.5, 1.5)}
 _SCALE = {"tau_d": 0.01, "tau_m": 0.02, "c": 0.3}  # Nelder-Mead's units
-_XATOL = 0.01  # in those units
-_FATOL = 1e-6  # summed log residual
+_XATOL = 1e-3  # in those units
+_FATOL = 1e-8  # summed log residual
 _STEP0 = {"tau_d": 5e-4, "tau_m": 1e-3, "a": 0.01, "c": 0.03}  # first bootstrap stencil
 _STEP_MIN = {"tau_d": 2e-4, "tau_m": 2e-4, "a": 0.003, "c": 0.01}
 _STENCIL_PASSES = 3
@@ -707,6 +707,9 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
     scale = np.array([_SCALE[_OUTER[i]] for i in heavy])
     if not heavy:
         return point(np.zeros(0))
+    lo_z = np.array([BOUNDS[_OUTER[i]][0] for i in heavy]) / scale
+    hi_z = np.array([BOUNDS[_OUTER[i]][1] for i in heavy]) / scale
+    bounds = list(zip(lo_z, hi_z, strict=True))
     best, best_cost = None, math.inf
     for grid_point in itertools.product(*(_GRID[_OUTER[i]] for i in heavy)):
         z = np.asarray(grid_point) / scale
@@ -714,10 +717,38 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
         if value < best_cost:
             best, best_cost = z, value
     steps = np.array([0.5 * (_GRID[_OUTER[i]][1] - _GRID[_OUTER[i]][0]) for i in heavy]) / scale
-    res = minimize(cost, best, method="Nelder-Mead", options={
-        "initial_simplex": np.vstack([best, best + np.diag(steps)]), "xatol": _XATOL,
-        "fatol": _FATOL, "maxiter": 200 * len(heavy)})
-    return point(np.asarray(res.x))
+    simplex = np.clip(np.vstack([best, best + np.diag(steps)]), lo_z, hi_z)
+    res = minimize(cost, best, method="Nelder-Mead", bounds=bounds, options={
+        "initial_simplex": simplex, "xatol": _XATOL, "fatol": _FATOL,
+        "maxiter": 300 * len(heavy)})
+    z_opt, c_opt = np.clip(np.asarray(res.x), lo_z, hi_z), float(res.fun)
+    # Boundary-escape polish: if Nelder-Mead ended at or inside the flat zone near a bound
+    # (e.g. tau_m near 0 where exp(-dt / tau_m) is flat), restart once with an inward simplex.
+    # For (tau_d, tau_m), step along the constant-lag diagonal so the new vertex stays in the
+    # valley instead of climbing the total-lag wall.
+    near_lo = z_opt <= lo_z + 0.05
+    near_hi = z_opt >= hi_z - 0.05
+    if np.any(near_lo | near_hi):
+        delta = np.maximum(0.5 * steps, 0.5)
+        dirs = np.where(near_hi, -delta, np.where(near_lo, delta, 0.25 * np.maximum(steps, 1.0)))
+        polish_simplex = np.vstack([z_opt, z_opt + np.diag(dirs)])
+        if 0 in heavy and 1 in heavy:
+            j_d, j_m = heavy.index(0), heavy.index(1)
+            if near_lo[j_m] and z_opt[j_d] > lo_z[j_d] + 0.05:
+                shift_s = min(0.5 * z_opt[j_d] * scale[j_d], 0.01)
+                polish_simplex[1 + j_m, j_m] = z_opt[j_m] + shift_s / scale[j_m]
+                polish_simplex[1 + j_m, j_d] = z_opt[j_d] - shift_s / scale[j_d]
+            elif near_lo[j_d] and z_opt[j_m] > lo_z[j_m] + 0.05:
+                shift_s = min(0.5 * z_opt[j_m] * scale[j_m], 0.01)
+                polish_simplex[1 + j_d, j_d] = z_opt[j_d] + shift_s / scale[j_d]
+                polish_simplex[1 + j_d, j_m] = z_opt[j_m] - shift_s / scale[j_m]
+        polish_simplex = np.clip(polish_simplex, lo_z, hi_z)
+        res2 = minimize(cost, z_opt, method="Nelder-Mead", bounds=bounds, options={
+            "initial_simplex": polish_simplex, "xatol": _XATOL, "fatol": _FATOL,
+            "maxiter": 300 * len(heavy)})
+        if float(res2.fun) < c_opt:
+            z_opt = np.clip(np.asarray(res2.x), lo_z, hi_z)
+    return point(z_opt)
 
 
 # --- the bootstrap -------------------------------------------------------------------------
