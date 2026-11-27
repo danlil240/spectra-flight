@@ -77,21 +77,25 @@ Exporter = Callable[[ModelFile, ExportOptions], Export]
 
 
 def _lazy(name: str, spec: str) -> Exporter:
-    """An exporter that imports its module on the first call ("module:function")."""
+    """A built-in exporter that imports its module on the first call ("module:function"). The
+    module is spectra-flight's own, so one that fails to load is a bug: RuntimeError (the CLI's
+    internal error, exit 3), not ExportError."""
     module, _, attribute = spec.partition(":")
 
     def call(model: ModelFile, options: ExportOptions) -> Export:
         try:
             function = getattr(importlib.import_module(module), attribute)
         except Exception as error:  # a module that is missing, or that fails as it loads
-            raise _not_loaded(name, error) from error
+            raise RuntimeError(f"the built-in exporter {name!r} could not be loaded: "
+                               f"{type(error).__name__}: {error}") from error
         return function(model, options)
 
     return call
 
 
 def _lazy_point(point) -> Exporter:
-    """An exporter that loads its entry point on the first call."""
+    """A plug-in's exporter that loads its entry point on the first call; one that cannot load
+    is an ExportError (exit 2: the package installed is what cannot be used)."""
 
     def call(model: ModelFile, options: ExportOptions) -> Export:
         try:

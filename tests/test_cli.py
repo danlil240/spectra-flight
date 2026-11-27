@@ -952,6 +952,25 @@ def test_an_exporter_that_cannot_load_exits_2(export_files, tmp_path, monkeypatc
     assert not out.exists()
 
 
+def test_a_built_in_exporter_that_cannot_load_exits_3(export_files, tmp_path, monkeypatch,
+                                                      capsys):
+    """A built-in exporter's module failing to load is spectra-flight's bug: the internal
+    error's exit 3, naming the exporter, not exit 2 (that is for a plug-in's entry point)."""
+    from spectra_flight.engine import export as export_module
+
+    model, _ = export_files
+    monkeypatch.undo()  # the real registry, with the built-in sih pointing at a missing module
+    monkeypatch.setattr(export_module, "entry_points", lambda group: [])
+    monkeypatch.setitem(export_module._BUILTIN, "sih",
+                        "spectra_flight.engine.export.no_such_module_here:export")
+    out = tmp_path / "out"
+    assert cli.main(["export", str(model), "--to", "sih", "--out", str(out)]) == 3
+    err = capsys.readouterr().err
+    assert "internal error" in err and "the built-in exporter 'sih' could not be loaded" in err
+    assert "no_such_module_here" in err
+    assert not out.exists()
+
+
 def test_export_error_exits_2_with_its_text_and_leaves_the_folder(export_files, tmp_path,
                                                                     monkeypatch, capsys):
     from spectra_flight.engine import export as export_module

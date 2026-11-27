@@ -2,7 +2,8 @@
 """The pure helpers of the replay pattern (`fly.py --pattern replay`) and of `run_sitl.sh`'s
 `EXPORT` and `PLAN`: reading a replay plan (`spectra-flight replay-plan`), the setpoint held at
 a time into a segment and its SET_ATTITUDE_TARGET, the command that enters Offboard, the height
-band that ends a segment early, merging parameter files and the flight's time limit.
+band that ends a segment early, merging parameter files, the flight's time limit and a plan's
+rotor count.
 
 It runs inside the PX4 container beside fly.py, where spectra-flight is not installed, and on
 the host for run_sitl.sh: the standard library only.
@@ -12,6 +13,7 @@ the host for run_sitl.sh: the standard library only.
     replay_lib.py target PLAN.json          # the simulator the plan was written for
     replay_lib.py export-target DIR         # the simulator an export was written for
     replay_lib.py export-model DIR          # a Gazebo export's model: the one folder in model/
+    replay_lib.py rotor-count PARAMS        # CA_ROTOR_COUNT of a plan's controller.params
 
 Exit 0, or 2 with the reason on stderr when a file cannot be used.
 """
@@ -164,6 +166,23 @@ def flight_time_s(plan: dict) -> float:
     return TAKEOFF_S + each + RETURN_S + LAND_S
 
 
+def rotor_count(path: str) -> int:
+    """CA_ROTOR_COUNT of a parameter file (a plan's controller.params, which allocates to the
+    log's rotors). ValueError when the file has none, or one that is not a whole number."""
+    for line in merge_params(_read(path)).splitlines():
+        name, value = line.split()
+        if name != "CA_ROTOR_COUNT":
+            continue
+        try:
+            count = float(value)
+        except ValueError:
+            count = math.nan
+        if not count.is_integer() or count < 0:
+            raise ValueError(f"{path}: CA_ROTOR_COUNT {value} is not a whole number")
+        return int(count)
+    raise ValueError(f"{path} has no CA_ROTOR_COUNT")
+
+
 EXPORT_FORMAT = "spectra-flight-export"  # the engine's export/__init__.py; the tests hold both
 
 
@@ -202,8 +221,9 @@ def _read(path: str) -> str:
 
 def main(argv: list[str]) -> int:
     usage = ("usage: replay_lib.py merge FILE [FILE ...] | flight-time PLAN.json | "
-             "target PLAN.json | export-target DIR | export-model DIR")
-    commands = ("merge", "flight-time", "target", "export-target", "export-model")
+             "target PLAN.json | export-target DIR | export-model DIR | rotor-count PARAMS")
+    commands = ("merge", "flight-time", "target", "export-target", "export-model",
+                "rotor-count")
     if len(argv) < 2 or argv[0] not in commands or (
             argv[0] != "merge" and len(argv) != 2):
         print(usage, file=sys.stderr)
@@ -218,6 +238,8 @@ def main(argv: list[str]) -> int:
             print(export_target(argv[1]))
         elif argv[0] == "export-model":
             print(export_model(argv[1]))
+        elif argv[0] == "rotor-count":
+            print(rotor_count(argv[1]))
         else:
             print(load_plan(argv[1])["target"])
     except (OSError, UnicodeDecodeError, ValueError) as exc:

@@ -26,7 +26,9 @@
 # Exit code: spectra-flight's: 0 no check of level fail broken (with PLAN: the replay was
 # flown with its parameters); 1 at least one is; 2 the log, the check file, the parameter
 # file, the export or the plan cannot be used (also: they were written for another simulator than
-# SIM's, or the log does not hold the file's parameters, so PX4 did not take one); 3 an internal error in spectra-flight.
+# SIM's, a Gazebo plan without EXPORT allocates to other than the stock x500's 4 rotors, or the
+# log does not hold the file's parameters, so PX4 did not take one); 3 an internal error in
+# spectra-flight.
 # 4: the simulation or the flight failed, so there is no log to check.
 #
 # The first run clones PX4 and builds px4_sitl into the Docker volume $PX4_VOLUME (about
@@ -115,6 +117,16 @@ if [ -n "$PLAN" ]; then
         say "the plan in $PLAN is for $target; SIM=$SIM flies $want plans" \
             "(replay-plan --to $want, or the SIM that flies $target)"
         exit 2
+    fi
+    # A Gazebo plan allocates to the log's rotors in the log's order; without an export of the
+    # log's vehicle it flies on the stock x500, which has four motors in its own order.
+    if [ "$SIM" = gz ] && [ -z "$EXPORT" ]; then
+        rotors=$("$PYTHON" "$here/replay_lib.py" rotor-count "$PLAN/controller.params") || exit 2
+        if [ "$rotors" != 4 ]; then
+            say "the plan in $PLAN allocates to $rotors rotors (CA_ROTOR_COUNT); the stock x500" \
+                "has 4: fly it with EXPORT, a Gazebo export of the log's vehicle"
+            exit 2
+        fi
     fi
     flight_s=$("$PYTHON" "$here/replay_lib.py" flight-time "$PLAN/plan.json") || exit 2
     FLY_TIMEOUT=${FLY_TIMEOUT:-$((flight_s + 300))}

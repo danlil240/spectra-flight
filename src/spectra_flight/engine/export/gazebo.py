@@ -85,9 +85,10 @@ def _check_inertia(inertia: tuple[float, ...]) -> None:
             raise ExportError(
                 f"the base link's inertia is not a rigid body's, and Gazebo does not load it "
                 f"(\"invalid inertia\"): {names[k]} {_fmt(written[k])} kg m^2 is more than "
-                f"{names[a]} + {names[b]}, {_fmt(written[a])} + {_fmt(written[b])}; the inertia "
-                "comes from the model's eff_x, eff_y, eff_z, thrust_per_kg, mass and "
-                "torque_to_thrust")
+                f"{names[a]} + {names[b]}, {_fmt(written[a])} + {_fmt(written[b])}; the base "
+                "link's inertia is the vehicle's inertia, from the fit's eff_x, eff_y, eff_z, "
+                "thrust_per_kg, mass and torque_to_thrust, after the rotor links' share is "
+                "taken off, so either can be the cause")
 
 
 def model_name(options: ExportOptions, model: ModelFile) -> str:
@@ -210,7 +211,7 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
         param(f"SIM_GZ_EC_MIN{c}", 0.0, "rad/s", source="the model's curve (thrust 0 at 0)")
         param(f"SIM_GZ_EC_MAX{c}", MAX_ROT_VELOCITY, "rad/s", source="maxRotVelocity")
     # A motor idling at 0 rad/s reads to PX4 v1.15.4's Gazebo bridge as an ESC not armed, and
-    # PX4 disarms 0.3 s after arming with the ESC check on (the record's R-44, R-46)
+    # PX4 disarms 0.3 s after arming with the ESC check on (the record's R-44, R-47)
     param("FD_ESCS_EN", 0.0, "", source="assumed")
     assumed.append(Note("ESC check", (
         "FD_ESCS_EN 0: with SIM_GZ_EC_MINn 0 a motor at idle turns at 0 rad/s, which PX4's "

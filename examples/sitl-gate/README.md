@@ -45,8 +45,9 @@ Files here:
   parameter files, the flight's time limit), standard library only.
   `run_sitl.sh` runs it on the host too: `replay_lib.py merge FILE [FILE ...]`,
   `replay_lib.py flight-time PLAN.json`, `replay_lib.py target PLAN.json`,
-  `replay_lib.py export-target DIR` (an export's `target`, from its `manifest.json`) and
-  `replay_lib.py export-model DIR` (a Gazebo export's model: the one folder under `model/`).
+  `replay_lib.py export-target DIR` (an export's `target`, from its `manifest.json`),
+  `replay_lib.py export-model DIR` (a Gazebo export's model: the one folder under `model/`) and
+  `replay_lib.py rotor-count PARAMS` (a plan's `CA_ROTOR_COUNT`).
 - `requirements.txt`: MAVSDK for `fly.py`, installed into the build volume.
 - `checks.yaml`: the checks, with limits set from the runs below.
 - `params/*.params`: one `NAME VALUE` per line. `stock.params` states the PX4 defaults of the
@@ -301,7 +302,9 @@ EXPORT=exports/vehicle PLAN=spike/sitl-logs/plans/stock-1 \
 ```
 
 - `EXPORT=DIR`: the export's `vehicle.params` (`spectra-flight export --to sih`) is applied
-  after the parameter file. `PLAN=DIR`: the plan's `controller.params` (the real vehicle's
+  after the parameter file. The folder must be an export as `spectra-flight export` writes it,
+  with the `manifest.json` that names its simulator: a folder made by hand with only a
+  `vehicle.params` exits 2. `PLAN=DIR`: the plan's `controller.params` (the real vehicle's
   attitude and rate loops and its allocation geometry) is applied after both, `plan.json` and
   `replay_lib.py` are copied in beside `fly.py`, and `fly.py --pattern replay` flies it. With
   either, the files are merged (a later file's value wins, the names in the order first seen)
@@ -446,6 +449,11 @@ SIM=gz EXPORT=spike/sitl-logs/exports/gz-step-2 PLAN=spike/sitl-logs/plans/gz-st
   on `GZ_SIM_RESOURCE_PATH` (PX4 appends its own models after it), and PX4 starts `gz_<name>` on
   airframe 4001 (`replay_lib.py export-model` names the folder). An export or a plan for SIH
   under `SIM=gz`, or a Gazebo one under `SIM=sih`, exits 2 naming both, before Docker starts.
+- A Gazebo plan's `controller.params` allocates to the log's rotors in the log's order, so it
+  flies on a Gazebo export of the log's vehicle (`EXPORT`). Without `EXPORT` it flies on the
+  stock x500: a plan whose `CA_ROTOR_COUNT` is not 4 exits 2 naming the count and the x500,
+  before Docker starts (`replay_lib.py rotor-count`), and a plan of 4 rotors flies right only
+  when they are the x500's in its layout and order.
 - The gate's checks were set on SIH and pass on the x500 too (`gz-stock-1`: Hover hold 0.051 m,
   Mission tracking 0.321 m, no rate overshoot or oscillation, every command answered).
 - The x500's own thrust curve is `(0.15 + 0.85·u)²` of full thrust (`SIM_GZ_EC_MINn` 150 rad/s,

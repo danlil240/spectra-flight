@@ -36,6 +36,7 @@ from .analyzers.base import AnalysisContext
 from .analyzers.drag.samples import min_height, stacked
 from .analyzers.model.samples import saturated_spans
 from .export import ExportError
+from .export.gazebo import MAX_ROTORS as GAZEBO_MAX_ROTORS
 from .export.sih import SIH_SLOTS, sih_slots
 from .formatting import sig6, text6
 from .model_file import write_text_atomic
@@ -487,8 +488,11 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
     was changed or left out. For `sih` each of the log's rotors goes to SIH's slot in its
     quadrant, without KM (the SIH airframe's spins are fixed in its code; ReplayError for a
     layout that is not one rotor per quadrant); for any other target (`gazebo`) the log's own
-    order with KM, and CA_ROTOR_COUNT, so any rotor count flies. Never the simulator's
-    physics (SIH_*, SIM_*) or THR_MDL_FAC: those belong to the export."""
+    order with KM, and CA_ROTOR_COUNT, so any rotor count flies; for `gazebo` at most the 8
+    motor outputs of PX4 v1.15.4's Gazebo (ReplayError beyond), with a note that the plan
+    flies on a Gazebo export of the log's vehicle, the stock x500 having its own four rotors in
+    its own order. Never the simulator's physics (SIH_*, SIM_*) or THR_MDL_FAC: those belong
+    to the export."""
     values: dict[str, float] = {}
     notes: list[str] = []
     for name in sorted(params):
@@ -525,6 +529,10 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
             + (f"; rotor {', '.join(moved)}" if moved else "")
             + "; CA_ROTORn_KM stays the SIH airframe's")
     else:
+        if target == "gazebo" and len(rotors) > GAZEBO_MAX_ROTORS:
+            raise ReplayError(
+                f"Gazebo in {TARGET_VERSION} has {GAZEBO_MAX_ROTORS} motor outputs "
+                f"(SIM_GZ_EC_FUNC1 to {GAZEBO_MAX_ROTORS}): the log has {len(rotors)} rotors")
         values["CA_ROTOR_COUNT"] = float(len(rotors))
         for i, (x, y) in enumerate(rotors):
             values[f"CA_ROTOR{i}_PX"] = float(x)
@@ -532,6 +540,12 @@ def controller_params(params: Mapping[str, float], geometry: RotorGeometry, targ
             km = params.get(f"CA_ROTOR{i}_KM")
             if km is not None and math.isfinite(km):
                 values[f"CA_ROTOR{i}_KM"] = float(km)
+        if target == "gazebo":
+            notes.append(
+                f"CA_ROTOR_COUNT {len(rotors)} and CA_ROTORn_PX/PY/KM are the log's rotors in "
+                "the log's order: the plan flies on a Gazebo export of this log's vehicle "
+                "(run_sitl.sh's EXPORT), and on the stock x500 only when the log's rotors are "
+                "the x500's layout and order")
     return values, notes
 
 

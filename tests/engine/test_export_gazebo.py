@@ -239,7 +239,7 @@ def test_the_parameters_are_a_gate_parameter_file():
 def test_the_esc_check_is_off_for_a_motor_that_idles_at_zero():
     """SIM_GZ_EC_MINn 0 idles a motor at zero speed, which PX4 v1.15.4's Gazebo bridge reports
     as an ESC not armed: with the ESC check on, PX4 disarms right after arming (the record's
-    R-44 and R-46: spike/sitl-logs/gz-model, gz-export-arming). The export turns it off and
+    R-44 and R-47: spike/sitl-logs/gz-model, gz-export-arming). The export turns it off and
     says so."""
     result = export(_x500(), ExportOptions())
     p = _params(result)
@@ -346,6 +346,10 @@ def test_an_inertia_gazebo_cannot_load_is_refused():
     with pytest.raises(ExportError, match=r"iyy 0\.0995984 kg m\^2 is more than ixx \+ izz, "
                        r"0\.0245984 \+ 0\.0291984") as e:
         export(model, ExportOptions())
-    assert "invalid inertia" in str(e.value) and "eff_x, eff_y, eff_z" in str(e.value)
+    said = str(e.value)
+    assert "invalid inertia" in said
+    # either cause: the fit's inertia, or what is left of it once the rotor links' is taken off
+    assert ("the vehicle's inertia, from the fit's eff_x, eff_y, eff_z, thrust_per_kg, mass and "
+            "torque_to_thrust, after the rotor links' share is taken off") in said
     # iyy twice ixx (0.05, under ixx + izz 0.055) exports
     export(_model(eff_y=_ident(100.0)), ExportOptions())

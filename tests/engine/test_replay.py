@@ -289,6 +289,65 @@ def test_replay_plan_to_gazebo_writes_an_octorotor_in_the_logs_order(tmp_path, m
     assert "CA_ROTOR8_PX" not in values
 
 
+def test_a_gazebo_plan_names_the_vehicle_it_flies_on(tmp_path, hover_log):
+    """A Gazebo plan's allocation is the log's rotors in the log's order: it flies on a Gazebo
+    export of the log's vehicle, and on the stock x500 only when the rotors are the x500's. Every
+    `--to gazebo` plan says so in its controller notes (and so in controller.params); an SIH
+    plan, whose rotors go to SIH's slots, does not."""
+    params = _rotor_params([(0.2, 0.0, 0.05), (-0.2, 0.0, 0.05), (0.0, 0.2, -0.05),
+                            (0.0, -0.2, -0.05)])
+    _, notes = controller_params(params, rotor_geometry(params, None), "gazebo")
+    said = [n for n in notes if "x500" in n]
+    assert len(said) == 1, notes
+    assert "Gazebo export of this log's vehicle" in said[0] and "EXPORT" in said[0]
+    assert "only when the log's rotors are the x500's layout and order" in said[0]
+    values, notes = controller_params(params, rotor_geometry(params, None), "gazebo")
+    write_plan(dataclasses.replace(_plan(hover_log), target="gazebo", controller_notes=notes),
+               values, tmp_path / "out")
+    text = (tmp_path / "out" / "controller.params").read_text(encoding="utf-8")
+    assert f"# {said[0]}" in text.splitlines()
+    sih = _rotor_params([(0.13, 0.22, 0.05), (-0.13, -0.22, 0.05), (0.13, -0.22, -0.05),
+                         (-0.13, 0.22, -0.05)])
+    _, notes = controller_params(sih, rotor_geometry(sih, None), "sih")
+    assert not [n for n in notes if "x500" in n]
+
+
+def test_a_log_with_more_rotors_than_gazebo_has_outputs_cannot_go_to_gazebo(tmp_path,
+                                                                           monkeypatch, capsys):
+    """PX4 v1.15.4's Gazebo has 8 motor outputs (SIM_GZ_EC_FUNC1 to 8), as the Gazebo exporter
+    says: `replay-plan --to gazebo` of a 10-rotor log exits 2 naming both counts, and writes
+    nothing; 8 rotors still go."""
+    from spectra_flight import cli
+    from spectra_flight.engine import pipeline
+
+    rotors = [(0.25 * math.cos(k * math.pi / 5 + 0.3), 0.25 * math.sin(k * math.pi / 5 + 0.3),
+               0.05 * (-1) ** k) for k in range(10)]
+    params = {**_rotor_params(rotors), "CA_ROTOR_COUNT": 10.0}
+    with pytest.raises(ReplayError, match="the log has 10 rotors") as refused:
+        controller_params(params, rotor_geometry(params, None), "gazebo")
+    assert "8 motor outputs" in str(refused.value) and "PX4 v1.15.4" in str(refused.value)
+    eight = {**_rotor_params(rotors[:8]), "CA_ROTOR_COUNT": 8.0}
+    values, _ = controller_params(eight, rotor_geometry(eight, None), "gazebo")
+    assert values["CA_ROTOR_COUNT"] == 8.0
+
+    angles = [0.3 + k * math.pi / 5 for k in range(10)]
+    log = model_flight_log(positions=tuple((round(0.25 * math.cos(a), 4),
+                                            round(0.25 * math.sin(a), 4)) for a in angles),
+                           spins=tuple((-1) ** k for k in range(10)), mass_kg=2.5,
+                           duration_s=60.0)
+    assert log.params["CA_ROTOR_COUNT"] == 10.0
+    path = tmp_path / "deca.ulg"
+    path.write_bytes(b"deca")
+    monkeypatch.setattr(pipeline, "load_ulog",
+                        lambda p, topics=None: dataclasses.replace(log, path=p))
+    out = tmp_path / "plan"
+    assert cli.main(["replay-plan", str(path), "--to", "gazebo", "--out", str(out),
+                     "--quiet"]) == 2
+    err = capsys.readouterr().err
+    assert "the log has 10 rotors" in err and "8 motor outputs" in err
+    assert not out.exists()
+
+
 PLAN_KEYS = ["format", "version", "engine_version", "log", "sha256", "target", "sample_hz",
              "fit_min_height_m", "segments", "skipped", "notes", "controller_notes"]
 SEGMENT_KEYS = ["t0", "t1", "heading_deg", "min_height_m", "roll_deg", "pitch_deg", "yaw_deg",

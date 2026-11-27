@@ -671,9 +671,13 @@ PX4's attitude controller was given, and the collective thrust) and `controller.
 log's attitude and rate loop parameters and its allocation geometry, in the target's rotor
 order; `MC_BAT_SCALE_EN` 0). A segment that went under the fit's 3 m is flown and compared on
 attitude and rates, and kept out of the thrust fit (ground effect is in its thrust). It takes
-no model: a plan belongs to a log, and the same plan flies on the stock simulator and on any
-export. `--to sih` needs a quadrotor with one rotor in each quadrant; `--to gazebo` takes any
-rotor count. On the SIH flight `stock-1`:
+no model: a plan belongs to a log. `--to sih` needs a quadrotor with one rotor in each quadrant,
+moved into SIH's slots, and the plan flies on the stock SIH vehicle and on any SIH export.
+`--to gazebo` takes up to eight rotors (PX4 v1.15.4's Gazebo outputs) and keeps the log's own
+order, so the plan flies on a Gazebo export of the log's vehicle (the gate's `EXPORT`), and on
+the stock x500 only when the log's rotors are the x500's layout and order; the plan's notes say
+so, and the gate refuses a plan for other than four rotors on the x500 (exit 2). On the SIH
+flight `stock-1`:
 
 ```
 $ spectra-flight replay-plan spike/sitl-logs/stock-1/flight.ulg --to sih --out spike/sitl-logs/readme-outputs/plan-stock-1

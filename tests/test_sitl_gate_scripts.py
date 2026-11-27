@@ -313,6 +313,74 @@ def test_run_sitl_refuses_the_wrong_simulator(tmp_path):
     assert not mark.exists()
 
 
+def test_replay_lib_reads_a_plans_rotor_count(tmp_path):
+    script = str(GATE / "replay_lib.py")
+
+    def run(*args):
+        return subprocess.run([sys.executable, script, *args], capture_output=True)
+
+    params = tmp_path / "controller.params"
+    params.write_text("# notes\nMC_ROLLRATE_P 0.15\nCA_ROTOR_COUNT 8\nCA_ROTOR0_PX 0.2\n",
+                      encoding="utf-8")
+    count = run("rotor-count", str(params))
+    assert count.returncode == 0 and count.stdout == b"8\n"
+    params.write_text("MC_ROLLRATE_P 0.15\n", encoding="utf-8")
+    none = run("rotor-count", str(params))
+    assert none.returncode == 2 and b"CA_ROTOR_COUNT" in none.stderr
+    params.write_text("CA_ROTOR_COUNT 4.5\n", encoding="utf-8")
+    assert run("rotor-count", str(params)).returncode == 2
+    assert run("rotor-count", str(tmp_path / "none.params")).returncode == 2
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="no sh on the PATH")
+def test_run_sitl_refuses_a_gazebo_plan_the_x500_cannot_fly(tmp_path):
+    """A Gazebo plan's allocation is the log's rotors in the log's order. Under SIM=gz with no
+    EXPORT the stock x500 flies it, with its four motors: a plan whose CA_ROTOR_COUNT is not 4
+    exits 2 naming the count and the x500, before docker is called (a stub that fails and
+    leaves a mark). A plan of 4 rotors, or one flown on a Gazebo export, goes on to docker."""
+    import os
+
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    mark = tmp_path / "docker-called"
+    (stub / "docker").write_text(f'#!/bin/sh\necho "$@" >> "{mark.as_posix()}"\nexit 1\n',
+                                 encoding="utf-8", newline="\n")
+    (stub / "docker").chmod(0o755)
+    env = dict(os.environ, PATH=str(stub) + os.pathsep + os.environ.get("PATH", ""),
+               PYTHON=Path(sys.executable).as_posix(), SPECTRA_FLIGHT="false", SIM="gz")
+    for key in ("EXPORT", "PLAN", "FLY_ARGS", "VEHICLE"):
+        env.pop(key, None)
+    params = (GATE / "params" / "stock.params").as_posix()
+
+    def plan(name: str, rotors: int) -> Path:
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / "plan.json").write_text(json.dumps(_plan(target="gazebo")), encoding="utf-8")
+        (folder / "controller.params").write_text(
+            f"# notes\nMC_ROLLRATE_P 0.15\nCA_ROTOR_COUNT {rotors}\n", encoding="utf-8")
+        return folder
+
+    def run(n: int, **changes) -> subprocess.CompletedProcess:
+        out = tmp_path / f"out{n}"
+        return subprocess.run(["sh", (GATE / "run_sitl.sh").as_posix(), params, out.as_posix()],
+                              env=dict(env, **changes), capture_output=True, text=True)
+
+    for n, rotors in enumerate((8, 6, 3)):
+        result = run(n, PLAN=plan(f"plan{rotors}", rotors).as_posix())
+        said = result.stdout + result.stderr
+        assert result.returncode == 2, (rotors, said)
+        assert f"{rotors} rotors" in said and "x500" in said, (rotors, said)
+        assert not mark.exists(), (rotors, mark.read_text())
+    quad = run(10, PLAN=plan("plan4", 4).as_posix())
+    assert quad.returncode == 4, quad.stdout + quad.stderr  # docker's stub fails
+    assert mark.exists()
+    mark.unlink()
+    gz_export = _export_dir(tmp_path / "gz-export", "gazebo", ("octo_fit",))
+    exported = run(11, PLAN=(tmp_path / "plan8").as_posix(), EXPORT=gz_export.as_posix())
+    assert exported.returncode == 4, exported.stdout + exported.stderr
+    assert mark.exists()
+
+
 # run_sitl.sh's rule for a parameter line (its awk, after "# ..." and a CR are dropped): a NAME
 # of capitals, digits and _, and a VALUE that is a number. Stated once here; the script is the
 # authority, and this test fails if the engine writes what it refuses.

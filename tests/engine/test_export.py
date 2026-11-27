@@ -411,7 +411,18 @@ def test_an_exporter_that_cannot_load_is_an_export_error(monkeypatch, model_path
                                           "sphera_missing"):
         write_export(read_model_file(model_path), model_path, "sphera", ExportOptions(), out)
     assert not out.exists()
+
+
+def test_a_built_in_exporter_that_cannot_load_is_a_bug(monkeypatch, model_path, tmp_path):
+    """A built-in exporter (sih, gazebo) is spectra-flight's own module: one that fails to load
+    is a bug, not an ExportError (which the CLI reports as an unusable file, exit 2)."""
+    from spectra_flight.engine.model_file import read_model_file
+
     monkeypatch.setattr(export_module, "entry_points", lambda group: [])
-    monkeypatch.setitem(export_module._BUILTIN, "sih", "no_such_module_here:export")
-    with pytest.raises(ExportError, match="the exporter 'sih' could not be loaded"):
+    monkeypatch.setitem(export_module._BUILTIN, "sih",
+                        "spectra_flight.engine.export.no_such_module_here:export")
+    out = tmp_path / "out"
+    with pytest.raises(Exception, match="the built-in exporter 'sih' could not be loaded: "
+                                        "ModuleNotFoundError") as raised:
         write_export(read_model_file(model_path), model_path, "sih", ExportOptions(), out)
+    assert not isinstance(raised.value, ExportError)
