@@ -1093,7 +1093,8 @@ def test_replay_plan_writes_the_plan_and_the_parameters(replay_logs, tmp_path, c
     assert "plan.json" in text and "controller.params" in text
     assert "9.2 s" in text and "15.0 s" in text  # the first segment: its start and length
     assert "below 1 m: taking off or landing" in text
-    assert "2 of 7 segments go under the fit's 3 m: their thrust is not judged" in text
+    assert "2 of 7 segments go under 3 m: their thrust is not judged" in text
+    assert text.count("segments go under") == 1
     assert "lowest" in text and "1.0 m" in text
     assert "on the ground" in text  # a skipped stretch
     assert "CA_ROTOR" in text  # the notes

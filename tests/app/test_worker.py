@@ -247,13 +247,14 @@ def test_real_cli_run_then_cache_reuse(qtbot, quad_log_path, tmp_path):
 
 # --- development cache invalidation ------------------------------------------------------------
 def test_engine_fingerprint_is_stable_and_only_for_dev_versions(monkeypatch):
-    worker_module.engine_fingerprint.cache_clear()
-    first = worker_module.engine_fingerprint()
-    assert first == worker_module.engine_fingerprint()
-    assert len(first) == 12 and int(first, 16) >= 0
-    monkeypatch.setattr(worker_module, "__version__", "1.2.3")
+    monkeypatch.setattr(worker_module, "__version__", "0.1.0.dev0")
     worker_module.engine_fingerprint.cache_clear()
     try:
+        first = worker_module.engine_fingerprint()
+        assert first == worker_module.engine_fingerprint()
+        assert len(first) == 12 and int(first, 16) >= 0
+        monkeypatch.setattr(worker_module, "__version__", "0.1.0")
+        worker_module.engine_fingerprint.cache_clear()
         assert worker_module.engine_fingerprint() == ""
     finally:
         monkeypatch.undo()

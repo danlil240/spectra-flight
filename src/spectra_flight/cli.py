@@ -612,12 +612,10 @@ def _export(args: argparse.Namespace) -> int:
 
 def format_replay(plan: Plan, out_dir: Path) -> list[str]:
     """The plain-text report of a replay plan: the files written, the segments (start, length,
-    lowest height), how many go under the fit's height, the skipped stretches, and the plan's
-    notes and those on the controller parameters."""
+    lowest height), the skipped stretches, and the plan's notes and those on the controller
+    parameters."""
     seconds = sum(len(s.roll_deg) for s in plan.segments) / plan.sample_hz
     count = f"{len(plan.segments)} segment{'s' if len(plan.segments) != 1 else ''}"
-    under = sum(1 for s in plan.segments
-                if s.min_height_m is not None and s.min_height_m < plan.fit_min_height_m)
     lines = [f"Replay plan: {out_dir} ({count}, {seconds:.1f} s, from {plan.log}, for "
              f"{plan.target})", "Files", f"  {out_dir / 'plan.json'}",
              f"  {out_dir / 'controller.params'}", "", "Segments"]
@@ -626,8 +624,6 @@ def format_replay(plan: Plan, out_dir: Path) -> list[str]:
               "-" if s.min_height_m is None else f"{s.min_height_m:.1f} m")
              for s in plan.segments]
     lines += ["  " + line for line in _table(rows)]
-    lines += [f"  {under} of {len(plan.segments)} segments go under the fit's "
-              f"{plan.fit_min_height_m:g} m: their thrust is not judged"]
     lines += ["", "Skipped"]
     lines += [f"  {span_text(s['t0'], s['t1'])}  {s['reason']}" for s in plan.skipped] or [
         "  nothing"]
