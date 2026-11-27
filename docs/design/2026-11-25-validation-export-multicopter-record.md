@@ -2193,12 +2193,18 @@ open on purpose.
   delay; "the interval is 1824 % of the value wide") and `gz-export-model` (point 28.1 ms, on
   an export whose motors have the model's one lag) do not, while the steps or the doublets of
   each run alone give 23 to 28 ms (R-46, `probe.py`); the Gazebo export rests on the one flight
-  that gave it. On this machine (numpy 2.5.5, scipy 1.18.1)
-  `test_stock_1_gives_the_thrust_and_grades_the_rest` fails, on plan 2's code as on this plan's:
-  `stock-1`'s fit grades thrust C, the lag none, and the effectiveness and damping C, where the
-  test pins C, B, A, A, B, A, A, B, with the note "the bootstrap search's edge cut short
-  tau_d". The bootstrap is seeded, so it is the libraries, not chance; the versions on the
-  machine the grades were pinned on were not compared. And `34d336ff`'s lag prints an interval,
+  that gave it. On the machine the third plan was built on (an i9-12900K; numpy 2.5.5, scipy
+  1.18.1) `test_stock_1_gives_the_thrust_and_grades_the_rest` fails, on plan 2's code as on this
+  plan's: `stock-1`'s fit grades thrust C, the lag none, and the effectiveness and damping C,
+  where the test pins C, B, A, A, B, A, A, B, with the note "the bootstrap search's edge cut
+  short tau_d". The bootstrap is seeded, so it is not chance. 2026-11-27, checked on the machine
+  the grades were pinned on (a Ryzen 9 9950X3D): the test passes there at `81f347b` with the
+  same Python 3.12.10, numpy 2.5.5 and scipy 1.18.1 (OpenBLAS 0.3.34), so it is not the
+  libraries' versions either. What differs is the processor. OpenBLAS picks its kernels by
+  processor (SkylakeX's on the Ryzen; the 12900K's were not read), so the likely cause is
+  rounding that differs between kernels and moves a resample across the search's edge. Not
+  confirmed: forcing another kernel on the Ryzen (`OPENBLAS_CORETYPE`) crashes in OpenBLAS. As
+  it stands, `stock-1`'s grades depend on the machine that fits it. And `34d336ff`'s lag prints an interval,
   35.851 to 35.942 ms, that does not hold its value, 35.792 ms (Task 8): found, not looked into.
 - **One grade table for every axis and regime** (C-8). The changed model still grades C in eight
   regime sets (roll in "other" and one hover, yaw in hover and one "other"), and `stock-1`'s
