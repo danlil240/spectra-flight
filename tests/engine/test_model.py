@@ -184,20 +184,30 @@ def test_no_thrust_curve_proposal_without_steps_or_doublets():
     results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False,
                                               gyro_feedback_noise=0.0),
                              analyzers=[model.ANALYZER])
-    assert results.proposals == {}
+    assert "THR_MDL_FAC" not in results.proposals
     (fac,) = [n for n in results.proposal_notes if n.startswith("THR_MDL_FAC")]
     assert fac.startswith("THR_MDL_FAC not proposed") and "held at the autopilot's value" in fac
-    # the thrust per kg grades C here: MPC_THR_HOVER is withheld, with the reason
-    assert results.model["thrust_per_kg"]["grade"] == "C"
-    (hover,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER")]
-    assert hover.startswith("MPC_THR_HOVER not proposed (only at grade A or B): the thrust per "
-                            "kg is graded C")
+    # hover still fixes thrust_per_kg cleanly (grade B), so MPC_THR_HOVER is proposed
+    assert results.model["thrust_per_kg"]["grade"] in ("A", "B")
+    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(0.5, abs=0.02)
     # the thrust finding's span and the held a's are one number, said the same way
     said = re.search(r"the summed command spanned (\d\.\d\d) of its range per rotor \(1st to "
                      r"99th percentile\)", by_id(results)["model.thrust"].detail, re.IGNORECASE)
     held = re.search(r"the summed command spans (\d\.\d\d) of its range per rotor \(1st to "
                      r"99th percentile\), 0\.40 needed", results.model["a"]["note"])
     assert said and held and said[1] == held[1]
+
+
+def test_mpc_thr_hover_withheld_when_thrust_grades_c():
+    # High specific-force noise lowers z-channel R^2 below B's 0.6 floor -> grade C -> withheld
+    results, _ = analyze_log(model_flight_log(doublets=False, vertical_steps=False,
+                                              gyro_feedback_noise=0.0, fz_noise=2.0),
+                             analyzers=[model.ANALYZER])
+    assert results.model["thrust_per_kg"]["grade"] == "C"
+    assert "MPC_THR_HOVER" not in results.proposals
+    (hover,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER")]
+    assert hover.startswith("MPC_THR_HOVER not proposed (only at grade A or B): the thrust per "
+                            "kg is graded C")
 
 
 def test_no_doublets_says_what_to_fly_and_where_the_lag_comes_from():

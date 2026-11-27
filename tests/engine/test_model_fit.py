@@ -480,3 +480,37 @@ def test_outer_fit_keeps_genuine_boundary_optimum():
     true = truth(volt_exp=-1.0)
     assert fit.values["c"] == 0.0
     assert fit.values["lag_total"] == pytest.approx(true["lag_total"], abs=0.008)
+
+
+def test_bootstrap_never_exits_early_while_edge_flag_is_set(
+    default_flight, default_fit, monkeypatch
+):
+    """Review Focus 1: when (3.0 * step) / step rounds to 2.9999999999999996 < 3.0 in IEEE 754,
+    _bootstrap must keep expanding instead of breaking while resamples still hit the edge."""
+    # Pick a step on tau_d where ~10-20 % of resamples hit the edge (so 2*std < 3, forcing
+    # wanted = 3.0 * step) and where (3.0 * step) / step < 3.0 in IEEE 754.
+    lo, hi = default_fit.intervals["tau_d"]
+    target = (hi - lo) / 8.0  # ~0.4 sigma: enough edge hits to set low|high, 2*std < 3
+    step0 = next(target + k * 1e-7 for k in range(1000)
+                 if (3.0 * (target + k * 1e-7)) / (target + k * 1e-7) < 3.0)
+    assert (3.0 * step0) / step0 < 3.0
+    p = fit_module._Problem([default_flight])
+    p.iv = (True, True, True)
+    x_star = np.array([default_fit.values[k] for k in fit_module._OUTER])
+    weights = fit_module._resample_weights(p, 40, np.random.default_rng(0))
+    # Only tau_d free with that step0 so no other dimension's ratio rescues the early exit
+    monkeypatch.setitem(fit_module._STEP0, "tau_d", step0)
+    monkeypatch.setitem(fit_module._STEP_MIN, "tau_d", step0 / 10.0)
+    _, cut = fit_module._bootstrap(p, x_star, [0], weights, ["thrust_per_kg"])
+    assert cut == {}, cut
+
+
+def test_bootstrap_at_zero_tau_m_includes_zero_in_interval():
+    """Review Focus 3: at tau_m = 0 (where exp(-dt / tau_m) is flat to all orders), fitting a
+    parabola on a boundary-shifted stencil must not fabricate a strictly positive lower bound."""
+    samples, geometry = flight(tau_d=0.004, tau_m=0.0, gyro_feedback_noise=0.0, duration_s=120.0)
+    fit = fit_model([(samples, geometry)], bootstrap=40, seed=0)
+    assert fit.values["tau_m"] == 0.0, fit.values["tau_m"]
+    lo, hi = fit.intervals["tau_m"]
+    assert lo == 0.0 and lo <= fit.values["tau_m"] <= hi, (fit.values["tau_m"], (lo, hi))
+    assert "tau_m" in fit.at_bound

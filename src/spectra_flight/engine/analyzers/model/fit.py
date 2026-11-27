@@ -127,7 +127,7 @@ _XATOL = 1e-3  # in those units
 _FATOL = 1e-8  # summed log residual
 _STEP0 = {"tau_d": 5e-4, "tau_m": 1e-3, "a": 0.01, "c": 0.03}  # first bootstrap stencil
 _STEP_MIN = {"tau_d": 2e-4, "tau_m": 2e-4, "a": 0.003, "c": 0.01}
-_STENCIL_PASSES = 3
+_STENCIL_PASSES = 5
 _AT_REACH = 0.05  # a larger share of resample optima at the search's reach widens the stencil
 _LAG_LIMIT = 500.0  # the lag scan restarts its reference before exp() of this
 _NO_LAG = 40.0  # dt / tau_m beyond which the lag keeps nothing of its state (e^-40)
@@ -748,7 +748,14 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
             "maxiter": 300 * len(heavy)})
         if float(res2.fun) < c_opt:
             z_opt = np.clip(np.asarray(res2.x), lo_z, hi_z)
-    return point(z_opt)
+    out = point(z_opt)
+    # Any tau_m inside _lag's _NO_LAG dead zone (dt / tau_m > _NO_LAG) is bit-for-bit identical
+    # to tau_m = 0; canonicalize to exact 0 so it matches the lower bound and its interval.
+    if 1 in heavy and out[1] > 0.0:
+        dt_min = min((float(np.min(np.diff(f.t))) for f in p.flights if f.n > 1), default=0.0)
+        if dt_min > 0.0 and dt_min / out[1] > _NO_LAG:
+            out[1] = 0.0
+    return out
 
 
 # --- the bootstrap -------------------------------------------------------------------------
@@ -822,8 +829,15 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
     lower = np.array([BOUNDS[_OUTER[i]][0] for i in free])
     upper = np.array([BOUNDS[_OUTER[i]][1] for i in free])
     floor = np.array([_STEP_MIN[_OUTER[i]] for i in free])
+    max_step = (upper - lower) / 2.0
+    # Near tau_m = 0, exp(-dt / tau_m) is flat to all orders inside tau_m << dt: keep the
+    # stencil step out of that dead zone so the lag's curvature is actually resolved.
+    dt_max = max((float(np.median(np.diff(f.t))) for f in p.flights if f.n > 1), default=0.0)
+    if 1 in free and dt_max > 0.0 and x_star[1] < dt_max:
+        j_m = free.index(1)
+        floor[j_m] = max(floor[j_m], 0.25 * dt_max)
     for attempt in range(_STENCIL_PASSES):
-        step = np.clip(step, floor, (upper - lower) / 2.0)
+        step = np.clip(step, floor, max_step)
         xs, s, first = _stencil(x_star, step, free)
         sols = []
         sums: dict[tuple, tuple] = {}
@@ -844,12 +858,34 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
             return {k: nothing for k in [*(_OUTER[i] for i in free), *keys]}, {}
         opt = np.full((len(weights), d), np.nan)
         opt[ok] = [_quadratic_minimum(c, d, lo, hi) for c in costs[ok] @ pinv.T]
+        # When x_star itself sits on the lower bound (so the stencil is [lower, lower+step,
+        # lower+2*step]), a super-quadratic monotone rise (like exp(-dt / tau_m) at tau_m = 0)
+        # gives a parabola a fake interior minimum in (0, 1); snap those back to the lower bound.
+        at_lo_stencil = [j for j in range(d) if x_star[free[j]] <= lower[j] + 1e-9]
+        if at_lo_stencil:
+            grid = costs[ok].reshape(-1, *(3,) * d)
+            opt_ok = opt[ok]
+            idx = np.clip(np.rint(opt_ok - first).astype(int), 0, 2)
+            rows_idx = np.arange(len(opt_ok))
+            levels = np.arange(3)[None, :]
+            for j in at_lo_stencil:
+                cand = (opt_ok[:, j] > first[j]) & (opt_ok[:, j] < first[j] + 1.0)
+                if not np.any(cand):
+                    continue
+                sel = tuple(levels if k == j else idx[cand, k][:, None] for k in range(d))
+                c_slice = grid[(rows_idx[cand][:, None], *sel)]  # (n_cand, 3)
+                monotone = (c_slice[:, 0] <= c_slice[:, 1]) & (c_slice[:, 1] <= c_slice[:, 2])
+                if np.any(monotone):
+                    opt_ok[np.flatnonzero(cand)[monotone], j] = first[j]
+            opt[ok] = opt_ok
         low = np.mean((opt[ok] <= lo + 1e-6) & (lo > lo_b), axis=0) > _AT_REACH
         high = np.mean((opt[ok] >= hi - 1e-6) & (hi < hi_b), axis=0) > _AT_REACH
-        wanted = np.clip(2.0 * opt[ok].std(axis=0) * step, floor, (upper - lower) / 2.0)
-        wanted = np.where(low | high, np.maximum(wanted, 3.0 * step), wanted)
-        ratio = wanted / step
-        if attempt == _STENCIL_PASSES - 1 or np.all((ratio > 1 / 3) & (ratio < 3)):
+        at_edge = low | high
+        can_grow = at_edge & (step < max_step * (1.0 - 1e-9))
+        wanted = np.clip(2.0 * opt[ok].std(axis=0) * step, floor, max_step)
+        wanted = np.where(at_edge, np.minimum(np.maximum(wanted, 3.0 * step), max_step), wanted)
+        settled = np.all((wanted >= step * (1.0 / 3.0 + 1e-6)) & (wanted <= step * (3.0 - 1e-6)))
+        if attempt == _STENCIL_PASSES - 1 or (not np.any(can_grow) and settled):
             break
         step = wanted
     basis = _basis(opt)  # (count, q)
