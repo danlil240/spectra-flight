@@ -65,8 +65,10 @@ def load_spectra() -> ModuleType:
             raise SpectraNotFound(
                 "Spectra was not found. Looked at:\n  - "
                 + "\n  - ".join(tried)
-                + "\nSet SPECTRA_ROOT to a Spectra checkout that has its embed library built "
-                "(and optionally SPECTRA_EMBED_LIB to the library file)."
+                + '\nOn Linux: install with pip install "spectra-flight[app]".\n'
+                + "On Windows/macOS or from source: set SPECTRA_ROOT to a Spectra checkout that "
+                "has its embed library built (and optionally SPECTRA_EMBED_LIB to the library "
+                "file)."
             )
         os.environ.setdefault("SPECTRA_EMBED_LIB", str(lib))
         python_dir = str(root / "python")

@@ -4,11 +4,34 @@ build-backend = "hatchling.build"
 
 [project]
 name = "spectra-flight"
-version = "0.1.0.dev0"
+dynamic = ["version"]
 description = "PX4 flight log analysis: saved checks, findings with evidence, and an identified vehicle model"
 readme = "README.md"
 license = { text = "MIT" }
+authors = [{ name = "Daniel Lilintal" }]
 requires-python = ">=3.10"
+keywords = [
+    "px4",
+    "ulog",
+    "drone",
+    "multicopter",
+    "flight-analysis",
+    "system-identification",
+    "gazebo",
+    "pid-tuning",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
@@ -16,11 +39,22 @@ dependencies = [
     "pyyaml>=6.0",
 ]
 
+[project.urls]
+Homepage = "https://github.com/danlil240/spectra-flight"
+Repository = "https://github.com/danlil240/spectra-flight"
+Issues = "https://github.com/danlil240/spectra-flight/issues"
+Documentation = "https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md"
+Changelog = "https://github.com/danlil240/spectra-flight/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
-# spectra-plot is not listed: until a Windows build of its embed library is
-# published, the app finds Spectra through SPECTRA_ROOT (see app/spectra_loader.py).
-app = ["PySide6>=6.6", "flatbuffers"]
-dev = ["pytest>=7", "pytest-qt>=4", "ruff"]
+# On Linux, spectra-plot>=0.4.2 ships libspectra_embed.so inside the wheel. On Windows/macOS,
+# point SPECTRA_ROOT at a built Spectra source checkout (see app/spectra_loader.py).
+app = [
+    "PySide6>=6.6",
+    "flatbuffers",
+    "spectra-plot>=0.4.2; sys_platform == 'linux'",
+]
+dev = ["pytest>=7", "pytest-qt>=4", "ruff", "tomli>=2; python_version < '3.11'"]
 
 [project.scripts]
 spectra-flight = "spectra_flight.cli:main"
@@ -31,8 +65,23 @@ spectra-flight-app = "spectra_flight.app.__main__:main"
 sih = "spectra_flight.engine.export.sih:export"
 gazebo = "spectra_flight.engine.export.gazebo:export"
 
+[tool.hatch.version]
+path = "src/spectra_flight/__init__.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/spectra_flight"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/",
+    "tests/",
+    "examples/",
+    "docs/guide/",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

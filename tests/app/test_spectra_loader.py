@@ -14,6 +14,7 @@ def test_missing_spectra_lists_every_place_and_how_to_fix(monkeypatch, tmp_path)
     with pytest.raises(spectra_loader.SpectraNotFound) as err:
         spectra_loader.load_spectra()
     message = str(err.value)
+    assert "spectra-flight[app]" in message
     assert "SPECTRA_ROOT" in message
     assert str(tmp_path / "nowhere") in message
     assert "importable 'spectra'" in message

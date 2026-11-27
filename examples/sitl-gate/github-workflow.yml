@@ -6,9 +6,6 @@
 # fail does not hold (run_sitl.sh exit 1), when the log does not hold the file's parameters
 # (exit 2), or when the flight could not be flown (exit 4). The PX4 build is not cached here:
 # each run clones PX4 and builds px4_sitl in the container before it flies.
-#
-# spectra-flight is not on PyPI: it is installed from a checkout of its repository (give the
-# checkout a token with `token:` if that repository is private to the workflow).
 name: SITL gate
 
 on:
@@ -25,11 +22,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/checkout@v4
-        with:
-          repository: danlil240/spectra-flight
-          path: spectra-flight
-      - run: pip install ./spectra-flight
+      - run: pip install spectra-flight
       - name: Fly and check
         run: tools/sitl-gate/run_sitl.sh tools/sitl-gate/params/stock.params results
       - name: Keep the log and the results
