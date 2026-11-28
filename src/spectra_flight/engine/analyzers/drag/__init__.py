@@ -21,6 +21,7 @@ from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
+from . import fixed_wing
 from .fit import RHO_REF, DragFit, fit_drag
 from .grade import Grade, explained, grade
 from .limits import EKF2_LIMITS, FLOWN_MS, beyond_ekf2, body_resolved
@@ -545,4 +546,4 @@ MEASURES = (
 
 ANALYZER = Analyzer("drag_fit", "drag", ("multicopter",), CANONICALS, run, MEASURES)
 
-ANALYZERS: list[Analyzer] = [ANALYZER]
+ANALYZERS: list[Analyzer] = [ANALYZER, fixed_wing.ANALYZER]
