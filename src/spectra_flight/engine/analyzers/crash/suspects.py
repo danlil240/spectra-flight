@@ -1294,6 +1294,113 @@ def _eval_control_instability(
                      signals, plot_id, metrics, onset), plot
 
 
+# --- 10. Fixed-wing stall / airspeed loss or pitot fault ------------------------------------
+
+
+def _eval_stall_airspeed(
+    ctx: AnalysisContext, onset: Onset
+) -> tuple[Suspect, PlotSpec | None]:
+    key, title, plot_id = (
+        "stall_airspeed", "Stall / airspeed loss or pitot fault", "crash.stall_airspeed"
+    )
+    if ctx.vehicle.vehicle_class != "fixed_wing":
+        return _finalize(key, title, "not_checked", 0.0, None,
+                         "Applies to fixed-wing logs.", [], None, {}, onset), None
+
+    end = float(ctx.log.duration_s)
+    t0, t1 = _win(ctx, onset, end)
+    airspeed = sig(ctx, "air.true_airspeed") or sig(ctx, "air.indicated_airspeed")
+    as_src = sig(ctx, "air.airspeed_source")
+    vx, vy = sig(ctx, "velocity.x"), sig(ctx, "velocity.y")
+    vz = sig(ctx, "velocity.z")
+    if airspeed is None and as_src is None:
+        return _finalize(key, title, "not_checked", 0.0, None,
+                         "No airspeed sensor signals were logged.", [], None, {}, onset), None
+
+    panels: list[PlotPanel] = []
+    if airspeed is not None:
+        panels.append(PlotPanel("Airspeed [m/s]", [airspeed.name], ["airspeed"]))
+    if vz is not None:
+        panels.append(PlotPanel("Down velocity [m/s]", [vz.name], ["vz"]))
+    if as_src is not None:
+        panels.append(PlotPanel("Airspeed source", [as_src.name], ["source"]))
+    plot = PlotSpec(plot_id, "crash", "Airspeed & stall evidence", panels,
+                    _plot_win(onset, end)) if panels else None
+    signals = [s for p in panels for s in p.signals]
+
+    v_stall = float(ctx.log.params.get("FW_AIRSPD_STALL", 0.0))
+    v_min = float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))
+    stall_thr = v_stall if v_stall > 0 else (0.90 * v_min if v_min > 0 else 8.0)
+
+    evidence: list[str] = []
+    metrics: dict[str, float | str | list[int] | None] = {}
+    strong_times: list[float] = []
+    possible_times: list[float] = []
+    status, score = "ruled_out", 0.0
+
+    # A. Pitot / airspeed source dropped to invalid (<= 0) in flight
+    if as_src is not None and len(as_src.t) >= 2:
+        vals = as_src.y.astype(np.int64)
+        bad = vals <= 0
+        dropped = np.concatenate([[False], bad[1:] & (~bad[:-1])])
+        in_w = (as_src.t >= t0) & (as_src.t <= t1)
+        th = _first_true(as_src.t, dropped & in_w)
+        if th is not None:
+            evidence.append(f"Airspeed sensor source went invalid at t = {th:.1f} s.")
+            strong_times.append(th)
+            status, score = "strong", max(score, 92.0)
+
+    # B. Airspeed dropout while groundspeed stays high (pitot blockage / icing) or stall
+    if airspeed is not None:
+        ta, ya = _slice(airspeed, t0, t1)
+        if len(ya) >= 3:
+            v_lo = float(np.min(ya))
+            metrics["min_airspeed_m_s"] = round(v_lo, 2)
+            metrics["stall_threshold_m_s"] = round(stall_thr, 2)
+
+            if vx is not None and vy is not None and len(vx.t) >= 2:
+                gs = np.hypot(
+                    np.interp(ta, vx.t, vx.y.astype(np.float64)),
+                    np.interp(ta, vy.t, vy.y.astype(np.float64)),
+                )
+                th_pitot = sustained_start(ta, (ya < 2.0) & (gs >= 8.0), 0.2)
+                if th_pitot is not None:
+                    evidence.append(
+                        f"Airspeed collapsed below 2 m/s while groundspeed stayed >= 8 m/s "
+                        f"at t = {th_pitot:.1f} s (pitot failure / blockage)."
+                    )
+                    strong_times.append(th_pitot)
+                    status, score = "strong", max(score, 91.0)
+
+            th_stall = sustained_start(ta, ya < stall_thr, 0.25)
+            if th_stall is not None:
+                evidence.append(
+                    f"Airspeed fell below stall threshold {stall_thr:.1f} m/s (min {v_lo:.1f} m/s) "
+                    f"at t = {th_stall:.1f} s."
+                )
+                strong_times.append(th_stall)
+                status, score = "strong", max(score, 89.0)
+            elif v_min > 0:
+                th_low = sustained_start(ta, ya < v_min, 0.4)
+                if th_low is not None and status == "ruled_out":
+                    evidence.append(
+                        f"Airspeed dropped below FW_AIRSPD_MIN ({v_min:.1f} m/s, min {v_lo:.1f} "
+                        f"m/s) at t = {th_low:.1f} s."
+                    )
+                    possible_times.append(th_low)
+                    status, score = "possible", max(score, 58.0)
+
+    if status == "ruled_out":
+        summary = f"Airspeed stayed above {stall_thr:.1f} m/s with no pitot sensor fault."
+        first_t = None
+    else:
+        summary = " ".join(evidence)
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
+    return _finalize(key, title, status, score, first_t, summary, signals,
+                     plot_id if plot else None, metrics, onset), plot
+
+
 # --- Orchestrator & ranking -----------------------------------------------------------------
 
 
@@ -1302,7 +1409,7 @@ def evaluate_suspects(
     onset: Onset,
     model_gap: ModelGap | None = None,
 ) -> tuple[list[Suspect], dict[str, PlotSpec]]:
-    """Evaluate all 9 crash suspects, apply temporal causality, and return ranked list + plots."""
+    """Evaluate all crash suspects, apply temporal causality, and return ranked list + plots."""
     raw: list[tuple[Suspect, PlotSpec | None]] = [
         _eval_motor_failure(ctx, onset, model_gap),
         _eval_battery_sag(ctx, onset),
@@ -1313,6 +1420,7 @@ def evaluate_suspects(
         _eval_pilot_input(ctx, onset),
         _eval_offboard_command(ctx, onset),
         _eval_control_instability(ctx, onset),
+        _eval_stall_airspeed(ctx, onset),
     ]
     suspects = [s for s, _ in raw]
     plots = {p.id: p for _, p in raw if p is not None}

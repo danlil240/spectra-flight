@@ -91,6 +91,7 @@ def test_docs_and_readme_links():
         "crash-investigation.md",
         "drag-and-model.md",
         "export-and-replay.md",
+        "fixed-wing.md",
     )
     for name in guides:
         path = REPO_ROOT / "docs" / "guide" / name

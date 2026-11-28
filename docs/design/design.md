@@ -400,6 +400,8 @@ After the app shell, show it to a few PX4 users and ask for logs. If nobody want
 
 **Crash investigation implemented, 2026-11-28** ([design](2026-11-28-crash-investigation.md)): two-stage onset detection with backtracking (`t_onset` vs `t_event`), pre-incident timeline, 9 evidence-backed suspects with temporal causality (`after_onset` downgraded to `secondary`), unfiltered physical model residual and per-rotor failure counterfactuals (`--model`), `spectra-flight crash` CLI command, ranked `FindingsPanel` ordering, SITL `--pattern crash` failure-injection harness, and user guide (`docs/guide/crash-investigation.md`).
 
+**Fixed-wing Phase 1 (flight analysis & aerodynamics) implemented, 2026-11-28** ([design](2026-11-28-fixed-wing-analysis.md)): PX4 fixed-wing canonicals (`airspeed_validated`, `tecs_status`, `actuator_servos`), summary airspeed & stall margin, shared rate/attitude/oscillation/noise/limits tuning plus dedicated `tecs_tuning`, `FW_*` configured limits & TECS setpoint response, built-in fixed-wing default checks, energy-rate glide ratio & parabolic drag polar (`C_D0`, `k`, Oswald `e`, `(L/D)_max`, `V_bg`, `V_ms`), fixed-wing `stall_airspeed` crash suspect, and user guide (`docs/guide/fixed-wing.md`). Phase 2 (fixed-wing aerodynamic derivative model, hold-out validation, and simulator export) follows next.
+
 Later, in no fixed order: HTML report export, comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made

@@ -87,6 +87,9 @@ CANONICALS: tuple[str, ...] = (
     *(f"trajectory_setpoint.{ax}" for ax in ("x", "y", "z", "vx", "vy", "vz")),
     "command_ack.id",
     "command_ack.result",
+    "air.true_airspeed",
+    "air.indicated_airspeed",
+    "air.airspeed_source",
 )
 
 _TIER_LEVEL = {"strong": "fail", "possible": "warning", "secondary": "info"}

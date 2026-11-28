@@ -425,6 +425,19 @@ def _backtrack_onset(ctx: AnalysisContext, t_event: float, spans: list[Span]
                 if t0 is not None and t0 < t_event:
                     candidates.append((t0, "battery voltage sag"))
 
+    # 5. Fixed-wing stall / airspeed loss before failure detector or tumble
+    if ctx.vehicle.vehicle_class == "fixed_wing":
+        as_sig = sig(ctx, "air.true_airspeed") or sig(ctx, "air.indicated_airspeed")
+        if as_sig is not None and len(as_sig.t) > 2:
+            v_stall = float(ctx.log.params.get("FW_AIRSPD_STALL", 0.0))
+            v_min = float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))
+            thr = v_stall if v_stall > 0 else (0.90 * v_min if v_min > 0 else 8.0)
+            win = (as_sig.t >= t_lo) & (as_sig.t <= t_hi) & np.isfinite(as_sig.y)
+            if np.any(win):
+                t0 = sustained_start(as_sig.t[win], as_sig.y[win] < thr, 0.25)
+                if t0 is not None and t0 < t_event:
+                    candidates.append((t0, "airspeed loss / stall"))
+
     if not candidates:
         return t_event, None
     t_first, why = min(candidates, key=lambda c: c[0])
