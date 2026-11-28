@@ -689,11 +689,60 @@ async def fly_replay(drone: System, home, plan: dict) -> None:
     await return_and_land(drone)
 
 
-PATTERNS = {"gate": fly_gate, "drag": fly_drag, "model": fly_model, "replay": fly_replay}
+CRASH_FAILURES = ("motor", "battery", "gps", "rc", "kill")
+CRASH_HOVER_S = 15.0  # clean pre-onset hover baseline (also usable with --model)
+CRASH_POST_S = 5.0  # keep recording briefly after failure injection
+
+
+async def fly_crash(drone: System, home, failure: str = "motor") -> None:
+    """Take off to 15 m, establish a clean hover baseline, then inject a known PX4 failure
+    (requires SYS_FAILURE_EN=1 in PX4 for motor/battery/gps/rc) or mid-air kill switch."""
+    from mavsdk.failure import FailureType, FailureUnit
+
+    await drone.action.set_takeoff_altitude(15.0)
+    await drone.action.arm()
+    await drone.action.takeoff()
+    await first(drone.telemetry.in_air(), lambda a: a, 30, "takeoff")
+    await first(drone.telemetry.position(), lambda p: p.relative_altitude_m >= 12.0,
+                30, "climb to 15 m")
+    await drone.manual_control.start_position_control()
+    await wait_mode(drone, FlightMode.POSCTL)
+    log(f"crash pattern: clean hover {CRASH_HOVER_S:.0f} s before injecting {failure}")
+    await asyncio.sleep(CRASH_HOVER_S)
+
+    if failure == "kill":
+        log("injecting mid-air kill switch")
+        await drone.action.kill()
+    else:
+        unit_map = {
+            "motor": (FailureUnit.SYSTEM_MOTOR, FailureType.OFF, 1),
+            "battery": (FailureUnit.SYSTEM_BATTERY, FailureType.OFF, 0),
+            "gps": (FailureUnit.SENSOR_GPS, FailureType.OFF, 0),
+            "rc": (FailureUnit.SYSTEM_RC_SIGNAL, FailureType.OFF, 0),
+        }
+        unit, ftype, instance = unit_map[failure]
+        log(f"injecting {failure} failure ({unit.name}, instance {instance})")
+        await drone.failure.inject(unit, ftype, instance)
+
+    await asyncio.sleep(CRASH_POST_S)
+    try:
+        if failure in ("gps", "rc", "battery"):
+            await first(drone.telemetry.armed(), lambda a: not a, 90, "post-failsafe disarm")
+    except TimeoutError:
+        log("post-failure wait timed out; finishing log capture")
+
+
+PATTERNS = {
+    "gate": fly_gate,
+    "drag": fly_drag,
+    "model": fly_model,
+    "replay": fly_replay,
+    "crash": fly_crash,
+}
 
 
 async def fly(address: str, pattern: str, plan: dict | None = None,
-              step: float = MODEL_STEP) -> None:
+              step: float = MODEL_STEP, failure: str = "motor") -> None:
     drone = System()
     await drone.connect(system_address=address)
     await first(drone.core.connection_state(), lambda s: s.is_connected, 60, "connection")
@@ -711,6 +760,8 @@ async def fly(address: str, pattern: str, plan: dict | None = None,
         flight = functools.partial(flight, plan=plan)
     if pattern == "model":
         flight = functools.partial(flight, step=step)
+    if pattern == "crash":
+        flight = functools.partial(flight, failure=failure)
     sticks = asyncio.create_task(centred_sticks(drone))
     try:
         await flight(drone, home)
@@ -730,6 +781,8 @@ def main(argv: list[str]) -> int:
                         help=f"the model pattern's vertical steps: the thrust at 1 +- this times "
                              f"the trim (default {MODEL_STEP:g}, more than 0, at most "
                              f"{MODEL_STEP_MAX:g}); ignored by the other patterns")
+    parser.add_argument("--failure", choices=CRASH_FAILURES, default="motor",
+                        help="failure to inject with --pattern crash (default: motor)")
     parser.add_argument("address", nargs="?", default=ADDRESS)
     args = parser.parse_args(argv[1:])
     if not 0.0 < args.step <= MODEL_STEP_MAX:
@@ -745,9 +798,10 @@ def main(argv: list[str]) -> int:
         except ValueError as exc:
             parser.error(str(exc))
     log(f"pattern {args.pattern}{f' {args.plan}' if plan is not None else ''}"
-        f"{f', steps of {100 * args.step:.0f} %' if args.pattern == 'model' else ''}")
+        f"{f', steps of {100 * args.step:.0f} %' if args.pattern == 'model' else ''}"
+        f"{f', failure={args.failure}' if args.pattern == 'crash' else ''}")
     try:
-        asyncio.run(fly(args.address, args.pattern, plan, args.step))
+        asyncio.run(fly(args.address, args.pattern, plan, args.step, args.failure))
     except Exception as exc:  # any MAVSDK error or timeout ends the flight with exit 1
         log(f"FAILED: {type(exc).__name__}: {exc}")
         return 1

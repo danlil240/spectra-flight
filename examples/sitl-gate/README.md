@@ -30,7 +30,7 @@ Files here:
 - `check_params.py PARAM_FILE LOG`: exit 0 when the log starts with every `NAME VALUE` of the
   file, 2 naming each parameter it does not (a name PX4 does not know, a value it did not
   take).
-- `fly.py [--pattern gate|drag|model|replay] [--plan FILE]`: the flight, with MAVSDK on
+- `fly.py [--pattern gate|drag|model|replay|crash] [--plan FILE] [--failure motor|battery|gps|rc|kill]`: the flight, with MAVSDK on
   `udpin://0.0.0.0:14540`. The
   default, `gate`: arm, take off to 10 m, 30 s in
   Position mode with centred sticks (manual control input at 20 Hz, then
@@ -39,7 +39,9 @@ Files here:
   the landing, so that no mode sees manual control lost. Exits 1 on any MAVSDK error or a step
   that does not finish in time. `drag`: see [The drag pattern](#the-drag-pattern); `model`:
   see [The model pattern](#the-model-pattern); `replay`: see
-  [Flying a replay](#flying-a-replay).
+  [Flying a replay](#flying-a-replay); `crash`: hovers cleanly for 15 s at 15 m then injects the
+  chosen `--failure` (`SYS_FAILURE_EN=1` for `motor`/`battery`/`gps`/`rc`, or mid-air `kill`)
+  for testing `spectra-flight crash`.
 - `replay_lib.py`: the replay pattern's helpers (reading a plan, the setpoint held at a time
   and its `SET_ATTITUDE_TARGET`, the command that enters Offboard, the height band, merging
   parameter files, the flight's time limit), standard library only.

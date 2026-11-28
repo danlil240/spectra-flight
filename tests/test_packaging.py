@@ -88,6 +88,7 @@ def test_docs_and_readme_links():
     guides = (
         "getting-started.md",
         "checks-and-ci.md",
+        "crash-investigation.md",
         "drag-and-model.md",
         "export-and-replay.md",
     )
@@ -112,3 +113,10 @@ def test_docs_and_readme_links():
         if rel_path.startswith("docs/design/") and not has_design_docs:
             continue
         assert (REPO_ROOT / rel_path).exists(), f"broken README link: {rel_path}"
+
+    # Verify SITL failure-injection script syntax and crash pattern exposure
+    import ast
+
+    fly_src = (REPO_ROOT / "examples" / "sitl-gate" / "fly.py").read_text(encoding="utf-8")
+    ast.parse(fly_src)
+    assert '"crash": fly_crash' in fly_src and '"--failure"' in fly_src

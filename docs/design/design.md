@@ -398,6 +398,8 @@ After the app shell, show it to a few PX4 users and ask for logs. If nobody want
 
 **First release (`0.1.0`) prepared, 2026-11-27** ([design](2026-11-27-first-release-multicopter.md)): pre-release model-optimizer and block-bootstrap fixes landed, `pip` packaging (`spectra-plot>=0.4.2` bundled in `[app]` on Linux), CI and PyPI Trusted Publishing workflows, user guides under `docs/guide/`, `CHANGELOG.md`, and the 2-minute demo script and PX4 forum draft (`docs/release/0.1.0-demo-and-launch.md`) are ready for tagging `v0.1.0`.
 
+**Crash investigation implemented, 2026-11-28** ([design](2026-11-28-crash-investigation.md)): two-stage onset detection with backtracking (`t_onset` vs `t_event`), pre-incident timeline, 9 evidence-backed suspects with temporal causality (`after_onset` downgraded to `secondary`), unfiltered physical model residual and per-rotor failure counterfactuals (`--model`), `spectra-flight crash` CLI command, ranked `FindingsPanel` ordering, SITL `--pattern crash` failure-injection harness, and user guide (`docs/guide/crash-investigation.md`).
+
 Later, in no fixed order: HTML report export, comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made
