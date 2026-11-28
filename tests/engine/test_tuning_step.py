@@ -375,7 +375,11 @@ def test_step_plot_has_a_lag_panel_and_a_time_panel():
 def test_flat_setpoint_gives_no_delay_number():
     # the whole tuning job; the synthetic flight logs no rate_ctrl_status (limits' integrators)
     out, na = _run(quad_hover_log(flat_setpoint=True), analyzer_list=tuning.ANALYZERS)
-    assert all(r["analyzer"] == "limits" and "integ" in r["reason"] for r in other_reasons(na))
+    assert all(
+        (r["analyzer"] == "limits" and "integ" in r["reason"])
+        or r["analyzer"] == "tecs_tuning"
+        for r in other_reasons(na)
+    )
     for axis in AXES:
         assert f"rate.{axis}.delay_s" not in out.measures
         f = _finding(out, axis)
@@ -650,7 +654,7 @@ def test_registered_for_multicopters_only():
     assert step.ANALYZER in analyzers.ALL
     assert step.ANALYZER.name == "step_response"
     assert step.ANALYZER.job == "tuning"
-    assert step.ANALYZER.vehicle_classes == ("multicopter",)
+    assert step.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
 
 
 # --- real logs ---------------------------------------------------------------------------------
@@ -833,7 +837,7 @@ def test_octo_fifo_logs_have_no_step_window_between_dropouts(
 def test_octo_fifo_log_whole_tuning_job_completes(fifo_octo_path):
     topics = analyzers.required_topics(analyzers.ALL) | SEGMENT_TOPICS | VEHICLE_TOPICS
     out, na = _run(load_ulog(fifo_octo_path, topics), analyzer_list=tuning.ANALYZERS)
-    assert na == []
+    assert [r for r in na if r["analyzer"] != "tecs_tuning"] == []
     assert not [f for f in out.findings if f.id.startswith("engine.")]  # nothing raised
     jobs = {f.id.split(".")[1] for f in out.findings}
     assert jobs == {"rate", "attitude", "velocity", "position", "oscillation", "limits", "noise"}

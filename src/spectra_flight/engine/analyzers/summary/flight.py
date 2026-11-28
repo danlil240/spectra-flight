@@ -252,7 +252,10 @@ def _summary_entries(
             )
             if ref_v > 0:
                 margin = min_as / ref_v
-                label = "Min stall margin" if stall is not None and stall > 0 else "Min airspeed ratio"
+                label = (
+                    "Min stall margin" if stall is not None and stall > 0
+                    else "Min airspeed ratio"
+                )
                 entries["min_stall_margin"] = _entry(label, margin, "x")
                 measures["summary.min_stall_margin_ratio"] = margin
 

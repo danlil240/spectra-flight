@@ -453,7 +453,7 @@ def test_a_missing_parameter_is_named(flight):
 def test_the_job_is_registered_and_its_measures_declared():
     assert all(a in analyzers.ALL and a.job == "commands" for a in commands.ANALYZERS)
     known = analyzers.catalogue()
-    assert sum(name.startswith("commands.") for name in known) == 24
+    assert sum(name.startswith("commands.") for name in known) == 32
     assert known["commands.limits.tilt_ratio"][1] == "commands"
 
 

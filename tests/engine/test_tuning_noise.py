@@ -323,7 +323,7 @@ def test_registered_and_its_topics_are_loaded():
     assert noise.ANALYZER in analyzers.ALL
     assert noise.ANALYZER.name == "noise"
     assert noise.ANALYZER.job == "tuning"
-    assert noise.ANALYZER.vehicle_classes == ("multicopter",)
+    assert noise.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
     topics = analyzers.required_topics(analyzers.ALL)
     assert {"sensor_gyro_fifo", "sensor_gyro", "vehicle_angular_velocity"} <= topics
 

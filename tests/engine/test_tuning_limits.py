@@ -221,7 +221,7 @@ def test_registered_for_multicopters_only():
     assert limits.ANALYZER in analyzers.ALL
     assert limits.ANALYZER.name == "limits"
     assert limits.ANALYZER.job == "tuning"
-    assert limits.ANALYZER.vehicle_classes == ("multicopter",)
+    assert limits.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
 
 
 # --- public logs -------------------------------------------------------------------------------

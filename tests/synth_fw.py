@@ -120,16 +120,17 @@ def fixed_wing_flight_log(
     throttle[climb] = 0.85
     hdot[climb] = 3.5
 
-    # Unpowered glide segments: 46..90 s (four 11 s legs)
+    # Unpowered glide segments: 45..89.5 s (four 10 s legs separated by 1.5 s powered cruise)
     if include_glides:
-        leg_s = 11.0
+        leg_s = 10.0
+        step_s = 11.5
         for idx, v_leg in enumerate(glide_speeds):
-            a = 46.0 + idx * leg_s
+            a = 45.0 + idx * step_s
             b = a + leg_s
             m = (t >= a) & (t < b)
             throttle[m] = 0.0
             if accelerating_glide:
-                # Linearly ramp airspeed across +-2 m/s during each glide to test V*Vdot/g correction
+                # Ramp airspeed across +-1.5 m/s during each glide to test V*Vdot/g correction
                 v_seg = np.linspace(max(11.0, v_leg - 1.5), v_leg + 1.5, int(np.sum(m)))
                 v_dot = np.gradient(v_seg, dt)
             else:
@@ -315,6 +316,7 @@ def fixed_wing_flight_log(
         ("actuator_servos", 0): {
             "timestamp": t,
             **{f"control[{i}]": servos[i] for i in range(4)},
+            **{f"control[{i}]": np.full(n, np.nan) for i in range(4, 8)},
         },
         ("actuator_motors", 0): {
             "timestamp": t,

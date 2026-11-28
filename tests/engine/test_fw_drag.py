@@ -9,7 +9,7 @@ import pytest
 from spectra_flight.engine.analyzers import drag
 from spectra_flight.engine.pipeline import analyze_log
 from spectra_flight.engine.vehicle_file import VehicleData
-from tests.synth_fw import G, RHO_SEA_LEVEL, fixed_wing_flight_log
+from tests.synth_fw import RHO_SEA_LEVEL, G, fixed_wing_flight_log
 
 
 def _true_polar(mass_kg: float, area: float, span: float, cd0: float, e: float):

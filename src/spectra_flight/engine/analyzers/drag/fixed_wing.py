@@ -203,8 +203,13 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
             sink_eq = -(h_run + (v_run * vdot) / G)
             if thrust_fn is not None and thr_norm is not None:
                 sink_eq = sink_eq + thrust_fn(thr_norm[i0:i1 + 1], v_run)
-            # Trim edges so prop spin-down / filter edge transients stay out
-            keep = (t_run >= t_run[0] + EDGE_TRIM_S) & (t_run <= t_run[-1] - EDGE_TRIM_S)
+            # Trim edges so prop spin-down / filter edge transients stay out, and drop
+            # unphysical airspeed-step spikes (|Vdot| > 2.5 m/s^2).
+            keep = (
+                (t_run >= t_run[0] + EDGE_TRIM_S)
+                & (t_run <= t_run[-1] - EDGE_TRIM_S)
+                & (np.abs(vdot) <= 2.5)
+            )
             if np.sum(keep) < 5:
                 continue
             scale = np.sqrt(r_run[keep] / RHO_SEA_LEVEL)
@@ -489,7 +494,9 @@ MEASURES = (
     _flight("drag.fw.oswald_e", "", "Fixed-wing Oswald span efficiency factor e"),
     _flight("drag.fw.glide_s", "s", "Total steady glide duration used in the fixed-wing polar fit"),
     _flight("drag.fw.residual_m_s", "m/s", "RMS sink-rate residual of the fixed-wing polar fit"),
-    _flight("drag.fw.grade", "", "Grade of the fixed-wing polar fit: 3 = A, 2 = B, 1 = C, 0 = none"),
+    _flight(
+        "drag.fw.grade", "", "Grade of the fixed-wing polar fit: 3 = A, 2 = B, 1 = C, 0 = none"
+    ),
 )
 
 ANALYZER = Analyzer("fixed_wing_drag", "drag", ("fixed_wing",), CANONICALS, run, MEASURES)

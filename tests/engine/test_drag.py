@@ -58,15 +58,20 @@ def default_out(default_log):
 
 # --- the job ----------------------------------------------------------------------------------
 def test_registered_for_multicopters_only():
-    assert drag.ANALYZERS == [drag.ANALYZER]
+    assert drag.ANALYZER in drag.ANALYZERS
+    assert drag.fixed_wing.ANALYZER in drag.ANALYZERS
     assert drag.ANALYZER.name == "drag_fit" and drag.ANALYZER.job == "drag"
     assert drag.ANALYZER.vehicle_classes == ("multicopter",)
+    assert drag.fixed_wing.ANALYZER.vehicle_classes == ("fixed_wing",)
 
 
 def test_the_job_is_registered_and_its_measures_declared():
     assert all(a in analyzers.ALL and a.job == "drag" for a in drag.ANALYZERS)
     known = analyzers.catalogue()
-    assert {name for name in known if name.startswith("drag.")} == MEASURES
+    mc_drag = {
+        name for name in known if name.startswith("drag.") and not name.startswith("drag.fw.")
+    }
+    assert mc_drag == MEASURES
     assert known["drag.bcoef_x"][1] == "drag"
     assert all(known[name][0].selection == "flight" for name in MEASURES)
     assert known["drag.bcoef_x"][0].unit == "kg/m^2"

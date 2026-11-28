@@ -195,7 +195,7 @@ def test_registered_for_multicopters_only():
     assert oscillation.ANALYZER in analyzers.ALL
     assert oscillation.ANALYZER.name == "oscillation"
     assert oscillation.ANALYZER.job == "tuning"
-    assert oscillation.ANALYZER.vehicle_classes == ("multicopter",)
+    assert oscillation.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
 
 
 # --- public logs -------------------------------------------------------------------------------

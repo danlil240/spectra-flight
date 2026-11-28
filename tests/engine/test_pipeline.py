@@ -134,7 +134,11 @@ def test_analyze_writes_files_and_reports_progress(tmp_path, monkeypatch):
     assert data["derived_file"] and (out / data["derived_file"]).is_file()
     stages = [s for s, _ in calls]
     assert stages[:2] == ["load", "segment"] and stages[-1] == "write"
-    assert {a.name for a in ALL} <= set(stages)
+    expected_stages = {
+        a.name for a in ALL
+        if "*" in a.vehicle_classes or "multicopter" in a.vehicle_classes
+    }
+    assert expected_stages <= set(stages)
     fractions = [f for _, f in calls]
     assert fractions == sorted(fractions) and 0.0 <= fractions[0] and fractions[-1] <= 1.0
     assert seen_topics[0] == (

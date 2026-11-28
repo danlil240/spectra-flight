@@ -372,7 +372,7 @@ def test_registered_for_multicopters_only():
     assert tracking.ANALYZER in analyzers.ALL
     assert tracking.ANALYZER.name == "loop_tracking"
     assert tracking.ANALYZER.job == "tuning"
-    assert tracking.ANALYZER.vehicle_classes == ("multicopter",)
+    assert tracking.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
 
 
 # --- real logs ---------------------------------------------------------------------------------
