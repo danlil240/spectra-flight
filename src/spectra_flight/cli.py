@@ -272,7 +272,8 @@ def _build_parser() -> argparse.ArgumentParser:
     listing.add_argument("log", type=Path, nargs="?", help="a .ulg file to take the values from")
     fit = sub.add_parser(
         "model",
-        help="fit the multicopter's vehicle model to one or more logs and write the model file",
+        help="fit the vehicle model (multicopter or fixed-wing) to one or more logs and write the "
+        "model file",
     )
     fit.add_argument("logs", type=Path, nargs="+", metavar="LOG", help="the .ulg files to fit")
     fit.add_argument("--out", type=Path, required=True, help="the model file to write (YAML)")

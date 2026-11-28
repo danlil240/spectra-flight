@@ -167,7 +167,7 @@ def _coefficient(name: str, **kw):
     (lambda d: d.update(version=1.0), "version"),
     (lambda d: d.update(version=True), "version"),
     (lambda d: d.update(version="1"), "version"),
-    (lambda d: d.update(type="fixed_wing"), "type"),
+    (lambda d: d.update(type="submarine"), "type"),
     (lambda d: d.update(vehicle=3), "vehicle"),
     # geometry: source, rotor_count, rotor_count rotors of x, y, spin
     (lambda d: d.update(geometry=[]), "geometry"),

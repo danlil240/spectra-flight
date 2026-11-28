@@ -711,4 +711,6 @@ MEASURES = (
 
 ANALYZER = Analyzer("vehicle_model", "model", ("multicopter",), CANONICALS, run, MEASURES)
 
-ANALYZERS: list[Analyzer] = [ANALYZER]
+from .fixed_wing import ANALYZER as FW_ANALYZER  # noqa: E402
+
+ANALYZERS: list[Analyzer] = [ANALYZER, FW_ANALYZER]

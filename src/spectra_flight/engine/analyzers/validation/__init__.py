@@ -37,9 +37,13 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from ..drag import CANONICALS as DRAG_CANONICALS
+from ..drag.fixed_wing import CANONICALS as FW_DRAG_CANONICALS
 from ..model import CANONICALS as MODEL_CANONICALS
+from ..model.fixed_wing import FW_CANONICALS as FW_MODEL_CANONICALS
 
-CANONICALS = tuple(dict.fromkeys((*MODEL_CANONICALS, *DRAG_CANONICALS)))
+CANONICALS = tuple(dict.fromkeys((
+    *MODEL_CANONICALS, *DRAG_CANONICALS, *FW_MODEL_CANONICALS, *FW_DRAG_CANONICALS,
+)))
 
 _AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # the findings' order
 _ROTATIONAL = ("roll", "pitch", "yaw")
@@ -47,6 +51,8 @@ _CHANNEL = {"roll": "x", "pitch": "y", "yaw": "yaw", "thrust": "z"}  # Predictio
 _CHANNEL_UNIT = {"x": "rad/s^2", "y": "rad/s^2", "yaw": "rad/s^2", "z": "m/s^2"}
 _COEFFICIENT = {"roll": ("eff_x",), "pitch": ("eff_y",), "yaw": ("eff_z",),
                 "thrust": ("thrust_per_kg",), "drag": ("mcoef", "bcoef_x", "bcoef_y")}
+_FW_COEFFICIENT = {"roll": ("roll_ctrl_eff",), "pitch": ("pitch_ctrl_eff",),
+                   "yaw": ("yaw_ctrl_eff",), "thrust": (), "drag": ("ld_max", "cd0")}
 _PREDICTS_AT = ("A", "B")  # a coefficient graded so that should predict the flight
 _GRADES = ("A", "B", "C", "none")
 _UNGRADED = ("not scored", "too few windows", "not excited")
@@ -147,10 +153,14 @@ def _detail(score, axis: str, s) -> str:
         # not excited: no grade of a scored axis, the score's own reason
         parts = [f"drag {s.note}"]
     elif axis == "drag":
-        body = " and ".join(score.drag_flown) or "x and y"  # the body axes it was scored on
-        parts = [f"drag error {_number(s.error)} on body {body} specific force (level 1, "
-                 f"normalised) over {s.windows} drag samples, the wind solved with the model's "
-                 f"coefficients held, grade {s.grade}"]
+        if score.drag_flown == "glide":
+            parts = [f"glide sink-rate error {_number(s.error)} (normalised RMS) over "
+                     f"{s.windows} glide samples, grade {s.grade}"]
+        else:
+            body = " and ".join(score.drag_flown) or "x and y"  # the body axes it was scored on
+            parts = [f"drag error {_number(s.error)} on body {body} specific force (level 1, "
+                     f"normalised) over {s.windows} drag samples, the wind solved with the "
+                     f"model's coefficients held, grade {s.grade}"]
     else:
         level_1 = (f", angular acceleration error {_number(s.accel_error)} (level 1)"
                    if s.accel_error is not None else "")
@@ -171,8 +181,9 @@ def _detail(score, axis: str, s) -> str:
 
 def _coefficient(model, axis: str):
     """(name, Coefficient) of the axis's coefficient the model has (a value), the best graded
-    of the drag's three; None when it has none."""
-    have = [(name, model.coefficients[name]) for name in _COEFFICIENT[axis]
+    of the drag's; None when it has none."""
+    mapping = _FW_COEFFICIENT if model.type == "fixed_wing" else _COEFFICIENT
+    have = [(name, model.coefficients[name]) for name in mapping[axis]
             if name in model.coefficients and model.coefficients[name].value is not None]
     order = (*_GRADES, "n/a")
     return min(have, key=lambda c: order.index(c[1].grade), default=None)
@@ -359,5 +370,5 @@ MEASURES = (
             "or one not matched to the model's flights), else 0"),
 )
 
-ANALYZER = Analyzer("model_validation", "validation", ("multicopter",), CANONICALS, run,
-                    MEASURES)
+ANALYZER = Analyzer("model_validation", "validation", ("multicopter", "fixed_wing"), CANONICALS,
+                    run, MEASURES)

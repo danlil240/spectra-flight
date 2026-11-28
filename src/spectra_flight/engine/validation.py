@@ -251,6 +251,24 @@ def _integrated(rate0: float, drive: np.ndarray, t: np.ndarray, damping: float) 
     return np.exp(-big_d) * (rate0 + np.concatenate([[0.0], np.cumsum(gain * np.exp(big_d[1:]))]))
 
 
+def _integrated_tv(rate0: float, drive: np.ndarray, t: np.ndarray,
+                   damp_rate: np.ndarray) -> np.ndarray:
+    """Exact per-step exponential integration for time-varying non-negative damping d[k] (1/s)."""
+    n = len(t)
+    w = np.empty(n, dtype=np.float64)
+    w[0] = rate0
+    for k in range(n - 1):
+        dt = float(t[k + 1] - t[k])
+        d = float(damp_rate[k])
+        u = float(drive[k])
+        if d > 1e-9:
+            e = math.exp(-d * dt)
+            w[k + 1] = w[k] * e + (u / d) * (1.0 - e)
+        else:
+            w[k + 1] = w[k] + u * dt
+    return w
+
+
 def _rms(x: np.ndarray) -> float:
     return float(np.sqrt(np.mean(x * x)))
 
@@ -673,13 +691,287 @@ def _same_vehicle(ctx: AnalysisContext, model: ModelFile) -> None:
                                 f"model and {int(log.spin[i]):+d} in the log")
 
 
+_FW_ROT_KEYS = ("roll_ctrl_eff", "roll_damp", "pitch_ctrl_eff", "pitch_damp", "pitch_alpha",
+                "yaw_ctrl_eff", "yaw_damp")
+_FW_AXIS_EFF = {"roll": "roll_ctrl_eff", "pitch": "pitch_ctrl_eff", "yaw": "yaw_ctrl_eff"}
+_FW_AXIS_DAMP = {"roll": "roll_damp", "pitch": "pitch_damp", "yaw": "yaw_damp"}
+_FW_NO_THRUST = "not scored: fixed-wing model has no propulsion thrust model"
+
+
+def _fw_assumed(values: Mapping[str, float | None]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for axis in _ROTATIONAL:
+        eff = values.get(_FW_AXIS_EFF[axis])
+        damp = values.get(_FW_AXIS_DAMP[axis])
+        if eff is not None and math.isfinite(float(eff)) and (
+            damp is None or not math.isfinite(float(damp))
+        ):
+            out[axis] = _NO_DAMPING
+    return out
+
+
+def _fw_drag_score(
+    model: ModelFile,
+    ctx: AnalysisContext,
+    spans: Sequence[tuple[float, float]] | None,
+    in_sample: bool,
+    log_in_sample: bool,
+    unmatched: bool = False,
+) -> tuple[AxisScore, tuple[float, float] | None, str]:
+    """Score fixed-wing glide polar sink-rate prediction against unpowered glide samples."""
+    from .analyzers.drag import fixed_wing as fw_drag
+
+    def none(note: str, n: int = 0) -> tuple[AxisScore, None, str]:
+        return AxisScore(n, None, None, None, "none", note, in_sample if n else log_in_sample
+                         ), None, ""
+
+    ld_c = model.coefficients.get("ld_max")
+    vbg_c = model.coefficients.get("v_bg")
+    if (ld_c is None or ld_c.value is None or vbg_c is None or vbg_c.value is None
+            or float(ld_c.value) <= 0.0 or float(vbg_c.value) <= 0.0):
+        return none("not scored: the fixed-wing model has no glide polar (ld_max, v_bg)")
+
+    got = fw_drag._extract_glides(ctx)
+    if isinstance(got, str):
+        return none(f"not scored: {got}")
+
+    if spans is not None:
+        keep = np.zeros(len(got.t), dtype=bool)
+        for a, b in spans:
+            keep |= (got.t >= a) & (got.t <= b)
+        ve = got.v_e[keep]
+        se = got.sink_e[keep]
+    else:
+        ve, se = got.v_e, got.sink_e
+    if len(ve) < 5:
+        return none("not scored: no glide samples in the scored spans")
+
+    ld_max = float(ld_c.value)
+    v_bg = float(vbg_c.value)
+    a_coef = 1.0 / (2.0 * ld_max * v_bg * v_bg)
+    b_coef = (v_bg * v_bg) / (2.0 * ld_max)
+    pred = a_coef * (ve ** 3) + b_coef / ve
+    err = pred - se
+    sums = (float(np.sum(err * err)), float(np.sum(se * se)))
+    if not sums[1] > 0.0:
+        return none("not scored: no sink-rate reference in glide samples")
+    rel_err = math.sqrt(sums[0] / sums[1])
+    why = _DRAG_MAY_BE_IN_SAMPLE if unmatched else _DRAG_IN_SAMPLE
+    note = why if in_sample else ""
+    return AxisScore(len(ve), rel_err, rel_err, None,
+                     grade(rel_err, GRADE_DRAG_ERROR, in_sample), note, in_sample), sums, "glide"
+
+
+def _fw_pooled_drag(scores: Sequence[Score]) -> AxisScore:
+    have = [s for s in scores if s.drag_sums is not None]
+    if not have:
+        return scores[0].axes["drag"]
+    used = [s for s in have if not s.drag_in_sample] or have
+    se2 = sum(s.drag_sums[0] for s in used)
+    ref2 = sum(s.drag_sums[1] for s in used)
+    in_s = all(s.drag_in_sample for s in used)
+    n = sum(s.axes["drag"].windows for s in used)
+    if not ref2 > 0.0:
+        return AxisScore(n, None, None, None, "none", "not scored: no glide reference", in_s)
+    rel_err = math.sqrt(se2 / ref2)
+    note = _DRAG_IN_SAMPLE if in_s else ""
+    return AxisScore(n, rel_err, rel_err, None, grade(rel_err, GRADE_DRAG_ERROR, in_s), note, in_s)
+
+
+def _fw_flow(ctx: AnalysisContext, s, t: np.ndarray) -> Flow:
+    q = [sig(ctx, f"attitude.q{i}") for i in range(4)]
+    v = [sig(ctx, f"velocity.{axis}") for axis in "xyz"]
+    if any(x is None for x in q) or any(x is None for x in v):
+        tilt = np.zeros(len(t))
+        speed_h = np.interp(t, s.t, s.v_tas)
+        speed_v = np.zeros(len(t))
+    else:
+        tq = np.asarray(q[0].t, dtype=np.float64)  # type: ignore[union-attr]
+        qw, qx, qy, qz = (
+            np.interp(tq, np.asarray(c.t, dtype=np.float64), np.asarray(c.y, dtype=np.float64))
+            for c in q  # type: ignore[union-attr]
+        )
+        norm2 = qw * qw + qx * qx + qy * qy + qz * qz
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cos_tilt = np.clip(1.0 - 2.0 * (qx * qx + qy * qy) / norm2, -1.0, 1.0)
+        ok = np.isfinite(cos_tilt)
+        tilt = np.interp(t, tq[ok], np.degrees(np.arccos(cos_tilt[ok])))
+        vel = [
+            np.interp(t, np.asarray(c.t, dtype=np.float64), np.asarray(c.y, dtype=np.float64))
+            for c in v  # type: ignore[union-attr]
+        ]
+        speed_h = np.hypot(vel[0], vel[1])
+        speed_v = vel[2]
+    w = np.stack([np.interp(t, s.t, s.rates[:, i]) for i in range(3)])
+    return Flow(tilt_deg=tilt, rate_rad_s=np.sqrt((w * w).sum(axis=0)),
+                speed_h=speed_h, speed_v=speed_v)
+
+
+def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
+    """Score a fixed-wing log against a fixed-wing ModelFile."""
+    from .analyzers.model import fixed_wing as fw_model
+
+    try:
+        samples, no_model = fw_model.fw_model_samples(ctx), ""
+    except NotApplicable as error:
+        samples, no_model = None, str(error)
+
+    entry = model.flight(log_sha256) if log_sha256 is not None else None
+    unmatched = f" {_UNMATCHED}" if log_sha256 is None else ""
+    if entry is None:
+        scope, spans = "new_flight", None
+    elif entry.get("holdout_s"):
+        scope, spans = "holdout", [(float(a), float(b)) for a, b in entry["holdout_s"]]
+    else:
+        scope, spans = "in_sample", None
+    in_sample = scope == "in_sample" or log_sha256 is None
+    drag_in_sample = log_sha256 is None or (entry is not None and bool(entry.get("fitted", True)))
+
+    drag_score, drag_sums, drag_flown = _fw_drag_score(
+        model, ctx, spans, drag_in_sample, in_sample, unmatched=log_sha256 is None
+    )
+    if samples is None and drag_sums is None:
+        raise NotApplicable(
+            f"no fixed-wing model samples ({no_model}) and no glide polar score ({drag_score.note})"
+        )
+
+    pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample, "in_sample": in_sample,
+               "drag_flown": drag_flown}
+    regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES, drag_score.in_sample)
+    thrust_none = AxisScore(0, None, None, None, "none", _FW_NO_THRUST, in_sample)
+
+    if samples is None:
+        lost = AxisScore(0, None, None, None, "none", f"not scored: {no_model}", in_sample)
+        axes = {"roll": lost, "pitch": lost, "yaw": lost, "thrust": thrust_none, "drag": drag_score}
+        regimes = {
+            r: {"roll": lost, "pitch": lost, "yaw": lost, "thrust": thrust_none,
+                "drag": regime_drag}
+            for r in REGIMES
+        }
+        use_spans = spans if spans is not None else [(0.0, float(ctx.log.duration_s))]
+        nothing = np.zeros(0)
+        windows = Windows(t0=nothing, t1=nothing, regime=[], accel_err={}, rate_err={},
+                          rate_end_err={}, dv_err=nothing)
+        note = (f"Scored {_what(scope, use_spans)}: glide polar only, {drag_score.windows} glide "
+                f"samples; rotational model not scored ({no_model}).{unmatched}")
+        return Score(scope=scope, scope_note=note, scored_s=0.0, spans=use_spans,
+                     trim=(None, None, None), trim_source="this flight", axes=axes,
+                     regimes=regimes, windows=windows, prediction=None, **pooling)
+
+    scored = fw_model.within_fw(samples, spans) if spans is not None else samples
+    values = {k: (None if model.coefficients[k].value is None
+                  else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
+    file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
+    v_ref_entry = entry.get("v_ref") if entry is not None else None
+    v_ref_used = float(v_ref_entry) if (v_ref_entry is not None and v_ref_entry > 0) else scored.v_ref
+    q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref_used ** 2)
+
+    # Estimate missing per-flight qbar-scaled trims on `scored`
+    from_file = [v is not None for v in file_trim]
+    trim: list[float | None] = []
+    why = ""
+    try:
+        p0 = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=file_trim)
+        qbar_at = np.interp(p0.t, scored.t, scored.qbar)
+        q_denom = float(np.sum(qbar_at * qbar_at))
+        for ch, raw_tr in zip(("x", "y", "yaw"), file_trim, strict=True):
+            if raw_tr is not None:
+                trim.append(float(raw_tr))
+            elif ch in p0.measured and q_denom > 1e-6:
+                tau_pa = float(np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom)
+                trim.append(tau_pa * q_ref)
+            else:
+                trim.append(None)
+        fwp = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=trim)
+    except ValueError as error:
+        fwp = None
+        why = str(error)
+        trim = [None, None, None]
+
+    trim_source = ("model file" if all(from_file) else "this flight" if not any(from_file)
+                   else _BOTH)
+    skip = {"drag": _NO_DRAG, "thrust": _FW_NO_THRUST}
+    for axis in _ROTATIONAL:
+        if values[_FW_AXIS_EFF[axis]] is None:
+            skip[axis] = f"not scored: the model has no {axis} control effectiveness"
+        elif fwp is None or _CHANNEL[axis] not in fwp.measured:
+            skip[axis] = f"not scored: {why}" if why else "not scored: nothing was predicted"
+
+    if fwp is not None and len(fwp.t) > 0:
+        bounds = _windows(fwp.t, fwp.stretch)
+        w = len(bounds)
+        t0 = np.array([b[2] for b in bounds], dtype=np.float64)
+        flow = _fw_flow(ctx, scored, fwp.t)
+        regime = [regime_of(float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
+                            float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])))
+                  for k0, k1, _ in bounds]
+        accel_err: dict[str, np.ndarray] = {}
+        rate_err: dict[str, np.ndarray] = {}
+        rate_end_err: dict[str, np.ndarray] = {}
+        rate_ref: dict[str, np.ndarray] = {}
+        for axis in _ROTATIONAL:
+            if axis in skip:
+                continue
+            ch = _CHANNEL[axis]
+            err_acc = fwp.predicted[ch] - fwp.measured[ch]
+            accel_err[axis] = np.array([_rms(err_acc[k0:k1]) for k0, k1, _ in bounds])
+            errs, ends, refs = np.empty(w), np.empty(w), np.empty(w)
+            for j, (k0, k1, _) in enumerate(bounds):
+                rate = fwp.rate[ch][k0:k1]
+                pred_r = _integrated_tv(
+                    float(rate[0]), fwp.drive[ch][k0:k1], fwp.t[k0:k1], fwp.damp_rate[ch][k0:k1]
+                )
+                r_err = pred_r - rate
+                errs[j], ends[j], refs[j] = _rms(r_err), r_err[-1], _rms(rate - rate[0])
+            rate_err[axis], rate_end_err[axis], rate_ref[axis] = errs, ends, refs
+        pred_compat = Prediction(
+            t=fwp.t, stretch=fwp.stretch, dynamic=True,
+            measured=fwp.measured, predicted=fwp.predicted,
+            drive=None, rate=None, command_sum=np.zeros(len(fwp.t)),
+        )
+        windows = Windows(
+            t0=t0, t1=t0 + WINDOW_S, regime=regime, accel_err=accel_err, rate_err=rate_err,
+            rate_end_err=rate_end_err, dv_err=np.full(w, math.nan), rate_ref=rate_ref,
+            bounds=np.array([b[:2] for b in bounds], dtype=np.int64).reshape(-1, 2),
+            not_scored=skip,
+        )
+        axes, regimes = _all_scores([(pred_compat, windows)], _fw_assumed(values), in_sample)
+    else:
+        pred_compat = _empty(True)
+        nothing = np.zeros(0)
+        windows = Windows(t0=nothing, t1=nothing, regime=[], accel_err={}, rate_err={},
+                          rate_end_err={}, dv_err=nothing, not_scored=skip)
+        axes, regimes = _all_scores([(pred_compat, windows)], _fw_assumed(values), in_sample)
+
+    axes["drag"] = drag_score
+    for scores_r in regimes.values():
+        scores_r["drag"] = regime_drag
+
+    if spans is None:
+        spans = [(float(scored.t[i0]), float(scored.t[i1 - 1]))
+                 for i0, i1 in _pieces(scored.stretch)] if len(scored.t) else []
+    scored_s = _covered(windows.t0, windows.t1)
+    v_ref_source = "model file" if v_ref_entry is not None else "this flight"
+    note = _scope_note(scope, spans, _terms(from_file, v_ref_source), len(windows.t0),
+                       why).replace(f"; {_W_Z}", "") + unmatched
+    return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans,
+                 trim=tuple(trim), trim_source=trim_source, axes=axes, regimes=regimes,
+                 windows=windows, prediction=pred_compat, **pooling)
+
+
 def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
     """The log scored against the model: its model samples' parts and its drag, each when the
-    log has what it needs. Raises NotApplicable with the reason when the vehicle is not a
-    multicopter, the model file is of another vehicle (_same_vehicle), or the log has neither
-    model samples nor drag samples. A log_sha256 of None is a log that could not be matched to
-    the model's flights: scored as a new flight, and the scope note says it may be in-sample."""
+    log has what it needs. Supports both multicopter and fixed-wing models. Raises NotApplicable
+    with the reason when the vehicle class does not match the model, the model file is of another
+    vehicle (_same_vehicle), or the log has neither model samples nor drag samples. A log_sha256
+    of None is a log that could not be matched to the model's flights: scored as a new flight,
+    and the scope note says it may be in-sample."""
     kind = ctx.vehicle.vehicle_class
+    if model.type == "fixed_wing":
+        if kind != "fixed_wing":
+            raise NotApplicable(f"not a fixed-wing (the log says {kind}); the model is for "
+                                "fixed-wing aircraft")
+        return _score_fw_log(ctx, model, log_sha256)
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
                             "multicopters")
@@ -901,13 +1193,21 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     scope = "in_sample" if all(s.scope == "in_sample" for s in pooled) else "holdout"
     parts = [(s.prediction, s.windows) for s in pooled if s.prediction is not None]
     if parts:
-        axes, regimes = _all_scores(parts, _assumed(_coefficient_values(model)),
-                                    scope == "in_sample")
+        if model.type == "fixed_wing":
+            fw_vals = {k: (None if model.coefficients[k].value is None
+                           else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
+            assumed = _fw_assumed(fw_vals)
+        else:
+            assumed = _assumed(_coefficient_values(model))
+        axes, regimes = _all_scores(parts, assumed, scope == "in_sample")
     else:  # no log has model samples: the first one's reason
         axes = dict(pooled[0].axes)
         regimes = {r: dict(v) for r, v in pooled[0].regimes.items()}
-    axes["drag"] = pooled_drag(pooled, {key: model.coefficients[key].value
-                                        for key in _DRAG_KEYS})
+    if model.type == "fixed_wing":
+        axes["drag"] = _fw_pooled_drag(pooled)
+    else:
+        axes["drag"] = pooled_drag(pooled, {key: model.coefficients[key].value
+                                            for key in _DRAG_KEYS})
     for r in REGIMES:
         regimes[r]["drag"] = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES,
                                        axes["drag"].in_sample)

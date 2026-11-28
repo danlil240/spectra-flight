@@ -408,3 +408,195 @@ def fixed_wing_flight_log(
         info={"ver_sw_release": str(0x010F0400), "ver_hw": "PX4_SITL"},
         dropouts=list(dropouts),
     )
+
+
+FW_MODEL_KNOBS: dict[str, float] = {
+    "mass_kg": 2.0,
+    "wing_area_m2": 0.40,
+    "wing_span_m": 1.80,
+    "inertia_xx": 0.08,
+    "inertia_yy": 0.12,
+    "inertia_zz": 0.18,
+    "cd0": 0.030,
+    "oswald_e": 0.80,
+    "cl_0": 0.25,
+    "cl_alpha": 4.8,
+    # Reduced-form rotational derivatives:
+    # pdot = qbar * (L_da * da - L_p * p / V + tau_p)
+    "roll_ctrl_eff": 0.18,      # rad/s^2/Pa
+    "roll_damp": 0.45,          # m/(Pa*s^2)
+    "pitch_ctrl_eff": 0.12,     # rad/s^2/Pa
+    "pitch_damp": 0.35,         # m/(Pa*s^2)
+    "pitch_alpha": -0.09,       # rad/s^2/(Pa*rad) (statically stable)
+    "yaw_ctrl_eff": 0.07,       # rad/s^2/Pa
+    "yaw_damp": 0.22,           # m/(Pa*s^2)
+}
+
+
+def fw_model_log(
+    *,
+    duration_s: float = 120.0,
+    knobs: dict[str, float] | None = None,
+    trim_per_pa: tuple[float, float, float] = (0.002, -0.003, 0.001),
+    include_glides: bool = True,
+    excite_roll: bool = True,
+    excite_pitch: bool = True,
+    excite_yaw: bool = True,
+    excite_alpha: bool = True,
+    noise_acc: float = 0.05,
+    seed: int = 0,
+) -> FlightLog:
+    """Build a synthetic fixed-wing FlightLog obeying exact dynamic-pressure-scaled rigid-body
+    rotational dynamics, parabolic drag polar, and lift curve for Phase 2 model/validation tests."""
+    k = {**FW_MODEL_KNOBS, **(knobs or {})}
+    base = fixed_wing_flight_log(
+        duration_s=duration_s,
+        mass_kg=k["mass_kg"],
+        wing_area_m2=k["wing_area_m2"],
+        wing_span_m=k["wing_span_m"],
+        cd0=k["cd0"],
+        oswald_e=k["oswald_e"],
+        include_glides=include_glides,
+        seed=seed,
+    )
+    rng = np.random.default_rng(seed + 101)
+    t = base.topics[("vehicle_angular_velocity", 0)]["timestamp"]
+    n = len(t)
+    dt = float(np.median(np.diff(t)))
+    v_tas = np.maximum(
+        base.topics[("airspeed_validated", 0)]["true_airspeed_m_s"].copy(), 0.0
+    )
+    rho = RHO_SEA_LEVEL
+    qbar = 0.5 * rho * (v_tas ** 2)
+
+    # Rich multi-frequency control-surface excitation during flying periods (12..44 s and 91..107 s)
+    fly = (t >= 12.0) & (t <= 107.0)
+    if include_glides:
+        # Keep glides steady (low bank) so glide polar stays exact, excite during cruise/climb legs
+        excite_win = ((t >= 12.0) & (t < 44.0)) | ((t >= 91.0) & (t < 107.0))
+    else:
+        excite_win = fly
+
+    servos = np.zeros((4, n))
+    # Smooth multi-sine doublets well within the 8 Hz filter passband (0.4..2.2 Hz)
+    if excite_roll:
+        servos[0, excite_win] = (
+            0.30 * np.sin(2.0 * math.pi * 0.55 * t[excite_win])
+            + 0.22 * np.sin(2.0 * math.pi * 1.35 * t[excite_win] + 0.7)
+            + 0.12 * np.cos(2.0 * math.pi * 2.1 * t[excite_win] + 1.4)
+        )
+    if excite_pitch:
+        servos[1, excite_win] = (
+            0.28 * np.sin(2.0 * math.pi * 0.65 * t[excite_win] + 0.3)
+            + 0.20 * np.cos(2.0 * math.pi * 1.55 * t[excite_win] + 1.1)
+        )
+    if excite_yaw:
+        servos[2, excite_win] = (
+            0.25 * np.sin(2.0 * math.pi * 0.45 * t[excite_win] + 1.2)
+            + 0.18 * np.sin(2.0 * math.pi * 1.15 * t[excite_win] + 2.0)
+        )
+
+    # Independent angle-of-attack excitation (slower phugoid / speed-change oscillation, uncorrelated
+    # with fast elevator doublets so M_alpha and C_L_alpha are cleanly identifiable)
+    alpha = np.full(n, math.radians(3.0))
+    if excite_alpha:
+        alpha[excite_win] = (
+            math.radians(3.0)
+            + math.radians(5.5) * np.sin(2.0 * math.pi * 0.17 * t[excite_win] + 0.9)
+            + math.radians(2.5) * np.cos(2.0 * math.pi * 0.29 * t[excite_win] + 2.3)
+        )
+
+    # Integrate exact rigid-body angular rates p, q, r from the physical equations
+    rates = np.zeros((3, n))
+    acc_true = np.zeros((3, n))
+    ctrls = (k["roll_ctrl_eff"], k["pitch_ctrl_eff"], k["yaw_ctrl_eff"])
+    damps = (k["roll_damp"], k["pitch_damp"], k["yaw_damp"])
+    m_alpha = k["pitch_alpha"] if excite_alpha else 0.0
+
+    for i in range(n - 1):
+        if v_tas[i] < 8.0:
+            rates[:, i + 1] = 0.0
+            continue
+        qb = qbar[i]
+        vi = v_tas[i]
+        for ax in range(3):
+            drive = qb * (ctrls[ax] * servos[ax, i] + trim_per_pa[ax])
+            if ax == 1:
+                drive += qb * m_alpha * alpha[i]
+            d_eff = qb * damps[ax] / vi
+            acc_true[ax, i] = drive - d_eff * rates[ax, i]
+            # Exact step for held drive & damping
+            if d_eff > 1e-9:
+                e = math.exp(-d_eff * dt)
+                rates[ax, i + 1] = rates[ax, i] * e + (drive / d_eff) * (1.0 - e)
+            else:
+                rates[ax, i + 1] = rates[ax, i] + drive * dt
+    acc_true[:, -1] = acc_true[:, -2]
+
+    acc_meas = acc_true + rng.normal(0.0, noise_acc, (3, n))
+    rates_meas = rates + rng.normal(0.0, 0.002, (3, n))
+
+    # Build consistent attitude & NED velocity so body-frame atan2(w_b, u_b) == alpha during excite_win
+    # (keep glides flat with pitch=3 deg, bank=0 so glide polar stays exact!)
+    pitch = np.full(n, math.radians(3.0))
+    pitch[excite_win] = alpha[excite_win]
+    roll = np.zeros(n)
+    yaw = np.zeros(n)
+    q_meas = _euler_to_quat(roll, pitch, yaw)
+
+    loc = base.topics[("vehicle_local_position", 0)]
+    vx = loc["vx"].copy()
+    vz = loc["vz"].copy()
+    # During excite_win, keep level flight path (vz = 0, vx = v_tas) so atan2(w_b, u_b) == pitch == alpha!
+    vx[excite_win] = v_tas[excite_win]
+    vz[excite_win] = 0.0
+
+    # Body-z specific force obeying C_L = cl_0 + cl_alpha * alpha during excite_win
+    cl_vals = k["cl_0"] + k["cl_alpha"] * alpha
+    az_b = np.full(n, -G)
+    az_b[excite_win] = -(qbar[excite_win] * k["wing_area_m2"] * cl_vals[excite_win]) / k["mass_kg"]
+    az_b = az_b + rng.normal(0.0, 0.05, n)
+
+    topics = dict(base.topics)
+    topics[("vehicle_angular_velocity", 0)] = {
+        "timestamp": t,
+        "xyz[0]": rates_meas[0], "xyz[1]": rates_meas[1], "xyz[2]": rates_meas[2],
+        "xyz_derivative[0]": acc_meas[0],
+        "xyz_derivative[1]": acc_meas[1],
+        "xyz_derivative[2]": acc_meas[2],
+    }
+    topics[("actuator_servos", 0)] = {
+        "timestamp": t,
+        **{f"control[{i}]": servos[i] for i in range(4)},
+        **{f"control[{i}]": np.full(n, np.nan) for i in range(4, 8)},
+    }
+    topics[("vehicle_attitude", 0)] = {
+        "timestamp": t,
+        "q[0]": q_meas[0], "q[1]": q_meas[1], "q[2]": q_meas[2], "q[3]": q_meas[3],
+        "quat_reset_counter": np.zeros(n, dtype=np.uint8),
+    }
+    topics[("vehicle_local_position", 0)] = {
+        **loc,
+        "vx": vx,
+        "vz": vz,
+    }
+    topics[("sensor_combined", 0)] = {
+        "timestamp": t,
+        "accelerometer_m_s2[0]": np.zeros(n),
+        "accelerometer_m_s2[1]": np.zeros(n),
+        "accelerometer_m_s2[2]": az_b,
+    }
+
+    return FlightLog(
+        path=None,
+        duration_s=base.duration_s,
+        start_time_utc=base.start_time_utc,
+        topics=topics,
+        logged_topics=frozenset(k_[0] for k_ in topics),
+        params=dict(base.params),
+        default_params={},
+        changed_params=[],
+        messages=[],
+        info=dict(base.info),
+        dropouts=list(base.dropouts),
+    )

@@ -58,9 +58,11 @@ from ...vehicle_file import VehicleData
 from .. import drag as drag_job
 from .. import required_topics
 from ..base import NotApplicable
+from ..drag import fixed_wing as fw_drag
 from ..drag.grade import LETTERS as DRAG_LETTERS
 from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
+from . import fixed_wing as fw_model
 from .fit import KEYS, NO_SETPOINTS, ModelFit, fit_model
 from .grade import CoefficientGrade, excitation, grade_fit
 from .samples import HOLDOUT_GUARD_S, ModelSamples, holdout_spans, model_samples, without
@@ -437,15 +439,204 @@ def same_file(a: Path, b: Path) -> bool:
     return os.path.normcase(a.resolve()) == os.path.normcase(b.resolve())
 
 
+@dataclasses.dataclass(frozen=True, eq=False)
+class _FWFlight:
+    path: Path
+    sha256: str
+    duration_s: float
+    samples: fw_model.FWModelSamples
+    drag_measures: dict[str, float]
+    drag_grade: str
+    drag_reason: str
+    airframe: str
+    geometry: dict
+    in_air: list[tuple[float, float]]
+
+
+def _load_fw(path: Path, digest: str, log, ctx) -> _FWFlight:
+    try:
+        samples = fw_model.fw_model_samples(ctx)
+    except NotApplicable as error:
+        raise ModelBuildError(f"{path}: not usable for the fixed-wing model: {error}") from error
+    drag_m, drag_g, drag_r = fw_model._drag_from_ctx(ctx)
+    airframe = ctx.vehicle.sys_name or ""
+    if ctx.vehicle.airframe_id is not None:
+        airframe = f"airframe {ctx.vehicle.airframe_id}"
+    return _FWFlight(
+        path=path, sha256=digest, duration_s=float(log.duration_s), samples=samples,
+        drag_measures=drag_m, drag_grade=drag_g, drag_reason=drag_r, airframe=airframe,
+        geometry=fw_model.fw_geometry_dict(log.params, ctx.vehicle_data),
+        in_air=[(float(s.t0), float(s.t1)) for s in ctx.segments.in_air],
+    )
+
+
+def _fw_disagreements(
+    path: Path,
+    joint: fw_model.FWModelFit,
+    joint_grades: dict[str, fw_model.FWGrade],
+    alone: fw_model.FWModelFit,
+    alone_grades: dict[str, fw_model.FWGrade],
+) -> list[str]:
+    warnings: list[str] = []
+    for axis in ("roll", "pitch", "yaw"):
+        aj, aa = joint.axes[axis], alone.axes[axis]
+        terms = [(aj.ctrl_key, aj.ctrl_val, aj.ctrl_ci, aa.ctrl_val, aa.ctrl_ci),
+                 (aj.damp_key, aj.damp_val, aj.damp_ci, aa.damp_val, aa.damp_ci)]
+        if aj.alpha_key and aj.alpha_used and aa.alpha_used:
+            terms.append((aj.alpha_key, aj.alpha_val, aj.alpha_ci, aa.alpha_val, aa.alpha_ci))
+        for key, vj, cij, va, cia in terms:
+            if joint_grades[key].grade not in _GRADED or alone_grades[key].grade not in _GRADED:
+                continue
+            if cij is None or cia is None or vj is None or va is None:
+                continue
+            if cia[1] < cij[0] or cia[0] > cij[1]:
+                unit = f" {fw_model.FW_UNITS[key]}" if fw_model.FW_UNITS[key] else ""
+                warnings.append(
+                    f"{path}: its own fit disagrees with the joint one on {key}: "
+                    f"{_fmt(va)}{unit} (90 %: {_fmt(cia[0])} to {_fmt(cia[1])}) alone, "
+                    f"{_fmt(vj)}{unit} (90 %: {_fmt(cij[0])} to {_fmt(cij[1])}) jointly; "
+                    "is it the same aircraft, mass and set-up?"
+                )
+    return warnings
+
+
+def _build_fw_model(
+    first_flight: _FWFlight,
+    rest: Sequence[Path],
+    held_flag: Sequence[bool],
+    topics: set[str],
+    vehicle_data: VehicleData | None,
+    holdout_every: int | None,
+    report: Callable[[str, float], None],
+) -> tuple[ModelFile, list[str]]:
+    total_logs = 1 + len(rest)
+    loaded: list[_FWFlight] = [first_flight]
+    for i, path in enumerate(rest, start=1):
+        report(f"loading {path.name}", _LOAD_END * i / total_logs)
+        try:
+            digest = file_sha256(path)
+        except OSError as error:
+            raise ModelBuildError(f"{path}: cannot read the log: {error.strerror or error}") from error
+        twin = next((f for f in loaded if f.sha256 == digest), None)
+        if twin is not None:
+            raise ModelBuildError(f"{twin.path} and {path} are the same log (one SHA-256): "
+                                  "give it once")
+        try:
+            log = pipeline.load_ulog(path, topics)
+        except (OSError, ValueError) as error:
+            raise ModelBuildError(_named(path, f"cannot read the log: {error}")) from error
+        ctx = pipeline.build_context(log, vehicle_data)
+        kind = ctx.vehicle.vehicle_class
+        if kind != "fixed_wing":
+            raise ModelBuildError(
+                f"{path}: vehicle class is {kind}, expected fixed_wing (cannot mix vehicle "
+                "classes in one model)"
+            )
+        loaded.append(_load_fw(path, digest, log, ctx))
+
+    fitted_logs = [f for f, held in zip(loaded, held_flag, strict=True) if not held]
+    spans_of = {id(f): holdout_spans(f.in_air, holdout_every) if holdout_every else []
+                for f in fitted_logs}
+    warnings = [f"{f.path}: too short for --holdout-every {holdout_every}: nothing is held out"
+                for f in fitted_logs if holdout_every and not spans_of[id(f)]]
+
+    flights: list[_FWFlight] = []
+    for f in fitted_logs:
+        widened = [(t0 - HOLDOUT_GUARD_S, t1 + HOLDOUT_GUARD_S) for t0, t1 in spans_of[id(f)]]
+        kept = fw_model.without_fw(f.samples, widened)
+        if len(kept.t) == 0:
+            raise ModelBuildError(f"{f.path}: nothing is left of it to fit after the hold-out")
+        flights.append(dataclasses.replace(f, samples=kept))
+
+    alone: list[fw_model.FWModelFit] = []
+    if len(flights) > 1:
+        for i, f in enumerate(flights):
+            report(f"fitting {f.path.name} alone",
+                   _LOAD_END + (_FIT_END - _LOAD_END) * i / len(flights))
+            try:
+                alone.append(fw_model.fit_fw_model([f.samples], vehicle_data))
+            except ValueError as error:
+                raise ModelBuildError(f"{f.path}: the fixed-wing model could not be fitted: {error}") from error
+
+    report(f"fitting {flights[0].path.name}" if len(flights) == 1 else
+           f"fitting the {len(flights)} logs together", _FIT_END)
+    try:
+        fit = fw_model.fit_fw_model([f.samples for f in flights], vehicle_data)
+    except ValueError as error:
+        who = str(flights[0].path) if len(flights) == 1 else "the logs together"
+        raise ModelBuildError(f"{who}: the fixed-wing model could not be fitted: {error}") from error
+    grades = fw_model.grade_fw_fit(fit)
+
+    for f, own in zip(flights if alone else (), alone, strict=True):
+        warnings += _fw_disagreements(f.path, fit, grades, own, fw_model.grade_fw_fit(own))
+
+    # Best-graded glide polar from fitted logs only (never held-out logs)
+    grade_rank = {"none": 0, "C": 1, "B": 2, "A": 3}
+    best_drag = max(flights, key=lambda f: grade_rank.get(f.drag_grade, 0))
+    co_raw = fw_model.fw_coefficients(
+        fit, grades, vehicle_data, best_drag.drag_measures, best_drag.drag_grade,
+        best_drag.drag_reason,
+    )
+    co = {k: _rounded(v) for k, v in co_raw.items()}
+
+    # Flight entries
+    mass = vehicle_data.mass_kg if vehicle_data is not None else None
+    mass_src = None if mass is None else (vehicle_data.mass_source or "file")
+    fitted_iter = iter(zip(fit.trims_rad_s2, fit.v_refs, strict=True))
+    flight_entries: list[dict] = []
+    for f, held in zip(loaded, held_flag, strict=True):
+        spans = list(f.in_air) if held else spans_of[id(f)]
+        if held:
+            trims, v_ref = None, None
+        else:
+            tr, vr = next(fitted_iter)
+            trims = [_number(v) for v in tr]
+            trims = None if all(v is None for v in trims) else trims
+            v_ref = _number(vr)
+        flight_entries.append({
+            "log": f.path.as_posix(),
+            "sha256": f.sha256,
+            "duration_s": _number(f.duration_s),
+            "mass_kg": mass,
+            "mass_source": mass_src,
+            "trim_rad_s2": trims,
+            "v_ref": v_ref,
+            "w_z_source": f.samples.rho_source,
+            "thr_mdl_fac": None,
+            "holdout_s": spans,
+            "fitted": not held,
+        })
+
+    v_spread = best_drag.drag_measures.get("drag.fw.v_spread_ms")
+    exc = fw_model.fw_excitation(fit, v_spread)
+    name = (vehicle_data.vehicle if vehicle_data is not None and vehicle_data.vehicle
+            else (flights[0].airframe or flights[0].path.stem))
+    model = ModelFile(
+        vehicle=name,
+        type="fixed_wing",
+        engine_version=__version__,
+        created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        flights=flight_entries,
+        geometry=flights[0].geometry,
+        coefficients=co,
+        not_modelled=list(fw_model.FW_NOT_MODELLED),
+        excitation={k: _number(v) for k, v in exc.items()},
+    )
+    report("done", 1.0)
+    return model, warnings
+
+
 def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
                 progress: Callable[[str, float], None] | None = None, *,
                 holdout_every: int | None = None, holdout_logs: Sequence[Path] = ()
                 ) -> tuple[ModelFile, list[str]]:
-    """The model fitted to all the logs together, and its warnings. One mass applies to all of
-    them (`vehicle_data`'s). `holdout_every` (at least 2) leaves every Nth block of each fitted
-    log's in-air time out of the fit; `holdout_logs` leave whole logs out (one also among
-    `paths` is held out; one that is not is added after them). Raises ModelBuildError naming a
-    log that cannot be used, or both paths of one log (one SHA-256) given twice."""
+    """The model fitted to all the logs together, and its warnings. Supports both multicopter
+    and fixed-wing logs (all logs in one call must share the same vehicle class). One mass
+    applies to all of them (`vehicle_data`'s). `holdout_every` (at least 2) leaves every Nth
+    block of each fitted log's in-air time out of the fit; `holdout_logs` leave whole logs out
+    (one also among `paths` is held out; one that is not is added after them). Raises
+    ModelBuildError naming a log that cannot be used, or both paths of one log (one SHA-256)
+    given twice."""
 
     def report(stage: str, fraction: float) -> None:
         if progress is not None:
@@ -462,11 +653,32 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
              if not any(same_file(h, p) for p in [*paths, *held_paths[:i]])]
     if all(held_among):
         raise ModelBuildError("no log is left to fit: every log is held out")
-    topics = required_topics([drag_job.ANALYZER, MODEL_ANALYZER])
+    topics = required_topics([*drag_job.ANALYZERS, MODEL_ANALYZER, fw_model.ANALYZER])
     topics |= vehicle_module.REQUIRED_TOPICS | segments_module.REQUIRED_TOPICS
 
     everything = [*paths, *added]
     held_flag = [*held_among, *[True] * len(added)]
+
+    # Peek at the first log to dispatch fixed-wing vs multicopter cleanly
+    first_path = everything[0]
+    report(f"loading {first_path.name}", 0.0)
+    try:
+        first_digest = file_sha256(first_path)
+    except OSError as error:
+        raise ModelBuildError(
+            f"{first_path}: cannot read the log: {error.strerror or error}"
+        ) from error
+    try:
+        first_log = pipeline.load_ulog(first_path, topics)
+    except (OSError, ValueError) as error:
+        raise ModelBuildError(_named(first_path, f"cannot read the log: {error}")) from error
+    first_ctx = pipeline.build_context(first_log, vehicle_data)
+    if first_ctx.vehicle.vehicle_class == "fixed_wing":
+        first_fw = _load_fw(first_path, first_digest, first_log, first_ctx)
+        return _build_fw_model(
+            first_fw, everything[1:], held_flag, topics, vehicle_data, holdout_every, report
+        )
+
     loaded: list[_Flight] = []
     for i, path in enumerate(everything):
         report(f"loading {path.name}", _LOAD_END * i / len(everything))
