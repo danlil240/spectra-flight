@@ -110,12 +110,28 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
         "estimator.stopping_mag_use",
         "estimator.emergency_yaw_reset",
     }
-    assert set(none) == offboard_only | wind_only | event_only
+    fixed_wing_only = {
+        "air.indicated_airspeed",
+        "air.calibrated_airspeed",
+        "air.airspeed_source",
+        "tecs.altitude_sp",
+        "tecs.altitude_filtered",
+        "tecs.height_rate_sp",
+        "tecs.height_rate",
+        "tecs.airspeed_sp",
+        "tecs.airspeed_filtered",
+        "tecs.throttle_integ",
+        "tecs.pitch_integ",
+        "tecs.mode",
+        *(f"servos.output{i}" for i in range(8)),
+    }
+    assert set(none) == offboard_only | wind_only | event_only | fixed_wing_only
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
     fifo_only = {"gyro_fifo.dt"}
     assert all(
         resolve(quad_log, name) is not None
         for name in set(CANONICAL) - fifo_only - offboard_only - wind_only - event_only
+        - fixed_wing_only
     )
 
 

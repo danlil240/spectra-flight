@@ -32,6 +32,7 @@ __all__ = [
 
 CANONICALS = (
     "velocity.x", "velocity.y", "position.z",
+    "air.true_airspeed", "air.indicated_airspeed",
     "attitude.q0", "attitude.q1", "attitude.q2", "attitude.q3",
     "battery.voltage", "battery.remaining", "battery.discharged_mah",
     "imu.accel_vibration_metric", *_CLIP_AXES,
@@ -81,6 +82,10 @@ MEASURES = tuple(
         MeasureInfo("summary.flight_time_s", "s", "Time in the air"),
         MeasureInfo("summary.distance_m", "m", "Horizontal distance flown"),
         MeasureInfo("summary.max_speed_m_s", "m/s", "Highest horizontal speed in the air"),
+        MeasureInfo("summary.max_airspeed_m_s", "m/s", "Highest airspeed in the air"),
+        MeasureInfo("summary.min_airspeed_m_s", "m/s", "Lowest cruise airspeed in the air"),
+        MeasureInfo("summary.min_stall_margin_ratio", "",
+                    "Lowest cruise airspeed over FW_AIRSPD_STALL (or FW_AIRSPD_MIN)"),
         MeasureInfo("summary.max_altitude_m", "m", "Highest altitude above takeoff"),
         MeasureInfo("summary.max_tilt_deg", "deg", "Largest tilt in the air"),
         MeasureInfo("summary.battery_min_v", "V", "Lowest battery voltage"),

@@ -78,6 +78,25 @@ def _max_in_air(sig: Signal | None, air: list[_Span]) -> float | None:
     return float(y.max()) if len(y) else None
 
 
+def _min_in_air(sig: Signal | None, air: list[_Span], trim_s: float = 0.0) -> float | None:
+    if sig is None:
+        return None
+    spans = [(a + trim_s, b - trim_s) for a, b in air if b - a > 2.0 * trim_s] or air
+    y = sig.y[_labels(sig.t, spans) >= 0]
+    y = y[np.isfinite(y) & (y > 0.0)]
+    return float(y.min()) if len(y) else None
+
+
+def _airspeed(ctx: AnalysisContext) -> Signal | None:
+    s = _sig(ctx, "air.true_airspeed") or _sig(ctx, "air.indicated_airspeed")
+    if s is None:
+        return None
+    y = s.y.astype(np.float64)
+    if not (np.isfinite(y) & (y > 0.5)).any():
+        return None
+    return Signal("derived:airspeed", s.t, y, "m/s")
+
+
 def _distance_m(speed: Signal | None, air: list[_Span]) -> float | None:
     """Horizontal speed integrated over the in-air spans (trapezoid rule)."""
     if speed is None:
@@ -215,6 +234,28 @@ def _summary_entries(
     if altitude is not None:
         derived["altitude_above_takeoff"] = altitude
 
+    airspeed = _airspeed(ctx)
+    if airspeed is not None and air:
+        derived["airspeed"] = airspeed
+        max_as = _max_in_air(airspeed, air)
+        min_as = _min_in_air(airspeed, air, trim_s=5.0)
+        if max_as is not None:
+            entries["max_airspeed"] = _entry("Max airspeed", max_as, "m/s")
+            measures["summary.max_airspeed_m_s"] = max_as
+        if min_as is not None:
+            entries["min_airspeed"] = _entry("Min cruise airspeed", min_as, "m/s")
+            measures["summary.min_airspeed_m_s"] = min_as
+            stall = ctx.log.params.get("FW_AIRSPD_STALL")
+            ref_v = (
+                float(stall) if stall is not None and stall > 0
+                else float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))
+            )
+            if ref_v > 0:
+                margin = min_as / ref_v
+                label = "Min stall margin" if stall is not None and stall > 0 else "Min airspeed ratio"
+                entries["min_stall_margin"] = _entry(label, margin, "x")
+                measures["summary.min_stall_margin_ratio"] = margin
+
     packs = _packs(ctx)
     used = [_drawn(p.charge, air, 1.0) for p in packs]
     used = [v for v in used if v is not None]
@@ -239,6 +280,7 @@ def _overview(ctx: AnalysisContext, derived: dict[str, Signal]) -> PlotSpec | No
         for key, ylabel in (
             ("altitude_above_takeoff", "Altitude above takeoff [m]"),
             ("horizontal_speed", "Horizontal speed [m/s]"),
+            ("airspeed", "Airspeed [m/s]"),
         )
         if key in derived
     ]

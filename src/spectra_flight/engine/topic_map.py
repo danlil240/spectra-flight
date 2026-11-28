@@ -125,6 +125,28 @@ def _build() -> dict[str, list[str]]:
         "airspeed_validated.true_airspeed_m_s",
         "airspeed.true_airspeed_m_s",
     ]
+    table["air.indicated_airspeed"] = [
+        "airspeed_validated.indicated_airspeed_m_s",
+        "airspeed.indicated_airspeed_m_s",
+    ]
+    table["air.calibrated_airspeed"] = ["airspeed_validated.calibrated_airspeed_m_s"]
+    table["air.airspeed_source"] = ["airspeed_validated.airspeed_source"]
+
+    # Fixed-wing TECS energy controller and control-surface servo outputs (PX4 1.14+).
+    table["tecs.altitude_sp"] = ["tecs_status.altitude_sp"]
+    table["tecs.altitude_filtered"] = ["tecs_status.altitude_filtered"]
+    table["tecs.height_rate_sp"] = ["tecs_status.height_rate_setpoint"]
+    table["tecs.height_rate"] = ["tecs_status.height_rate"]
+    table["tecs.airspeed_sp"] = [
+        "tecs_status.true_airspeed_sp",
+        "tecs_status.equivalent_airspeed_sp",
+    ]
+    table["tecs.airspeed_filtered"] = ["tecs_status.true_airspeed_filtered"]
+    table["tecs.throttle_integ"] = ["tecs_status.throttle_integ"]
+    table["tecs.pitch_integ"] = ["tecs_status.pitch_integ"]
+    table["tecs.mode"] = ["tecs_status.mode"]
+    for i in range(8):
+        table[f"servos.output{i}"] = [f"actuator_servos.control[{i}]"]
 
     for i in range(3):
         table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]
