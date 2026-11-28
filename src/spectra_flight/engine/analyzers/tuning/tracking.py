@@ -150,12 +150,17 @@ def _derived_key(signal: Signal) -> str | None:
     return signal.name.removeprefix("derived:") if signal.name.startswith("derived:") else None
 
 
+_FW_LOOPS = ("rate", "attitude")
+
+
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     """One finding per loop and axis that can be measured; the others are listed as not
     applicable. Raises NotApplicable only when nothing can be measured."""
     reasons: list[str] = []
     found: list[tuple[Loop, str, tuple[Signal, Signal, Signal]]] = []
-    for loop in LOOPS.values():
+    loop_names = _FW_LOOPS if ctx.vehicle.vehicle_class == "fixed_wing" else tuple(LOOPS)
+    for name in loop_names:
+        loop = LOOPS[name]
         for axis in loop.axes:
             got = loop_signals(ctx, loop, axis)
             if isinstance(got, str):
@@ -201,4 +206,6 @@ MEASURES = tuple(
     )
 )
 
-ANALYZER = Analyzer("loop_tracking", "tuning", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer(
+    "loop_tracking", "tuning", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES
+)

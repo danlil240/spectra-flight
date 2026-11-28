@@ -226,12 +226,17 @@ def _axis(
     return finding, plot, measures, derived
 
 
+_FW_LOOPS = ("rate", "attitude")
+
+
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     """One finding per loop and axis whose signals the log holds; missing ones are listed as
     not applicable. Raises NotApplicable only when nothing can be looked at."""
     pairs: list[tuple[Loop, str, Signal, Signal, Signal | None]] = []
     reasons: list[str] = []
-    for loop in LOOPS.values():
+    loop_names = _FW_LOOPS if ctx.vehicle.vehicle_class == "fixed_wing" else tuple(LOOPS)
+    for name in loop_names:
+        loop = LOOPS[name]
         for axis in loop.axes:
             got = loop_pair(ctx, loop, axis)
             if isinstance(got, str):
@@ -297,4 +302,6 @@ MEASURES = tuple(
     )
 )
 
-ANALYZER = Analyzer("step_response", "tuning", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer(
+    "step_response", "tuning", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES
+)

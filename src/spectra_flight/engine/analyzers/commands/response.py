@@ -32,6 +32,8 @@ CANONICALS = (
     # (check_selection.SAMPLE_SIGNALS), so a filtered load keeps it for this analyzer's
     # sample measures.
     *(f"trajectory_setpoint.v{a}" for a in "xyz"),
+    "tecs.altitude_sp", "tecs.altitude_filtered",
+    "tecs.airspeed_sp", "tecs.airspeed_filtered",
 )
 
 # key, title, unit, measured canonicals, setpoint canonicals, what the detail calls it
@@ -46,6 +48,13 @@ _ITEMS = (
      "from its horizontal velocity setpoint"),
     ("velocity.vertical", "Vertical velocity error", "m/s",
      ("velocity.z",), ("velocity_setpoint.z",), "from its vertical velocity setpoint"),
+)
+
+_FW_ITEMS = (
+    ("altitude", "Altitude error", "m",
+     ("tecs.altitude_filtered",), ("tecs.altitude_sp",), "from its TECS altitude setpoint"),
+    ("airspeed", "Airspeed error", "m/s",
+     ("tecs.airspeed_filtered",), ("tecs.airspeed_sp",), "from its TECS airspeed setpoint"),
 )
 
 
@@ -119,7 +128,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     if not spans:
         raise NotApplicable("the log has no in-air time")
     out = AnalyzerOutput()
-    for item in _ITEMS:
+    items = _FW_ITEMS if ctx.vehicle.vehicle_class == "fixed_wing" else _ITEMS
+    for item in items:
         got = _item(ctx, spans, item)
         if isinstance(got, str):
             out.not_applicable.append(got)
@@ -134,9 +144,15 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     return out
 
 
+_ALL_MEASURE_ITEMS = (
+    *_ITEMS,
+    ("airspeed", "Airspeed error", "m/s",
+     ("tecs.airspeed_filtered",), ("tecs.airspeed_sp",), "from its TECS airspeed setpoint"),
+)
+
 MEASURES = tuple(
     info
-    for key, title, unit, _, _, what in _ITEMS
+    for key, title, unit, _, _, what in _ALL_MEASURE_ITEMS
     for info in (
         MeasureInfo(_names(key, unit)[0], unit,
                     f"RMS distance of the vehicle {what}, in the air", "sample"),
@@ -145,4 +161,6 @@ MEASURES = tuple(
     )
 )
 
-ANALYZER = Analyzer("setpoint_response", "commands", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer(
+    "setpoint_response", "commands", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES
+)

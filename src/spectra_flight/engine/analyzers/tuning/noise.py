@@ -292,4 +292,4 @@ MEASURES = tuple(
     )
 )
 
-ANALYZER = Analyzer("noise", "tuning", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer("noise", "tuning", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES)

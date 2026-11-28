@@ -43,9 +43,12 @@ from .spectrum import (
 MIN_NYQUIST_HZ = 25.0
 WINDOW_S = 5.0  # evidence window: where the largest peak is strongest
 
+N_SERVOS = 8
+
 CANONICALS = (
     *(f"rate.{axis}.measured" for axis in AXES),
     *(f"motors.output{i}" for i in range(N_MOTORS)),
+    *(f"servos.output{i}" for i in range(N_SERVOS)),
 )
 
 
@@ -130,7 +133,8 @@ def _finding(
         if local is not None:
             detail += f", {_amount(band_rms(*local, *band), source.unit)} in its strongest 5 s"
         if len(source.signals) > 1:
-            detail += f"; strongest on motor {motor_number(carrier.name)}"
+            kind = "servo" if source.name == "servos" else "motor"
+            detail += f"; strongest on {kind} {motor_number(carrier.name)}"
         if len(peaks) > 1:
             others = ", ".join(f"{p:.0f} Hz ({_amount(a, source.unit)})" for p, a in peaks[1:])
             detail += f"; other peaks at {others}"
@@ -139,8 +143,9 @@ def _finding(
         measures[f"oscillation.{source.name}.peak_hz"] = float(hz)
         measures[f"oscillation.{source.name}.peak_rms"] = float(rms)
 
+    kind_lbl = "servo" if source.name == "servos" else "motor"
     labels = (
-        [f"motor {motor_number(s.name)}" for s in time_signals]
+        [f"{kind_lbl} {motor_number(s.name)}" for s in time_signals]
         if len(source.signals) > 1 else []
     )
     plot = PlotSpec(
@@ -171,6 +176,18 @@ def _sources(ctx: AnalysisContext) -> tuple[list[_Source], list[str]]:
         sources.append(
             _Source(axis, f"{axis.capitalize()} rate", "rad/s", "dB re (rad/s)²/Hz", [found])
         )
+    if ctx.vehicle.vehicle_class == "fixed_wing":
+        servos = [
+            s for i in range(N_SERVOS)
+            if (s := sig(ctx, f"servos.output{i}")) is not None
+            and np.isfinite(s.y).any()
+        ]
+        if servos:
+            sources.append(_Source("servos", "Control surface command", "", "dB re 1/Hz", servos))
+        else:
+            reasons.append(f"servos: the log has no servos.output0..{N_SERVOS - 1}")
+        return sources, reasons
+
     motors = [m for i in range(N_MOTORS) if (m := sig(ctx, f"motors.output{i}")) is not None]
     normalised = [m for m in motors if m.name.startswith("actuator_motors.")]
     if normalised:
@@ -212,6 +229,7 @@ MEASURES = tuple(
     for name, what, unit in (
         *((axis, f"{axis} rate", "rad/s") for axis in AXES),
         ("motors", "motor commands", ""),
+        ("servos", "control surface commands", ""),
     )
     for info in (
         MeasureInfo(f"oscillation.{name}.peak_rms", unit,
@@ -222,4 +240,6 @@ MEASURES = tuple(
     )
 )
 
-ANALYZER = Analyzer("oscillation", "tuning", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer(
+    "oscillation", "tuning", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES
+)

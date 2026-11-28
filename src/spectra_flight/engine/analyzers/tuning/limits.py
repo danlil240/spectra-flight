@@ -20,13 +20,17 @@ from .loops import AXES, N_MOTORS, clean, hull, median_rate, motor_number, split
 MOTOR_LOW = 0.01  # normalised motor command at or below this: at the bottom of its range
 MOTOR_HIGH = 0.99  # at or above this: at full
 MOTOR_LIST_PCT = 1.0  # motors at a limit for longer than this are named in the detail
+SERVO_LIMIT = 0.98  # normalised servo command |y| >= this: control surface at its travel stop
+N_SERVOS = 8
 TORQUE_LIMIT = 0.05  # |unallocated torque| above this (normalised) counts as unallocated
 INTEG_FRACTION = 0.9  # an integrator at or above this share of its limit counts as near it
 WINDOW_S = 5.0
 INT_LIM_PARAMS = {"roll": "MC_RR_INT_LIM", "pitch": "MC_PR_INT_LIM", "yaw": "MC_YR_INT_LIM"}
+FW_INT_LIM_PARAMS = {"roll": "FW_RR_IMAX", "pitch": "FW_PR_IMAX", "yaw": "FW_YR_IMAX"}
 
 CANONICALS = (
     *(f"motors.output{i}" for i in range(N_MOTORS)),
+    *(f"servos.output{i}" for i in range(N_SERVOS)),
     *(f"allocator.unallocated_torque{i}" for i in range(len(AXES))),
     *(f"rate_ctrl.{axis}_integ" for axis in AXES),
 )
@@ -169,21 +173,73 @@ def _integrator(axis: str, integ: Signal, param: str, limit: float, spans: list[
     return finding, plot, {measure: float(pct) / 100.0}
 
 
+def _servos(servos: list[Signal], spans: list[Span], hull: Span):
+    fid, title = "tuning.limits.servos", "Control surfaces at their limits"
+    measure = "limits.servos.at_limit_fraction"
+    refs = [s.name for s in servos]
+    rows = []
+    for s in servos:
+        t, y = clean(s)
+        valid = (labels(t, spans) >= 0) & np.isfinite(y)
+        at_stop = valid & (np.abs(y) >= SERVO_LIMIT)
+        pct = _pct(at_stop, valid)
+        if pct is not None:
+            rows.append((pct, t, at_stop, s))
+    fs = median_rate(servos[0].t)
+    rate = f"commands logged at {fs:.0f} Hz" if np.isfinite(fs) else "commands logged"
+    if not rows:
+        why = f"no control surface command in the air ({rate})"
+        return _no_number(fid, title, why, refs, hull, measure), None, {}
+    pct, t, flag, worst = max(rows, key=lambda r: r[0])
+    if pct == 0.0:
+        detail = (f"No control surface reaches its travel limit (|command| >= {SERVO_LIMIT}) "
+                  f"in the air; {rate}.")
+        window = hull
+    else:
+        listed = [f"servo {motor_number(r[3].name)} {r[0]:.1f} %"
+                  for r in rows if r[0] > MOTOR_LIST_PCT]
+        detail = (
+            f"Servo {motor_number(worst.name)} is at its travel limit for {pct:.1f} % of the air "
+            f"time; "
+            + (f"above {MOTOR_LIST_PCT:.0f} %: {', '.join(listed)}" if listed
+               else f"no servo above {MOTOR_LIST_PCT:.0f} %")
+            + f"; {rate}."
+        )
+        window = _busiest_window(t, flag, spans, hull)
+    finding = Finding(fid, "tuning", "info", title, detail, float(pct), "%", None, None,
+                      window, refs, fid, measures={measure: 100.0})
+    names = [f"servo {motor_number(r)}" for r in refs]
+    plot = _plot(fid, title, "Control surface command [normalised]", refs, names, window)
+    return finding, plot, {measure: float(pct) / 100.0}
+
+
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
-    """One finding for the motors, one for the torque, one per integrator axis; the items the
-    log cannot feed are listed as not applicable. Raises NotApplicable when none can run."""
+    """One finding for the actuators (motors or servos), one for the torque, one per integrator
+    axis; the items the log cannot feed are listed as not applicable. Raises NotApplicable when
+    none can run."""
     reasons: list[str] = []
     jobs = []
+    is_fw = ctx.vehicle.vehicle_class == "fixed_wing"
 
-    motors = [m for i in range(N_MOTORS) if (m := sig(ctx, f"motors.output{i}")) is not None]
-    normalised = [m for m in motors if m.name.startswith("actuator_motors.")]
-    if normalised:
-        jobs.append(lambda spans, hull: _motors(normalised, spans, hull))
-    elif motors:
-        reasons.append("motors: commands are logged only as actuator_outputs (raw output "
-                       "values), not as normalised actuator_motors")
+    if is_fw:
+        servos = [
+            s for i in range(N_SERVOS)
+            if (s := sig(ctx, f"servos.output{i}")) is not None and np.isfinite(s.y).any()
+        ]
+        if servos:
+            jobs.append(lambda spans, hull: _servos(servos, spans, hull))
+        else:
+            reasons.append(f"servos: the log has no servos.output0..{N_SERVOS - 1}")
     else:
-        reasons.append(f"motors: the log has no motors.output0..{N_MOTORS - 1}")
+        motors = [m for i in range(N_MOTORS) if (m := sig(ctx, f"motors.output{i}")) is not None]
+        normalised = [m for m in motors if m.name.startswith("actuator_motors.")]
+        if normalised:
+            jobs.append(lambda spans, hull: _motors(normalised, spans, hull))
+        elif motors:
+            reasons.append("motors: commands are logged only as actuator_outputs (raw output "
+                           "values), not as normalised actuator_motors")
+        else:
+            reasons.append(f"motors: the log has no motors.output0..{N_MOTORS - 1}")
 
     torque = [(axis, s) for i, axis in enumerate(AXES)
               if (s := sig(ctx, f"allocator.unallocated_torque{i}")) is not None]
@@ -192,9 +248,10 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     else:
         reasons.append("torque: the log has no allocator.unallocated_torque0..2")
 
+    int_params = FW_INT_LIM_PARAMS if is_fw else INT_LIM_PARAMS
     for axis in AXES:
         integ = sig(ctx, f"rate_ctrl.{axis}_integ")
-        param = INT_LIM_PARAMS[axis]
+        param = int_params[axis]
         missing = []
         if integ is None:
             missing.append(f"rate_ctrl.{axis}_integ")
@@ -226,6 +283,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
 MEASURES = (
     MeasureInfo("limits.motors.at_limit_fraction", "fraction",
                 "Share of the air time the busiest motor spends at zero or full command"),
+    MeasureInfo("limits.servos.at_limit_fraction", "fraction",
+                "Share of the air time the busiest control surface spends at its travel limit"),
     MeasureInfo("limits.torque.unallocated_fraction", "fraction",
                 "Share of the air time with torque the allocator could not deliver"),
     *(
@@ -235,4 +294,4 @@ MEASURES = (
     ),
 )
 
-ANALYZER = Analyzer("limits", "tuning", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer("limits", "tuning", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES)

@@ -16,14 +16,18 @@ from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
-from ..summary.flight import _horizontal_speed, _tilt
+from ..summary.flight import _airspeed, _horizontal_speed, _tilt
+from ..tuning.attitude import quat_to_euler
 from ..tuning.loops import mode_spans
 from ._shared import ALTITUDE_MODES, POSITION_MODES, STICK_TILT_MODES, around, inside
 
 ACCEL_SMOOTH_S = 0.5  # the acceleration estimate is averaged over this before it is compared
+FW_CONTROLLED_MODES = POSITION_MODES | {"ALTCTL", "STAB"}
+FW_AIRSPD_TRIM_S = 5.0  # ignore takeoff/landing ground roll when checking FW_AIRSPD_MIN
 
 CANONICALS = (
     "velocity.x", "velocity.y", "velocity.z", "acceleration.x", "acceleration.y",
+    "air.true_airspeed", "air.indicated_airspeed",
     *(f"attitude.q{i}" for i in range(4)),
 )
 
@@ -86,10 +90,145 @@ def _worst(
     return finding, plot, {measure: worst}, signal
 
 
+def _euler_deg(ctx: AnalysisContext) -> tuple[Signal, Signal] | None:
+    """(|roll_deg|, pitch_deg) derived signals on vehicle_attitude timestamps."""
+    qs = [sig(ctx, f"attitude.q{i}") for i in range(4)]
+    if any(q is None for q in qs):
+        return None
+    t = qs[0].t
+    q = np.stack([s.y.astype(np.float64) for s in qs])
+    euler = quat_to_euler(q)
+    roll = Signal("derived:commands.fw_roll_deg", t, np.degrees(np.abs(euler[0])), "deg")
+    pitch = Signal("derived:commands.fw_pitch_deg", t, np.degrees(euler[1]), "deg")
+    return roll, pitch
+
+
+def _fw_pitch_limit(ctx: AnalysisContext, pitch: Signal | None, spans: list[Span]):
+    if pitch is None:
+        return "fixed-wing pitch limit: the log has no attitude.q0..3"
+    p_max = ctx.log.params.get("FW_P_LIM_MAX")
+    p_min = ctx.log.params.get("FW_P_LIM_MIN")
+    hi = float(p_max) if p_max is not None and p_max > 0 else None
+    lo = abs(float(p_min)) if p_min is not None and p_min != 0 else None
+    if hi is None and lo is None:
+        return "fixed-wing pitch limit: the log has no parameter FW_P_LIM_MAX or FW_P_LIM_MIN"
+    t = np.asarray(pitch.t, dtype=np.float64)
+    y = np.asarray(pitch.y, dtype=np.float64)
+    mask = inside(t, mode_spans(spans, ctx.segments.modes, FW_CONTROLLED_MODES)) & np.isfinite(y)
+    if not mask.any():
+        return "fixed-wing pitch limit: no air time in a controlled mode"
+    ratio = np.full(len(t), np.nan)
+    pos_r = np.where(y >= 0, y / hi, 0.0) if hi is not None else np.zeros(len(t))
+    neg_r = np.where(y < 0, (-y) / lo, 0.0) if lo is not None else np.zeros(len(t))
+    ratio[mask] = np.maximum(pos_r[mask], neg_r[mask])
+    i = int(np.flatnonzero(mask)[np.argmax(ratio[mask])])
+    worst, at, val = float(ratio[i]), float(t[i]), float(y[i])
+    lim = hi if val >= 0 and hi is not None else (lo or hi or 1.0)
+    param = "FW_P_LIM_MAX" if val >= 0 and hi is not None else "FW_P_LIM_MIN"
+    measure = "commands.limits.fw_pitch_ratio"
+    detail = (
+        f"Pitch reached {val:+.1f} deg at {at:.1f} s, {worst * 100:.0f} % of the "
+        f"{lim:g} deg that {param} allows."
+    )
+    window = around(at, ctx.log.duration_s)
+    fid = "commands.limits.fw_pitch"
+    finding = Finding(
+        fid, "commands", "info", "Pitch against its limit", detail, abs(val), "deg",
+        None, None, window, [pitch.name], fid, measures={measure: lim},
+    )
+    plot = PlotSpec(fid, "commands", "Pitch against its limit",
+                    [PlotPanel("Pitch [deg]", [pitch.name])], window)
+    return finding, plot, {measure: worst}, pitch
+
+
+def _fw_airspeed_min(ctx: AnalysisContext, airspeed: Signal | None, spans: list[Span]):
+    if airspeed is None:
+        return "minimum airspeed: the log has no airspeed"
+    v_min = ctx.log.params.get("FW_AIRSPD_MIN")
+    if v_min is None or not v_min > 0:
+        return "minimum airspeed: the log has no parameter FW_AIRSPD_MIN"
+    trimmed = [
+        (a + FW_AIRSPD_TRIM_S, b - FW_AIRSPD_TRIM_S)
+        for a, b in spans if b - a > 2.0 * FW_AIRSPD_TRIM_S
+    ] or spans
+    t = np.asarray(airspeed.t, dtype=np.float64)
+    y = np.asarray(airspeed.y, dtype=np.float64)
+    mask = (
+        inside(t, mode_spans(trimmed, ctx.segments.modes, FW_CONTROLLED_MODES))
+        & np.isfinite(y) & (y > 0.5)
+    )
+    if not mask.any():
+        return "minimum airspeed: no cruise air time in a controlled mode"
+    lim = float(v_min)
+    i = int(np.flatnonzero(mask)[np.argmin(y[mask])])
+    val, at = float(y[i]), float(t[i])
+    ratio = val / lim
+    measure = "commands.limits.fw_airspeed_min_ratio"
+    detail = (
+        f"Cruise airspeed dipped to {val:.1f} m/s at {at:.1f} s, "
+        f"{ratio * 100:.0f} % of FW_AIRSPD_MIN ({lim:g} m/s)."
+    )
+    window = around(at, ctx.log.duration_s)
+    fid = "commands.limits.fw_airspeed_min"
+    finding = Finding(
+        fid, "commands", "info", "Airspeed above minimum", detail, val, "m/s",
+        None, None, window, [airspeed.name], fid, measures={measure: lim},
+    )
+    plot = PlotSpec(fid, "commands", "Airspeed above minimum",
+                    [PlotPanel("Airspeed [m/s]", [airspeed.name])], window)
+    return finding, plot, {measure: ratio}, airspeed
+
+
+def _run_fixed_wing(ctx: AnalysisContext, spans: list[Span]) -> AnalyzerOutput:
+    vz = sig(ctx, "velocity.z")
+    climb = descent = None
+    if vz is not None:
+        down = np.asarray(vz.y, dtype=np.float64)
+        climb = Signal("derived:commands.climb_rate", vz.t, -down, "m/s")
+        descent = Signal("derived:commands.descent_rate", vz.t, down, "m/s")
+    euler = _euler_deg(ctx)
+    roll = euler[0] if euler is not None else None
+    pitch = euler[1] if euler is not None else None
+    airspeed = _airspeed(ctx)
+
+    items = (
+        ("fw_roll", "Roll angle against its limit", roll, "attitude.q0..3",
+         [("FW_R_LIM", FW_CONTROLLED_MODES)], "bank angle"),
+        ("fw_airspeed_max", "Airspeed against its limit", airspeed, "air.true_airspeed",
+         [("FW_AIRSPD_MAX", FW_CONTROLLED_MODES)], "airspeed"),
+        ("fw_climb", "Climb rate against its limit", climb, "velocity.z",
+         [("FW_T_CLMB_MAX", FW_CONTROLLED_MODES)], "climb rate"),
+        ("fw_sink", "Sink rate against its limit", descent, "velocity.z",
+         [("FW_T_SINK_MAX", FW_CONTROLLED_MODES)], "sink rate"),
+    )
+    out = AnalyzerOutput()
+    results = [
+        *(_worst(ctx, key, title, signal, missing, limits, spans, what)
+          for key, title, signal, missing, limits, what in items),
+        _fw_pitch_limit(ctx, pitch, spans),
+        _fw_airspeed_min(ctx, airspeed, spans),
+    ]
+    for got in results:
+        if isinstance(got, str):
+            out.not_applicable.append(got)
+            continue
+        finding, plot, measures, shown = got
+        out.findings.append(finding)
+        out.plots.append(plot)
+        out.measures.update(measures)
+        if shown.name.startswith("derived:"):
+            out.derived[shown.name.removeprefix("derived:")] = shown
+    if not out.findings:
+        raise NotApplicable("; ".join(out.not_applicable))
+    return out
+
+
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     spans = air(ctx)
     if not spans:
         raise NotApplicable("the log has no in-air time")
+    if ctx.vehicle.vehicle_class == "fixed_wing":
+        return _run_fixed_wing(ctx, spans)
     vz = sig(ctx, "velocity.z")
     climb = descent = None
     if vz is not None:
@@ -146,7 +285,15 @@ MEASURES = tuple(
         ("descent", "Largest descent rate over MPC_Z_VEL_MAX_DN, in altitude-controlled modes"),
         ("acceleration", "Largest horizontal acceleration over MPC_ACC_HOR_MAX, in "
                          "position-controlled modes"),
+        ("fw_roll", "Largest fixed-wing bank angle over FW_R_LIM, in controlled modes"),
+        ("fw_pitch", "Largest fixed-wing pitch angle over FW_P_LIM_MAX / FW_P_LIM_MIN"),
+        ("fw_airspeed_max", "Largest airspeed over FW_AIRSPD_MAX, in controlled modes"),
+        ("fw_airspeed_min", "Lowest cruise airspeed over FW_AIRSPD_MIN, in controlled modes"),
+        ("fw_climb", "Largest fixed-wing climb rate over FW_T_CLMB_MAX, in controlled modes"),
+        ("fw_sink", "Largest fixed-wing sink rate over FW_T_SINK_MAX, in controlled modes"),
     )
 )
 
-ANALYZER = Analyzer("configured_limits", "commands", ("multicopter",), CANONICALS, run, MEASURES)
+ANALYZER = Analyzer(
+    "configured_limits", "commands", ("multicopter", "fixed_wing"), CANONICALS, run, MEASURES
+)
