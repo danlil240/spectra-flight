@@ -83,6 +83,22 @@ def test_log_ends_in_air():
     assert ab in seg.all()
 
 
+def test_log_ends_in_air_tolerates_small_eof_topic_skew():
+    """Disarming or losing a topic within END_TOLERANCE_S of EOF while still not landed must
+    still register log_ends_in_air (regression from public log e8a25ffb)."""
+    log = quad_hover_log(end_in_air=True)
+    # Disarm 0.3 s before the final sample (longer than MIN_SEGMENT_S=0.2, within END_TOLERANCE_S)
+    st = dict(log.topics[("vehicle_status", 0)])
+    t = st["timestamp"]
+    arm = st["arming_state"].copy()
+    arm[t >= log.duration_s - 0.3] = 1
+    st["arming_state"] = arm
+    skewed = dataclasses.replace(log, topics={**log.topics, ("vehicle_status", 0): st})
+    seg = segment_flight(skewed)
+    assert seg.abnormal_end is not None and seg.abnormal_end.name == "log_ends_in_air"
+    assert seg.landing_t is None
+
+
 def test_never_armed():
     seg = segment_flight(quad_hover_log(never_armed=True))
     assert seg.armed == [] and seg.in_air == [] and seg.modes == []

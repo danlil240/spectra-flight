@@ -15,6 +15,7 @@ REQUIRED_TOPICS: set[str] = topic_map.topics_for([
 ])
 
 ABNORMAL_END_WINDOW_S = 10.0
+END_TOLERANCE_S = 0.5  # in-air span ending this close to EOF still counts as ending in air
 MIN_SEGMENT_S = 0.2  # shorter state changes are noise and merge into the previous segment
 _ARMED = 2  # vehicle_status.arming_state ARMING_STATE_ARMED
 _FAILURE_ATTITUDE_MASK = 0b11  # failure_detector_status FAILURE_ROLL (1) | FAILURE_PITCH (2)
@@ -139,7 +140,7 @@ def segment_flight(log: FlightLog) -> FlightSegments:
                 if t1 > t0:
                     modes.append(Segment("mode", topic_map.nav_state_name(state), t0, t1))
 
-    ends_in_air = bool(in_air) and in_air[-1][1] >= end
+    ends_in_air = bool(in_air) and in_air[-1][1] >= end - END_TOLERANCE_S
     result = FlightSegments(
         armed=_segments("armed", armed),
         in_air=_segments("in_air", in_air),

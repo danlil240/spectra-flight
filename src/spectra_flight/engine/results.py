@@ -117,6 +117,10 @@ class Results:
     # "in_sample"} (see analyzers/validation); None without a model file (and in a file written
     # before it existed).
     validation: dict | None = None
+    # Crash investigation report: {"detected", "severity", "t_onset", "t_event", "window",
+    # "triggers", "timeline", "suspects", "model_gap"} (see analyzers/crash); None when the
+    # crash analyzer did not run (and in a file written before it existed).
+    crash: dict | None = None
     derived_file: str | None = None  # file name beside the JSON
     schema_version: int = SCHEMA_VERSION
     engine_version: str = ""
@@ -260,7 +264,7 @@ def _parse(data: dict) -> Results:
             f"results file has schema version {version}, newer than the supported "
             f"version {SCHEMA_VERSION}; update spectra-flight"
         )
-    for block in ("model", "validation"):
+    for block in ("model", "validation", "crash"):
         if data.get(block) is not None and not isinstance(data[block], dict):
             raise TypeError(f"{block} must be a mapping, not {type(data[block]).__name__}")
     findings = []

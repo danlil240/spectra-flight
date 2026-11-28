@@ -168,6 +168,7 @@ def analyze_log(
         proposal_notes=list(output.proposal_notes),
         model=output.model,
         validation=output.validation,
+        crash=output.crash,
         engine_version=__version__,
     )
     return results, output.derived  # keyed by the name after "derived:", as write_results expects

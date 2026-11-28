@@ -162,6 +162,87 @@ def _build() -> dict[str, list[str]]:
         table[f"estimator.{name}_reset_counter"] = [f"vehicle_local_position.{name}_reset_counter"]
     table["estimator.quat_reset_counter"] = ["vehicle_attitude.quat_reset_counter"]
 
+    # Crash investigation signals (PX4 1.14–1.16 public topics).
+    table["status.disarming_reason"] = ["vehicle_status.latest_disarming_reason"]
+    table["failure_detector.motor"] = ["failure_detector_status.fd_motor"]
+    table["failure_detector.motor_mask"] = ["failure_detector_status.motor_failure_mask"]
+    table["failure_detector.imbalanced_prop"] = ["failure_detector_status.fd_imbalanced_prop"]
+    table["failure_detector.battery"] = ["failure_detector_status.fd_battery"]
+
+    table["failsafe.battery_warning"] = ["failsafe_flags.battery_warning"]
+    table["failsafe.battery_unhealthy"] = ["failsafe_flags.battery_unhealthy"]
+    table["failsafe.attitude_invalid"] = ["failsafe_flags.attitude_invalid"]
+    table["failsafe.angular_velocity_invalid"] = ["failsafe_flags.angular_velocity_invalid"]
+    table["failsafe.local_position_invalid"] = ["failsafe_flags.local_position_invalid"]
+    table["failsafe.local_velocity_invalid"] = ["failsafe_flags.local_velocity_invalid"]
+    table["failsafe.offboard_lost"] = ["failsafe_flags.offboard_control_signal_lost"]
+    table["failsafe.fd_critical"] = ["failsafe_flags.fd_critical_failure"]
+    table["failsafe.fd_motor"] = ["failsafe_flags.fd_motor_failure"]
+    table["failsafe.fd_imbalanced_prop"] = ["failsafe_flags.fd_imbalanced_prop"]
+
+    table["allocator.handled_motor_failure_mask"] = [
+        "control_allocator_status.handled_motor_failure_mask"
+    ]
+    for i in range(12):
+        table[f"allocator.actuator_saturation{i}"] = [
+            f"control_allocator_status.actuator_saturation[{i}]"
+        ]
+
+    table["land.freefall"] = ["vehicle_land_detected.freefall"]
+    table["armed.manual_lockdown"] = ["actuator_armed.manual_lockdown"]
+    table["switches.kill_switch"] = ["manual_control_switches.kill_switch"]
+    table["stick.throttle"] = ["manual_control_setpoint.throttle"]
+    table["battery.warning"] = ["battery_status.warning"]
+    table["battery.faults"] = ["battery_status.faults"]
+
+    table["estimator.vel_test_ratio"] = ["estimator_status.vel_test_ratio"]
+    table["estimator.pos_test_ratio"] = ["estimator_status.pos_test_ratio"]
+    table["estimator.hgt_test_ratio"] = ["estimator_status.hgt_test_ratio"]
+    # PX4 v1.15 logs mag_test_ratio; v1.16 renamed it to hdg_test_ratio.
+    table["estimator.mag_test_ratio"] = [
+        "estimator_status.mag_test_ratio",
+        "estimator_status.hdg_test_ratio",
+    ]
+    table["estimator.filter_fault_flags"] = ["estimator_status.filter_fault_flags"]
+    table["estimator.cs_mag_field_disturbed"] = [
+        "estimator_status_flags.cs_mag_field_disturbed"
+    ]
+    table["estimator.cs_mag_fault"] = ["estimator_status_flags.cs_mag_fault"]
+    table["estimator.cs_inertial_dead_reckoning"] = [
+        "estimator_status_flags.cs_inertial_dead_reckoning"
+    ]
+    table["estimator.fs_bad_acc_clipping"] = ["estimator_status_flags.fs_bad_acc_clipping"]
+    table["estimator.reject_hor_vel"] = ["estimator_status_flags.reject_hor_vel"]
+    table["estimator.reject_ver_vel"] = ["estimator_status_flags.reject_ver_vel"]
+    table["estimator.reject_hor_pos"] = ["estimator_status_flags.reject_hor_pos"]
+    table["estimator.reject_yaw"] = ["estimator_status_flags.reject_yaw"]
+    table["estimator.gps_data_stopped"] = ["estimator_event_flags.gps_data_stopped"]
+    table["estimator.gps_fusion_timeout"] = ["estimator_event_flags.gps_fusion_timout"]
+    table["estimator.stopping_mag_use"] = ["estimator_event_flags.stopping_mag_use"]
+    table["estimator.emergency_yaw_reset"] = [
+        "estimator_event_flags.emergency_yaw_reset_mag_stopped"
+    ]
+    table["estimator.instance_changed_count"] = [
+        "estimator_selector_status.instance_changed_count"
+    ]
+
+    table["gps.jamming_state"] = [
+        "vehicle_gps_position.jamming_state",
+        "sensor_gps.jamming_state",
+    ]
+    table["gps.spoofing_state"] = [
+        "vehicle_gps_position.spoofing_state",
+        "sensor_gps.spoofing_state",
+    ]
+    for i, axis in enumerate("xyz"):
+        table[f"mag.{axis}"] = [
+            f"vehicle_magnetometer.magnetometer_ga[{i}]",
+            f"sensor_mag.{axis}",
+        ]
+    for i in range(3):
+        table[f"imu.gyro_clipping{i}"] = [f"vehicle_imu_status.gyro_clipping[{i}]"]
+    table["imu.accel_inconsistency0"] = ["sensors_status_imu.accel_inconsistency_m_s_s[0]"]
+
     return table
 
 

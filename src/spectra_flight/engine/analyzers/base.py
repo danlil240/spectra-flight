@@ -56,6 +56,8 @@ class AnalyzerOutput:
     model: dict[str, dict] | None = None
     # The `validation` block of the results file; None when no analyzer gives one.
     validation: dict | None = None
+    # The `crash` block of the results file; None when no analyzer gives one.
+    crash: dict | None = None
     # The `checks` block of the results file; set by run_analyzers, not by an analyzer.
     checks: dict | None = None
 
@@ -116,6 +118,8 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
             raise ValueError(f"duplicate model coefficient {name!r}")
     if part.validation is not None and into.validation is not None:
         raise ValueError("duplicate validation block")
+    if part.crash is not None and into.crash is not None:
+        raise ValueError("duplicate crash block")
     into.findings.extend(part.findings)
     into.plots.extend(part.plots)
     into.measures.update(part.measures)
@@ -128,6 +132,8 @@ def _merge(into: AnalyzerOutput, part: AnalyzerOutput) -> None:
         into.model = {**(into.model or {}), **part.model}
     if part.validation is not None:
         into.validation = part.validation
+    if part.crash is not None:
+        into.crash = part.crash
 
 
 def run_analyzers(

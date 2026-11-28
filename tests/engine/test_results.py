@@ -387,3 +387,27 @@ def test_a_validation_finding_reads():
     from spectra_flight.engine.results import JOBS
 
     assert JOBS == ("summary", "tuning", "crash", "commands", "drag", "model", "validation")
+
+
+def test_a_crash_block_round_trips_and_defaults_to_none(tmp_path):
+    r = full_results()
+    r.crash = {
+        "detected": True,
+        "severity": "crash",
+        "t_onset": 42.3,
+        "t_event": 43.1,
+        "window": [32.3, 46.1],
+        "triggers": [{"kind": "attitude_failure", "t": 43.1, "detail": "Roll failure"}],
+        "timeline": [{"t": 42.0, "dt_onset": -0.3, "category": "hardware", "text": "Motor pin"}],
+        "suspects": [{"key": "motor_failure", "status": "strong", "rank": 1}],
+    }
+    p = tmp_path / "x.results.json"
+    write_results(r, p)
+    assert read_results(p) == r
+
+    edit_json(p, lambda d: d.pop("crash"))
+    assert read_results(p).crash is None
+
+    edit_json(p, lambda d: d.update(crash=[1, 2]))
+    with pytest.raises(ValueError, match="x.results.json"):
+        read_results(p)

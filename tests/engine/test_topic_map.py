@@ -61,16 +61,110 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
     drag = drag_flight_log(autopilot_wind="airspeed")
     # the hover thrust estimator's topic, which no synthetic flight logs
     # and the attitude setpoint's yaw feed-forward, which no synthetic flight logs either
-    hover = dataclasses.replace(log, topics={**log.topics, ("hover_thrust_estimate", 0): {
-        "timestamp": np.array([0.0, 1.0]), "hover_thrust": np.array([0.5, 0.5]),
-        "valid": np.array([1, 1], np.int8)}, ("vehicle_attitude_setpoint", 0): {
-        "timestamp": np.array([0.0, 1.0]), "yaw_sp_move_rate": np.array([0.0, 0.1])}})
+    t2 = np.array([0.0, 1.0])
+    z2 = np.array([0, 0], np.int8)
+    f2 = np.array([0.0, 0.0])
+    crash_topics = {
+        ("vehicle_status", 0): {
+            **log.topics[("vehicle_status", 0)],
+            "latest_disarming_reason": np.zeros(len(log.topics[("vehicle_status", 0)]["timestamp"]),
+                                                np.uint8),
+        },
+        ("failure_detector_status", 0): {
+            "timestamp": t2, "fd_motor": z2, "motor_failure_mask": np.array([0, 0], np.uint16),
+            "fd_imbalanced_prop": z2, "fd_battery": z2,
+        },
+        ("failsafe_flags", 0): {
+            "timestamp": t2, "battery_warning": z2, "battery_unhealthy": z2,
+            "attitude_invalid": z2, "angular_velocity_invalid": z2,
+            "local_position_invalid": z2, "local_velocity_invalid": z2,
+            "offboard_control_signal_lost": z2, "fd_critical_failure": z2,
+            "fd_motor_failure": z2, "fd_imbalanced_prop": z2,
+        },
+        ("control_allocator_status", 0): {
+            **log.topics[("control_allocator_status", 0)],
+            "handled_motor_failure_mask": np.zeros(
+                len(log.topics[("control_allocator_status", 0)]["timestamp"]), np.uint16),
+            **{f"actuator_saturation[{i}]": np.zeros(
+                len(log.topics[("control_allocator_status", 0)]["timestamp"]), np.int8)
+                for i in range(12)},
+        },
+        ("vehicle_land_detected", 0): {
+            **log.topics[("vehicle_land_detected", 0)],
+            "freefall": np.zeros(
+                len(log.topics[("vehicle_land_detected", 0)]["timestamp"]), np.int8),
+        },
+        ("actuator_armed", 0): {"timestamp": t2, "manual_lockdown": z2},
+        ("manual_control_switches", 0): {"timestamp": t2, "kill_switch": z2},
+        ("manual_control_setpoint", 0): {
+            **log.topics[("manual_control_setpoint", 0)],
+            "throttle": np.full(len(log.topics[("manual_control_setpoint", 0)]["timestamp"]), 0.5),
+        },
+        ("battery_status", 0): {
+            **log.topics[("battery_status", 0)],
+            "warning": np.zeros(len(log.topics[("battery_status", 0)]["timestamp"]), np.uint8),
+            "faults": np.zeros(len(log.topics[("battery_status", 0)]["timestamp"]), np.uint16),
+        },
+        ("estimator_status", 0): {
+            "timestamp": t2, "vel_test_ratio": f2, "pos_test_ratio": f2,
+            "hgt_test_ratio": f2, "mag_test_ratio": f2,
+            "filter_fault_flags": np.array([0, 0], np.uint32),
+        },
+        ("estimator_status_flags", 0): {
+            "timestamp": t2, "cs_mag_field_disturbed": z2, "cs_mag_fault": z2,
+            "cs_inertial_dead_reckoning": z2, "fs_bad_acc_clipping": z2,
+            "reject_hor_vel": z2, "reject_ver_vel": z2, "reject_hor_pos": z2, "reject_yaw": z2,
+        },
+        ("estimator_event_flags", 0): {
+            "timestamp": t2, "gps_data_stopped": z2, "gps_fusion_timout": z2,
+            "stopping_mag_use": z2, "emergency_yaw_reset_mag_stopped": z2,
+        },
+        ("estimator_selector_status", 0): {"timestamp": t2, "instance_changed_count": z2},
+        ("vehicle_gps_position", 0): {
+            **log.topics[("vehicle_gps_position", 0)],
+            "jamming_state": np.zeros(
+                len(log.topics[("vehicle_gps_position", 0)]["timestamp"]), np.uint8),
+            "spoofing_state": np.zeros(
+                len(log.topics[("vehicle_gps_position", 0)]["timestamp"]), np.uint8),
+        },
+        ("vehicle_magnetometer", 0): {
+            "timestamp": t2, "magnetometer_ga[0]": f2,
+            "magnetometer_ga[1]": f2, "magnetometer_ga[2]": f2,
+        },
+        ("vehicle_imu_status", 0): {
+            **log.topics[("vehicle_imu_status", 0)],
+            **{f"gyro_clipping[{i}]": np.zeros(
+                len(log.topics[("vehicle_imu_status", 0)]["timestamp"]), np.uint32)
+                for i in range(3)},
+        },
+        ("sensors_status_imu", 0): {"timestamp": t2, "accel_inconsistency_m_s_s[0]": f2},
+    }
+    hover = dataclasses.replace(log, topics={**log.topics, **crash_topics,
+        ("hover_thrust_estimate", 0): {
+            "timestamp": t2, "hover_thrust": np.array([0.5, 0.5]),
+            "valid": np.array([1, 1], np.int8),
+        }, ("vehicle_attitude_setpoint", 0): {
+            "timestamp": t2, "yaw_sp_move_rate": np.array([0.0, 0.1]),
+        }})
     unresolved = [name for name in CANONICAL if resolve(log, name) is None
                   and resolve(drag, name) is None and resolve(hover, name) is None]
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"
     assert resolve(log, "position_setpoint.x") == "vehicle_local_position_setpoint.x"
     assert resolve(log, "trajectory_setpoint.vz") == "trajectory_setpoint.velocity[2]"
+
+
+def test_crash_mag_test_ratio_supports_both_v115_and_v116(log):
+    assert CANONICAL["estimator.mag_test_ratio"] == [
+        "estimator_status.mag_test_ratio",
+        "estimator_status.hdg_test_ratio",
+    ]
+    v116 = dataclasses.replace(log, topics={
+        **log.topics,
+        ("estimator_status", 0): {"timestamp": np.array([0.0, 1.0]),
+                                  "hdg_test_ratio": np.array([0.1, 0.2])},
+    })
+    assert resolve(v116, "estimator.mag_test_ratio") == "estimator_status.hdg_test_ratio"
 
 
 def test_resolve_returns_first_present_candidate(log):
