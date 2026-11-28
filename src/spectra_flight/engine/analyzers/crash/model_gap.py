@@ -52,6 +52,7 @@ _DIV_RATIO = 4.0
 _DIV_MIN_ROT = 5.0  # rad/s^2
 _DIV_MIN_Z = 4.0  # m/s^2
 _DIV_SUSTAIN_S = 0.3
+_DIV_SETTLE_S = 0.6  # ignore zero-phase filter & motor-lag startup/tail transient per stretch
 
 _AXES = ("roll", "pitch", "yaw")
 _CHANNELS = ("x", "y", "yaw", "z")
@@ -263,11 +264,23 @@ def detect_model_divergence(ctx: AnalysisContext) -> tuple[float, str] | None:
     if "z" in base_rms and base_rms["z"] > _MAX_BASE_Z_RMS:
         return None
 
-    # Rolling 0.3 s RMS divergence check
+    # Rolling 0.3 s RMS divergence check, ignoring filter/lag startup & tail edge per stretch
     dt = float(np.median(np.diff(pred.t)))
     win_n = max(5, int(round(_DIV_SUSTAIN_S / max(dt, 1e-4))))
     if len(pred.t) <= win_n + 5:
         return None
+    interior = np.zeros(len(pred.t), dtype=bool)
+    for sid in np.unique(pred.stretch):
+        idx = np.flatnonzero(pred.stretch == sid)
+        if len(idx) == 0:
+            continue
+        t_a, t_b = pred.t[idx[0]] + _DIV_SETTLE_S, pred.t[idx[-1]] - _DIV_SETTLE_S
+        interior[idx] = (pred.t[idx] >= t_a) & (pred.t[idx] <= t_b)
+    if not np.any(interior):
+        return None
+    roll_ok = np.convolve(interior.astype(np.int32), np.ones(win_n, dtype=np.int32), mode="valid")
+    roll_interior = roll_ok == win_n
+
     kernel = np.ones(win_n) / win_n
     earliest: tuple[float, str] | None = None
     for ch, b_rms in base_rms.items():
@@ -277,7 +290,7 @@ def detect_model_divergence(ctx: AnalysisContext) -> tuple[float, str] | None:
         sq = (pred.measured[ch] - pred.predicted[ch]) ** 2
         sq = np.where(np.isfinite(sq), sq, 0.0)
         roll = np.sqrt(np.convolve(sq, kernel, mode="valid"))
-        hits = np.flatnonzero(roll > thresh)
+        hits = np.flatnonzero(roll_interior & (roll > thresh))
         if len(hits):
             t_hit = float(pred.t[hits[0]])
             peak = float(np.max(roll[hits]))

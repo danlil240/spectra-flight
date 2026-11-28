@@ -20,6 +20,7 @@ from spectra_flight.engine import pipeline as pipeline_module
 from spectra_flight.engine import segments as segments_module
 from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
+from spectra_flight.engine.analyzers import crash as crash_module
 from spectra_flight.engine.analyzers import tuning as tuning_module
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
@@ -130,6 +131,21 @@ def _value_cell(f: Finding, drag_grade: str | None) -> str:
     return f"{text} (grade {drag_grade})" if text else ""
 
 
+def _crash_finding_key(f: Finding, crash_block: dict | None) -> tuple[int, str]:
+    """Keep crash findings in investigation rank order: onset, suspects, timeline, ruled out."""
+    if f.id in ("crash.status", "crash.onset"):
+        return (0, f.id)
+    if f.id.startswith("crash.suspect."):
+        key = f.id.removeprefix("crash.suspect.")
+        ranks = {s["key"]: int(s["rank"]) for s in (crash_block or {}).get("suspects", ())}
+        return (ranks.get(key, 50), f.id)
+    if f.id == "crash.timeline":
+        return (100, f.id)
+    if f.id == "crash.ruled_out":
+        return (110, f.id)
+    return (120, f.id)
+
+
 def format_results(results: Results, json_path: Path) -> list[str]:
     """The plain-text report: summary block, findings grouped by job, then the proposed
     parameters as `param set` lines to paste into the autopilot's console, after a `#` comment
@@ -145,6 +161,8 @@ def format_results(results: Results, json_path: Path) -> list[str]:
         found = [f for f in results.findings if f.job == job]
         if not found:
             continue
+        if job == "crash":
+            found.sort(key=lambda f: _crash_finding_key(f, results.crash))
         lines.append(f"{job.capitalize()} findings")
         rows = [("level", "finding", "value", "limit", "window")]
         drag_grade = _drag_grade(results)
@@ -210,12 +228,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spectra-flight",
         description="PX4 flight log analysis",
-        epilog="exit codes: 0 no failing finding (model, validate, export, replay-plan, "
-        "compare: the files written); 1 at least one finding of level fail (a check of level "
-        "fail that does not hold); 2 usage or input error (missing or unreadable log, invalid "
-        "check, vehicle or model file, a log the model cannot use, a model that cannot be "
-        "exported to the target, a log with nothing to replay, a plan of another log); 3 "
-        "internal error",
+        epilog="exit codes: 0 no failing finding (crash, model, validate, export, replay-plan, "
+        "compare: the files written or report printed); 1 at least one finding of level fail (a "
+        "check of level fail that does not hold); 2 usage or input error (missing or unreadable "
+        "log, invalid check, vehicle or model file, a log the model cannot use, a model that "
+        "cannot be exported to the target, a log with nothing to replay, a plan of another log); "
+        "3 internal error",
     )
     parser.add_argument("--version", action="version", version=f"spectra-flight {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -345,6 +363,26 @@ def _build_parser() -> argparse.ArgumentParser:
                          "SIM.comparison.json beside the simulated log)")
     compare.add_argument("--quiet", action="store_true",
                          help="print only the comparison file's path")
+    crash_cmd = sub.add_parser(
+        "crash",
+        help="investigate a crash or in-flight incident: onset, timeline, and ranked suspects",
+    )
+    crash_cmd.add_argument("log", type=Path, help="path to the .ulg file")
+    crash_cmd.add_argument(
+        "--model", type=Path,
+        help="model file (YAML) for physical residual and per-rotor failure counterfactuals",
+    )
+    crash_cmd.add_argument(
+        "--vehicle", type=Path, help="vehicle data file (YAML) for rotor geometry / mass"
+    )
+    crash_cmd.add_argument(
+        "--mass-kg", type=float, help="take-off mass for this log; overrides the vehicle file"
+    )
+    crash_cmd.add_argument(
+        "--out", type=Path,
+        help="optional output folder to write <stem>.results.json (+ derived signals)",
+    )
+    crash_cmd.add_argument("--quiet", action="store_true", help="print only the results path")
     return parser
 
 
@@ -711,10 +749,124 @@ def _compare(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def format_crash(results: Results, json_path: Path | None = None) -> list[str]:
+    """Full crash investigation report: onset, model check, ranked suspects, timeline, ruled out."""
+    lines: list[str] = []
+    if json_path is not None:
+        lines += [f"Results: {json_path}", ""]
+    block = results.crash or {}
+    if not block.get("detected"):
+        lines.append("Crash investigation: no crash or loss of control detected.")
+        return lines
+
+    sev = str(block.get("severity", "crash")).upper()
+    t_onset = block.get("t_onset")
+    t_event = block.get("t_event")
+    win = block.get("window")
+    lines.append(f"Incident ({sev})")
+    lines.append(f"  Onset:   t = {t_onset:.2f} s" if t_onset is not None else "  Onset:   unknown")
+    if t_event is not None and (t_onset is None or abs(t_event - t_onset) > 0.05):
+        lines.append(f"  Trigger: t = {t_event:.2f} s")
+    if win:
+        lines.append(f"  Window:  {win[0]:.1f}-{win[1]:.1f} s")
+    if block.get("backtracked_from"):
+        lines.append(f"  Traced:  {block['backtracked_from']}")
+    for tr in block.get("triggers", ()):
+        lines.append(f"  - [{tr['kind']}] t = {tr['t']:.2f} s: {tr['detail']}")
+    lines.append("")
+
+    mg = block.get("model_gap")
+    if mg and mg.get("checked"):
+        lines.append("Physical model check")
+        lines.append(f"  {mg['note']}")
+        lines.append("")
+
+    suspects = block.get("suspects", ())
+    active = [s for s in suspects if s["status"] in ("strong", "possible", "secondary")]
+    lines.append("Ranked candidate causes")
+    if active:
+        rows = [("rank", "evidence", "timing", "suspect", "first")]
+        rows += [
+            (str(s["rank"]), s["status"], s["timing"], s["title"],
+             "" if s["first_t"] is None else f"{s['first_t']:.2f} s")
+            for s in active
+        ]
+        lines += ["  " + line for line in _table(rows)]
+        lines.append("")
+        for s in active:
+            lines.append(f"  {s['rank']}. {s['title']} [{s['status']}]: {s['summary']}")
+    else:
+        lines.append("  No specific suspect met evidence thresholds.")
+    lines.append("")
+
+    timeline = block.get("timeline", ())
+    if timeline:
+        lines.append("Pre-incident timeline")
+        rows = [("t", "dt_onset", "category", "event")]
+        rows += [
+            (f"{e['t']:.2f} s", f"{e['dt_onset']:+.2f} s", e["category"], e["text"])
+            for e in timeline
+        ]
+        lines += ["  " + line for line in _table(rows)]
+        lines.append("")
+
+    ruled = [s["title"] for s in suspects if s["status"] == "ruled_out"]
+    unchecked = [f"{s['title']} ({s['summary'].rstrip('.')})"
+                 for s in suspects if s["status"] == "not_checked"]
+    if ruled:
+        lines.append(f"Ruled out: {', '.join(ruled)}")
+    if unchecked:
+        lines.append("Not checked (missing topics):")
+        lines += [f"  - {item}" for item in unchecked]
+    return lines
+
+
+def _crash(args: argparse.Namespace) -> int:
+    try:
+        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        if args.mass_kg is not None:
+            vehicle_data = with_mass(vehicle_data, args.mass_kg)
+        model = model_sha256 = None
+        if args.model is not None:
+            model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
+        if args.out is not None:
+            args.out.mkdir(parents=True, exist_ok=True)
+            json_path = analyze(
+                args.log, args.out, analyzers=[crash_module.ANALYZER],
+                vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
+            )
+            results = read_results(json_path)
+        else:
+            topics = required_topics([crash_module.ANALYZER]) | _ALWAYS_TOPICS
+            try:
+                log = pipeline_module.load_ulog(args.log, topics)
+            except ValueError as exc:
+                raise InputError(str(exc)) from exc
+            results, _ = analyze_log(
+                log, [crash_module.ANALYZER], vehicle_data=vehicle_data,
+                model=model, model_sha256=model_sha256,
+            )
+            json_path = None
+    except (OSError, InputError, VehicleFileError, ModelFileError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(json_path) if json_path is not None else str(args.log))
+    else:
+        for line in format_crash(results, json_path):
+            _write(line)
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
-                "export": _export, "replay-plan": _replay_plan, "compare": _compare}
+                "export": _export, "replay-plan": _replay_plan, "compare": _compare,
+                "crash": _crash}
     return commands.get(args.command, _analyze)(args)
 
 

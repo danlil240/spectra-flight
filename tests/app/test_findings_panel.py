@@ -313,3 +313,33 @@ def test_summary_findings_stay_one_level_deep(panel):
     (summary,) = top_rows(panel)
     (child,) = children(panel, summary)
     assert panel.tree.model().rowCount(child) == 0
+
+
+def test_crash_findings_preserve_ranked_investigation_order(panel):
+    """Review Focus 5: FindingsPanel displays crash findings in investigation order
+    (onset -> ranked suspects -> timeline -> ruled_out), not alphabetically by finding id."""
+    res = make_results([
+        finding("crash.ruled_out", "crash", "info", "Ruled out"),
+        finding("crash.timeline", "crash", "info", "Timeline"),
+        finding("crash.suspect.battery_sag", "crash", "fail", "Battery sag (strong)"),
+        finding("crash.suspect.vibration_imu", "crash", "fail", "Vibration (strong)"),
+        finding("crash.onset", "crash", "fail", "Crash onset"),
+    ])
+    res.crash = {
+        "detected": True,
+        "suspects": [
+            {"key": "vibration_imu", "rank": 1, "status": "strong"},
+            {"key": "battery_sag", "rank": 2, "status": "strong"},
+        ],
+    }
+    panel.set_results(res)
+    (crash_group,) = top_rows(panel)
+    assert text(crash_group) == "Crash"
+    assert text(crash_group, 1) == "fail"
+    assert [text(c) for c in children(panel, crash_group)] == [
+        "Crash onset",
+        "Vibration (strong)",
+        "Battery sag (strong)",
+        "Timeline",
+        "Ruled out",
+    ]

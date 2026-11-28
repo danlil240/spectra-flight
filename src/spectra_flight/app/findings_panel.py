@@ -104,8 +104,29 @@ class FindingsPanel(QWidget):
             found = [f for f in results.findings if f.job == job]
             if not found:
                 continue
-            found.sort(key=lambda f: LEVELS.index(f.level))  # stable: failures first
-            group = self._row(job.capitalize(), found[0].level)
+            if job == "crash":
+                ranks = {
+                    s["key"]: int(s["rank"])
+                    for s in (results.crash or {}).get("suspects", ())
+                }
+
+                def _crash_key(f: Finding, ranks: dict[str, int] = ranks) -> tuple[int, str]:
+                    if f.id in ("crash.status", "crash.onset"):
+                        return (0, f.id)
+                    if f.id.startswith("crash.suspect."):
+                        return (ranks.get(f.id.removeprefix("crash.suspect."), 50), f.id)
+                    if f.id == "crash.timeline":
+                        return (100, f.id)
+                    if f.id == "crash.ruled_out":
+                        return (110, f.id)
+                    return (120, f.id)
+
+                found.sort(key=_crash_key)
+                worst = min(found, key=lambda f: LEVELS.index(f.level)).level
+            else:
+                found.sort(key=lambda f: LEVELS.index(f.level))  # stable: failures first
+                worst = found[0].level
+            group = self._row(job.capitalize(), worst)
             if job == "tuning":
                 self._fill_tuning(group[0], found)
             else:

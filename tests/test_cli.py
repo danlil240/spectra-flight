@@ -1320,6 +1320,51 @@ def test_compare_internal_error_exits_3(compare_files, monkeypatch, capsys):
 
 def test_the_exit_codes_name_every_command():
     epilog = cli._build_parser().epilog
-    for command in ("model", "validate", "export", "replay-plan", "compare"):
+    for command in ("crash", "model", "validate", "export", "replay-plan", "compare"):
         assert command in epilog, command
     assert "a model that cannot be exported" in epilog
+
+
+# --- crash ----------------------------------------------------------------------------------
+
+
+def test_crash_cli_clean_flight_and_incident_with_model(tmp_path, monkeypatch, capsys):
+    from tests.engine.test_crash_model_gap import (
+        _make_model_file,
+        _quad_geom,
+        _synth_motor_fault_log,
+    )
+
+    clean_path = tmp_path / "clean.ulg"
+    clean_path.write_bytes(b"clean")
+    crash_path = tmp_path / "fault.ulg"
+    crash_path.write_bytes(b"fault")
+    geom = _quad_geom()
+    model_path = tmp_path / "quad.model.yaml"
+    write_model_file(_make_model_file(geom), model_path)
+    fault_log = _synth_motor_fault_log(geom, fault_rotor_0based=1, fault_factor=0.0, t_fail=25.0)
+    clean_log = quad_hover_log()
+
+    monkeypatch.setattr(
+        pipeline, "load_ulog",
+        lambda p, topics=None: clean_log if Path(p) == clean_path else fault_log,
+    )
+
+    assert cli.main(["crash", str(clean_path)]) == 0
+    assert "no crash or loss of control detected" in capsys.readouterr().out.lower()
+
+    out_dir = tmp_path / "crash_out"
+    assert cli.main(["crash", str(crash_path), "--model", str(model_path),
+                     "--out", str(out_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "Incident (CRASH)" in out
+    assert "Ranked candidate causes" in out
+    assert "Motor / ESC / propulsion failure" in out
+    assert "rotor 2" in out
+    assert "Pre-incident timeline" in out
+    assert (out_dir / "fault.results.json").is_file()
+
+
+def test_crash_cli_missing_log_exits_2(tmp_path, capsys):
+    assert cli.main(["crash", str(tmp_path / "nope.ulg")]) == 2
+    assert "nope.ulg" in capsys.readouterr().err
