@@ -87,14 +87,37 @@ def _min_in_air(sig: Signal | None, air: list[_Span], trim_s: float = 0.0) -> fl
     return float(y.min()) if len(y) else None
 
 
-def _airspeed(ctx: AnalysisContext) -> Signal | None:
-    s = _sig(ctx, "air.true_airspeed") or _sig(ctx, "air.indicated_airspeed")
-    if s is None:
+RHO_SEA_LEVEL = 1.225
+
+
+def _calibrated_airspeed(ctx: AnalysisContext) -> Signal | None:
+    """Calibrated/indicated airspeed (m/s) for comparing against PX4 FW_AIRSPD_* (CAS) limits.
+
+    Prefers calibrated_airspeed -> indicated_airspeed -> true_airspeed * sqrt(rho / rho0)
+    (falling back to raw true_airspeed only when air.rho is absent).
+    """
+    s = _sig(ctx, "air.calibrated_airspeed") or _sig(ctx, "air.indicated_airspeed")
+    if s is not None:
+        y = s.y.astype(np.float64)
+        if (np.isfinite(y) & (y > 0.5)).any():
+            return Signal("derived:airspeed", s.t, y, "m/s")
+    tas = _sig(ctx, "air.true_airspeed")
+    if tas is None:
         return None
-    y = s.y.astype(np.float64)
+    y = tas.y.astype(np.float64)
     if not (np.isfinite(y) & (y > 0.5)).any():
         return None
-    return Signal("derived:airspeed", s.t, y, "m/s")
+    rho_s = _sig(ctx, "air.rho")
+    if rho_s is not None and len(rho_s.t) >= 1:
+        ok = np.isfinite(rho_s.y) & (rho_s.y > 0.3) & (rho_s.y < 1.8)
+        if np.any(ok):
+            rho = np.interp(tas.t, rho_s.t[ok], rho_s.y.astype(np.float64)[ok])
+            y = y * np.sqrt(rho / RHO_SEA_LEVEL)
+    return Signal("derived:airspeed", tas.t, y, "m/s")
+
+
+def _airspeed(ctx: AnalysisContext) -> Signal | None:
+    return _calibrated_airspeed(ctx)
 
 
 def _distance_m(speed: Signal | None, air: list[_Span]) -> float | None:
@@ -234,7 +257,9 @@ def _summary_entries(
     if altitude is not None:
         derived["altitude_above_takeoff"] = altitude
 
-    airspeed = _airspeed(ctx)
+    airspeed = (
+        _calibrated_airspeed(ctx) if vehicle.vehicle_class in ("fixed_wing", "vtol") else None
+    )
     if airspeed is not None and air:
         derived["airspeed"] = airspeed
         max_as = _max_in_air(airspeed, air)

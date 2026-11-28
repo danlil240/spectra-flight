@@ -130,11 +130,21 @@ def _build() -> dict[str, list[str]]:
         "airspeed.indicated_airspeed_m_s",
     ]
     table["air.calibrated_airspeed"] = ["airspeed_validated.calibrated_airspeed_m_s"]
-    table["air.airspeed_source"] = ["airspeed_validated.airspeed_source"]
+    # PX4 v1.15+ logs airspeed_source; v1.14 logged selected_airspeed_index
+    # (-1 invalid, 0 synthetic ground-minus-wind, 1..3 pitot sensors).
+    table["air.airspeed_source"] = [
+        "airspeed_validated.airspeed_source",
+        "airspeed_validated.selected_airspeed_index",
+    ]
 
-    # Fixed-wing TECS energy controller and control-surface servo outputs (PX4 1.14+).
+    # Fixed-wing TECS energy controller and control-surface servo outputs (PX4 1.14–1.16).
+    # PX4 v1.14 logged tecs_status.altitude_filtered (AMSL); v1.15+ removed it, matching
+    # vehicle_global_position.alt (AMSL) against tecs_status.altitude_sp (AMSL).
     table["tecs.altitude_sp"] = ["tecs_status.altitude_sp"]
-    table["tecs.altitude_filtered"] = ["tecs_status.altitude_filtered"]
+    table["tecs.altitude_filtered"] = [
+        "tecs_status.altitude_filtered",
+        "vehicle_global_position.alt",
+    ]
     table["tecs.height_rate_sp"] = ["tecs_status.height_rate_setpoint"]
     table["tecs.height_rate"] = ["tecs_status.height_rate"]
     table["tecs.airspeed_sp"] = [
@@ -143,8 +153,8 @@ def _build() -> dict[str, list[str]]:
     ]
     table["tecs.airspeed_filtered"] = ["tecs_status.true_airspeed_filtered"]
     table["tecs.throttle_integ"] = ["tecs_status.throttle_integ"]
+    table["tecs.throttle_trim"] = ["tecs_status.throttle_trim"]
     table["tecs.pitch_integ"] = ["tecs_status.pitch_integ"]
-    table["tecs.mode"] = ["tecs_status.mode"]
     for i in range(8):
         table[f"servos.output{i}"] = [f"actuator_servos.control[{i}]"]
 

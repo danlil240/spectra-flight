@@ -62,9 +62,10 @@ def test_post_impact_airspeed_drop_downgrades_to_secondary():
 
     # Airspeed drops only at 61.5 s (+1.5 s after onset)
     t_a = log.topics[("airspeed_validated", 0)]["timestamp"]
-    tas = log.topics[("airspeed_validated", 0)]["true_airspeed_m_s"].copy()
-    tas[t_a >= 61.5] = 4.0
-    log.topics[("airspeed_validated", 0)]["true_airspeed_m_s"] = tas
+    for field in ("true_airspeed_m_s", "indicated_airspeed_m_s", "calibrated_airspeed_m_s"):
+        arr = log.topics[("airspeed_validated", 0)][field].copy()
+        arr[t_a >= 61.5] = 4.0
+        log.topics[("airspeed_validated", 0)][field] = arr
 
     results, _ = analyze_log(log, [crash.ANALYZER])
     assert results.crash is not None
@@ -72,3 +73,52 @@ def test_post_impact_airspeed_drop_downgrades_to_secondary():
     by_key = {s["key"]: s for s in results.crash["suspects"]}
     assert by_key["stall_airspeed"]["status"] == "secondary"
     assert by_key["stall_airspeed"]["timing"] == "after_onset"
+
+
+def test_px4_v114_selected_airspeed_index_pitot_failure_does_not_claim_stall():
+    """PX4 v1.14 logs selected_airspeed_index; pitot failure with NaN/0 airspeed must rank
+    stall_airspeed #1 as a pitot/sensor fault without appending a false aerodynamic stall."""
+    log = fixed_wing_flight_log(
+        pitot_fail_s=55.0, v114_airspeed_idx=True, include_glides=False, end_in_air=True,
+    )
+    # Inject NaNs after failure (as real PX4 airspeed_validated does when invalid)
+    ta = log.topics[("airspeed_validated", 0)]["timestamp"]
+    for f in ("true_airspeed_m_s", "indicated_airspeed_m_s", "calibrated_airspeed_m_s"):
+        arr = log.topics[("airspeed_validated", 0)][f].copy()
+        arr[ta >= 55.5] = np.nan
+        log.topics[("airspeed_validated", 0)][f] = arr
+
+    results, _ = analyze_log(log, [crash.ANALYZER])
+    assert results.crash is not None
+    top = results.crash["suspects"][0]
+    assert top["key"] == "stall_airspeed"
+    assert top["status"] == "strong"
+    assert "stall threshold" not in top["summary"].lower()
+    assert "nan" not in top["summary"].lower()
+
+
+def test_high_altitude_stall_detected_using_cas_not_tas():
+    """At rho = 0.80 kg/m^3, TAS = 11.2 m/s (> FW_AIRSPD_STALL = 10.0) is CAS = 9.0 m/s (< 10.0);
+    crash investigation must catch the stall via CAS."""
+    log = fixed_wing_flight_log(rho=0.80, include_glides=False, end_in_air=True)
+    ta = log.topics[("airspeed_validated", 0)]["timestamp"]
+    # Hold TAS at 11.2 m/s (CAS ~9.05 m/s) starting at 60 s, then failure detector at 61.5 s
+    v_tas = log.topics[("airspeed_validated", 0)]["true_airspeed_m_s"].copy()
+    v_cas = log.topics[("airspeed_validated", 0)]["calibrated_airspeed_m_s"].copy()
+    v_ias = log.topics[("airspeed_validated", 0)]["indicated_airspeed_m_s"].copy()
+    v_tas[ta >= 60.0] = 11.2
+    v_cas[ta >= 60.0] = 11.2 * np.sqrt(0.80 / 1.225)
+    v_ias[ta >= 60.0] = 11.2 * np.sqrt(0.80 / 1.225)
+    log.topics[("airspeed_validated", 0)]["true_airspeed_m_s"] = v_tas
+    log.topics[("airspeed_validated", 0)]["calibrated_airspeed_m_s"] = v_cas
+    log.topics[("airspeed_validated", 0)]["indicated_airspeed_m_s"] = v_ias
+    t10 = log.topics[("vehicle_status", 0)]["timestamp"]
+    log.topics[("vehicle_status", 0)]["failure_detector_status"] = (
+        np.where(t10 >= 61.5, 1, 0).astype(np.uint16)
+    )
+
+    results, _ = analyze_log(log, [crash.ANALYZER])
+    assert results.crash is not None
+    assert results.crash["suspects"][0]["key"] == "stall_airspeed"
+    assert results.crash["suspects"][0]["status"] == "strong"
+    assert results.crash["t_onset"] == pytest.approx(60.0, abs=0.4)

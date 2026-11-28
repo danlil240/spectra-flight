@@ -28,6 +28,8 @@ from ...signals import Signal
 from .._common import Span, air, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo
 from ..tuning.attitude import quat_to_euler
+from ..tuning.loops import split_spans
+from .samples import _quaternion_at, stacked
 
 G = 9.80665
 RHO_SEA_LEVEL = 1.225
@@ -59,7 +61,7 @@ CANONICALS = (
     "velocity.z",
     "position.z",
     "tecs.height_rate",
-    "motors.output0",
+    *(f"motors.output{i}" for i in range(4)),
     *(f"attitude.q{i}" for i in range(4)),
 )
 
@@ -72,6 +74,7 @@ class GlideSamples:
     rho_mean: float
     rho_source: str  # "logged" | "isa_default"
     powered: bool
+    pure_glider: bool
     duration_s: float
     stretches: list[Span]
 
@@ -105,23 +108,54 @@ def _smooth_vdot(t: np.ndarray, v: np.ndarray) -> np.ndarray:
     return np.gradient(vs, t)
 
 
+def _interp_finite(t: np.ndarray, s: Signal) -> np.ndarray:
+    """Linearly interpolate finite samples of `s` onto `t`, returning NaN outside `s`'s span."""
+    ts = np.asarray(s.t, dtype=np.float64)
+    ys = np.asarray(s.y, dtype=np.float64)
+    ok = np.isfinite(ts) & np.isfinite(ys)
+    if np.sum(ok) < 2:
+        return np.full(len(t), np.nan)
+    ts, ys = ts[ok], ys[ok]
+    order = np.argsort(ts, kind="stable")
+    ts, ys = ts[order], ys[order]
+    keep = np.append(ts[1:] != ts[:-1], True)
+    ts, ys = ts[keep], ys[keep]
+    out = np.interp(t, ts, ys)
+    out[(t < ts[0]) | (t > ts[-1])] = np.nan
+    return out
+
+
 def _contiguous_runs(t: np.ndarray, mask: np.ndarray, min_s: float) -> list[tuple[int, int]]:
-    if len(t) == 0 or not np.any(mask):
+    """Index ranges (i0, i1) of contiguous `mask` stretches with no time gaps and span >= min_s."""
+    if len(t) < 2 or not np.any(mask):
         return []
     m = np.asarray(mask, dtype=bool)
-    padded = np.concatenate([[False], m, [False]])
-    diff = np.diff(padded.astype(np.int8))
-    starts = np.flatnonzero(diff == 1)
-    ends = np.flatnonzero(diff == -1) - 1
+    dt = np.diff(t)
+    pos_dt = dt[dt > 0]
+    max_gap = max(0.5, 5.0 * float(np.median(pos_dt))) if len(pos_dt) else 0.5
+    gap = np.concatenate([[False], dt > max_gap])
+
     out: list[tuple[int, int]] = []
-    for i0, i1 in zip(starts, ends, strict=True):
-        if float(t[i1] - t[i0]) >= min_s:
-            out.append((int(i0), int(i1)))
+    start: int | None = None
+    for i in range(len(t)):
+        if m[i]:
+            if start is None:
+                start = i
+            elif gap[i]:
+                if float(t[i - 1] - t[start]) >= min_s:
+                    out.append((start, i - 1))
+                start = i
+        elif start is not None:
+            if float(t[i - 1] - t[start]) >= min_s:
+                out.append((start, i - 1))
+            start = None
+    if start is not None and float(t[-1] - t[start]) >= min_s:
+        out.append((start, len(t) - 1))
     return out
 
 
 def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
-    spans = air(ctx)
+    spans = split_spans(air(ctx), ctx.log.dropouts)
     if not spans:
         return "the log has no in-air time"
 
@@ -133,10 +167,16 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
 
     v_sig = tas_s if tas_s is not None else ias_s
     assert v_sig is not None
-    t = np.asarray(v_sig.t, dtype=np.float64)
+    t_raw = np.asarray(v_sig.t, dtype=np.float64)
     v_raw = np.asarray(v_sig.y, dtype=np.float64)
+    v_ok = np.isfinite(t_raw)
+    t, v_raw = t_raw[v_ok], v_raw[v_ok]
     if len(t) < 10:
         return "too few airspeed samples"
+    order = np.argsort(t, kind="stable")
+    t, v_raw = t[order], v_raw[order]
+    uniq = np.append(t[1:] != t[:-1], True)
+    t, v_raw = t[uniq], v_raw[uniq]
 
     if rho_s is not None and len(rho_s.t) >= 1:
         r_valid = np.isfinite(rho_s.y) & (rho_s.y > 0.3) & (rho_s.y < 1.8)
@@ -152,16 +192,20 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
 
     v_tas = v_raw if tas_s is not None else v_raw * np.sqrt(RHO_SEA_LEVEL / rho)
 
-    # Vertical velocity hdot (positive up)
+    # Vertical velocity hdot (positive up), filtering NaNs and out-of-range timestamps
     vz_s = sig(ctx, "velocity.z")
     hr_s = sig(ctx, "tecs.height_rate")
     pos_z = sig(ctx, "position.z")
     if vz_s is not None and len(vz_s.t) >= 2:
-        hdot = -np.interp(t, vz_s.t, vz_s.y.astype(np.float64))
+        hdot = -_interp_finite(t, vz_s)
     elif hr_s is not None and len(hr_s.t) >= 2:
-        hdot = np.interp(t, hr_s.t, hr_s.y.astype(np.float64))
+        hdot = _interp_finite(t, hr_s)
     elif pos_z is not None and len(pos_z.t) >= 5:
-        hdot = -np.gradient(np.interp(t, pos_z.t, pos_z.y.astype(np.float64)), t)
+        z_interp = _interp_finite(t, pos_z)
+        hdot = np.full(len(t), np.nan)
+        z_fin = np.isfinite(z_interp)
+        if np.sum(z_fin) >= 5:
+            hdot[z_fin] = -_smooth_vdot(t[z_fin], z_interp[z_fin])
     else:
         return "the log has no vertical velocity or altitude signal (velocity.z / tecs.height_rate)"
 
@@ -169,29 +213,51 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
     in_air = np.zeros(len(t), dtype=bool)
     for a, b in spans:
         in_air |= (t >= a) & (t <= b)
+    if not np.any(in_air):
+        return "no airspeed samples inside in-air spans"
     base_ok = in_air & np.isfinite(v_tas) & np.isfinite(hdot) & (v_tas >= AIRSPEED_MIN_M_S)
 
     if pos_z is not None and len(pos_z.t) >= 2:
-        z_t0 = float(np.interp(spans[0][0], pos_z.t, pos_z.y.astype(np.float64)))
-        alt = z_t0 - np.interp(t, pos_z.t, pos_z.y.astype(np.float64))
-        if float(np.nanmax(alt[in_air])) >= ALT_MIN_M:
-            base_ok &= alt >= ALT_MIN_M
+        zp = _interp_finite(t, pos_z)
+        z_fin = np.isfinite(pos_z.t) & np.isfinite(pos_z.y)
+        if np.any(z_fin):
+            z_t0 = float(np.interp(spans[0][0], pos_z.t[z_fin], pos_z.y.astype(np.float64)[z_fin]))
+            alt = z_t0 - zp
+            alt_air = alt[in_air]
+            if np.isfinite(alt_air).any() and float(np.nanmax(alt_air)) >= ALT_MIN_M:
+                base_ok &= np.isfinite(alt) & (alt >= ALT_MIN_M)
 
-    qs = [sig(ctx, f"attitude.q{i}") for i in range(4)]
-    if all(q is not None for q in qs) and len(qs[0].t) >= 2:
-        q_mat = np.stack([np.interp(t, q.t, q.y.astype(np.float64)) for q in qs])
-        euler = quat_to_euler(q_mat)
+    att = stacked(ctx, [f"attitude.q{i}" for i in range(4)])
+    if att is not None and len(att[0]) >= 2:
+        q_interp = _quaternion_at(att[0], att[1], t).T  # shape (4, n)
+        euler = quat_to_euler(q_interp)
         bank_deg = np.degrees(np.abs(euler[0]))
-        base_ok &= np.isfinite(bank_deg) & (bank_deg <= BANK_MAX_DEG)
+        in_att = (t >= att[0][0]) & (t <= att[0][-1])
+        base_ok &= in_att & np.isfinite(bank_deg) & (bank_deg <= BANK_MAX_DEG)
 
-    thr_s = sig(ctx, "motors.output0")
-    thr_norm: np.ndarray | None = None
-    if thr_s is not None and thr_s.name.startswith("actuator_motors.") and len(thr_s.t) >= 2:
-        thr_norm = np.interp(t, thr_s.t, thr_s.y.astype(np.float64))
+    # Check all normalized actuator_motors channels (supports multi-motor fixed-wings and gliders)
+    motor_sigs = [
+        m for i in range(4)
+        if (m := sig(ctx, f"motors.output{i}")) is not None
+        and m.name.startswith("actuator_motors.")
+        and np.isfinite(m.y).any()
+    ]
+    thr_max_mat: np.ndarray | None = None
+    thr_primary: np.ndarray | None = None
+    if motor_sigs:
+        cols = [_interp_finite(t, m) for m in motor_sigs]
+        thr_primary = cols[0]
+        thr_max_mat = np.nanmax(np.stack(cols, axis=1), axis=1)
+        all_nan = np.all(np.isnan(np.stack(cols, axis=1)), axis=1)
+        thr_max_mat[all_nan] = np.nan
 
-    def collect(mask: np.ndarray, thrust_fn=None) -> GlideSamples | None:
+    dt_pos = np.diff(t)
+    dt_pos = dt_pos[dt_pos > 0]
+    max_step = max(0.5, 5.0 * float(np.median(dt_pos))) if len(dt_pos) else 0.5
+
+    def collect(mask: np.ndarray, thrust_fn=None, pure_glider: bool = False) -> GlideSamples | None:
         runs = _contiguous_runs(t, mask, MIN_STRETCH_S)
-        t_parts, ve_parts, sink_parts = [], [], []
+        t_parts, ve_parts, sink_parts, rho_parts = [], [], [], []
         stretches: list[Span] = []
         total_s = 0.0
         for i0, i1 in runs:
@@ -201,8 +267,8 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
             r_run = rho[i0:i1 + 1]
             vdot = _smooth_vdot(t_run, v_run)
             sink_eq = -(h_run + (v_run * vdot) / G)
-            if thrust_fn is not None and thr_norm is not None:
-                sink_eq = sink_eq + thrust_fn(thr_norm[i0:i1 + 1], v_run)
+            if thrust_fn is not None and thr_primary is not None:
+                sink_eq = sink_eq + thrust_fn(thr_primary[i0:i1 + 1], v_run)
             # Trim edges so prop spin-down / filter edge transients stay out, and drop
             # unphysical airspeed-step spikes (|Vdot| > 2.5 m/s^2).
             keep = (
@@ -219,11 +285,16 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
             if np.sum(pos) < 5:
                 continue
             tk = t_run[keep][pos]
+            dt_k = np.diff(tk)
+            kept_dur = float(np.sum(dt_k[dt_k <= max_step]))
+            if kept_dur < 1.0:
+                continue
             t_parts.append(tk)
             ve_parts.append(ve[pos])
             sink_parts.append(se[pos])
+            rho_parts.append(r_run[keep][pos])
             stretches.append((float(tk[0]), float(tk[-1])))
-            total_s += float(tk[-1] - tk[0])
+            total_s += kept_dur
         if not t_parts:
             return None
         t_all = np.concatenate(t_parts)
@@ -231,32 +302,39 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
             t=t_all,
             v_e=np.concatenate(ve_parts),
             sink_e=np.concatenate(sink_parts),
-            rho_mean=float(np.mean(rho[mask])) if np.any(mask) else RHO_SEA_LEVEL,
+            rho_mean=float(np.mean(np.concatenate(rho_parts))),
             rho_source=rho_source,
             powered=thrust_fn is not None,
+            pure_glider=pure_glider,
             duration_s=total_s,
             stretches=stretches,
         )
 
-    # 1. Preferred: unpowered throttle-off glides
-    if thr_norm is not None:
-        glide_mask = base_ok & np.isfinite(thr_norm) & (thr_norm <= THROTTLE_GLIDE_MAX)
+    # 1. Preferred: unpowered throttle-off glides (or pure glider with no motor topic)
+    if thr_max_mat is not None:
+        glide_mask = base_ok & np.isfinite(thr_max_mat) & (thr_max_mat <= THROTTLE_GLIDE_MAX)
         unpowered = collect(glide_mask)
         if unpowered is not None and unpowered.duration_s >= 6.0:
             return unpowered
     else:
-        unpowered = None
+        unpowered = collect(base_ok, pure_glider=True)
+        if unpowered is not None and unpowered.duration_s >= 6.0:
+            return unpowered
+        dur = 0.0 if unpowered is None else unpowered.duration_s
+        return f"only {dur:.1f} s of steady glider flight found (need at least 6 s)"
 
     # 2. Fallback: powered cruise segments ONLY when vehicle_data gives mass + thrust_curve
     vd = ctx.vehicle_data
     if (
-        thr_norm is not None
+        thr_primary is not None
         and vd is not None
         and vd.mass_kg is not None
+        and vd.mass_kg > 0
         and len(vd.thrust_curve) >= 2
     ):
-        curve_thr = np.array([p[0] for p in vd.thrust_curve], dtype=np.float64)
-        curve_n = np.array([p[1] for p in vd.thrust_curve], dtype=np.float64)
+        pts = sorted(vd.thrust_curve, key=lambda p: p[0])
+        curve_thr = np.array([p[0] for p in pts], dtype=np.float64)
+        curve_n = np.array([p[1] for p in pts], dtype=np.float64)
         weight = vd.mass_kg * G
 
         def thrust_sink(thr_vals: np.ndarray, v_vals: np.ndarray) -> np.ndarray:
@@ -264,12 +342,10 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
                                  curve_thr, curve_n)
             return thrust_n * v_vals / weight
 
-        powered = collect(base_ok & np.isfinite(thr_norm), thrust_fn=thrust_sink)
+        powered = collect(base_ok & np.isfinite(thr_primary), thrust_fn=thrust_sink)
         if powered is not None and powered.duration_s >= 6.0:
             return powered
 
-    if thr_norm is None:
-        return "no normalized throttle signal (actuator_motors.control[0]) to identify glides"
     dur = 0.0 if unpowered is None else unpowered.duration_s
     return f"only {dur:.1f} s of steady unpowered glide found (need at least 6 s)"
 
@@ -340,8 +416,9 @@ def _binned_polar(ve: np.ndarray, se: np.ndarray) -> tuple[np.ndarray, np.ndarra
     v_hi = math.ceil(float(np.max(ve)))
     edges = np.arange(v_lo, v_hi + BIN_WIDTH_M_S, BIN_WIDTH_M_S)
     vc, sc, ldc = [], [], []
-    for a, b in zip(edges[:-1], edges[1:], strict=True):
-        m = (ve >= a) & (ve < b)
+    last_i = len(edges) - 2
+    for idx, (a, b) in enumerate(zip(edges[:-1], edges[1:], strict=True)):
+        m = (ve >= a) & (ve <= b if idx == last_i else ve < b)
         if np.sum(m) >= BIN_MIN_SAMPLES:
             vm = float(np.median(ve[m]))
             sm = float(np.median(se[m]))
@@ -356,7 +433,7 @@ def _not_measured(reason: str, window: Span) -> AnalyzerOutput:
     out.findings.append(Finding(
         "drag.fw.not_measured", "drag", "info", "Fixed-wing drag polar not measured",
         f"Could not fit a fixed-wing glide polar: {reason}. {WHAT_TO_FLY}",
-        window=window,
+        window=window, measures={"drag.fw.grade": 1.0},
     ))
     out.measures["drag.fw.grade"] = 0.0
     return out
@@ -425,7 +502,11 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
 
     ci_ld_txt = (f" (95% CI {fit.ci_ld[0]:.1f}–{fit.ci_ld[1]:.1f})"
                  if fit.ci_ld is not None else "")
-    mode_txt = "powered (thrust-corrected, lower confidence)" if got.powered else "unpowered"
+    mode_txt = (
+        "powered (thrust-corrected, lower confidence)" if got.powered
+        else ("unpowered (no throttle topic — pure glider assumed)" if got.pure_glider
+              else "unpowered")
+    )
     rho_txt = (f"logged rho {got.rho_mean:.3f} kg/m^3"
                if got.rho_source == "logged" else "ISA sea-level rho 1.225 kg/m^3")
     out.findings.append(Finding(
@@ -444,14 +525,14 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     mass = None if vd is None else vd.mass_kg
     area = None if vd is None else vd.wing_area_m2
     span = None if vd is None else vd.wing_span_m
-    if mass is not None and area is not None:
+    if mass is not None and area is not None and mass > 0 and area > 0:
         weight = mass * G
         cd0 = (2.0 * weight * fit.a) / (RHO_SEA_LEVEL * area)
         k_ind = (RHO_SEA_LEVEL * area * fit.b) / (2.0 * weight)
         out.measures["drag.fw.cd0"] = cd0
         out.measures["drag.fw.induced_k"] = k_ind
         oswald_txt = ""
-        if span is not None:
+        if span is not None and span > 0:
             ar = (span ** 2) / area
             oswald_e = 1.0 / (math.pi * ar * k_ind)
             out.measures["drag.fw.oswald_e"] = oswald_e

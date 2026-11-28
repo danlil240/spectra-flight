@@ -10,24 +10,28 @@ commanded directly.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
 from .._common import Span, air, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
-from ..summary.flight import _airspeed, _horizontal_speed, _tilt
+from ..summary.flight import _calibrated_airspeed, _horizontal_speed, _tilt
 from ..tuning.attitude import quat_to_euler
 from ..tuning.loops import mode_spans
 from ._shared import ALTITUDE_MODES, POSITION_MODES, STICK_TILT_MODES, around, inside
 
 ACCEL_SMOOTH_S = 0.5  # the acceleration estimate is averaged over this before it is compared
 FW_CONTROLLED_MODES = POSITION_MODES | {"ALTCTL", "STAB"}
+# Exclude takeoff roll and landing flare modes when checking FW_AIRSPD_MIN.
+FW_CRUISE_MODES = FW_CONTROLLED_MODES - {"AUTO_TAKEOFF", "AUTO_LAND", "AUTO_PRECLAND"}
 FW_AIRSPD_TRIM_S = 5.0  # ignore takeoff/landing ground roll when checking FW_AIRSPD_MIN
 
 CANONICALS = (
     "velocity.x", "velocity.y", "velocity.z", "acceleration.x", "acceleration.y",
-    "air.true_airspeed", "air.indicated_airspeed",
+    "air.calibrated_airspeed", "air.indicated_airspeed", "air.true_airspeed", "air.rho",
     *(f"attitude.q{i}" for i in range(4)),
 )
 
@@ -108,8 +112,8 @@ def _fw_pitch_limit(ctx: AnalysisContext, pitch: Signal | None, spans: list[Span
         return "fixed-wing pitch limit: the log has no attitude.q0..3"
     p_max = ctx.log.params.get("FW_P_LIM_MAX")
     p_min = ctx.log.params.get("FW_P_LIM_MIN")
-    hi = float(p_max) if p_max is not None and p_max > 0 else None
-    lo = abs(float(p_min)) if p_min is not None and p_min != 0 else None
+    hi = float(p_max) if p_max is not None and math.isfinite(p_max) and p_max > 0 else None
+    lo = float(-p_min) if p_min is not None and math.isfinite(p_min) and p_min < 0 else None
     if hi is None and lo is None:
         return "fixed-wing pitch limit: the log has no parameter FW_P_LIM_MAX or FW_P_LIM_MIN"
     t = np.asarray(pitch.t, dtype=np.float64)
@@ -154,7 +158,7 @@ def _fw_airspeed_min(ctx: AnalysisContext, airspeed: Signal | None, spans: list[
     t = np.asarray(airspeed.t, dtype=np.float64)
     y = np.asarray(airspeed.y, dtype=np.float64)
     mask = (
-        inside(t, mode_spans(trimmed, ctx.segments.modes, FW_CONTROLLED_MODES))
+        inside(t, mode_spans(trimmed, ctx.segments.modes, FW_CRUISE_MODES))
         & np.isfinite(y) & (y > 0.5)
     )
     if not mask.any():
@@ -189,7 +193,7 @@ def _run_fixed_wing(ctx: AnalysisContext, spans: list[Span]) -> AnalyzerOutput:
     euler = _euler_deg(ctx)
     roll = euler[0] if euler is not None else None
     pitch = euler[1] if euler is not None else None
-    airspeed = _airspeed(ctx)
+    airspeed = _calibrated_airspeed(ctx)
 
     items = (
         ("fw_roll", "Roll angle against its limit", roll, "attitude.q0..3",

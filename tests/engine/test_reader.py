@@ -115,14 +115,13 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
         "air.calibrated_airspeed",
         "air.airspeed_source",
         "tecs.altitude_sp",
-        "tecs.altitude_filtered",
         "tecs.height_rate_sp",
         "tecs.height_rate",
         "tecs.airspeed_sp",
         "tecs.airspeed_filtered",
         "tecs.throttle_integ",
+        "tecs.throttle_trim",
         "tecs.pitch_integ",
-        "tecs.mode",
         *(f"servos.output{i}" for i in range(8)),
     }
     assert set(none) == offboard_only | wind_only | event_only | fixed_wing_only

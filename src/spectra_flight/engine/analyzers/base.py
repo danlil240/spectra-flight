@@ -175,7 +175,7 @@ def run_analyzers(
         not_applicable.extend({"analyzer": analyzer.name, "reason": r} for r in part.not_applicable)
     from ..checks import apply_checks, default_checks  # checks reads the analyzers' catalogue
 
-    checks = default_checks() if checks is None else checks
+    checks = default_checks(vehicle_class) if checks is None else checks
     merged.checks = apply_checks(checks, merged.findings, merged.measures)
     if any(check.when for check in checks.checks):
         _evaluate_selected(ctx, analyzers, checks, merged)

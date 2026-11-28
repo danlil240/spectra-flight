@@ -1,0 +1,134 @@
+# Built-in checks for fixed-wing aircraft. Used automatically when no check file is given
+# on a fixed-wing log. Format: engine/checks.py. Measures: `spectra-flight measures`.
+
+checks:
+  # Health checks (shared across all PX4 vehicles).
+  - name: Vibration
+    measure: summary.vibration_max_m_s2
+    max: 30
+    level: warning
+  - name: Vibration harms the estimator
+    measure: summary.vibration_max_m_s2
+    max: 60
+  - name: Accelerometer clipping
+    measure: summary.accel_clip_count
+    max: 0
+    level: warning
+  - name: GPS fix type
+    measure: summary.gps_min_fix_type
+    min: 3
+    level: warning
+  - name: GPS satellites
+    measure: summary.gps_min_satellites
+    min: 6
+    level: warning
+  - name: GPS horizontal accuracy
+    measure: summary.gps_max_eph_m
+    max: 3.0
+    level: warning
+  - name: RC link loss
+    measure: summary.rc_lost_s
+    max: 0
+    level: warning
+  - name: Data-link loss
+    measure: summary.data_link_lost_s
+    max: 0
+    level: warning
+  - name: Dropped log samples
+    measure: summary.dropout_total_s
+    max: 0.5
+    level: warning
+
+  # Rate loop tracking & step response.
+  - name: Roll rate tracking
+    measure: rate.roll.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Pitch rate tracking
+    measure: rate.pitch.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Yaw rate tracking
+    measure: rate.yaw.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.30
+    level: warning
+  - name: Pitch rate overshoot
+    measure: rate.pitch.overshoot
+    max: 0.30
+    level: warning
+  - name: Yaw rate overshoot
+    measure: rate.yaw.overshoot
+    max: 0.30
+    level: warning
+
+  # Control surfaces, allocator, rate integrators, and TECS.
+  - name: Control surfaces at their limits
+    measure: limits.servos.at_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Unallocated torque
+    measure: limits.torque.unallocated_fraction
+    max: 0.05
+    level: warning
+  - name: Roll rate integrator
+    measure: limits.integrator.roll.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Pitch rate integrator
+    measure: limits.integrator.pitch.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Yaw rate integrator
+    measure: limits.integrator.yaw.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: TECS airspeed tracking
+    measure: tecs.airspeed.tracking_error_rms
+    max: 3.0
+    level: warning
+  - name: TECS altitude tracking
+    measure: tecs.altitude.tracking_error_rms
+    max: 5.0
+    level: warning
+
+  # Commands & fixed-wing FW_* configured limits.
+  - name: Flight commands accepted
+    measure: commands.rejected_count
+    max: 0
+    level: warning
+  - name: Requested mode flown
+    measure: commands.mode_mismatch_s
+    max: 0
+    level: warning
+  - name: Offboard setpoint stream
+    measure: commands.offboard.max_gap_s
+    max: 0.5
+    level: warning
+  - name: Fixed-wing roll within its limit
+    measure: commands.limits.fw_roll_ratio
+    max: 1.1
+    level: warning
+  - name: Fixed-wing pitch within its limit
+    measure: commands.limits.fw_pitch_ratio
+    max: 1.1
+    level: warning
+  - name: Airspeed within maximum limit
+    measure: commands.limits.fw_airspeed_max_ratio
+    max: 1.1
+    level: warning
+  - name: Airspeed above minimum limit
+    measure: commands.limits.fw_airspeed_min_ratio
+    min: 0.95
+    level: warning
+  - name: Fixed-wing climb rate within its limit
+    measure: commands.limits.fw_climb_ratio
+    max: 1.1
+    level: warning
+  - name: Fixed-wing sink rate within its limit
+    measure: commands.limits.fw_sink_ratio
+    max: 1.1
+    level: warning

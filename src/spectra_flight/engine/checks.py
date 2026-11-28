@@ -40,6 +40,7 @@ NOT_MEASURED = "not measured"
 OUTCOMES = ("fail", "warning", "pass", NOT_MEASURED)
 DEFAULT_SOURCE = "default"
 _DEFAULT_FILE = "checks_default.yaml"
+_CLASS_DEFAULT_FILES = {"fixed_wing": "checks_fixed_wing.yaml"}
 _FILE_KEYS = {"vehicle", "defaults", "checks"}
 _CHECK_KEYS = {"name", "measure", "max", "min", "level", "required", "when", "min_duration_s"}
 
@@ -211,13 +212,14 @@ def parse_checks(text: str, source: str, known: dict | None = None) -> tuple[Che
 
 
 @functools.cache
-def default_checks() -> CheckSet:
-    """The built-in checks, which run when no file is given."""
-    text = resources.files(__package__).joinpath(_DEFAULT_FILE).read_text(encoding="utf-8")
+def default_checks(vehicle_class: str | None = None) -> CheckSet:
+    """The built-in checks for `vehicle_class` (default multicopter/generic set when None)."""
+    fname = _CLASS_DEFAULT_FILES.get(vehicle_class or "", _DEFAULT_FILE)
+    text = resources.files(__package__).joinpath(fname).read_text(encoding="utf-8")
     return parse_checks(text, DEFAULT_SOURCE)[0]
 
 
-def load_checks(path: str | Path) -> CheckSet:
+def load_checks(path: str | Path, vehicle_class: str | None = None) -> CheckSet:
     """Read a check file and merge the built-in checks in, unless it says `defaults: replace`.
 
     A check in the file replaces every built-in check on the same measure, so a limit is
@@ -233,7 +235,7 @@ def load_checks(path: str | Path) -> CheckSet:
         return own
     # a selected check is another number from the whole-flight one, so it restates nothing
     restated = {c.measure for c in own.checks if not c.when}
-    kept = [c for c in default_checks().checks if c.measure not in restated]
+    kept = [c for c in default_checks(vehicle_class).checks if c.measure not in restated]
     clash = {c.name for c in kept} & {c.name for c in own.checks}
     if clash:
         raise CheckFileError(

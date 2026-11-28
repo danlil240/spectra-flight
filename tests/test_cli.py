@@ -185,7 +185,7 @@ def test_without_a_check_file_the_built_in_checks_run(log_file, tmp_path, capsys
     assert "Checks (default)" in text and "0 failed" in text
     results = json.loads((tmp_path / "flight.results.json").read_text())
     assert results["checks"]["file"] == "default"
-    assert len(results["checks"]["results"]) == 36
+    assert len(results["checks"]["results"]) == 27
 
 
 def test_a_check_no_finding_carries_is_listed_when_its_measure_is_missing(

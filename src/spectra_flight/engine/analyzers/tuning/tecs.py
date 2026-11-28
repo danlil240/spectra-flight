@@ -12,7 +12,7 @@ from ...signals import Signal
 from .._common import Span, air, labels, sig
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .limits import INTEG_FRACTION, _busiest_window, _pct
-from .loops import clean, hull, split_spans
+from .loops import clean, hull, setpoint_silences, silent, split_spans
 from .tracking import _worst_window
 
 CANONICALS = (
@@ -23,6 +23,7 @@ CANONICALS = (
     "tecs.height_rate_sp",
     "tecs.height_rate",
     "tecs.throttle_integ",
+    "tecs.throttle_trim",
     "tecs.pitch_integ",
 )
 
@@ -36,9 +37,13 @@ _TECS_LOOPS = (
 def _track(
     key: str, title: str, unit: str, sp: Signal, meas: Signal, spans: list[Span]
 ) -> tuple[Finding, PlotSpec | None, dict[str, float], Signal | None]:
-    t = np.asarray(meas.t, dtype=np.float64)
-    y_m = np.asarray(meas.y, dtype=np.float64)
-    y_sp = sp.at(t)
+    t, y_m = clean(meas)
+    t_sp, y_sp_raw = clean(sp)
+    if len(t) == 0 or len(t_sp) == 0:
+        y_sp = np.full(len(t), np.nan)
+    else:
+        y_sp = np.interp(t, t_sp, y_sp_raw)
+        y_sp[silent(t, setpoint_silences(t_sp, hold=False))] = np.nan
     inside = labels(t, spans) >= 0
     err = np.where(inside & np.isfinite(y_sp) & np.isfinite(y_m), y_sp - y_m, np.nan)
     valid = np.isfinite(err)
@@ -73,13 +78,14 @@ def _track(
 
 
 def _tecs_integ(
-    key: str, title: str, unit: str, s: Signal, limit: float, spans: list[Span], whole: Span
+    key: str, title: str, unit: str, s: Signal, lo_lim: float, hi_lim: float,
+    spans: list[Span], whole: Span,
 ) -> tuple[Finding, PlotSpec | None, dict[str, float]]:
     fid = f"tuning.tecs.{key}"
     measure = f"tecs.{key}.near_limit_fraction"
     t, y = clean(s)
     valid = (labels(t, spans) >= 0) & np.isfinite(y)
-    flag = valid & (np.abs(y) >= INTEG_FRACTION * limit)
+    flag = valid & ((y >= INTEG_FRACTION * hi_lim) | (y <= -INTEG_FRACTION * lo_lim))
     pct = _pct(flag, valid)
     if pct is None:
         finding = Finding(
@@ -87,9 +93,14 @@ def _tecs_integ(
             None, "%", None, None, whole, [s.name], measures={measure: 100.0},
         )
         return finding, None, {}
+    lim_txt = (
+        f"{hi_lim:.2f}{' ' + unit if unit else ''}"
+        if abs(hi_lim - lo_lim) < 1e-6
+        else f"-{lo_lim:.2f}/+{hi_lim:.2f}{' ' + unit if unit else ''}"
+    )
     detail = (
-        f"{title} is at or above {INTEG_FRACTION * 100:.0f} % of its limit "
-        f"({limit:.2f}{' ' + unit if unit else ''}) for {pct:.1f} % of the air time."
+        f"{title} is at or above {INTEG_FRACTION * 100:.0f} % of its headroom "
+        f"({lim_txt}) for {pct:.1f} % of the air time."
     )
     window = _busiest_window(t, flag, spans, whole)
     finding = Finding(
@@ -127,9 +138,15 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     if thr_i is not None:
         thr_max = float(ctx.log.params.get("FW_THR_MAX", 1.0))
         thr_min = float(ctx.log.params.get("FW_THR_MIN", 0.0))
-        thr_lim = max(0.2, thr_max - thr_min)
-        f, p, m = _tecs_integ("throttle_integ", "TECS throttle integrator", "", thr_i, thr_lim,
-                              spans, whole)
+        trim_s = sig(ctx, "tecs.throttle_trim")
+        if trim_s is not None and np.isfinite(trim_s.y).any():
+            thr_trim = float(np.nanmedian(trim_s.y))
+        else:
+            thr_trim = float(ctx.log.params.get("FW_THR_TRIM", 0.6))
+        hi_lim = max(0.15, thr_max - thr_trim)
+        lo_lim = max(0.15, thr_trim - thr_min)
+        f, p, m = _tecs_integ("throttle_integ", "TECS throttle integrator", "", thr_i,
+                              lo_lim, hi_lim, spans, whole)
         out.findings.append(f)
         if p is not None:
             out.plots.append(p)
@@ -137,11 +154,12 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
 
     pit_i = sig(ctx, "tecs.pitch_integ")
     if pit_i is not None:
-        p_max = abs(float(ctx.log.params.get("FW_P_LIM_MAX", 30.0)))
-        p_min = abs(float(ctx.log.params.get("FW_P_LIM_MIN", -30.0)))
-        pit_lim = max(0.15, math.radians(min(p_max, p_min)))
-        f, p, m = _tecs_integ("pitch_integ", "TECS pitch integrator", "rad", pit_i, pit_lim,
-                              spans, whole)
+        p_max = float(ctx.log.params.get("FW_P_LIM_MAX", 30.0))
+        p_min = float(ctx.log.params.get("FW_P_LIM_MIN", -30.0))
+        hi_rad = max(0.15, math.radians(p_max) if math.isfinite(p_max) and p_max > 0 else 0.5)
+        lo_rad = max(0.15, math.radians(-p_min) if math.isfinite(p_min) and p_min < 0 else 0.5)
+        f, p, m = _tecs_integ("pitch_integ", "TECS pitch integrator", "rad", pit_i,
+                              lo_rad, hi_rad, spans, whole)
         out.findings.append(f)
         if p is not None:
             out.plots.append(p)

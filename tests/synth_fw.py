@@ -56,8 +56,12 @@ def fixed_wing_flight_log(
     rho: float = RHO_SEA_LEVEL,
     include_airspeed: bool = True,
     include_glides: bool = True,
+    include_motors: bool = True,
     accelerating_glide: bool = False,
     glide_speeds: tuple[float, ...] = (13.0, 16.0, 20.0, 24.0),
+    v115_tecs: bool = True,
+    v114_airspeed_idx: bool = False,
+    dropouts: tuple[tuple[float, float], ...] = (),
     end_in_air: bool = False,
     stall_at_s: float = 0.0,
     pitot_fail_s: float = 0.0,
@@ -223,16 +227,16 @@ def fixed_wing_flight_log(
     if servo_sat_s > 0.0:
         servos[1, (t >= 30.0) & (t < 30.0 + servo_sat_s)] = 1.0
 
-    # TECS status on 10 Hz clock
-    alt10 = np.interp(t10, t, alt)
+    # TECS status on 10 Hz clock (altitude_sp and vehicle_global_position.alt are both AMSL)
+    alt_amsl10 = 100.0 + np.interp(t10, t, alt)
     v10 = np.interp(t10, t, v_tas)
     hdot10 = np.interp(t10, t, hdot)
-    tecs_alt_sp = alt10 + tecs_alt_err * np.sin(0.3 * t10)
+    tecs_alt_sp = alt_amsl10 + tecs_alt_err * np.sin(0.3 * t10)
     tecs_v_sp = v10 + tecs_airspeed_err * np.cos(0.4 * t10)
     tecs_hr_sp = hdot10 + 0.15 * np.sin(0.5 * t10)
     if include_glides:
         # Glides are manual throttle-cut, leave TECS setpoints NaN during glides
-        gl10 = (t10 >= 46.0) & (t10 < 90.0)
+        gl10 = (t10 >= 45.0) & (t10 < 90.0)
         tecs_alt_sp[gl10] = np.nan
         tecs_v_sp[gl10] = np.nan
         tecs_hr_sp[gl10] = np.nan
@@ -318,9 +322,9 @@ def fixed_wing_flight_log(
             **{f"control[{i}]": servos[i] for i in range(4)},
             **{f"control[{i}]": np.full(n, np.nan) for i in range(4, 8)},
         },
-        ("actuator_motors", 0): {
-            "timestamp": t,
-            "control[0]": throttle,
+        ("vehicle_global_position", 0): {
+            "timestamp": t10,
+            "alt": alt_amsl10,
         },
         ("rate_ctrl_status", 0): {
             "timestamp": t10,
@@ -337,14 +341,14 @@ def fixed_wing_flight_log(
         ("tecs_status", 0): {
             "timestamp": t10,
             "altitude_sp": tecs_alt_sp,
-            "altitude_filtered": alt10,
+            **({} if v115_tecs else {"altitude_filtered": alt_amsl10}),
             "height_rate_setpoint": tecs_hr_sp,
             "height_rate": hdot10,
             "true_airspeed_sp": tecs_v_sp,
             "true_airspeed_filtered": v10,
-            "throttle_integ": np.full(len(t10), 0.15),
+            "throttle_integ": np.full(len(t10), 0.08),
+            "throttle_trim": np.full(len(t10), 0.55),
             "pitch_integ": np.full(len(t10), 0.04),
-            "mode": np.zeros(len(t10), dtype=np.uint8),
         },
         ("vehicle_air_data", 0): {
             "timestamp": t10,
@@ -376,13 +380,19 @@ def fixed_wing_flight_log(
             "rc_lost": np.zeros(len(t10), dtype=np.uint8),
         },
     }
+    if include_motors:
+        topics[("actuator_motors", 0)] = {
+            "timestamp": t,
+            "control[0]": throttle,
+        }
     if include_airspeed:
+        src_field = "selected_airspeed_index" if v114_airspeed_idx else "airspeed_source"
         topics[("airspeed_validated", 0)] = {
             "timestamp": t,
             "true_airspeed_m_s": v_tas_noisy,
             "indicated_airspeed_m_s": v_ias_noisy,
             "calibrated_airspeed_m_s": v_ias_noisy,
-            "airspeed_source": as_source,
+            src_field: as_source,
         }
 
     return FlightLog(
@@ -396,5 +406,5 @@ def fixed_wing_flight_log(
         changed_params=[],
         messages=[],
         info={"ver_sw_release": str(0x010F0400), "ver_hw": "PX4_SITL"},
-        dropouts=[],
+        dropouts=list(dropouts),
     )

@@ -12,6 +12,7 @@ from ...segments import END_TOLERANCE_S
 from ...signals import Signal
 from .._common import Span, air, labels, sig
 from ..base import AnalysisContext
+from ..summary.flight import _calibrated_airspeed
 from ..tuning.attitude import HOLD_MAX_S, attitude_error, quat_to_euler
 
 LOOKBACK_S = 5.0  # walk back up to this far before t_event to find physical divergence
@@ -425,9 +426,9 @@ def _backtrack_onset(ctx: AnalysisContext, t_event: float, spans: list[Span]
                 if t0 is not None and t0 < t_event:
                     candidates.append((t0, "battery voltage sag"))
 
-    # 5. Fixed-wing stall / airspeed loss before failure detector or tumble
+    # 5. Fixed-wing stall / airspeed loss before failure detector or tumble (CAS vs FW_AIRSPD_*)
     if ctx.vehicle.vehicle_class == "fixed_wing":
-        as_sig = sig(ctx, "air.true_airspeed") or sig(ctx, "air.indicated_airspeed")
+        as_sig = _calibrated_airspeed(ctx)
         if as_sig is not None and len(as_sig.t) > 2:
             v_stall = float(ctx.log.params.get("FW_AIRSPD_STALL", 0.0))
             v_min = float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))

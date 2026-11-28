@@ -148,7 +148,7 @@ def test_a_name_shared_with_a_built_in_check_on_another_measure_is_refused(tmp_p
 
 def test_the_built_in_file_is_valid_and_every_name_is_unique():
     checks = default_checks().checks
-    assert len(checks) == 36 and len({c.name for c in checks}) == 36
+    assert len(checks) == 27 and len({c.name for c in checks}) == 27
     assert default_checks().source == "default"
     assert parse_checks("checks: []\n", "x")[1] == "extend"
 

@@ -32,7 +32,7 @@ __all__ = [
 
 CANONICALS = (
     "velocity.x", "velocity.y", "position.z",
-    "air.true_airspeed", "air.indicated_airspeed",
+    "air.calibrated_airspeed", "air.indicated_airspeed", "air.true_airspeed", "air.rho",
     "attitude.q0", "attitude.q1", "attitude.q2", "attitude.q3",
     "battery.voltage", "battery.remaining", "battery.discharged_mah",
     "imu.accel_vibration_metric", *_CLIP_AXES,

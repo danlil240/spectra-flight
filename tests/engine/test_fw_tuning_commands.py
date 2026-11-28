@@ -75,3 +75,35 @@ def test_fixed_wing_commands_limits_and_tecs_setpoint_response():
     assert results.measures["commands.airspeed_error_rms_m_s"] == pytest.approx(0.35, abs=0.25)
     assert results.measures["commands.altitude_error_rms_m"] == pytest.approx(0.70, abs=0.35)
     assert results.worst_level() in ("pass", "info")
+
+
+def test_px4_v115_tecs_without_altitude_filtered_uses_global_position_alt():
+    """PX4 v1.15/v1.16 removed tecs_status.altitude_filtered; altitude tracking must resolve
+    cleanly via vehicle_global_position.alt (AMSL)."""
+    log = fixed_wing_flight_log(v115_tecs=True, tecs_alt_err=1.2)
+    assert "altitude_filtered" not in log.topics[("tecs_status", 0)]
+    results, _ = analyze_log(log, ALL)
+    assert results.measures["tecs.altitude.tracking_error_rms"] == pytest.approx(0.85, abs=0.35)
+    assert results.measures["commands.altitude_error_rms_m"] == pytest.approx(0.85, abs=0.35)
+
+
+def test_high_altitude_cas_comparison_avoids_false_overspeed_on_tas():
+    """FW_AIRSPD_MAX is CAS (28 m/s). At high altitude (rho = 0.85 kg/m^3), TAS = 29.5 m/s
+    corresponds to CAS = 24.6 m/s (< 28 m/s) and must NOT trigger an overspeed warning."""
+    log = fixed_wing_flight_log(rho=0.85, glide_speeds=(15.0, 19.0, 24.0, 29.5))
+    results, _ = analyze_log(log, ALL)
+    by_id = {f.id: f for f in results.findings}
+    assert results.measures["commands.limits.fw_airspeed_max_ratio"] < 0.95
+    assert by_id["commands.limits.fw_airspeed_max"].level == "pass"
+
+
+def test_vehicle_class_default_checks_keep_multicopter_and_fixed_wing_separate():
+    from spectra_flight.engine.checks import default_checks
+
+    mc = {c.measure for c in default_checks("multicopter").checks}
+    fw = {c.measure for c in default_checks("fixed_wing").checks}
+    assert "limits.motors.at_limit_fraction" in mc
+    assert "limits.servos.at_limit_fraction" not in mc
+    assert "limits.servos.at_limit_fraction" in fw
+    assert "limits.motors.at_limit_fraction" not in fw
+    assert "tecs.altitude.tracking_error_rms" in fw
