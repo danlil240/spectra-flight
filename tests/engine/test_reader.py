@@ -100,15 +100,22 @@ def test_every_minimum_canonical_name_resolves_on_a_public_log(
     ]
     # No public log flies Offboard, so none holds offboard_control_mode. EKF2 publishes `wind`
     # only while it fuses airspeed or drag, which none of them does (the format is there).
-    # Nor does any have an airspeed sensor.
+    # Nor does any have an airspeed sensor. `estimator_event_flags` is event-driven and only
+    # logged when an EKF2 fault/reset event fires, which these clean logs never trigger.
     offboard_only = {"offboard.heartbeat"}
     wind_only = {"wind.north", "wind.east", "air.true_airspeed"}
-    assert set(none) == offboard_only | wind_only
+    event_only = {
+        "estimator.gps_data_stopped",
+        "estimator.gps_fusion_timeout",
+        "estimator.stopping_mag_use",
+        "estimator.emergency_yaw_reset",
+    }
+    assert set(none) == offboard_only | wind_only | event_only
     # The quad logs all 12 motor slots too (unused ones are NaN), so they resolve there.
     fifo_only = {"gyro_fifo.dt"}
     assert all(
         resolve(quad_log, name) is not None
-        for name in set(CANONICAL) - fifo_only - offboard_only - wind_only
+        for name in set(CANONICAL) - fifo_only - offboard_only - wind_only - event_only
     )
 
 

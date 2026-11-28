@@ -27,7 +27,7 @@ _GPS_MODES = {
 _MANUAL_STICK_MODES = {"MANUAL", "ACRO", "STAB"}
 _FAILSAFE_MODES = {"AUTO_RTL", "AUTO_LAND", "DESCEND", "TERMINATION"}
 _SWITCH_ON = 1
-_DISARM_KILL_SWITCH = 4
+_DISARM_KILL_REASONS = (8, 9, 10)  # PX4 KILL_SWITCH (8/9) or LOCKDOWN (10); never 4 (external cmd)
 _TIER_ORDER = {"strong": 0, "possible": 1, "secondary": 2, "ruled_out": 3, "not_checked": 4}
 _TIMING_ORDER = {"before_onset": 0, "at_onset": 1, "after_onset": 2, "none": 3}
 
@@ -46,9 +46,27 @@ class Suspect:
     metrics: dict[str, float | str | list[int] | None]
 
 
-def _win(onset: Onset, end: float) -> tuple[float, float]:
-    return (max(0.0, onset.t_onset - PRE_SEARCH_S),
+def _win(ctx: AnalysisContext, onset: Onset, end: float) -> tuple[float, float]:
+    """Search window clipped to the incident's in-air span start so pre-takeoff ground samples
+    never pollute suspect timing."""
+    span_t0 = 0.0
+    for a, b in air(ctx):
+        if a - 0.5 <= onset.t_onset <= b + 0.5:
+            span_t0 = a
+            break
+    return (max(span_t0, onset.t_onset - PRE_SEARCH_S),
             min(end, max(onset.t_event, onset.t_onset) + POST_SEARCH_S))
+
+
+def _norm_motors(ctx: AnalysisContext) -> list[Signal]:
+    """Normalized [0..1] actuator_motors outputs only (never PWM actuator_outputs)."""
+    n_cap = int(ctx.log.params.get("CA_ROTOR_COUNT", 12))
+    n_cap = max(1, min(12, n_cap))
+    return [
+        s for i in range(n_cap)
+        if (s := sig(ctx, f"motors.output{i}")) is not None
+        and s.name.startswith("actuator_motors.")
+    ]
 
 
 def _plot_win(onset: Onset, end: float) -> tuple[float, float]:
@@ -97,15 +115,30 @@ def _finalize(
 
 
 def _motor_banging_oscillation(ctx: AnalysisContext, t0: float, t1: float) -> bool:
-    """True when multiple motors each swing between high (>=0.9) and low (<=0.1) in [t0, t1],
-    indicating closed-loop oscillation rather than a single dead motor pinning one corner."""
-    motors = [s for i in range(12) if (s := sig(ctx, f"motors.output{i}")) is not None]
+    """True when >= 2 normalized motors repeatedly reverse between high (>= 0.9) and low
+    (<= 0.1) while motors are powered in flight — excluding post-crash disarm/termination
+    cuts where all motors drop to 0."""
+    motors = _norm_motors(ctx)
     if len(motors) < 2:
         return False
+    t_ref = motors[0].t
+    win = (t_ref >= t0) & (t_ref <= t1)
+    if np.sum(win) < 6:
+        return False
+    tw = t_ref[win]
+    mat = np.stack([_interp_held(m, tw, 0.5) for m in motors], axis=1)
+    # Exclude post-disarm / termination samples where all motors are cut to ~0.
+    powered = np.any(mat > 0.05, axis=1)
+    if np.sum(powered) < 6:
+        return False
+    mat = mat[powered]
     banging = 0
-    for m in motors:
-        _, y = _slice(m, t0, t1)
-        if len(y) >= 4 and np.max(y) >= 0.90 and np.min(y) <= 0.10:
+    for j in range(mat.shape[1]):
+        y = mat[:, j]
+        # Track state transitions between high (>= 0.90) and low (<= 0.10): require >= 2 reversals.
+        ext = np.where(y >= 0.90, 1, np.where(y <= 0.10, -1, 0))
+        nz = ext[ext != 0]
+        if len(nz) >= 3 and int(np.sum(nz[1:] != nz[:-1])) >= 2:
             banging += 1
     return banging >= 2
 
@@ -122,8 +155,8 @@ def _eval_motor_failure(
                          "Applies to multicopter logs.", [], None, {}, onset), None
 
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
-    motors = [s for i in range(12) if (s := sig(ctx, f"motors.output{i}")) is not None]
+    t0, t1 = _win(ctx, onset, end)
+    motors = _norm_motors(ctx)
     uts = [sig(ctx, f"allocator.unallocated_torque{i}") for i in range(3)]
     fd_motor = sig(ctx, "failure_detector.motor") or sig(ctx, "failsafe.fd_motor")
     fd_mask = sig(ctx, "failure_detector.motor_mask")
@@ -165,7 +198,8 @@ def _eval_motor_failure(
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status = "ruled_out"
     score = 0.0
 
@@ -182,7 +216,7 @@ def _eval_motor_failure(
                 score = max(score, 85.0)
             status = "strong"
             if model_gap.t_fail is not None:
-                times.append(model_gap.t_fail)
+                strong_times.append(model_gap.t_fail)
 
     # B. PX4 motor failure flags / masks
     for flag_sig, label in ((fd_motor, "PX4 motor failure detector tripped"),
@@ -194,13 +228,14 @@ def _eval_motor_failure(
         t_hit = _first_true(tf, yf > 0)
         if t_hit is not None:
             evidence.append(f"{label} at t = {t_hit:.1f} s.")
-            times.append(t_hit)
+            strong_times.append(t_hit)
             status, score = "strong", max(score, 92.0)
 
     # C. Asymmetric motor pin + unallocated torque (excluding symmetric oscillation banging)
     osc_banging = _motor_banging_oscillation(ctx, max(t0, onset.t_onset - 2.0), t1)
     pinned_motors: list[int] = []
     t_pin_first: float | None = None
+    t_spread_first: float | None = None
     if len(motors) >= 2:
         t_ref = motors[0].t
         m_win = (t_ref >= max(t0, onset.t_onset - 3.0)) & (t_ref <= t1)
@@ -215,10 +250,12 @@ def _eval_motor_failure(
                         t_pin_first = t_p
             spread = np.nanmax(mat, axis=1) - np.nanmin(mat, axis=1)
             max_spread = float(np.nanmax(spread)) if np.any(np.isfinite(spread)) else 0.0
+            t_spread_first = _first_true(tw, np.isfinite(spread) & (spread > 0.45))
             metrics["max_motor_spread"] = round(max_spread, 3)
 
     max_ut = 0.0
     t_ut: float | None = None
+    t_ut_mod: float | None = None
     if all(u is not None for u in uts):
         tu = uts[0].t
         u_win = (tu >= max(t0, onset.t_onset - 3.0)) & (tu <= t1)
@@ -226,12 +263,13 @@ def _eval_motor_failure(
             ut_mag = np.sqrt(sum(u.y.astype(np.float64)[u_win] ** 2 for u in uts))
             max_ut = float(np.nanmax(ut_mag))
             t_ut = sustained_start(tu[u_win], ut_mag > 0.25, 0.15)
+            t_ut_mod = _first_true(tu[u_win], ut_mag > 0.15)
             metrics["max_unallocated_torque"] = round(max_ut, 3)
 
     if pinned_motors and max_ut > 0.25 and not osc_banging:
         metrics["pinned_motors"] = pinned_motors
         t_e = min(t for t in (t_pin_first, t_ut) if t is not None)
-        times.append(t_e)
+        strong_times.append(t_e)
         evidence.append(
             f"Motor(s) {', '.join(str(m) for m in pinned_motors)} pinned >= 0.95 with "
             f"unallocated torque up to {max_ut:.2f} starting at t = {t_e:.1f} s."
@@ -239,8 +277,9 @@ def _eval_motor_failure(
         status, score = "strong", max(score, 84.0)
     elif (pinned_motors or metrics.get("max_motor_spread", 0.0) > 0.45) and max_ut > 0.15:
         if not osc_banging and status != "strong":
-            t_e = t_pin_first if t_pin_first is not None else onset.t_onset
-            times.append(t_e)
+            cand_t = [t for t in (t_pin_first, t_spread_first, t_ut_mod) if t is not None]
+            t_e = min(cand_t) if cand_t else onset.t_onset
+            possible_times.append(t_e)
             evidence.append(
                 f"Asymmetric motor spread ({metrics.get('max_motor_spread', 0.0):.2f}) with "
                 f"unallocated torque ({max_ut:.2f}) near t = {t_e:.1f} s."
@@ -252,7 +291,7 @@ def _eval_motor_failure(
         t_hit = _first_true(tf, yf > 0)
         if t_hit is not None:
             evidence.append(f"Imbalanced prop detector tripped at t = {t_hit:.1f} s.")
-            times.append(t_hit)
+            possible_times.append(t_hit)
             if status == "ruled_out":
                 status, score = "possible", max(score, 58.0)
 
@@ -265,7 +304,8 @@ def _eval_motor_failure(
         first_t = None
     else:
         summary = " ".join(evidence)
-        first_t = min(times) if times else onset.t_onset
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
     return _finalize(key, title, status, score, first_t, summary, signals,
                      plot_id if plot else None, metrics, onset), plot
 
@@ -276,7 +316,7 @@ def _eval_motor_failure(
 def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "battery_sag", "Battery sag / power loss", "crash.battery_sag"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     volt = sig(ctx, "battery.voltage")
     curr = sig(ctx, "battery.current")
     rem = sig(ctx, "battery.remaining")
@@ -302,7 +342,8 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status, score = "ruled_out", 0.0
 
     for flag_s, lvl, lbl in (
@@ -314,7 +355,7 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
             th = _first_true(tf, yf > 0)
             if th is not None:
                 evidence.append(f"{lbl} at t = {th:.1f} s.")
-                times.append(th)
+                strong_times.append(th)
                 status, score = lvl, max(score, 88.0)
 
     if warn is not None:
@@ -323,18 +364,18 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
         th_low = _first_true(tw, yw >= 1)
         if th_crit is not None:
             evidence.append(f"Battery warning reached critical (>= 2) at t = {th_crit:.1f} s.")
-            times.append(th_crit)
+            strong_times.append(th_crit)
             status, score = "strong", max(score, 86.0)
         elif th_low is not None and status == "ruled_out":
             evidence.append(f"Battery low warning active at t = {th_low:.1f} s.")
-            times.append(th_low)
+            possible_times.append(th_low)
             status, score = "possible", max(score, 54.0)
     elif fs_warn is not None:
         tf, yf = _slice(fs_warn, t0, t1)
         th = _first_true(tf, yf > 0)
         if th is not None and status == "ruled_out":
             evidence.append(f"Failsafe battery warning active at t = {th:.1f} s.")
-            times.append(th)
+            possible_times.append(th)
             status, score = "possible", max(score, 54.0)
 
     if volt is not None:
@@ -354,12 +395,13 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
             metrics["drop_pct"] = round(drop_pct, 1)
 
             n_cells = ctx.log.params.get("BAT1_N_CELLS", 0.0)
-            crit_v = ctx.log.params.get("BAT1_CRIT_THR", 0.0) * n_cells if n_cells > 0 else 0.0
-            if drop_pct >= 20.0 or (crit_v > 1.0 and v_min < crit_v):
-                t_drop = _first_true(tv, yv <= (crit_v if crit_v > 1.0 and v_min < crit_v
+            # PX4 BAT1_V_EMPTY is per-cell empty voltage (V); BAT1_CRIT_THR is a fraction.
+            empty_v = ctx.log.params.get("BAT1_V_EMPTY", 0.0) * n_cells if n_cells > 0 else 0.0
+            if drop_pct >= 20.0 or (empty_v > 1.0 and v_min < empty_v):
+                t_drop = _first_true(tv, yv <= (empty_v if empty_v > 1.0 and v_min < empty_v
                                                 else 0.85 * v_base))
                 t_e = t_drop if t_drop is not None else t_min
-                times.append(t_e)
+                strong_times.append(t_e)
                 evidence.append(
                     f"Voltage sagged from {v_base:.2f} V to {v_min:.2f} V (-{drop_pct:.0f}%) "
                     f"starting at t = {t_e:.1f} s."
@@ -367,7 +409,7 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
                 status, score = "strong", max(score, 86.0)
             elif drop_pct >= 12.0 and status == "ruled_out":
                 t_drop = _first_true(tv, yv <= 0.90 * v_base) or t_min
-                times.append(t_drop)
+                possible_times.append(t_drop)
                 evidence.append(
                     f"Voltage sagged from {v_base:.2f} V to {v_min:.2f} V (-{drop_pct:.0f}%) "
                     f"near t = {t_drop:.1f} s."
@@ -381,7 +423,8 @@ def _eval_battery_sag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
         first_t = None
     else:
         summary = " ".join(evidence)
-        first_t = min(times) if times else onset.t_onset
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
     return _finalize(key, title, status, score, first_t, summary, signals,
                      plot_id if plot else None, metrics, onset), plot
 
@@ -394,7 +437,7 @@ def _eval_estimator_divergence(
 ) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "estimator_divergence", "Estimator divergence / reset", "crash.estimator"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     ratios = {n: sig(ctx, f"estimator.{n}_test_ratio") for n in ("vel", "pos", "hgt")}
     faults = sig(ctx, "estimator.filter_fault_flags")
     invalids = [
@@ -432,7 +475,8 @@ def _eval_estimator_divergence(
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status, score = "ruled_out", 0.0
 
     if faults is not None:
@@ -440,7 +484,7 @@ def _eval_estimator_divergence(
         th = _first_true(tf, yf > 0)
         if th is not None:
             evidence.append(f"EKF filter_fault_flags non-zero at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 88.0)
 
     for s_inv, lbl in invalids:
@@ -450,7 +494,7 @@ def _eval_estimator_divergence(
         th = _first_true(tf, yf > 0)
         if th is not None:
             evidence.append(f"Failsafe reported {lbl} at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 85.0)
 
     max_ratio = 0.0
@@ -479,21 +523,21 @@ def _eval_estimator_divergence(
 
     if max_ratio > 2.0 and reset_hits:
         t_e = min([t_ratio_hi, *(t for t, _ in reset_hits)])
-        times.append(t_e)
+        strong_times.append(t_e)
         evidence.append(
             f"EKF innovation test ratio peaked at {max_ratio:.1f} with mid-air "
             f"{', '.join(sorted({n for _, n in reset_hits}))} reset(s) around t = {t_e:.1f} s."
         )
         status, score = "strong", max(score, 85.0)
     elif max_ratio > 2.5 and t_ratio_hi is not None:
-        times.append(t_ratio_hi)
+        strong_times.append(t_ratio_hi)
         evidence.append(
             f"EKF innovation test ratio spiked to {max_ratio:.1f} at t = {t_ratio_hi:.1f} s."
         )
         status, score = "strong", max(score, 80.0)
     elif max_ratio > 1.0 or reset_hits:
         t_e = min([t for t in [t_ratio_mod, *(t for t, _ in reset_hits)] if t is not None])
-        times.append(t_e)
+        possible_times.append(t_e)
         parts = []
         if max_ratio > 1.0:
             parts.append(f"test ratio peaked at {max_ratio:.1f}")
@@ -508,7 +552,7 @@ def _eval_estimator_divergence(
         th = _first_true(tf, yf > 0)
         if th is not None:
             evidence.append(f"EKF entered inertial dead reckoning at t = {th:.1f} s.")
-            times.append(th)
+            possible_times.append(th)
             if status == "ruled_out":
                 status, score = "possible", max(score, 55.0)
 
@@ -519,7 +563,7 @@ def _eval_estimator_divergence(
         th = _first_true(tf, yf > 0)
         if th is not None and status == "ruled_out":
             evidence.append(f"EKF rejected aiding measurement at t = {th:.1f} s.")
-            times.append(th)
+            possible_times.append(th)
             status, score = "possible", max(score, 50.0)
             break
 
@@ -528,7 +572,8 @@ def _eval_estimator_divergence(
         first_t = None
     else:
         summary = " ".join(evidence)
-        first_t = min(times) if times else onset.t_onset
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
     return _finalize(key, title, status, score, first_t, summary, signals,
                      plot_id if plot else None, metrics, onset), plot
 
@@ -539,7 +584,7 @@ def _eval_estimator_divergence(
 def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "gps_mag", "GPS / magnetometer trouble", "crash.gps_mag"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     fix = sig(ctx, "gps.fix_type")
     sats = sig(ctx, "gps.satellites")
     eph = sig(ctx, "gps.eph")
@@ -579,7 +624,8 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    severe_times: list[float] = []
+    mild_times: list[float] = []
     gps_severe, mag_severe, mild = False, False, False
 
     for fs, lbl in ((gps_stop, "EKF GPS data stopped"), (gps_to, "EKF GPS fusion timeout")):
@@ -588,7 +634,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
             th = _first_true(tf, yf > 0)
             if th is not None:
                 evidence.append(f"{lbl} at t = {th:.1f} s.")
-                times.append(th)
+                severe_times.append(th)
                 gps_severe = True
 
     if fix is not None:
@@ -597,7 +643,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
         if th is not None:
             metrics["gps_min_fix"] = float(np.min(yf))
             evidence.append(f"GPS fix dropped below 3D (min {int(np.min(yf))}) at t = {th:.1f} s.")
-            times.append(th)
+            severe_times.append(th)
             gps_severe = True
 
     if eph is not None:
@@ -610,11 +656,11 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
             th3 = _first_true(tf[ok], yf[ok] > 3.0)
             if th5 is not None:
                 evidence.append(f"GPS eph spiked to {mx:.1f} m at t = {th5:.1f} s.")
-                times.append(th5)
+                severe_times.append(th5)
                 gps_severe = True
             elif th3 is not None:
                 evidence.append(f"GPS eph rose to {mx:.1f} m at t = {th3:.1f} s.")
-                times.append(th3)
+                mild_times.append(th3)
                 mild = True
 
     if sats is not None:
@@ -623,7 +669,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
         if th is not None:
             metrics["gps_min_sats"] = float(np.min(yf))
             evidence.append(f"GPS satellites dropped to {int(np.min(yf))} at t = {th:.1f} s.")
-            times.append(th)
+            mild_times.append(th)
             mild = True
 
     for js, lbl in ((jam, "GPS jamming"), (spoof, "GPS spoofing")):
@@ -632,7 +678,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
             th = _first_true(tf, yf >= 2)
             if th is not None:
                 evidence.append(f"{lbl} indicator reached {int(np.max(yf))} at t = {th:.1f} s.")
-                times.append(th)
+                severe_times.append(th)
                 gps_severe = True
 
     for ms, lbl in (
@@ -645,7 +691,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
             th = _first_true(tf, yf > 0)
             if th is not None:
                 evidence.append(f"{lbl} at t = {th:.1f} s.")
-                times.append(th)
+                severe_times.append(th)
                 mag_severe = True
 
     if mag_r is not None:
@@ -659,13 +705,13 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
                 evidence.append(
                     f"Magnetometer/heading test ratio peaked at {pk:.1f} at t = {th2:.1f} s."
                 )
-                times.append(th2)
+                severe_times.append(th2)
                 mag_severe = True
             elif th1 is not None:
                 evidence.append(
                     f"Magnetometer/heading test ratio rose to {pk:.1f} at t = {th1:.1f} s."
                 )
-                times.append(th1)
+                mild_times.append(th1)
                 mild = True
 
     if mag_dist is not None:
@@ -673,7 +719,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
         th = _first_true(tf, yf > 0)
         if th is not None:
             evidence.append(f"EKF flagged magnetic field disturbance at t = {th:.1f} s.")
-            times.append(th)
+            mild_times.append(th)
             mild = True
 
     if all(m is not None for m in mag_xyz):
@@ -692,7 +738,7 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
                         f"Magnetic field norm jumped {100.0 * float(np.max(rel)):.0f}% "
                         f"from baseline at t = {th:.1f} s."
                     )
-                    times.append(th)
+                    severe_times.append(th)
                     mag_severe = True
 
     if not evidence:
@@ -700,7 +746,8 @@ def _eval_gps_mag(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec
                          "GPS quality and magnetometer health stayed nominal.",
                          signals, plot_id if plot else None, metrics, onset), plot
 
-    first_t = min(times) if times else onset.t_onset
+    pick = severe_times if severe_times else mild_times
+    first_t = min(pick) if pick else onset.t_onset
     mode = nav_mode_at(ctx, first_t)
     metrics["mode_at_anomaly"] = mode or None
     if mag_severe or (gps_severe and mode in _GPS_MODES):
@@ -722,7 +769,7 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
     key, title = "vibration_imu", "Excessive vibration / IMU clipping"
     plot_id = "crash.vibration_imu"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     vib_refs = topic_map.resolve_all(ctx.log, "imu.accel_vibration_metric")
     clip_refs = [
         r for i in range(3) for r in topic_map.resolve_all(ctx.log, f"imu.accel_clipping{i}")
@@ -752,7 +799,8 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status, score = "ruled_out", 0.0
 
     max_vib = 0.0
@@ -792,23 +840,25 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
             f"Accelerometer vibration exceeded 60 m/s^2 (peak {max_vib:.1f}) "
             f"at t = {t_vib60:.1f} s."
         )
-        times.append(t_vib60)
+        strong_times.append(t_vib60)
         status, score = "strong", max(score, 83.0)
     elif t_vib30 is not None:
         evidence.append(f"Elevated vibration ({max_vib:.1f} m/s^2) at t = {t_vib30:.1f} s.")
-        times.append(t_vib30)
+        possible_times.append(t_vib30)
         status, score = "possible", max(score, 52.0)
 
     if clip_inc > 0 and t_clip is not None:
         evidence.append(f"IMU clipped {clip_inc} times starting at t = {t_clip:.1f} s.")
-        times.append(t_clip)
-        has_fs_clip = False
+        t_fs_clip: float | None = None
         if fs_clip is not None:
             tfc, yfc = _slice(fs_clip, t0, t1)
-            has_fs_clip = _first_true(tfc, yfc > 0) is not None
-        if max_vib > 30.0 or has_fs_clip:
+            t_fs_clip = _first_true(tfc, yfc > 0)
+        # Only upgrade clipping to strong if elevated vibration or fs_clip occurred around t_clip
+        if t_fs_clip is not None or (t_vib30 is not None and t_vib30 <= t_clip + 1.0):
+            strong_times.append(max(t_clip, t_fs_clip or t_vib30 or t_clip))
             status, score = "strong", max(score, 82.0)
         elif status == "ruled_out":
+            possible_times.append(t_clip)
             status, score = "possible", max(score, 50.0)
 
     if failover is not None and len(failover.t) >= 2:
@@ -817,7 +867,7 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
         if np.any(hit):
             th = float(failover.t[1:][hit][0])
             evidence.append(f"EKF switched primary IMU instance at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 82.0)
 
     if incons is not None:
@@ -828,7 +878,7 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
                 f"IMU accelerometer inconsistency peaked at {float(np.max(yi)):.1f} m/s^2 "
                 f"at t = {th:.1f} s."
             )
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 80.0)
 
     if status == "ruled_out":
@@ -836,7 +886,8 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
         first_t = None
     else:
         summary = " ".join(evidence)
-        first_t = min(times) if times else onset.t_onset
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
     return _finalize(key, title, status, score, first_t, summary, signals,
                      plot_id if plot else None, metrics, onset), plot
 
@@ -847,7 +898,7 @@ def _eval_vibration_imu(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Pl
 def _eval_link_loss(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "link_loss", "RC / GCS link loss", "crash.link_loss"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     rc = sig(ctx, "rc.signal_lost")
     gcs = sig(ctx, "link.gcs_lost")
     nav = sig(ctx, "status.nav_state")
@@ -900,7 +951,7 @@ def _eval_link_loss(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSp
 def _eval_pilot_input(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "pilot_input", "Pilot input / kill-switch", "crash.pilot_input"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     ks = sig(ctx, "switches.kill_switch")
     lock = sig(ctx, "armed.manual_lockdown")
     dr = sig(ctx, "status.disarming_reason")
@@ -931,7 +982,8 @@ def _eval_pilot_input(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status, score = "ruled_out", 0.0
 
     if ks is not None:
@@ -939,26 +991,29 @@ def _eval_pilot_input(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
         th = _first_true(ts, ys == _SWITCH_ON)
         if th is not None:
             evidence.append(f"Kill switch switched ON in air at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 93.0)
     if lock is not None:
         ts, ys = _slice(lock, t0, t1)
         th = _first_true(ts, ys > 0)
         if th is not None:
             evidence.append(f"Manual lockdown engaged at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 93.0)
-    if dr is not None:
-        ts, ys = _slice(dr, t0, t1)
-        th = _first_true(ts, ys == _DISARM_KILL_SWITCH)
+    if dr is not None and len(dr.t) >= 2:
+        vals = dr.y.astype(np.int64)
+        is_kill = np.isin(vals, _DISARM_KILL_REASONS)
+        changed = np.concatenate([[False], is_kill[1:] & (vals[1:] != vals[:-1])])
+        in_w = (dr.t >= t0) & (dr.t <= t1)
+        th = _first_true(dr.t, changed & in_w)
         if th is not None:
-            evidence.append(f"Disarming reason reported kill switch at t = {th:.1f} s.")
-            times.append(th)
+            evidence.append(f"Disarming reason transitioned to kill/lockdown at t = {th:.1f} s.")
+            strong_times.append(th)
             status, score = "strong", max(score, 92.0)
     if kill_msgs:
         m0 = min(kill_msgs, key=lambda m: m.t)
         evidence.append(f"Autopilot logged '{m0.text}' at t = {m0.t:.1f} s.")
-        times.append(float(m0.t))
+        strong_times.append(float(m0.t))
         status, score = "strong", max(score, 92.0)
 
     # Stick deflections near onset ([t_onset - 3, t_onset + 0.5])
@@ -978,20 +1033,25 @@ def _eval_pilot_input(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
                 evidence.append(
                     f"Extreme manual {ax} stick ({pk:.2f}) in {mode} at t = {th_hi:.1f} s."
                 )
-                times.append(th_hi)
+                strong_times.append(th_hi)
                 status, score = "strong", max(score, 82.0)
             elif th_mod is not None and status == "ruled_out":
                 evidence.append(f"Large {ax} stick input ({pk:.2f}) at t = {th_mod:.1f} s.")
-                times.append(th_mod)
+                possible_times.append(th_mod)
                 status, score = "possible", max(score, 48.0)
 
     thr = sticks["throttle"]
     if thr is not None and mode in _MANUAL_STICK_MODES:
+        all_thr = thr.y.astype(np.float64)
+        all_thr = all_thr[np.isfinite(all_thr)]
+        # PX4 v1.14+ ManualControlSetpoint.throttle is [-1, 1] (-1 = 0 %, 0 = 50 %);
+        # older logs or synthetic [0, 1] stay >= 0.
+        cut_thresh = -0.90 if (len(all_thr) and float(np.min(all_thr)) < -0.05) else 0.05
         ts, ys = _slice(thr, st_lo, st_hi)
-        th_cut = sustained_start(ts, ys < 0.05, 0.5)
+        th_cut = sustained_start(ts, ys < cut_thresh, 0.5)
         if th_cut is not None:
             evidence.append(f"Throttle cut below 5% in {mode} at t = {th_cut:.1f} s.")
-            times.append(th_cut)
+            strong_times.append(th_cut)
             status, score = "strong", max(score, 82.0)
 
     if status == "ruled_out":
@@ -999,7 +1059,8 @@ def _eval_pilot_input(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect, Plot
         first_t = None
     else:
         summary = " ".join(evidence)
-        first_t = min(times) if times else onset.t_onset
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
     return _finalize(key, title, status, score, first_t, summary, signals,
                      plot_id if plot else None, metrics, onset), plot
 
@@ -1011,7 +1072,7 @@ def _eval_offboard_command(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect,
     key, title = "offboard_command", "Offboard command jump / stream loss"
     plot_id = "crash.offboard"
     end = float(ctx.log.duration_s)
-    t0, t1 = _win(onset, end)
+    t0, t1 = _win(ctx, onset, end)
     nav = sig(ctx, "status.nav_state")
     ob_lost = sig(ctx, "failsafe.offboard_lost")
     hb = sig(ctx, "offboard.heartbeat")
@@ -1024,13 +1085,15 @@ def _eval_offboard_command(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect,
                          "No flight mode or offboard control signals were logged.",
                          [], None, {}, onset), None
 
-    in_offboard = False
-    if nav is not None:
-        tn, yn = _slice(nav, max(0.0, onset.t_onset - 5.0), min(end, onset.t_event + 1.0))
-        in_offboard = any(topic_map.nav_state_name(int(v)) == "OFFBOARD" for v in yn)
-    # PX4 sets failsafe_flags.offboard_control_signal_lost = 1 whenever no offboard computer is
-    # connected (even in POSCTL/STAB), so offboard checks apply only when OFFBOARD was active.
-    if not in_offboard:
+    # Build exact OFFBOARD mode spans overlapping [t_onset - 5, t_event + 1] so offboard checks
+    # NEVER fire on pre-OFFBOARD or post-OFFBOARD samples (where PX4 keeps offboard_lost = 1).
+    ob_spans = [
+        (max(seg.t0, t0), min(seg.t1, t1))
+        for seg in ctx.segments.in_mode("OFFBOARD")
+        if seg.t1 >= onset.t_onset - 5.0 and seg.t0 <= onset.t_event + 1.0
+        and min(seg.t1, t1) > max(seg.t0, t0)
+    ]
+    if not ob_spans:
         return _finalize(key, title, "ruled_out", 0.0, None,
                          "Vehicle was not in OFFBOARD mode near onset.", [], None, {}, onset), None
 
@@ -1051,49 +1114,63 @@ def _eval_offboard_command(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect,
 
     evidence: list[str] = []
     metrics: dict[str, float | str | list[int] | None] = {}
-    times: list[float] = []
+    strong_times: list[float] = []
+    possible_times: list[float] = []
     status, score = "ruled_out", 0.0
 
+    # Restrict ob_lost strictly to timestamps inside OFFBOARD spans (plus a 0.2 s exit margin
+    # so PX4's own OFFBOARD->failsafe exit sample caused by offboard loss is still captured).
+    ob_loss_spans = [(a, min(end, b + 0.2)) for a, b in ob_spans]
     if ob_lost is not None:
         ts, ys = _slice(ob_lost, t0, t1)
-        th = _first_true(ts, ys > 0)
+        in_ob = labels(ts, ob_loss_spans) >= 0
+        th = _first_true(ts, in_ob & (ys > 0))
         if th is not None:
             evidence.append(f"Offboard control signal lost at t = {th:.1f} s.")
-            times.append(th)
+            strong_times.append(th)
             status, score = "strong", max(score, 86.0)
 
-    if in_offboard:
-        if hb is not None:
-            thb, _ = _slice(hb, max(t0, onset.t_onset - 5.0), t1)
+    if hb is not None:
+        max_gap = 0.0
+        for a, b in ob_spans:
+            thb, _ = _slice(hb, max(a, onset.t_onset - 5.0), b)
             if len(thb) >= 2:
                 gaps = np.diff(thb)
                 mx = float(np.max(gaps))
-                metrics["max_offboard_gap_s"] = round(mx, 3)
+                max_gap = max(max_gap, mx)
                 if mx > 0.5:
                     i = int(np.flatnonzero(gaps > 0.5)[0])
                     tg = float(thb[i])
                     evidence.append(
                         f"Offboard heartbeat gap of {mx:.2f} s starting at t = {tg:.1f} s."
                     )
-                    times.append(tg)
+                    strong_times.append(tg)
                     status, score = "strong", max(score, 85.0)
                 elif mx > 0.25 and status == "ruled_out":
                     i = int(np.flatnonzero(gaps > 0.25)[0])
                     tg = float(thb[i])
                     evidence.append(f"Offboard stream jitter ({mx:.2f} s gap) at t = {tg:.1f} s.")
-                    times.append(tg)
+                    possible_times.append(tg)
                     status, score = "possible", max(score, 52.0)
+        if max_gap > 0.0:
+            metrics["max_offboard_gap_s"] = round(max_gap, 3)
 
-        j_lo, j_hi = max(t0, onset.t_onset - 3.0), min(t1, onset.t_onset + 0.5)
-        for sigs, thresh_hi, thresh_mod, unit, lbl in (
-            (t_pos, 5.0, 2.0, "m", "position setpoint"),
-            (t_vel, 5.0, 2.5, "m/s", "velocity setpoint"),
-            (r_sps, 3.0, 1.8, "rad/s", "rate setpoint"),
-        ):
-            for s in sigs:
-                if s is None:
+    # Check setpoint jumps strictly inside each OFFBOARD span (trimming 0.2 s at mode entry)
+    j_lo, j_hi = max(t0, onset.t_onset - 3.0), min(t1, onset.t_onset + 0.5)
+    for sigs, thresh_hi, thresh_mod, unit, lbl in (
+        (t_pos, 5.0, 2.0, "m", "position setpoint"),
+        (t_vel, 5.0, 2.5, "m/s", "velocity setpoint"),
+        (r_sps, 3.0, 1.8, "rad/s", "rate setpoint"),
+    ):
+        for s in sigs:
+            if s is None:
+                continue
+            found_jump = False
+            for a, b in ob_spans:
+                lo_s, hi_s = max(a + 0.2, j_lo), min(b, j_hi)
+                if hi_s <= lo_s:
                     continue
-                ts, ys = _slice(s, j_lo, j_hi)
+                ts, ys = _slice(s, lo_s, hi_s)
                 if len(ys) < 2:
                     continue
                 dy = np.abs(np.diff(ys))
@@ -1103,22 +1180,26 @@ def _eval_offboard_command(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect,
                     evidence.append(
                         f"Abrupt offboard {lbl} jump ({pk:.1f} {unit}) at t = {tg:.1f} s."
                     )
-                    times.append(tg)
+                    strong_times.append(tg)
                     status, score = "strong", max(score, 84.0)
+                    found_jump = True
                     break
                 if pk > thresh_mod and status == "ruled_out":
                     tg = float(ts[int(np.flatnonzero(dy > thresh_mod)[0]) + 1])
                     evidence.append(f"Offboard {lbl} step ({pk:.1f} {unit}) at t = {tg:.1f} s.")
-                    times.append(tg)
+                    possible_times.append(tg)
                     status, score = "possible", max(score, 52.0)
+                    found_jump = True
                     break
+            if found_jump:
+                break
 
     if status == "ruled_out":
-        msg = ("Offboard stream stayed steady with no setpoint jumps." if in_offboard
-               else "Vehicle was not in OFFBOARD mode near onset.")
-        return _finalize(key, title, "ruled_out", 0.0, None, msg,
+        return _finalize(key, title, "ruled_out", 0.0, None,
+                         "Offboard stream stayed steady with no setpoint jumps.",
                          signals, plot_id if plot else None, metrics, onset), plot
-    return _finalize(key, title, status, score, min(times) if times else onset.t_onset,
+    pick = strong_times if status == "strong" and strong_times else possible_times
+    return _finalize(key, title, status, score, min(pick) if pick else onset.t_onset,
                      " ".join(evidence), signals, plot_id if plot else None, metrics, onset), plot
 
 
@@ -1149,7 +1230,7 @@ def _eval_control_instability(
             "No rate and rate setpoint signals were logged.", [], None, {}, onset,
         ), None
 
-    motors = [s for i in range(12) if (s := sig(ctx, f"motors.output{i}")) is not None]
+    motors = _norm_motors(ctx)
     panels = [
         PlotPanel(f"{ax} rate [rad/s]", [m.name, sp.name], ["measured", "setpoint"])
         for ax, m, sp in valid_pairs
@@ -1177,6 +1258,7 @@ def _eval_control_instability(
         # Count significant sign reversals (peaks >= 0.4 rad/s alternating in sign)
         sig_mask = np.abs(ye) >= 0.4
         if np.sum(sig_mask) >= 4:
+            te_sig = te[sig_mask]
             signs = np.sign(ye[sig_mask])
             reversals = np.flatnonzero(signs[1:] != signs[:-1])
             n_cross = len(reversals)
@@ -1184,7 +1266,7 @@ def _eval_control_instability(
             if (n_cross, p2p) > (best_cross, best_p2p):
                 best_cross, best_p2p, best_ax = n_cross, p2p, ax
                 if n_cross >= 3:
-                    t_osc = float(te[sig_mask][0])
+                    t_osc = float(te_sig[reversals[0]])
 
     banging = _motor_banging_oscillation(ctx, t0, t1)
     metrics: dict[str, float | str | list[int] | None] = {

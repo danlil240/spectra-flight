@@ -171,3 +171,51 @@ def test_timeline_collects_pre_onset_events_in_order():
     assert "Incident onset" in texts
     for e in entries:
         assert e.dt_onset == pytest.approx(e.t - onset.t_onset, abs=1e-6)
+
+
+def test_disarming_reason_command_external_and_stale_latched_kill_do_not_trigger():
+    # Reason 4 is COMMAND_EXTERNAL in PX4 (never a kill switch).
+    log_ext = quad_hover_log()
+    t_s = log_ext.topics[("vehicle_status", 0)]["timestamp"]
+    dr_ext = np.where(t_s >= 50.0, 4, 0).astype(np.uint8)
+    log_ext = _with_topic(log_ext, "vehicle_status", {"latest_disarming_reason": dr_ext})
+    assert detect_onset(build_context(log_ext)) is None
+
+    # Stale latched KILL_SWITCH=8 from before takeoff must NOT trigger in_air_termination.
+    log_stale = quad_hover_log()
+    t_s2 = log_stale.topics[("vehicle_status", 0)]["timestamp"]
+    dr_stale = np.full(len(t_s2), 8, dtype=np.uint8)
+    log_stale = _with_topic(log_stale, "vehicle_status", {"latest_disarming_reason": dr_stale})
+    assert detect_onset(build_context(log_stale)) is None
+
+    # A NEW transition into KILL_SWITCH=8 in air DOES trigger in_air_termination.
+    log_kill = quad_hover_log(end_in_air=True)
+    t_s3 = log_kill.topics[("vehicle_status", 0)]["timestamp"]
+    dr_kill = np.where(t_s3 >= 60.0, 8, 0).astype(np.uint8)
+    log_kill = _with_topic(log_kill, "vehicle_status", {"latest_disarming_reason": dr_kill})
+    onset = detect_onset(build_context(log_kill))
+    assert onset is not None
+    assert any(tr.kind == "in_air_termination" for tr in onset.triggers)
+    assert onset.t_event == pytest.approx(60.0, abs=0.5)
+
+
+def test_backtrack_ignores_pwm_actuator_outputs():
+    """PWM actuator_outputs (1000..2000 us) must never be compared against normalized [0..1]
+    motor pin thresholds during onset backtracking."""
+    log = quad_hover_log(failure_roll_s=70.0)
+    t_m = log.topics[("actuator_motors", 0)]["timestamp"]
+    topics = {k: v for k, v in log.topics.items() if k[0] != "actuator_motors"}
+    topics[("actuator_outputs", 0)] = {
+        "timestamp": t_m,
+        **{f"output[{i}]": np.full(len(t_m), 1500.0) for i in range(4)},
+    }
+    log = dataclasses.replace(log, topics=topics, logged_topics=frozenset(k[0] for k in topics))
+    t_ca = log.topics[("control_allocator_status", 0)]["timestamp"]
+    ut0 = log.topics[("control_allocator_status", 0)]["unallocated_torque[0]"].copy()
+    ut0[t_ca >= 68.2] = 0.5
+    log = _with_topic(log, "control_allocator_status", {"unallocated_torque[0]": ut0})
+
+    onset = detect_onset(build_context(log))
+    assert onset is not None
+    assert onset.backtracked_from != "motor saturation and unallocated torque"
+    assert onset.t_onset == pytest.approx(70.0, abs=0.2)

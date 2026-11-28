@@ -20,8 +20,10 @@ POST_WINDOW_S = 3.0  # default plot window after t_event
 
 _FAILURE_CRASH_MASK = 0b11 | 128  # FAILURE_ROLL (1) | FAILURE_PITCH (2) | FAILURE_MOTOR (128)
 _NAV_TERMINATION = 13  # VehicleStatus.NAVIGATION_STATE_TERMINATION
-_DISARM_KILL_SWITCH = 4  # ArmingState / DisarmReason KILL_SWITCH in PX4 1.14+
-_SWITCH_ON = 1  # ManualControlSwitches.SWITCH_POS_ON (0=NONE, 1=ON, 2=OFF)
+# PX4 VehicleStatus ARM_DISARM_REASON: KILL_SWITCH=8 (v1.15/16) or 9 (v1.13/14), LOCKDOWN=10.
+# (4 is COMMAND_EXTERNAL — never treat MAVLink disarm as a kill switch.)
+_DISARM_KILL_REASONS = (8, 9, 10)
+_SWITCH_ON = 1  # ManualControlSwitches.SWITCH_POS_ON (0=NONE, 1=ON, 2=OFF/3=OFF)
 _MANUAL_MODES = {"MANUAL", "ACRO"}
 
 _IMPACT_ACCEL_M_S2 = 45.0  # ~4.6 g peak specific force
@@ -265,11 +267,16 @@ def _check_in_air_termination(ctx: AnalysisContext, spans: list[Span]) -> Trigge
                 hits.append((t0, "Kill switch engaged in air"))
 
         dr = sig(ctx, "status.disarming_reason")
-        if dr is not None:
-            mask = (dr.y.astype(np.int64) == _DISARM_KILL_SWITCH) & _in_air_mask(dr.t, kill_spans)
+        if dr is not None and len(dr.t) >= 2:
+            vals = dr.y.astype(np.int64)
+            # Only react to a NEW transition into a kill/lockdown disarm reason (PX4 keeps
+            # latest_disarming_reason latched across subsequent armed flights).
+            is_kill = np.isin(vals, _DISARM_KILL_REASONS)
+            changed = np.concatenate([[False], is_kill[1:] & (vals[1:] != vals[:-1])])
+            mask = changed & _in_air_mask(dr.t, kill_spans)
             t0 = sustained_start(dr.t, mask, 0.0)
             if t0 is not None:
-                hits.append((t0, "Disarmed by kill switch in air"))
+                hits.append((t0, "Disarmed by kill switch / lockdown in air"))
 
         for msg in ctx.log.messages:
             low = msg.text.lower()
@@ -362,9 +369,15 @@ def _backtrack_onset(ctx: AnalysisContext, t_event: float, spans: list[Span]
     t_hi = t_event + 0.5
     candidates: list[tuple[float, str]] = []
 
-    # 1. Sustained motor pin + unallocated torque
+    # 1. Sustained motor pin + unallocated torque (normalized actuator_motors only, never PWM)
     ut_sigs = [sig(ctx, f"allocator.unallocated_torque{i}") for i in range(3)]
-    motor_sigs = [s for i in range(12) if (s := sig(ctx, f"motors.output{i}")) is not None]
+    n_cap = int(ctx.log.params.get("CA_ROTOR_COUNT", 12))
+    n_cap = max(1, min(12, n_cap))
+    motor_sigs = [
+        s for i in range(n_cap)
+        if (s := sig(ctx, f"motors.output{i}")) is not None
+        and s.name.startswith("actuator_motors.")
+    ]
     if all(s is not None for s in ut_sigs) and motor_sigs:
         t_u = ut_sigs[0].t
         win = (t_u >= t_lo) & (t_u <= t_hi)

@@ -215,6 +215,24 @@ def test_fly_py_model_pattern_step(monkeypatch, capsys):
     assert "--step" in capsys.readouterr().err
 
 
+def test_fly_py_crash_pattern(monkeypatch, capsys):
+    """--pattern crash forwards --failure to fly() and rejects unknown failure names."""
+    fly = _fly_py(monkeypatch)
+    flown = []
+
+    async def fake_fly(address, pattern, plan=None, step=fly.MODEL_STEP, failure="motor"):
+        flown.append((pattern, failure))
+
+    monkeypatch.setattr(fly, "fly", fake_fly)
+    assert fly.main(["fly.py", "--pattern", "crash", "--failure", "battery"]) == 0
+    assert fly.main(["fly.py", "--pattern", "crash"]) == 0
+    assert flown == [("crash", "battery"), ("crash", "motor")]
+    assert "failure=battery" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as exc:
+        fly.main(["fly.py", "--pattern", "crash", "--failure", "bogus"])
+    assert exc.value.code == 2
+
+
 @pytest.mark.skipif(shutil.which("sh") is None, reason="no sh on the PATH")
 def test_run_sitl_syntax():
     result = subprocess.run(["sh", "-n", str(GATE / "run_sitl.sh")], capture_output=True,

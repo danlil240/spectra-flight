@@ -278,3 +278,48 @@ def test_clean_flight_has_no_model_divergence():
     assert gap.checked and gap.baseline_ok
     assert gap.residual_ratio is not None and gap.residual_ratio < 2.0
     assert gap.best_rotor is None
+
+
+def test_rotor_count_mismatch_rejected_upfront():
+    quad_geom = _quad_geom()
+    octo_model = _make_model_file(_octo_geom())
+    log = _synth_motor_fault_log(quad_geom, fault_rotor_0based=1, fault_factor=0.0, t_fail=25.0)
+    ctx = build_context(log, model=octo_model)
+    assert detect_model_divergence(ctx) is None
+    gap = analyze_model_gap(ctx, t_onset=25.0, t_event=26.0)
+    assert gap.checked
+    assert not gap.baseline_ok
+    assert gap.best_rotor is None
+
+
+def test_early_crash_in_short_flight_still_detected_by_model_divergence():
+    """Even when a crash occurs at 35% of a short flight (inside the old first-40% baseline),
+    the robust percentile baseline must still detect the divergence."""
+    geom = _quad_geom()
+    model = _make_model_file(geom)
+    log = _synth_motor_fault_log(
+        geom, fault_rotor_0based=1, fault_factor=0.0, t_fail=7.0, duration_s=20.0,
+    )
+    ctx = build_context(log, model=model)
+    div = detect_model_divergence(ctx)
+    assert div is not None
+    assert div[0] == pytest.approx(7.0, abs=0.5)
+
+
+def test_ground_contact_on_takeoff_and_touchdown_does_not_trigger_model_divergence():
+    """Ground contact forces during liftoff/touchdown (< 1 m AGL while land_detected is still 0)
+    must not trigger a standalone model_divergence crash onset on a clean flight."""
+    geom = _quad_geom()
+    model = _make_model_file(geom)
+    log = _synth_motor_fault_log(geom, fault_rotor_0based=None, duration_s=30.0)
+    # Climb from 0 m at t=2 s to 10 m by t=4 s, hold until t=26 s, descend to 0 m by t=28..30 s
+    t_s = log.topics[("vehicle_local_position", 0)]["timestamp"]
+    alt = np.interp(t_s, [0.0, 2.5, 4.5, 26.0, 28.0, 30.0], [0.0, 0.1, 10.0, 10.0, 0.1, 0.0])
+    log.topics[("vehicle_local_position", 0)]["z"] = -alt
+    # Inject a large skid-contact pitch accel spike during touchdown (28.5..29.5 s, alt < 1 m)
+    t_w = log.topics[("vehicle_angular_velocity", 0)]["timestamp"]
+    wdy = log.topics[("vehicle_angular_velocity", 0)]["xyz_derivative[1]"].copy()
+    wdy[(t_w >= 28.3) & (t_w <= 29.3)] += 15.0
+    log.topics[("vehicle_angular_velocity", 0)]["xyz_derivative[1]"] = wdy
+    ctx = build_context(log, model=model)
+    assert detect_model_divergence(ctx) is None

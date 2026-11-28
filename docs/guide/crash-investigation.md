@@ -115,8 +115,8 @@ Use `spectra-flight measures` to inspect all four flight-level crash measures fo
 ## Reproducing failures in PX4 SITL
 
 `examples/sitl-gate/fly.py` includes a `--pattern crash` mode (with `--failure motor|battery|gps|rc|kill`)
-that establishes a 15 s clean hover baseline before injecting a known PX4 failure via MAVLink
-(`SYS_FAILURE_EN = 1` for motor/battery/GPS/RC) or mid-air kill switch:
+that establishes a 15 s clean hover baseline, enables `SYS_FAILURE_EN = 1` automatically for
+fault-injection modes, and injects a known PX4 failure via MAVLink or mid-air kill switch:
 
 ```bash
 FLY_ARGS="--pattern crash --failure motor" ./examples/sitl-gate/run_sitl.sh params/stock.params runs/crash-motor

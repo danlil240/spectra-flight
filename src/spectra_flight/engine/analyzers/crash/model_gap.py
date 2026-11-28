@@ -53,6 +53,7 @@ _DIV_MIN_ROT = 5.0  # rad/s^2
 _DIV_MIN_Z = 4.0  # m/s^2
 _DIV_SUSTAIN_S = 0.3
 _DIV_SETTLE_S = 0.6  # ignore zero-phase filter & motor-lag startup/tail transient per stretch
+_DIV_MIN_ALT_M = 1.0  # exclude takeoff/touchdown ground contact from standalone model_divergence
 
 _AXES = ("roll", "pitch", "yaw")
 _CHANNELS = ("x", "y", "yaw", "z")
@@ -111,6 +112,12 @@ def crash_samples(
             spin=np.array([float(r["spin"]) for r in rotors], dtype=np.float64),
             source=str(raw.get("source", "model_file")),
         )
+    else:
+        # Reject upfront if the supplied model is for a different rotor count.
+        if ctx.model is not None and isinstance(ctx.model.geometry, dict):
+            m_rotors = ctx.model.geometry.get("rotors", ())
+            if m_rotors and len(m_rotors) != geometry.count:
+                return None
     n_rotors = geometry.count
     if n_rotors > MAX_ROTORS:
         return None
@@ -242,54 +249,93 @@ def detect_model_divergence(ctx: AnalysisContext) -> tuple[float, str] | None:
     if len(p0.t) < 60:
         return None
 
-    # Estimate trim on the calm first half of the flight
-    mid = p0.t[0] + 0.4 * (p0.t[-1] - p0.t[0])
-    base_mask = p0.t <= mid
+    # Ignore filter/lag startup & tail transients at the edges of every contiguous stretch, and
+    # exclude takeoff/touchdown ground contact (< _DIV_MIN_ALT_M) where skid normal forces and
+    # ground effect naturally violate the free-air rigid-body model.
+    interior = np.zeros(len(p0.t), dtype=bool)
+    for sid in np.unique(p0.stretch):
+        idx = np.flatnonzero(p0.stretch == sid)
+        if len(idx) == 0:
+            continue
+        t_a, t_b = p0.t[idx[0]] + _DIV_SETTLE_S, p0.t[idx[-1]] - _DIV_SETTLE_S
+        interior[idx] = (p0.t[idx] >= t_a) & (p0.t[idx] <= t_b)
+    pos_z = sig(ctx, "position.z")
+    if pos_z is not None:
+        tz, yz = _finite(pos_z)
+        if len(tz) >= 2:
+            takeoff = ctx.segments.in_air[0].t0 if ctx.segments.in_air else spans[0][0]
+            z0 = float(np.interp(takeoff, tz, yz))
+            zp = np.interp(p0.t, tz, yz)
+            # Use height above takeoff when the log climbs from ground; fall back to -z for
+            # synthetic constant-altitude logs where z never starts at ground level.
+            alt = -(zp - z0) if (abs(z0) < 2.0 or float(np.ptp(yz)) > 1.0) else -zp
+            interior &= alt >= _DIV_MIN_ALT_M
+    if np.sum(interior) < 20:
+        return None
+
+    # Estimate trim and baseline RMS from the early interior window (first 2..10 s, capped at
+    # 20 % of interior flight duration). Using the early flight avoids whole-flight median
+    # corruption when an early crash leaves a long crashed tail.
+    t_int0 = float(p0.t[interior][0])
+    t_int1 = float(p0.t[interior][-1])
+    base_dur = min(10.0, max(2.0, 0.20 * (t_int1 - t_int0)))
+    base_end = t_int0 + base_dur
+    base_mask = interior & (p0.t <= base_end)
+    if np.sum(base_mask) < 20:
+        int_idx = np.flatnonzero(interior)
+        base_mask = np.zeros(len(p0.t), dtype=bool)
+        base_mask[int_idx[:max(20, len(int_idx) // 5)]] = True
+        base_end = float(p0.t[base_mask][-1])
+
     trim = np.zeros(3)
     for i, ch in enumerate(("x", "y", "yaw")):
-        if ch in p0.measured and ch in p0.predicted and np.any(base_mask):
+        if ch in p0.measured and ch in p0.predicted:
             trim[i] = float(np.nanmedian(p0.measured[ch][base_mask] - p0.predicted[ch][base_mask]))
     try:
         pred = predict(samples, geom, values, trim=trim)
     except ValueError:
         return None
 
-    base_rms = _channel_rms(pred, pred.t <= mid)
+    # Rolling 0.3 s RMS divergence check on interior samples
+    dt = float(np.median(np.diff(pred.t)))
+    win_n = max(5, int(round(_DIV_SUSTAIN_S / max(dt, 1e-4))))
+    if len(pred.t) <= win_n + 5:
+        return None
+    roll_ok = np.convolve(interior.astype(np.int32), np.ones(win_n, dtype=np.int32), mode="valid")
+    roll_interior = roll_ok == win_n
+    if not np.any(roll_interior):
+        return None
+    roll_base = roll_interior & (pred.t[:len(roll_interior)] <= base_end)
+
+    kernel = np.ones(win_n) / win_n
+    roll_by_ch: dict[str, np.ndarray] = {}
+    base_rms: dict[str, float] = {}
+    for ch in _CHANNELS:
+        if ch not in pred.measured or ch not in pred.predicted:
+            continue
+        sq = (pred.measured[ch] - pred.predicted[ch]) ** 2
+        sq = np.where(np.isfinite(sq), sq, 0.0)
+        roll = np.sqrt(np.convolve(sq, kernel, mode="valid"))
+        roll_by_ch[ch] = roll
+        base_rms[ch] = (
+            float(np.median(roll[roll_base])) if np.any(roll_base)
+            else float(np.percentile(roll[roll_interior], 25))
+        )
     if not base_rms:
         return None
-    # Check honesty guard on baseline
+    # Check honesty guard on robust baseline
     for ch in ("x", "y", "yaw"):
         if ch in base_rms and base_rms[ch] > _MAX_BASE_ROT_RMS:
             return None
     if "z" in base_rms and base_rms["z"] > _MAX_BASE_Z_RMS:
         return None
 
-    # Rolling 0.3 s RMS divergence check, ignoring filter/lag startup & tail edge per stretch
-    dt = float(np.median(np.diff(pred.t)))
-    win_n = max(5, int(round(_DIV_SUSTAIN_S / max(dt, 1e-4))))
-    if len(pred.t) <= win_n + 5:
-        return None
-    interior = np.zeros(len(pred.t), dtype=bool)
-    for sid in np.unique(pred.stretch):
-        idx = np.flatnonzero(pred.stretch == sid)
-        if len(idx) == 0:
-            continue
-        t_a, t_b = pred.t[idx[0]] + _DIV_SETTLE_S, pred.t[idx[-1]] - _DIV_SETTLE_S
-        interior[idx] = (pred.t[idx] >= t_a) & (pred.t[idx] <= t_b)
-    if not np.any(interior):
-        return None
-    roll_ok = np.convolve(interior.astype(np.int32), np.ones(win_n, dtype=np.int32), mode="valid")
-    roll_interior = roll_ok == win_n
-
-    kernel = np.ones(win_n) / win_n
     earliest: tuple[float, str] | None = None
     for ch, b_rms in base_rms.items():
         floor = _FLOOR_Z if ch == "z" else _FLOOR_ROT
         abs_min = _DIV_MIN_Z if ch == "z" else _DIV_MIN_ROT
         thresh = max(_DIV_RATIO * max(b_rms, floor), abs_min)
-        sq = (pred.measured[ch] - pred.predicted[ch]) ** 2
-        sq = np.where(np.isfinite(sq), sq, 0.0)
-        roll = np.sqrt(np.convolve(sq, kernel, mode="valid"))
+        roll = roll_by_ch[ch]
         hits = np.flatnonzero(roll_interior & (roll > thresh))
         if len(hits):
             t_hit = float(pred.t[hits[0]])

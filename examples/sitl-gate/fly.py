@@ -694,7 +694,8 @@ CRASH_HOVER_S = 15.0  # clean pre-onset hover baseline (also usable with --model
 CRASH_POST_S = 5.0  # keep recording briefly after failure injection
 
 
-async def fly_crash(drone: System, home, failure: str = "motor") -> None:
+async def fly_crash(drone: System, home, failure: str = "motor",
+                    sticks: asyncio.Task | None = None) -> None:
     """Take off to 15 m, establish a clean hover baseline, then inject a known PX4 failure
     (requires SYS_FAILURE_EN=1 in PX4 for motor/battery/gps/rc) or mid-air kill switch."""
     from mavsdk.failure import FailureType, FailureUnit
@@ -714,6 +715,9 @@ async def fly_crash(drone: System, home, failure: str = "motor") -> None:
         log("injecting mid-air kill switch")
         await drone.action.kill()
     else:
+        await drone.param.set_param_int("SYS_FAILURE_EN", 1)
+        if failure == "rc" and sticks is not None:
+            sticks.cancel()
         unit_map = {
             "motor": (FailureUnit.SYSTEM_MOTOR, FailureType.OFF, 1),
             "battery": (FailureUnit.SYSTEM_BATTERY, FailureType.OFF, 0),
@@ -760,12 +764,12 @@ async def fly(address: str, pattern: str, plan: dict | None = None,
         flight = functools.partial(flight, plan=plan)
     if pattern == "model":
         flight = functools.partial(flight, step=step)
-    if pattern == "crash":
-        flight = functools.partial(flight, failure=failure)
     sticks = asyncio.create_task(centred_sticks(drone))
+    if pattern == "crash":
+        flight = functools.partial(flight, failure=failure, sticks=sticks)
     try:
         await flight(drone, home)
-        if sticks.done():
+        if sticks.done() and not sticks.cancelled():
             sticks.result()  # the stick sender stopped early: raise its error
     finally:
         sticks.cancel()
@@ -801,7 +805,10 @@ def main(argv: list[str]) -> int:
         f"{f', steps of {100 * args.step:.0f} %' if args.pattern == 'model' else ''}"
         f"{f', failure={args.failure}' if args.pattern == 'crash' else ''}")
     try:
-        asyncio.run(fly(args.address, args.pattern, plan, args.step, args.failure))
+        if args.pattern == "crash":
+            asyncio.run(fly(args.address, args.pattern, plan, args.step, failure=args.failure))
+        else:
+            asyncio.run(fly(args.address, args.pattern, plan, args.step))
     except Exception as exc:  # any MAVSDK error or timeout ends the flight with exit 1
         log(f"FAILED: {type(exc).__name__}: {exc}")
         return 1
