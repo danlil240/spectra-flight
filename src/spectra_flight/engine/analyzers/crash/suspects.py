@@ -1028,7 +1028,9 @@ def _eval_offboard_command(ctx: AnalysisContext, onset: Onset) -> tuple[Suspect,
     if nav is not None:
         tn, yn = _slice(nav, max(0.0, onset.t_onset - 5.0), min(end, onset.t_event + 1.0))
         in_offboard = any(topic_map.nav_state_name(int(v)) == "OFFBOARD" for v in yn)
-    if not in_offboard and ob_lost is None:
+    # PX4 sets failsafe_flags.offboard_control_signal_lost = 1 whenever no offboard computer is
+    # connected (even in POSCTL/STAB), so offboard checks apply only when OFFBOARD was active.
+    if not in_offboard:
         return _finalize(key, title, "ruled_out", 0.0, None,
                          "Vehicle was not in OFFBOARD mode near onset.", [], None, {}, onset), None
 

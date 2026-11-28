@@ -71,7 +71,8 @@ def test_log_ends_in_air_triggers_crash():
 def test_freefall_and_impact_spike_trigger_crash():
     log = quad_hover_log()
     t_l = log.topics[("vehicle_land_detected", 0)]["timestamp"]
-    freefall = ((t_l >= 55.0) & (t_l <= 55.6)).astype(np.int8)
+    # Sustained continuous freefall (> 1.5 s) mid-flight triggers crash
+    freefall = ((t_l >= 55.0) & (t_l <= 56.8)).astype(np.int8)
     log = _with_topic(log, "vehicle_land_detected", {"freefall": freefall})
     onset = detect_onset(build_context(log))
     assert onset is not None

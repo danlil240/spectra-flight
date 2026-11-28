@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from .. import topic_map
-from . import commands, drag, model, summary, tuning, validation
+from . import commands, crash, drag, model, summary, tuning, validation
 from .base import Analyzer, MeasureInfo
 
 ALL: list[Analyzer] = [
-    summary.ANALYZER, *tuning.ANALYZERS, *commands.ANALYZERS, *drag.ANALYZERS, *model.ANALYZERS
+    summary.ANALYZER, *tuning.ANALYZERS, crash.ANALYZER, *commands.ANALYZERS,
+    *drag.ANALYZERS, *model.ANALYZERS,
 ]
 # ALL and the validation job, which runs only when a model file is given (analyze --model).
 WITH_MODEL: list[Analyzer] = [*ALL, validation.ANALYZER]

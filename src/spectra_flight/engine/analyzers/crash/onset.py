@@ -27,6 +27,10 @@ _MANUAL_MODES = {"MANUAL", "ACRO"}
 _IMPACT_ACCEL_M_S2 = 45.0  # ~4.6 g peak specific force
 _IMPACT_END_PROXIMITY_S = 2.5
 _FREEFALL_MIN_S = 0.2
+_FREEFALL_SUSTAINED_S = 1.5  # long continuous freefall triggers even mid-flight
+_FREEFALL_END_PROXIMITY_S = 3.0  # shorter freefall triggers if near flight end / disarm
+_KILL_DISARM_DEFAULT_S = 5.0  # PX4 COM_KILL_DISARM default delay from kill-engaged to disarm
+_KILL_TOUCHDOWN_PAD_S = 0.5
 _ATT_ERR_CRASH_DEG = 35.0
 _ATT_ERR_ONSET_DEG = 20.0
 _TILT_CRASH_DEG = 80.0
@@ -181,11 +185,22 @@ def _check_attitude_failure(ctx: AnalysisContext, spans: list[Span]) -> Trigger 
 def _check_freefall_or_impact(ctx: AnalysisContext, spans: list[Span]) -> Trigger | None:
     hits: list[tuple[float, str]] = []
     ff = sig(ctx, "land.freefall")
-    if ff is not None:
-        mask = (ff.y.astype(np.int64) > 0) & _in_air_mask(ff.t, spans)
-        t0 = sustained_start(ff.t, mask, _FREEFALL_MIN_S)
-        if t0 is not None:
-            hits.append((t0, "Freefall detected in flight"))
+    if ff is not None and len(ff.t) > 0:
+        in_air = _in_air_mask(ff.t, spans)
+        ff_on = (ff.y.astype(np.int64) > 0) & in_air
+        # Long continuous freefall (at least 2 samples spanning >= 1.5 s) always triggers.
+        t_long = sustained_start(ff.t, ff_on, _FREEFALL_SUSTAINED_S)
+        if t_long is not None and int(np.sum(ff_on & (ff.t >= t_long))) >= 2:
+            hits.append((t_long, "Sustained freefall detected in flight"))
+        else:
+            # Brief freefall triggers only near the end of an in-air span (avoids false
+            # alarms on aggressive collective-drop steps like gz-model-step that recover).
+            near_end = np.zeros(len(ff.t), dtype=bool)
+            for _, b in spans:
+                near_end |= (ff.t >= b - _FREEFALL_END_PROXIMITY_S) & (ff.t <= b + 0.5)
+            t0 = sustained_start(ff.t, ff_on & near_end, _FREEFALL_MIN_S)
+            if t0 is not None:
+                hits.append((t0, "Freefall detected before flight end"))
 
     acc = [sig(ctx, f"specific_force.{ax}") for ax in "xyz"]
     if all(a is not None for a in acc) and len(acc[0].t) > 0:
@@ -209,9 +224,24 @@ def _check_freefall_or_impact(ctx: AnalysisContext, spans: list[Span]) -> Trigge
 
 def _check_in_air_termination(ctx: AnalysisContext, spans: list[Span]) -> Trigger | None:
     hits: list[tuple[float, str]] = []
-    # Expand each in-air span slightly at its end so a kill-switch right at disarm is caught.
-    near_air = [(a, b + 0.5) for a, b in spans]
+    end = float(ctx.log.duration_s)
+    # Pilots routinely flip the kill switch to disarm on touchdown; PX4 then waits
+    # COM_KILL_DISARM (default 5 s) before disarming, keeping in_air open until disarm. Only
+    # treat kill-switch / lockdown as an in-air crash trigger when the flight ends in air
+    # (never disarmed/landed cleanly) or kill fires earlier than COM_KILL_DISARM + 0.5 s
+    # before a normal span end.
+    kill_margin = (
+        max(0.0, float(ctx.log.params.get("COM_KILL_DISARM", _KILL_DISARM_DEFAULT_S)))
+        + _KILL_TOUCHDOWN_PAD_S
+    )
+    kill_spans: list[Span] = []
+    for a, b in spans:
+        if b >= end - END_TOLERANCE_S:
+            kill_spans.append((a, b + 0.5))
+        elif b - kill_margin > a:
+            kill_spans.append((a, b - kill_margin))
 
+    near_air = [(a, b + 0.5) for a, b in spans]
     nav = sig(ctx, "status.nav_state")
     if nav is not None:
         mask = (nav.y.astype(np.int64) == _NAV_TERMINATION) & _in_air_mask(nav.t, near_air)
@@ -219,32 +249,33 @@ def _check_in_air_termination(ctx: AnalysisContext, spans: list[Span]) -> Trigge
         if t0 is not None:
             hits.append((t0, "Flight termination mode entered in air"))
 
-    lock = sig(ctx, "armed.manual_lockdown")
-    if lock is not None:
-        mask = (lock.y.astype(np.int64) > 0) & _in_air_mask(lock.t, near_air)
-        t0 = sustained_start(lock.t, mask, 0.0)
-        if t0 is not None:
-            hits.append((t0, "Manual lockdown / kill engaged in air"))
+    if kill_spans:
+        lock = sig(ctx, "armed.manual_lockdown")
+        if lock is not None:
+            mask = (lock.y.astype(np.int64) > 0) & _in_air_mask(lock.t, kill_spans)
+            t0 = sustained_start(lock.t, mask, 0.0)
+            if t0 is not None:
+                hits.append((t0, "Manual lockdown / kill engaged in air"))
 
-    ks = sig(ctx, "switches.kill_switch")
-    if ks is not None:
-        mask = (ks.y.astype(np.int64) == _SWITCH_ON) & _in_air_mask(ks.t, near_air)
-        t0 = sustained_start(ks.t, mask, 0.0)
-        if t0 is not None:
-            hits.append((t0, "Kill switch engaged in air"))
+        ks = sig(ctx, "switches.kill_switch")
+        if ks is not None:
+            mask = (ks.y.astype(np.int64) == _SWITCH_ON) & _in_air_mask(ks.t, kill_spans)
+            t0 = sustained_start(ks.t, mask, 0.0)
+            if t0 is not None:
+                hits.append((t0, "Kill switch engaged in air"))
 
-    dr = sig(ctx, "status.disarming_reason")
-    if dr is not None:
-        mask = (dr.y.astype(np.int64) == _DISARM_KILL_SWITCH) & _in_air_mask(dr.t, near_air)
-        t0 = sustained_start(dr.t, mask, 0.0)
-        if t0 is not None:
-            hits.append((t0, "Disarmed by kill switch in air"))
+        dr = sig(ctx, "status.disarming_reason")
+        if dr is not None:
+            mask = (dr.y.astype(np.int64) == _DISARM_KILL_SWITCH) & _in_air_mask(dr.t, kill_spans)
+            t0 = sustained_start(dr.t, mask, 0.0)
+            if t0 is not None:
+                hits.append((t0, "Disarmed by kill switch in air"))
 
-    for msg in ctx.log.messages:
-        low = msg.text.lower()
-        if any(k in low for k in ("kill-switch", "kill switch", "flight termination")):
-            if any(a <= msg.t <= b + 0.5 for a, b in spans):
-                hits.append((float(msg.t), f"Autopilot message: {msg.text}"))
+        for msg in ctx.log.messages:
+            low = msg.text.lower()
+            if any(k in low for k in ("kill-switch", "kill switch", "flight termination")):
+                if any(a <= msg.t <= b for a, b in kill_spans):
+                    hits.append((float(msg.t), f"Autopilot message: {msg.text}"))
     if not hits:
         return None
     t_first, detail = min(hits, key=lambda h: h[0])
