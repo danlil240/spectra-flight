@@ -496,7 +496,7 @@ def fw_model_log(
             + 0.18 * np.sin(2.0 * math.pi * 1.15 * t[excite_win] + 2.0)
         )
 
-    # Independent angle-of-attack excitation (slower phugoid / speed-change oscillation, uncorrelated
+    # Independent angle-of-attack excitation (slower phugoid / speed oscillation, uncorrelated
     # with fast elevator doublets so M_alpha and C_L_alpha are cleanly identifiable)
     alpha = np.full(n, math.radians(3.0))
     if excite_alpha:
@@ -536,25 +536,25 @@ def fw_model_log(
     acc_meas = acc_true + rng.normal(0.0, noise_acc, (3, n))
     rates_meas = rates + rng.normal(0.0, 0.002, (3, n))
 
-    # Build consistent attitude & NED velocity so body-frame atan2(w_b, u_b) == alpha during excite_win
-    # (keep glides flat with pitch=3 deg, bank=0 so glide polar stays exact!)
-    pitch = np.full(n, math.radians(3.0))
-    pitch[excite_win] = alpha[excite_win]
+    loc = base.topics[("vehicle_local_position", 0)]
+    vx = loc["vx"].copy()
+    vz = loc["vz"].copy()
+    # Keep level flight path (vz = 0, vx = v_tas) during excite_win
+    vx[excite_win] = v_tas[excite_win]
+    vz[excite_win] = 0.0
+
+    # Set pitch = gamma + alpha everywhere flying so body-frame atan2(w_b, u_b) == alpha exactly!
+    gamma = np.where(vx > 1.0, np.arctan2(-vz, vx), 0.0)
+    pitch = np.where(vx > 1.0, gamma + alpha, math.radians(3.0))
     roll = np.zeros(n)
     yaw = np.zeros(n)
     q_meas = _euler_to_quat(roll, pitch, yaw)
 
-    loc = base.topics[("vehicle_local_position", 0)]
-    vx = loc["vx"].copy()
-    vz = loc["vz"].copy()
-    # During excite_win, keep level flight path (vz = 0, vx = v_tas) so atan2(w_b, u_b) == pitch == alpha!
-    vx[excite_win] = v_tas[excite_win]
-    vz[excite_win] = 0.0
-
-    # Body-z specific force obeying C_L = cl_0 + cl_alpha * alpha during excite_win
+    # Body-z specific force obeying C_L = cl_0 + cl_alpha * alpha everywhere flying
     cl_vals = k["cl_0"] + k["cl_alpha"] * alpha
     az_b = np.full(n, -G)
-    az_b[excite_win] = -(qbar[excite_win] * k["wing_area_m2"] * cl_vals[excite_win]) / k["mass_kg"]
+    in_flight = v_tas >= 8.0
+    az_b[in_flight] = -(qbar[in_flight] * k["wing_area_m2"] * cl_vals[in_flight]) / k["mass_kg"]
     az_b = az_b + rng.normal(0.0, 0.05, n)
 
     topics = dict(base.topics)

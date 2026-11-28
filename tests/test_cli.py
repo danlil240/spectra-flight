@@ -490,7 +490,7 @@ def test_model_of_a_fixed_wing_exits_2_naming_it(model_logs, tmp_path, capsys):
     (plane,) = model_logs("fixed_wing")
     assert cli.main(["model", plane, "--out", str(out)]) == 2
     err = capsys.readouterr().err
-    assert plane in err and "not a multicopter" in err
+    assert plane in err and "fixed-wing model" in err
     assert not out.exists()
 
 

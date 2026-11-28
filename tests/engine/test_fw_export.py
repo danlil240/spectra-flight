@@ -23,11 +23,9 @@ def _fw_vehicle() -> VehicleData:
         mass_kg=FW_MODEL_KNOBS["mass_kg"],
         wing_area_m2=FW_MODEL_KNOBS["wing_area_m2"],
         wing_span_m=FW_MODEL_KNOBS["wing_span_m"],
-        inertia_kg_m2=(
-            FW_MODEL_KNOBS["inertia_xx"],
-            FW_MODEL_KNOBS["inertia_yy"],
-            FW_MODEL_KNOBS["inertia_zz"],
-        ),
+        inertia_xx_kg_m2=FW_MODEL_KNOBS["inertia_xx"],
+        inertia_yy_kg_m2=FW_MODEL_KNOBS["inertia_yy"],
+        inertia_zz_kg_m2=FW_MODEL_KNOBS["inertia_zz"],
         mass_source="file",
         source="skywalker.yaml",
     )
@@ -57,25 +55,44 @@ def test_fw_gazebo_export_valid_sdf_and_manifest(monkeypatch, tmp_path):
     cfg_path = out_dir / "model" / "skywalker_x8" / "model.config"
     assert sdf_path.exists() and cfg_path.exists()
 
-    # Parse XML cleanly and verify key aerodynamic & control plugins
+    # Parse XML cleanly and verify AdvancedLiftDrag & JointPositionController plugins
     root = ET.fromstring(sdf_path.read_text(encoding="utf-8"))
     assert root.tag == "sdf"
     plugins = root.findall(".//plugin")
-    lift_drag = [pl for pl in plugins if pl.attrib.get("filename") == "gz-sim-lift-drag-system"]
+    lift_drag = [
+        pl for pl in plugins if pl.attrib.get("filename") == "gz-sim-advanced-lift-drag-system"
+    ]
     assert len(lift_drag) == 4  # left wing, right wing, htail, vtail
-    left_wing = lift_drag[0]
+    left_wing, right_wing = lift_drag[0], lift_drag[1]
     assert float(left_wing.findtext("area")) == pytest.approx(0.20, rel=0.01)
-    assert float(left_wing.findtext("cd0")) == pytest.approx(FW_MODEL_KNOBS["cd0"], rel=0.15)
-    assert float(left_wing.findtext("cla")) == pytest.approx(FW_MODEL_KNOBS["cl_alpha"], rel=0.12)
-    assert float(left_wing.findtext("control_joint_rad_to_cl")) > 0.0
+    assert float(left_wing.findtext("CD0")) == pytest.approx(FW_MODEL_KNOBS["cd0"], rel=0.15)
+    assert float(left_wing.findtext("CLa")) == pytest.approx(FW_MODEL_KNOBS["cl_alpha"], rel=0.12)
+    assert float(left_wing.findtext("eff")) == pytest.approx(FW_MODEL_KNOBS["oswald_e"], rel=0.15)
+    # Left and right ailerons share control_joint_rad_to_cl sign (PX4 drives CS0/CS1 oppositely)
+    assert float(left_wing.findtext("control_joint_rad_to_cl")) == pytest.approx(
+        float(right_wing.findtext("control_joint_rad_to_cl"))
+    )
+    jpc = [
+        pl for pl in plugins
+        if pl.attrib.get("filename") == "gz-sim-joint-position-controller-system"
+    ]
+    assert len(jpc) == 4
+    assert {pl.findtext("sub_topic") for pl in jpc} == {
+        "servo_0", "servo_1", "servo_2", "servo_3"
+    }
 
-    # Check airspeed sensor & PX4 params
+    # Check airspeed sensor, PX4 4-servo params, and PX4_SIM_MODEL in README
     assert root.find(".//sensor[@type='air_speed']") is not None
     params_text = (out_dir / "vehicle.params").read_text(encoding="utf-8")
     assert "SYS_AUTOSTART 4008" in params_text
     assert "FW_AIRSPD_TRIM 18" in params_text
+    for ch in range(1, 5):
+        assert f"SIM_GZ_SV_FUNC{ch} {200 + ch}" in params_text
+        assert f"SIM_GZ_SV_MIN{ch}" in params_text
+        assert f"SIM_GZ_SV_MAX{ch}" in params_text
+    assert "PX4_SIM_MODEL=gz_skywalker_x8" in (out_dir / "README.md").read_text(encoding="utf-8")
 
-    # Manifest records assumed (max thrust) and dropped (rate damping, nonlinear drag)
+    # Manifest records assumed (max thrust) and dropped (rate damping)
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["target"] == "gazebo"
     assert any(n["what"] == "max thrust" for n in manifest["assumed"])
@@ -93,14 +110,15 @@ def test_fw_sih_export_params_and_manifest(monkeypatch, tmp_path):
         for line in (out_dir / "vehicle.params").read_text(encoding="utf-8").splitlines()
         if line and not line.startswith("#")
     )
-    assert params["SYS_AUTOSTART"] == "10040"
+    assert params["SYS_AUTOSTART"] == "10041"
     assert params["SIH_VEHICLE_TYPE"] == "1"
     assert float(params["SIH_MASS"]) == pytest.approx(FW_MODEL_KNOBS["mass_kg"])
     assert float(params["SIH_IXX"]) == pytest.approx(FW_MODEL_KNOBS["inertia_xx"])
-    assert float(params["SIH_KDV"]) > 0.0
+    assert float(params["SIH_KDV"]) == 0.0
     assert float(params["SIH_KDW"]) > 0.0
 
     manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert any(n["what"] == "isotropic drag SIH_KDV" for n in manifest["assumed"])
     assert any(n["what"] == "control surface effectiveness" for n in manifest["dropped"])
     assert any(n["what"] == "parabolic drag polar and lift curve" for n in manifest["dropped"])
 

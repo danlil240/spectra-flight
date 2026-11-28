@@ -29,11 +29,9 @@ def _fw_vehicle() -> VehicleData:
         mass_kg=FW_MODEL_KNOBS["mass_kg"],
         wing_area_m2=FW_MODEL_KNOBS["wing_area_m2"],
         wing_span_m=FW_MODEL_KNOBS["wing_span_m"],
-        inertia_kg_m2=(
-            FW_MODEL_KNOBS["inertia_xx"],
-            FW_MODEL_KNOBS["inertia_yy"],
-            FW_MODEL_KNOBS["inertia_zz"],
-        ),
+        inertia_xx_kg_m2=FW_MODEL_KNOBS["inertia_xx"],
+        inertia_yy_kg_m2=FW_MODEL_KNOBS["inertia_yy"],
+        inertia_zz_kg_m2=FW_MODEL_KNOBS["inertia_zz"],
         mass_source="file",
         source="skywalker.yaml",
     )
@@ -129,3 +127,15 @@ def test_fw_model_rejects_multicopter_log(monkeypatch, tmp_path):
     quad_ctx = pipeline.build_context(quad_hover_log())
     with pytest.raises(NotApplicable, match="not a fixed-wing"):
         score_log(quad_ctx, model, "ff" * 32)
+
+
+def test_fw_validation_handles_nan_attitude_quaternions(monkeypatch, tmp_path):
+    logs = _patch_logs(monkeypatch, tmp_path, {"train.ulg": fw_model_log(seed=15)})
+    model, _ = build_model([logs["train.ulg"]], _fw_vehicle())
+    bad_att = fw_model_log(seed=16)
+    for i in range(4):
+        bad_att.topics[("vehicle_attitude", 0)][f"q[{i}]"][:] = float("nan")
+    ctx = pipeline.build_context(bad_att, _fw_vehicle())
+    sc = score_log(ctx, model, "ab" * 32)
+    assert sc.axes["roll"].grade in ("A", "B")
+

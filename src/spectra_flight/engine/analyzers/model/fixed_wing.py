@@ -176,8 +176,8 @@ class FWModelFit:
     lift: FWLiftFit
     v_refs: list[float]  # per-flight median TAS [m/s]
     trims_rad_s2: list[list[float | None]]  # per-flight [roll, pitch, yaw] at q_ref(v_ref)
-    # Filtered curves for the first flight (for plots)
-    plot_t: np.ndarray
+    # Filtered curves for the first flight (per channel, matching lengths & timestamps)
+    plot_t: dict[str, np.ndarray]
     plot_measured: dict[str, np.ndarray]
     plot_predicted: dict[str, np.ndarray]
 
@@ -270,8 +270,12 @@ def _extract_surfaces(ctx: AnalysisContext, t: np.ndarray) -> tuple[np.ndarray, 
             if t_val > 0:
                 by_type.setdefault(t_val, []).append(idx)
 
+    primary_types = {
+        _CS_AILERON_L, _CS_AILERON_R, _CS_ELEVATOR, _CS_RUDDER,
+        _CS_ELEVON_L, _CS_ELEVON_R, _CS_VTAIL_L, _CS_VTAIL_R,
+    }
     nan_col = np.full(len(t), np.nan)
-    if by_type:
+    if any(k in primary_types for k in by_type):
         ail = nan_col.copy()
         ele = nan_col.copy()
         rud = nan_col.copy()
@@ -344,12 +348,16 @@ def fw_model_samples(ctx: AnalysisContext, *, rate_hz: float = FIT_RATE_HZ) -> F
     t = np.concatenate(t_parts)
     stretch = np.concatenate(stretch_parts)
 
-    # Air density and TAS
+    # Air density and TAS (sanitize timestamps & bounds before interpolation)
     rho_s = sig(ctx, "air.rho")
     if rho_s is not None and len(rho_s.t) >= 1:
-        r_ok = np.isfinite(rho_s.y) & (rho_s.y > 0.3) & (rho_s.y < 1.8)
+        rt = np.asarray(rho_s.t, dtype=np.float64)
+        ry = np.asarray(rho_s.y, dtype=np.float64)
+        r_ok = np.isfinite(rt) & np.isfinite(ry) & (ry > 0.3) & (ry < 1.8)
         if np.any(r_ok):
-            rho = np.interp(t, rho_s.t[r_ok], rho_s.y.astype(np.float64)[r_ok])
+            rt_ok, ry_ok = rt[r_ok], ry[r_ok]
+            order = np.argsort(rt_ok, kind="stable")
+            rho = np.interp(t, rt_ok[order], ry_ok[order])
             rho_source = "logged"
         else:
             rho = np.full(len(t), RHO_SEA_LEVEL)
@@ -366,7 +374,7 @@ def fw_model_samples(ctx: AnalysisContext, *, rate_hz: float = FIT_RATE_HZ) -> F
 
     rates = np.column_stack([_interp_finite(t, s) for s in rate_sigs])  # type: ignore[arg-type]
 
-    # Angular acceleration: prefer logged xyz_derivative, else numerical gradient of rates per stretch
+    # Angular acceleration: prefer logged xyz_derivative, else numerical gradient of rates
     acc_sigs = [sig(ctx, f"angular_accel.{ax}") for ax in "xyz"]
     if all(s is not None and len(s.t) >= 20 for s in acc_sigs):
         ang_accel = np.column_stack([_interp_finite(t, s) for s in acc_sigs])  # type: ignore[arg-type]
@@ -623,27 +631,31 @@ def _fit_axis(
         alpha_reason = "requires attitude and velocity (or angle-of-attack sensor)"
 
     def run_pass(use_alpha: bool):
-        per_f = [_filtered_axis_arrays(f, ax_idx, use_alpha) for f in flights]
-        if any(p is None for p in per_f):
+        per_f = [(fi, _filtered_axis_arrays(f, ax_idx, use_alpha))
+                 for fi, f in enumerate(flights)]
+        valid_parts = [(fi, p) for fi, p in per_f if p is not None]
+        if not valid_parts:
             return None
-        parts = [p for p in per_f if p is not None]
-        n_total = sum(len(p[0]) for p in parts)
+        n_total = sum(len(p[0]) for _, p in valid_parts)
         if n_total < MIN_SAMPLES_AXIS:
             return None
 
-        y_all = np.concatenate([p[1] for p in parts])
-        qd_all = np.concatenate([p[2] for p in parts])
-        qw_all = np.concatenate([p[3] for p in parts])
-        q_all = np.concatenate([p[4] for p in parts])
-        qa_all = np.concatenate([p[5] for p in parts]) if use_alpha else None  # type: ignore[misc]
+        y_all = np.concatenate([p[1] for _, p in valid_parts])
+        qd_all = np.concatenate([p[2] for _, p in valid_parts])
+        qw_all = np.concatenate([p[3] for _, p in valid_parts])
+        q_all = np.concatenate([p[4] for _, p in valid_parts])
+        qa_all = (
+            np.concatenate([p[5] for _, p in valid_parts])  # type: ignore[misc]
+            if use_alpha else None
+        )
 
-        # Per-flight qbar trim columns
-        trim_cols = np.zeros((n_total, len(parts)), dtype=np.float64)
+        # Per-flight qbar trim columns (only for flights with valid stretches on this axis)
+        trim_cols = np.zeros((n_total, len(valid_parts)), dtype=np.float64)
         blk_parts = []
         offset = 0
-        for fi, p in enumerate(parts):
+        for col_i, (fi, p) in enumerate(valid_parts):
             m = len(p[0])
-            trim_cols[offset:offset + m, fi] = p[4]
+            trim_cols[offset:offset + m, col_i] = p[4]
             blk_parts.append(fi * 1_000_000 + np.floor(p[0] / BLOCK_S).astype(np.int64))
             offset += m
         blocks = np.concatenate(blk_parts)
@@ -661,10 +673,19 @@ def _fit_axis(
         ss_tot = float(np.sum((y_all - np.mean(y_all)) ** 2))
         r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
         cis = _block_bootstrap(X, y_all, blocks, n_phys)
-        # First-flight curves for plotting
-        m0 = len(parts[0][0])
-        plot_tuple = (parts[0][0], y_all[:m0], pred[:m0])
-        return coef, r2, cis, n_total, qd_all, qw_all, q_all, qa_all, trim_cols, plot_tuple
+        # Map fitted trims back to original flight indices (NaN for skipped flights)
+        trims_full = [math.nan] * len(flights)
+        for col_i, (fi, _) in enumerate(valid_parts):
+            trims_full[fi] = float(coef[n_phys + col_i])
+        # First valid flight's curves for plotting (preferring flight 0 when present)
+        m0 = len(valid_parts[0][1][0])
+        plot_tuple = (
+            (valid_parts[0][1][0], y_all[:m0], pred[:m0]) if valid_parts[0][0] == 0 else None
+        )
+        return (
+            coef, r2, cis, n_total, qd_all, qw_all, q_all, qa_all,
+            trim_cols, trims_full, plot_tuple,
+        )
 
     # Check raw servo/rate/alpha excitation across flights
     surf_vals = np.concatenate([
@@ -682,7 +703,7 @@ def _fit_axis(
         empty_fit = FWAxisFit(
             axis, ctrl_key, damp_key, alpha_key, math.nan, None, math.nan, None,
             None, None, [math.nan] * len(flights), 0.0, 0, servo_std, rate_std, alpha_std,
-            False, alpha_reason or "insufficient pitch excitation",
+            False, alpha_reason or f"insufficient {axis} excitation",
             f"control surface excitation too low (std {servo_std:.3f} < {MIN_SERVO_STD})",
         )
         return empty_fit, None
@@ -696,7 +717,7 @@ def _fit_axis(
         else:
             res_a = run_pass(True)
             if res_a is not None:
-                _, _, _, _, qd_a, qw_a, _, qa_a, trim_a, _ = res_a
+                _, _, _, _, qd_a, qw_a, _, qa_a, trim_a, _, _ = res_a
                 assert qa_a is not None
                 vif = _alpha_vif(qa_a, np.column_stack([qd_a, qw_a, trim_a]))
                 if vif < MAX_ALPHA_VIF:
@@ -719,17 +740,15 @@ def _fit_axis(
         )
         return empty_fit, None
 
-    coef, r2, cis, n_total, *_rest, plot_tuple = res
+    coef, r2, cis, n_total, *_rest, trims, plot_tuple = res
     ctrl_val = float(coef[0])
     damp_val = float(coef[1])
     if use_alpha:
         alpha_val: float | None = float(coef[2])
         alpha_ci = cis[2]
-        trims = [float(v) for v in coef[3:]]
     else:
         alpha_val = None
         alpha_ci = None
-        trims = [float(v) for v in coef[2:]]
 
     return FWAxisFit(
         axis=axis, ctrl_key=ctrl_key, damp_key=damp_key, alpha_key=alpha_key,
@@ -747,13 +766,15 @@ def _fit_lift(flights: Sequence[FWModelSamples], data: VehicleData | None) -> FW
     if data.wing_area_m2 is None or data.wing_area_m2 <= 0:
         return FWLiftFit(None, None, None, None, 0.0, 0,
                          "needs wing.area_m2 in the vehicle file")
-    if any(f.alpha is None or f.az_b is None for f in flights):
+    usable = [(fi, f) for fi, f in enumerate(flights)
+              if f.alpha is not None and f.az_b is not None]
+    if not usable:
         return FWLiftFit(None, None, None, None, 0.0, 0,
                          "needs attitude, velocity, and body-z specific force")
 
     cl_parts, a_parts, blk_parts = [], [], []
     mass, area = float(data.mass_kg), float(data.wing_area_m2)
-    for fi, f in enumerate(flights):
+    for fi, f in usable:
         assert f.alpha is not None and f.az_b is not None
         ok = np.isfinite(f.alpha) & np.isfinite(f.az_b) & (f.qbar > 20.0) & (f.az_b < -2.0)
         if np.sum(ok) < 20:
@@ -801,7 +822,7 @@ def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = N
         ("yaw", 2, "yaw_ctrl_eff", "yaw_damp", None),
     )
     axes: dict[str, FWAxisFit] = {}
-    plot_t = np.zeros(0)
+    plot_t: dict[str, np.ndarray] = {}
     plot_meas: dict[str, np.ndarray] = {}
     plot_pred: dict[str, np.ndarray] = {}
     ch_map = {"roll": "x", "pitch": "y", "yaw": "yaw"}
@@ -810,10 +831,10 @@ def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = N
         axes[name] = af
         if plot_tuple is not None:
             pt, pm, pp = plot_tuple
-            if len(plot_t) == 0:
-                plot_t = pt
-            plot_meas[ch_map[name]] = pm
-            plot_pred[ch_map[name]] = pp
+            ch = ch_map[name]
+            plot_t[ch] = pt
+            plot_meas[ch] = pm
+            plot_pred[ch] = pp
 
     v_refs = [float(f.v_ref) for f in flights]
     trims_rad_s2: list[list[float | None]] = []
@@ -845,7 +866,7 @@ def _grade_term(
     if require_positive and value <= 0.0:
         return FWGrade("none", f"{label} came out non-positive ({value:.3g}): not physical damping")
     if ci is None or not (math.isfinite(ci[0]) and math.isfinite(ci[1])):
-        return FWGrade("none", f"{label} has too few independent time blocks for a confidence interval")
+        return FWGrade("none", f"{label} has too few independent time blocks for a CI")
     if ci[0] <= 0.0 <= ci[1]:
         return FWGrade("none", f"{label} 90% interval [{ci[0]:.3g}, {ci[1]:.3g}] crosses zero")
     rel_hw = 0.5 * (ci[1] - ci[0]) / max(abs(value), 1e-12)
@@ -909,7 +930,7 @@ def predict_fw(
     v_ref: float | None = None,
     trim_rad_s2: Sequence[float | None] = (None, None, None),
 ) -> FWPrediction:
-    """Predict filtered fixed-wing angular acceleration and build Level-2 rate integration arrays."""
+    """Predict filtered fixed-wing angular acceleration and Level-2 rate integration inputs."""
     if len(samples.t) == 0:
         raise ValueError("no fixed-wing samples to predict")
 
@@ -931,10 +952,18 @@ def predict_fw(
     rat_parts: dict[str, list[np.ndarray]] = {ch: [] for ch, *_ in axis_specs}
 
     active_channels: set[str] = set()
-    for ch, idx, ck, _, _ in axis_specs:
+    for ch, ax_i, ck, _, ak in axis_specs:
         cv = values.get(ck)
-        if cv is not None and math.isfinite(float(cv)):
-            active_channels.add(ch)
+        if cv is None or not math.isfinite(float(cv)):
+            continue
+        if not np.any(np.isfinite(samples.surfaces[:, ax_i])):
+            continue
+        if ak:
+            av = values.get(ak)
+            if av is not None and math.isfinite(float(av)) and samples.alpha is None:
+                # Model has M_alpha, log lacks alpha: still predict pitch without alpha term
+                pass
+        active_channels.add(ch)
 
     if not active_channels:
         raise ValueError("the model has no rotational control effectiveness")
@@ -943,61 +972,79 @@ def predict_fw(
         idx_s = np.flatnonzero(samples.stretch == sid)
         if len(idx_s) < 20:
             continue
-        ts = samples.t[idx_s]
-        if float(ts[-1] - ts[0]) < MIN_STRETCH_S:
-            continue
-        qbar = samples.qbar[idx_s]
-        v = samples.v_tas[idx_s]
-        keep = (ts >= ts[0] + EDGE_TRIM_S) & (ts <= ts[-1] - EDGE_TRIM_S)
-        if np.sum(keep) < 10:
-            continue
-
-        # Check all active channels have finite surfaces on this stretch
-        surf_ok = np.ones(len(idx_s), dtype=bool)
-        for ch, ax_i, _, _, _ in axis_specs:
-            if ch in active_channels:
-                surf_ok &= np.isfinite(samples.surfaces[idx_s, ax_i])
-        if not np.all(surf_ok):
-            continue
-
-        t_parts.append(ts[keep])
-        st_parts.append(np.full(int(np.sum(keep)), sid, dtype=np.int64))
-
-        for ch, ax_i, ck, dk, ak in axis_specs:
+        # Keep only sub-runs where all active channels' required signals are finite
+        valid_run = np.ones(len(idx_s), dtype=bool)
+        for ch, ax_i, _, _, ak in axis_specs:
             if ch not in active_channels:
                 continue
-            ctrl_c = float(values[ck])  # type: ignore[arg-type]
-            dv_raw = values.get(dk)
-            damp_c = float(dv_raw) if (dv_raw is not None and math.isfinite(float(dv_raw))) else 0.0
-            av_raw = values.get(ak) if ak else None
-            alpha_c = (
-                float(av_raw)
-                if (av_raw is not None and math.isfinite(float(av_raw)) and samples.alpha is not None)
-                else 0.0
-            )
-            tr = trim_rad_s2[ax_i]
-            tau_pa = float(tr) / q_ref if (tr is not None and math.isfinite(float(tr))) else 0.0
+            valid_run &= np.isfinite(samples.surfaces[idx_s, ax_i])
+            if ak:
+                av = values.get(ak)
+                if av is not None and math.isfinite(float(av)) and samples.alpha is not None:
+                    valid_run &= np.isfinite(samples.alpha[idx_s])
+        padded = np.concatenate([[False], valid_run, [False]])
+        r_starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        r_ends = np.flatnonzero(~padded[1:] & padded[:-1])
+        for r0, r1 in zip(r_starts, r_ends, strict=True):
+            sub_idx = idx_s[r0:r1]
+            if len(sub_idx) < 20:
+                continue
+            ts = samples.t[sub_idx]
+            if float(ts[-1] - ts[0]) < MIN_STRETCH_S:
+                continue
+            qbar = samples.qbar[sub_idx]
+            v = samples.v_tas[sub_idx]
+            keep = (ts >= ts[0] + EDGE_TRIM_S) & (ts <= ts[-1] - EDGE_TRIM_S)
+            if np.sum(keep) < 10:
+                continue
 
-            surf = samples.surfaces[idx_s, ax_i]
-            rate = samples.rates[idx_s, ax_i]
-            acc_m = samples.ang_accel[idx_s, ax_i]
+            sub_sid = sid * 1000 + r0
+            t_parts.append(ts[keep])
+            st_parts.append(np.full(int(np.sum(keep)), sub_sid, dtype=np.int64))
 
-            drive_raw = qbar * (ctrl_c * surf + tau_pa)
-            if alpha_c != 0.0 and samples.alpha is not None:
-                a_vec = np.where(np.isfinite(samples.alpha[idx_s]), samples.alpha[idx_s], 0.0)
-                drive_raw = drive_raw + qbar * alpha_c * a_vec
-            damp_rate_raw = np.maximum(0.0, qbar * damp_c / v)
-            acc_p_raw = drive_raw - damp_rate_raw * rate
+            for ch, ax_i, ck, dk, ak in axis_specs:
+                if ch not in active_channels:
+                    continue
+                ctrl_c = float(values[ck])  # type: ignore[arg-type]
+                dv_raw = values.get(dk)
+                damp_c = (
+                    float(dv_raw)
+                    if (dv_raw is not None and math.isfinite(float(dv_raw)))
+                    else 0.0
+                )
+                av_raw = values.get(ak) if ak else None
+                has_alpha = (
+                    av_raw is not None
+                    and math.isfinite(float(av_raw))
+                    and samples.alpha is not None
+                )
+                alpha_c = float(av_raw) if has_alpha else 0.0
+                tr = trim_rad_s2[ax_i]
+                tau_pa = (
+                    float(tr) / q_ref
+                    if (tr is not None and math.isfinite(float(tr)))
+                    else 0.0
+                )
 
-            mat = _lowpass(
-                np.column_stack([acc_m, acc_p_raw, drive_raw, damp_rate_raw, rate]),
-                samples.rate_hz,
-            )
-            meas_parts[ch].append(mat[keep, 0])
-            pred_parts[ch].append(mat[keep, 1])
-            drv_parts[ch].append(mat[keep, 2])
-            dmp_parts[ch].append(np.maximum(0.0, mat[keep, 3]))
-            rat_parts[ch].append(mat[keep, 4])
+                surf = samples.surfaces[sub_idx, ax_i]
+                rate = samples.rates[sub_idx, ax_i]
+                acc_m = samples.ang_accel[sub_idx, ax_i]
+
+                drive_raw = qbar * (ctrl_c * surf + tau_pa)
+                if alpha_c != 0.0 and samples.alpha is not None:
+                    drive_raw = drive_raw + qbar * alpha_c * samples.alpha[sub_idx]
+                damp_rate_raw = np.maximum(0.0, qbar * damp_c / v)
+                acc_p_raw = drive_raw - damp_rate_raw * rate
+
+                mat = _lowpass(
+                    np.column_stack([acc_m, acc_p_raw, drive_raw, damp_rate_raw, rate]),
+                    samples.rate_hz,
+                )
+                meas_parts[ch].append(mat[keep, 0])
+                pred_parts[ch].append(mat[keep, 1])
+                drv_parts[ch].append(mat[keep, 2])
+                dmp_parts[ch].append(np.maximum(0.0, mat[keep, 3]))
+                rat_parts[ch].append(mat[keep, 4])
 
     if not t_parts:
         raise ValueError("no valid contiguous stretch for fixed-wing prediction")
@@ -1022,7 +1069,11 @@ def fw_geometry_dict(params: Mapping[str, float], data: VehicleData | None) -> d
     chord = (area / span) if (area and span) else None
     ar = ((span ** 2) / area) if (area and span) else None
     trim_v = params.get("FW_AIRSPD_TRIM")
-    airspd = float(trim_v) if (trim_v is not None and math.isfinite(float(trim_v)) and float(trim_v) > 0) else None
+    airspd = (
+        float(trim_v)
+        if (trim_v is not None and math.isfinite(float(trim_v)) and float(trim_v) > 0)
+        else None
+    )
     if area is not None or span is not None:
         source = "vehicle_file"
     elif airspd is not None:
@@ -1056,11 +1107,11 @@ def fw_coefficients(
 
     # 1. Drag & glide polar
     drag_keys = (
-        ("ld_max", "drag.fw.ld_max"),
-        ("v_bg", "drag.fw.v_bg_ms"),
-        ("v_ms", "drag.fw.v_ms_ms"),
+        ("ld_max", "drag.fw.glide_ratio_max"),
+        ("v_bg", "drag.fw.best_glide_airspeed_m_s"),
+        ("v_ms", "drag.fw.min_sink_airspeed_m_s"),
         ("cd0", "drag.fw.cd0"),
-        ("induced_k", "drag.fw.k"),
+        ("induced_k", "drag.fw.induced_k"),
         ("oswald_e", "drag.fw.oswald_e"),
     )
     for key, m_name in drag_keys:
@@ -1071,9 +1122,10 @@ def fw_coefficients(
                 f"from fixed-wing glide polar (grade {drag_grade})",
             )
         else:
-            if key in ("cd0", "induced_k") and (data is None or not data.mass_kg or not data.wing_area_m2):
+            no_mass_area = data is None or not data.mass_kg or not data.wing_area_m2
+            if key in ("cd0", "induced_k") and no_mass_area:
                 note = "needs mass_kg and wing.area_m2 in vehicle.yaml (plus unpowered glides)"
-            elif key == "oswald_e" and (data is None or not data.mass_kg or not data.wing_area_m2 or not data.wing_span_m):
+            elif key == "oswald_e" and (no_mass_area or not data.wing_span_m):  # type: ignore[union-attr]
                 note = "needs mass_kg, wing.area_m2, and wing.span_m in vehicle.yaml"
             else:
                 note = drag_reason or "unpowered glide polar not determined"
@@ -1109,7 +1161,9 @@ def fw_coefficients(
                     af.alpha_ci, "using inertial body-frame alpha = atan2(w_b, u_b)",
                 )
             else:
-                co[af.alpha_key] = _not_det(af.alpha_key, g.note or af.alpha_reason or "not determined")
+                co[af.alpha_key] = _not_det(
+                    af.alpha_key, g.note or af.alpha_reason or "not determined"
+                )
 
     # 4. Mass and inertia (from vehicle.yaml / --mass-kg)
     if data is not None and data.mass_kg is not None and data.mass_kg > 0:
@@ -1119,9 +1173,13 @@ def fw_coefficients(
     else:
         co["mass"] = _not_det("mass", "needs mass_kg in vehicle.yaml or --mass-kg")
 
-    inert = data.inertia_kg_m2 if data is not None else None
+    inert = (
+        (data.inertia_xx_kg_m2, data.inertia_yy_kg_m2, data.inertia_zz_kg_m2)
+        if data is not None
+        else (None, None, None)
+    )
     for idx, key in enumerate(("inertia_xx", "inertia_yy", "inertia_zz")):
-        if inert is not None and inert[idx] is not None and inert[idx] > 0:
+        if inert[idx] is not None and inert[idx] > 0:
             co[key] = Coefficient(float(inert[idx]), "kg m^2", "n/a", "measured", None,
                                   "from vehicle.yaml inertia_kg_m2")
         else:
@@ -1132,7 +1190,9 @@ def fw_coefficients(
     span = data.wing_span_m if (data is not None and data.wing_span_m) else None
     chord = (area / span) if (area and span) else None
 
-    def derive_dimless(key: str, base_key: str, inertia_key: str, scale_fn, extra_need: str) -> None:
+    def derive_dimless(
+        key: str, base_key: str, inertia_key: str, scale_fn, extra_need: str
+    ) -> None:
         base = co[base_key]
         ix = co[inertia_key]
         if base.value is None:
@@ -1223,8 +1283,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     for ch, title in (("x", "Roll acceleration [rad/s^2]"),
                       ("y", "Pitch acceleration [rad/s^2]"),
                       ("yaw", "Yaw acceleration [rad/s^2]")):
-        if ch in fit.plot_measured and len(fit.plot_measured[ch]) > 0:
-            t_arr = fit.plot_t[: len(fit.plot_measured[ch])]
+        if ch in fit.plot_measured and ch in fit.plot_t and len(fit.plot_measured[ch]) > 0:
+            t_arr = fit.plot_t[ch]
             mk_key = f"model.fw.{ch}.measured"
             pk_key = f"model.fw.{ch}.predicted"
             mk_ref = f"derived:{mk_key}"
@@ -1244,7 +1304,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         c_dmp = co[af.damp_key]
         parts = []
         if c_eff.value is not None:
-            parts.append(f"control effectiveness {c_eff.value:.4g} {c_eff.unit} (grade {c_eff.grade})")
+            parts.append(
+                f"control effectiveness {c_eff.value:.4g} {c_eff.unit} (grade {c_eff.grade})"
+            )
             out.measures[f"model.fw.{af.ctrl_key}"] = c_eff.value
         else:
             parts.append(f"control effectiveness not determined ({c_eff.note})")
@@ -1254,7 +1316,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         if af.alpha_key:
             c_a = co[af.alpha_key]
             if c_a.value is not None:
-                parts.append(f"pitch stability M_alpha {c_a.value:.4g} {c_a.unit} (grade {c_a.grade})")
+                parts.append(
+                    f"pitch stability M_alpha {c_a.value:.4g} {c_a.unit} (grade {c_a.grade})"
+                )
                 out.measures["model.fw.pitch_alpha"] = c_a.value
         parts.append(f"R² = {af.r2:.2f} ({samples.surface_map_note})")
         out.findings.append(Finding(

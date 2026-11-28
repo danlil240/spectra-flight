@@ -1,7 +1,11 @@
-"""The model file: a multicopter's reduced-form model fitted from one or more logs, as YAML.
+"""The model file: a vehicle's reduced-form physical model (multicopter or fixed-wing) fitted from
+one or more logs, as YAML.
 
-Its own format with its own version (docs/design/2026-11-22-vehicle-model-multicopter.md, "The
-model file"); the single source of truth the exporters read. Written in a fixed key order:
+Its own format with its own version (docs/design/2026-11-22-vehicle-model-multicopter.md and
+docs/design/2026-11-28-fixed-wing-model-export.md); the single source of truth the exporters read.
+Version 1 supports `type: multicopter`; version 2 supports both `multicopter` (`COEFFICIENTS`)
+and `fixed_wing` (`FW_COEFFICIENTS`, wing `geometry`, and `FW_EXCITATION_PARTS`). Written in a
+fixed key order:
 
 ```yaml
 format: spectra-flight-model

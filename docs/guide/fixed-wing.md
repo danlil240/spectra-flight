@@ -109,7 +109,7 @@ spectra-flight validate plane.model.yaml flight1.ulg unseen_flight.ulg --vehicle
 # Or inspect validation plots and findings inside analyze
 spectra-flight analyze unseen_flight.ulg --model plane.model.yaml --vehicle plane.yaml
 
-# Export to PX4 v1.15.4 Gazebo (gz_advanced_plane, airframe 4008) or SIH (airframe 10040)
+# Export to PX4 v1.15.4 Gazebo (gz_advanced_plane, airframe 4008) or SIH (airframe 10041)
 spectra-flight export plane.model.yaml --to gazebo --out export-plane-gz/
 spectra-flight export plane.model.yaml --to sih --out export-plane-sih/
 ```
@@ -129,11 +129,11 @@ spectra-flight export plane.model.yaml --to sih --out export-plane-sih/
 ### Simulator exports & provenance manifests
 - **Gazebo (`--to gazebo`):** generates a self-contained SDF 1.9 fixed-wing model
   (`model/<name>/model.sdf`, `model.config`, `vehicle.params`, `README.md`) with wing/tail
-  `gz-sim-lift-drag-system` plugins, revolute aileron/elevator/rudder joints calibrated to the
-  identified control moments, an airspeed sensor, and a propeller thruster.
-- **SIH (`--to sih`):** writes PX4 v1.15.4 SIH fixed-wing parameters (`SYS_AUTOSTART 10040`,
-  `SIH_VEHICLE_TYPE 1`, mass, inertia, linearized trim drag `SIH_KDV`, mean rotational damping
-  `SIH_KDW`, and `FW_AIRSPD_*`).
+  `gz-sim-advanced-lift-drag-system` plugins (`CD0`, `CL0`, `CLa`, `aspect_ratio`, `eff`),
+  revolute aileron/elevator/rudder joints driven by `JointPositionController` (`servo_0..3`),
+  an airspeed sensor, and a propeller thruster.
+- **SIH (`--to sih`):** writes PX4 v1.15.4 SIH fixed-wing parameters (`SYS_AUTOSTART 10041`,
+  `SIH_VEHICLE_TYPE 1`, mass, inertia, mean rotational damping `SIH_KDW`, and `FW_AIRSPD_*`).
 - Both targets write `manifest.json` and `MANIFEST.md` listing every exported value, every
   nominal assumption, and every aerodynamic term dropped by the target simulator.
 

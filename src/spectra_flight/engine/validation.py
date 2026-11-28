@@ -781,28 +781,48 @@ def _fw_pooled_drag(scores: Sequence[Score]) -> AxisScore:
 def _fw_flow(ctx: AnalysisContext, s, t: np.ndarray) -> Flow:
     q = [sig(ctx, f"attitude.q{i}") for i in range(4)]
     v = [sig(ctx, f"velocity.{axis}") for axis in "xyz"]
-    if any(x is None for x in q) or any(x is None for x in v):
-        tilt = np.zeros(len(t))
-        speed_h = np.interp(t, s.t, s.v_tas)
-        speed_v = np.zeros(len(t))
-    else:
+    tilt = np.zeros(len(t))
+    speed_h = np.interp(t, s.t, s.v_tas) if len(s.t) else np.zeros(len(t))
+    speed_v = np.zeros(len(t))
+    if all(x is not None and len(x.t) >= 2 for x in q):
         tq = np.asarray(q[0].t, dtype=np.float64)  # type: ignore[union-attr]
-        qw, qx, qy, qz = (
-            np.interp(tq, np.asarray(c.t, dtype=np.float64), np.asarray(c.y, dtype=np.float64))
-            for c in q  # type: ignore[union-attr]
-        )
-        norm2 = qw * qw + qx * qx + qy * qy + qz * qz
-        with np.errstate(invalid="ignore", divide="ignore"):
-            cos_tilt = np.clip(1.0 - 2.0 * (qx * qx + qy * qy) / norm2, -1.0, 1.0)
-        ok = np.isfinite(cos_tilt)
-        tilt = np.interp(t, tq[ok], np.degrees(np.arccos(cos_tilt[ok])))
-        vel = [
-            np.interp(t, np.asarray(c.t, dtype=np.float64), np.asarray(c.y, dtype=np.float64))
-            for c in v  # type: ignore[union-attr]
-        ]
-        speed_h = np.hypot(vel[0], vel[1])
-        speed_v = vel[2]
-    w = np.stack([np.interp(t, s.t, s.rates[:, i]) for i in range(3)])
+        t_ok = np.isfinite(tq)
+        if np.any(t_ok):
+            tq = tq[t_ok]
+            q_cols = []
+            for c in q:
+                ct = np.asarray(c.t, dtype=np.float64)  # type: ignore[union-attr]
+                cy = np.asarray(c.y, dtype=np.float64)  # type: ignore[union-attr]
+                ok_c = np.isfinite(ct) & np.isfinite(cy)
+                if np.sum(ok_c) < 2:
+                    q_cols = []
+                    break
+                q_cols.append(np.interp(tq, ct[ok_c], cy[ok_c]))
+            if len(q_cols) == 4:
+                qw, qx, qy, qz = q_cols
+                norm2 = qw * qw + qx * qx + qy * qy + qz * qz
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    cos_tilt = np.clip(1.0 - 2.0 * (qx * qx + qy * qy) / norm2, -1.0, 1.0)
+                ok = np.isfinite(cos_tilt) & (norm2 > 1e-12)
+                if np.any(ok):
+                    tilt = np.interp(t, tq[ok], np.degrees(np.arccos(cos_tilt[ok])))
+    if all(x is not None and len(x.t) >= 2 for x in v):
+        vel = []
+        for c in v:
+            ct = np.asarray(c.t, dtype=np.float64)  # type: ignore[union-attr]
+            cy = np.asarray(c.y, dtype=np.float64)  # type: ignore[union-attr]
+            ok_c = np.isfinite(ct) & np.isfinite(cy)
+            if np.sum(ok_c) < 2:
+                vel = []
+                break
+            vel.append(np.interp(t, ct[ok_c], cy[ok_c]))
+        if len(vel) == 3:
+            speed_h = np.hypot(vel[0], vel[1])
+            speed_v = vel[2]
+    w = (
+        np.stack([np.interp(t, s.t, s.rates[:, i]) for i in range(3)])
+        if len(s.t) else np.zeros((3, len(t)))
+    )
     return Flow(tilt_deg=tilt, rate_rad_s=np.sqrt((w * w).sum(axis=0)),
                 speed_h=speed_h, speed_v=speed_v)
 
@@ -863,7 +883,9 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
                   else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
     v_ref_entry = entry.get("v_ref") if entry is not None else None
-    v_ref_used = float(v_ref_entry) if (v_ref_entry is not None and v_ref_entry > 0) else scored.v_ref
+    v_ref_used = (
+        float(v_ref_entry) if (v_ref_entry is not None and v_ref_entry > 0) else scored.v_ref
+    )
     q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref_used ** 2)
 
     # Estimate missing per-flight qbar-scaled trims on `scored`
@@ -887,6 +909,11 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
         fwp = None
         why = str(error)
         trim = [None, None, None]
+    if fwp is None and drag_sums is None:
+        raise NotApplicable(
+            f"no scorable fixed-wing rotational windows ({why}) and no glide polar score "
+            f"({drag_score.note})"
+        )
 
     trim_source = ("model file" if all(from_file) else "this flight" if not any(from_file)
                    else _BOTH)
@@ -902,9 +929,13 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
         w = len(bounds)
         t0 = np.array([b[2] for b in bounds], dtype=np.float64)
         flow = _fw_flow(ctx, scored, fwp.t)
-        regime = [regime_of(float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
-                            float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])))
-                  for k0, k1, _ in bounds]
+        regime = [
+            regime_of(
+                float(np.max(flow.tilt_deg[k0:k1])), _rms(flow.rate_rad_s[k0:k1]),
+                float(np.mean(flow.speed_h[k0:k1])), float(np.mean(flow.speed_v[k0:k1])),
+            )
+            for k0, k1, _ in bounds
+        ]
         accel_err: dict[str, np.ndarray] = {}
         rate_err: dict[str, np.ndarray] = {}
         rate_end_err: dict[str, np.ndarray] = {}

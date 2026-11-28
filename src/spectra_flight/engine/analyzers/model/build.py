@@ -58,7 +58,6 @@ from ...vehicle_file import VehicleData
 from .. import drag as drag_job
 from .. import required_topics
 from ..base import NotApplicable
-from ..drag import fixed_wing as fw_drag
 from ..drag.grade import LETTERS as DRAG_LETTERS
 from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
@@ -155,17 +154,25 @@ def _wind(d: _Drag) -> tuple[float, float] | None:
     return float(north), float(east)
 
 
-def _load(path: Path, topics: set[str], data: VehicleData | None) -> _Flight:
+def _load(
+    path: Path, topics: set[str], data: VehicleData | None,
+    *, preloaded: tuple[str, object, object] | None = None,
+) -> _Flight:
     """One log, ready for the fit. Raises ModelBuildError naming the log."""
-    try:
-        digest = file_sha256(path)
-    except OSError as error:
-        raise ModelBuildError(f"{path}: cannot read the log: {error.strerror or error}") from error
-    try:
-        log = pipeline.load_ulog(path, topics)
-    except (OSError, ValueError) as error:
-        raise ModelBuildError(_named(path, f"cannot read the log: {error}")) from error
-    ctx = pipeline.build_context(log, data)
+    if preloaded is not None:
+        digest, log, ctx = preloaded
+    else:
+        try:
+            digest = file_sha256(path)
+        except OSError as error:
+            raise ModelBuildError(
+                f"{path}: cannot read the log: {error.strerror or error}"
+            ) from error
+        try:
+            log = pipeline.load_ulog(path, topics)
+        except (OSError, ValueError) as error:
+            raise ModelBuildError(_named(path, f"cannot read the log: {error}")) from error
+        ctx = pipeline.build_context(log, data)
     kind = ctx.vehicle.vehicle_class
     if kind != "multicopter":
         raise ModelBuildError(f"{path}: not a multicopter (the log says {kind}); the vehicle "
@@ -516,7 +523,9 @@ def _build_fw_model(
         try:
             digest = file_sha256(path)
         except OSError as error:
-            raise ModelBuildError(f"{path}: cannot read the log: {error.strerror or error}") from error
+            raise ModelBuildError(
+                f"{path}: cannot read the log: {error.strerror or error}"
+            ) from error
         twin = next((f for f in loaded if f.sha256 == digest), None)
         if twin is not None:
             raise ModelBuildError(f"{twin.path} and {path} are the same log (one SHA-256): "
@@ -556,7 +565,9 @@ def _build_fw_model(
             try:
                 alone.append(fw_model.fit_fw_model([f.samples], vehicle_data))
             except ValueError as error:
-                raise ModelBuildError(f"{f.path}: the fixed-wing model could not be fitted: {error}") from error
+                raise ModelBuildError(
+                    f"{f.path}: the fixed-wing model could not be fitted: {error}"
+                ) from error
 
     report(f"fitting {flights[0].path.name}" if len(flights) == 1 else
            f"fitting the {len(flights)} logs together", _FIT_END)
@@ -564,7 +575,9 @@ def _build_fw_model(
         fit = fw_model.fit_fw_model([f.samples for f in flights], vehicle_data)
     except ValueError as error:
         who = str(flights[0].path) if len(flights) == 1 else "the logs together"
-        raise ModelBuildError(f"{who}: the fixed-wing model could not be fitted: {error}") from error
+        raise ModelBuildError(
+            f"{who}: the fixed-wing model could not be fitted: {error}"
+        ) from error
     grades = fw_model.grade_fw_fit(fit)
 
     for f, own in zip(flights if alone else (), alone, strict=True):
@@ -607,8 +620,8 @@ def _build_fw_model(
             "fitted": not held,
         })
 
-    v_spread = best_drag.drag_measures.get("drag.fw.v_spread_ms")
-    exc = fw_model.fw_excitation(fit, v_spread)
+    glide_s = best_drag.drag_measures.get("drag.fw.glide_s")
+    exc = fw_model.fw_excitation(fit, glide_s)
     name = (vehicle_data.vehicle if vehicle_data is not None and vehicle_data.vehicle
             else (flights[0].airframe or flights[0].path.stem))
     model = ModelFile(
@@ -679,8 +692,10 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
             first_fw, everything[1:], held_flag, topics, vehicle_data, holdout_every, report
         )
 
-    loaded: list[_Flight] = []
-    for i, path in enumerate(everything):
+    loaded: list[_Flight] = [_load(
+        first_path, topics, vehicle_data, preloaded=(first_digest, first_log, first_ctx),
+    )]
+    for i, path in enumerate(everything[1:], start=1):
         report(f"loading {path.name}", _LOAD_END * i / len(everything))
         flight = _load(path, topics, vehicle_data)
         twin = next((f for f in loaded if f.sha256 == flight.sha256), None)

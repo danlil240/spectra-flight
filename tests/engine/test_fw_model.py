@@ -32,11 +32,9 @@ def _fw_vehicle() -> VehicleData:
         mass_kg=FW_MODEL_KNOBS["mass_kg"],
         wing_area_m2=FW_MODEL_KNOBS["wing_area_m2"],
         wing_span_m=FW_MODEL_KNOBS["wing_span_m"],
-        inertia_kg_m2=(
-            FW_MODEL_KNOBS["inertia_xx"],
-            FW_MODEL_KNOBS["inertia_yy"],
-            FW_MODEL_KNOBS["inertia_zz"],
-        ),
+        inertia_xx_kg_m2=FW_MODEL_KNOBS["inertia_xx"],
+        inertia_yy_kg_m2=FW_MODEL_KNOBS["inertia_yy"],
+        inertia_zz_kg_m2=FW_MODEL_KNOBS["inertia_zz"],
         mass_source="file",
         source="skywalker.yaml",
     )
@@ -237,3 +235,34 @@ def test_build_model_refuses_mixed_vehicle_classes(monkeypatch, tmp_path):
     })
     with pytest.raises(ModelBuildError, match="expected fixed_wing"):
         build_model([logs["fw1.ulg"], logs["quad1.ulg"]], None)
+
+
+def test_fw_plot_signals_stay_aligned_when_roll_has_saturated_samples():
+    """Per-channel plot_t ensures Signal.t and Signal.y lengths match even under asymmetric sat."""
+    log = fw_model_log(seed=9)
+    # Saturate aileron (channel 0) for 10 s so roll has fewer valid samples than pitch/yaw
+    servos = log.topics[("actuator_servos", 0)]
+    t = servos["timestamp"]
+    servos["control[0]"][(t >= 20.0) & (t <= 30.0)] = 1.0
+    results, derived = pipeline.analyze_log(log, ALL, vehicle_data=_fw_vehicle())
+    assert results.model is not None
+    for ch in ("x", "y", "yaw"):
+        mk = f"model.fw.{ch}.measured"
+        pk = f"model.fw.{ch}.predicted"
+        assert mk in derived and pk in derived
+        assert len(derived[mk].t) == len(derived[mk].y) > 0
+        assert len(derived[pk].t) == len(derived[pk].y) == len(derived[mk].t)
+
+
+def test_fw_multilog_handles_one_flight_missing_rudder(monkeypatch, tmp_path):
+    log1 = fw_model_log(seed=12)
+    log2 = fw_model_log(seed=13)
+    log2.topics[("actuator_servos", 0)]["control[2]"][:] = float("nan")
+    logs = _patch_logs(monkeypatch, tmp_path, {"fw1.ulg": log1, "fw2.ulg": log2})
+    model, _ = build_model([logs["fw1.ulg"], logs["fw2.ulg"]], _fw_vehicle())
+    assert model.coefficients["roll_ctrl_eff"].value is not None
+    assert model.coefficients["pitch_ctrl_eff"].value is not None
+    assert model.coefficients["yaw_ctrl_eff"].value is not None
+    assert model.flights[1]["trim_rad_s2"] is not None
+    assert model.flights[1]["trim_rad_s2"][2] is None
+

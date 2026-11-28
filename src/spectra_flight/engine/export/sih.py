@@ -16,12 +16,12 @@ from ..formatting import text6
 from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
-from .fw_physical import G, RHO_SEA_LEVEL, fw_physical
+from .fw_physical import RHO_SEA_LEVEL, fw_physical
 from .physical import Physical, physical, worst_grade
 
 SIH_DT_S = 0.004  # SIH's step: its lag is a per-step Euler update
 SIH_SLOTS = ((1, 1), (-1, -1), (1, -1), (-1, 1))  # signs of (x, y), slots 0 to 3
-FW_SIH_AUTOSTART = 10040  # PX4 v1.15.4 SIH fixed-wing airframe
+FW_SIH_AUTOSTART = 10041  # PX4 v1.15.4 10041_sihsim_airplane (fixed-wing SIH)
 TARGET_VERSION = "PX4 v1.15.4 SIH"
 CURVE_NOTED = 0.005  # the thrust curve is named under dropped above this difference
 SPREAD_NOTED = 0.01  # a rotor distance that varies by more than this share is named
@@ -250,12 +250,16 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
     put("SIH_IZZ", p.inertia[2], "kg m^2", "inertia_zz")
     put("SIH_T_MAX", p.t_max_n, "N", "t_max")
 
-    # Linearized drag constant around trim speed: dD/dV ~ rho * S * V_trim * (cd0 + k * CL_trim^2)
+    # PX4 v1.15.4 SIH fixed-wing (sih.cpp) already computes full aerodynamic wing/tail/fuselage
+    # drag from hardcoded lookup tables; adding extra isotropic SIH_KDV would double-count drag.
     q_trim = 0.5 * RHO_SEA_LEVEL * (p.airspd_trim_m_s ** 2)
-    cl_trim = (p.mass_kg * G) / max(q_trim * p.wing_area_m2, 1e-6)
-    cd_trim = p.cd0 + p.induced_k * (cl_trim ** 2)
-    kdv = RHO_SEA_LEVEL * p.wing_area_m2 * p.airspd_trim_m_s * cd_trim
-    put("SIH_KDV", kdv, "kg/s", "cd0", "induced_k", "mass", "wing_area_m2", "airspd_trim")
+    put("SIH_KDV", 0.0, "kg/s", source="assumed")
+    assumed.append(Note(
+        "isotropic drag SIH_KDV",
+        "SIH_KDV set to 0: PX4 v1.15.4 SIH fixed-wing already models aerodynamic wing/tail/"
+        "fuselage drag internally; non-zero SIH_KDV would double-count drag and add vertical/"
+        "lateral velocity damping",
+    ))
 
     # Mean rotational damping at trim airspeed: q_trim * (L_w / V_trim) * I
     active_kdw = [
@@ -284,9 +288,9 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
     ))
     dropped.append(Note(
         "parabolic drag polar and lift curve",
-        f"SIH_KDV linearizes drag at trim speed ({p.airspd_trim_m_s:.1f} m/s): exact "
-        f"cd0={p.cd0:.4g}, induced_k={p.induced_k:.4g}, cl_0={p.cl_0:.4g}, "
-        f"cl_alpha={p.cl_alpha:.4g} 1/rad are not individually exposed in SIH",
+        f"PX4 v1.15.4 SIH fixed-wing uses hardcoded wing/tail/fuselage aerodynamic tables: "
+        f"identified cd0={p.cd0:.4g}, induced_k={p.induced_k:.4g}, cl_0={p.cl_0:.4g}, "
+        f"cl_alpha={p.cl_alpha:.4g} 1/rad are not exposed as SIH parameters",
     ))
     if p.pitch_alpha is not None:
         dropped.append(Note(
