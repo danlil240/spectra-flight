@@ -91,7 +91,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 - [Getting started & logging](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md) — install, `SDLOG_PROFILE`, CLI reference, exit codes, and desktop app walkthrough
 - [Check files & CI gates](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/checks-and-ci.md) — YAML format, `when` filters, `min_duration_s`, and CI gate examples
 - [Crash investigation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/crash-investigation.md) — onset backtracking, pre-incident timeline, suspects (including fixed-wing stall/pitot), and `--model` per-rotor counterfactuals
-- [Fixed-wing analysis & drag polar](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/fixed-wing.md) — airspeed & stall margin, TECS tuning, `FW_*` limits, glide ratio, and parabolic drag polar ($C_{D0}$, $k$, Oswald $e$)
+- [Fixed-wing analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/fixed-wing.md) — airspeed & stall margin, TECS tuning, `FW_*` limits, glide & drag polar, rotational derivative ID, hold-out validation, and Gazebo/SIH export
 - [Drag, vehicle model & validation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/drag-and-model.md) — vehicle data file, EKF2 drag proposals, closed-loop model ID, and hold-out grades
 - [Export, replay & compare](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/export-and-replay.md) — SIH & Gazebo exports, manifests, nominal mass, closed-loop replay, and exporter plug-ins
 - [Examples: CI pipeline](https://github.com/danlil240/spectra-flight/blob/main/examples/pipeline/README.md) & [PX4 SITL gate](https://github.com/danlil240/spectra-flight/blob/main/examples/sitl-gate/README.md)
@@ -110,11 +110,12 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
   fits at grade B or better on all axes, so real-vehicle closed-loop round-trip validation is
   still open. If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick
   doublets and climbs that you can share publicly, open an issue—it helps directly.
-- **Not yet implemented:** drag power curve and vertical drag, fixed-wing aerodynamic model
-  identification & export (Phase 2), VTOL analyzers, HTML report export, two-log comparison,
-  and additional exporters (MATLAB/Simulink, etc.). Fixed-wing logs now get full summary,
-  tuning/TECS, `FW_*` commands, glide/drag polar, and stall/pitot crash analysis; VTOL logs
-  currently receive flight summary, crash investigation, and generic command checks only.
+- **Not yet implemented:** drag power curve and vertical drag, VTOL analyzers, HTML report
+  export, two-log comparison, and additional exporters (MATLAB/Simulink, etc.). Fixed-wing logs
+  now support the full workflow: summary, tuning/TECS, `FW_*` commands, glide/drag polar,
+  stall/pitot crash investigation, aerodynamic & rotational model identification, hold-out
+  validation, and Gazebo/SIH export; VTOL logs currently receive flight summary, crash
+  investigation, and generic command checks only.
 - **Desktop app platforms:** Linux wheels of `spectra-plot>=0.4.2` bundle `libspectra_embed.so`
   out of the box. Windows and macOS GUI support follows Spectra's own wheel builds.
 

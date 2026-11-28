@@ -1,0 +1,126 @@
+"""Tests for fixed-wing simulator export (--to gazebo and --to sih) and provenance manifests."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+
+from spectra_flight.engine import pipeline
+from spectra_flight.engine.analyzers.model.build import build_model
+from spectra_flight.engine.export import ExportError, ExportOptions, write_export
+from spectra_flight.engine.model_file import Coefficient, write_model_file
+from spectra_flight.engine.vehicle_file import VehicleData
+from tests.synth_fw import FW_MODEL_KNOBS, fw_model_log
+
+
+def _fw_vehicle() -> VehicleData:
+    return VehicleData(
+        vehicle="skywalker_x8",
+        mass_kg=FW_MODEL_KNOBS["mass_kg"],
+        wing_area_m2=FW_MODEL_KNOBS["wing_area_m2"],
+        wing_span_m=FW_MODEL_KNOBS["wing_span_m"],
+        inertia_kg_m2=(
+            FW_MODEL_KNOBS["inertia_xx"],
+            FW_MODEL_KNOBS["inertia_yy"],
+            FW_MODEL_KNOBS["inertia_zz"],
+        ),
+        mass_source="file",
+        source="skywalker.yaml",
+    )
+
+
+def _build_fw_model(monkeypatch, tmp_path: Path, vehicle: VehicleData | None):
+    p = tmp_path / "fw.ulg"
+    p.write_bytes(b"fake-fw-ulg")
+    log = fw_model_log(seed=4)
+    monkeypatch.setattr(pipeline, "load_ulog", lambda path, topics=None: log)
+    model, _ = build_model([p], vehicle)
+    model_path = tmp_path / "skywalker.model.yaml"
+    write_model_file(model, model_path)
+    return model, model_path
+
+
+def test_fw_gazebo_export_valid_sdf_and_manifest(monkeypatch, tmp_path):
+    model, model_path = _build_fw_model(monkeypatch, tmp_path, _fw_vehicle())
+    out_dir = tmp_path / "out_gz"
+    res = write_export(model, model_path, "gazebo", ExportOptions(), out_dir)
+
+    assert (out_dir / "manifest.json").exists()
+    assert (out_dir / "MANIFEST.md").exists()
+    assert (out_dir / "vehicle.params").exists()
+    assert (out_dir / "README.md").exists()
+    sdf_path = out_dir / "model" / "skywalker_x8" / "model.sdf"
+    cfg_path = out_dir / "model" / "skywalker_x8" / "model.config"
+    assert sdf_path.exists() and cfg_path.exists()
+
+    # Parse XML cleanly and verify key aerodynamic & control plugins
+    root = ET.fromstring(sdf_path.read_text(encoding="utf-8"))
+    assert root.tag == "sdf"
+    plugins = root.findall(".//plugin")
+    lift_drag = [pl for pl in plugins if pl.attrib.get("filename") == "gz-sim-lift-drag-system"]
+    assert len(lift_drag) == 4  # left wing, right wing, htail, vtail
+    left_wing = lift_drag[0]
+    assert float(left_wing.findtext("area")) == pytest.approx(0.20, rel=0.01)
+    assert float(left_wing.findtext("cd0")) == pytest.approx(FW_MODEL_KNOBS["cd0"], rel=0.15)
+    assert float(left_wing.findtext("cla")) == pytest.approx(FW_MODEL_KNOBS["cl_alpha"], rel=0.12)
+    assert float(left_wing.findtext("control_joint_rad_to_cl")) > 0.0
+
+    # Check airspeed sensor & PX4 params
+    assert root.find(".//sensor[@type='air_speed']") is not None
+    params_text = (out_dir / "vehicle.params").read_text(encoding="utf-8")
+    assert "SYS_AUTOSTART 4008" in params_text
+    assert "FW_AIRSPD_TRIM 18" in params_text
+
+    # Manifest records assumed (max thrust) and dropped (rate damping, nonlinear drag)
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["target"] == "gazebo"
+    assert any(n["what"] == "max thrust" for n in manifest["assumed"])
+    assert any(n["what"] == "rotational rate damping" for n in manifest["dropped"])
+    assert res.target_version
+
+
+def test_fw_sih_export_params_and_manifest(monkeypatch, tmp_path):
+    model, model_path = _build_fw_model(monkeypatch, tmp_path, _fw_vehicle())
+    out_dir = tmp_path / "out_sih"
+    write_export(model, model_path, "sih", ExportOptions(), out_dir)
+
+    params = dict(
+        line.split()[:2]
+        for line in (out_dir / "vehicle.params").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    )
+    assert params["SYS_AUTOSTART"] == "10040"
+    assert params["SIH_VEHICLE_TYPE"] == "1"
+    assert float(params["SIH_MASS"]) == pytest.approx(FW_MODEL_KNOBS["mass_kg"])
+    assert float(params["SIH_IXX"]) == pytest.approx(FW_MODEL_KNOBS["inertia_xx"])
+    assert float(params["SIH_KDV"]) > 0.0
+    assert float(params["SIH_KDW"]) > 0.0
+
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert any(n["what"] == "control surface effectiveness" for n in manifest["dropped"])
+    assert any(n["what"] == "parabolic drag polar and lift curve" for n in manifest["dropped"])
+
+
+def test_fw_export_without_vehicle_file_notes_nominal_assumptions(monkeypatch, tmp_path):
+    model, model_path = _build_fw_model(monkeypatch, tmp_path, None)
+    out_dir = tmp_path / "out_nominal"
+    write_export(model, model_path, "gazebo", ExportOptions(mass_kg=None), out_dir)
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assumed_whats = {n["what"] for n in manifest["assumed"]}
+    assert {"mass", "wing area", "wing span", "inertia", "max thrust"}.issubset(assumed_whats)
+
+
+def test_fw_export_refuses_missing_required_effectiveness(monkeypatch, tmp_path):
+    model, model_path = _build_fw_model(monkeypatch, tmp_path, _fw_vehicle())
+    bad_co = dict(model.coefficients)
+    bad_co["roll_ctrl_eff"] = Coefficient(
+        None, "rad/s^2/Pa", "none", "not_determined", None, "no roll doublets"
+    )
+    bad_model = dataclasses.replace(model, coefficients=bad_co)
+    for target in ("gazebo", "sih"):
+        with pytest.raises(ExportError, match="roll_ctrl_eff"):
+            write_export(bad_model, model_path, target, ExportOptions(), tmp_path / f"bad_{target}")

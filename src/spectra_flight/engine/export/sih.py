@@ -16,10 +16,12 @@ from ..formatting import text6
 from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
+from .fw_physical import G, RHO_SEA_LEVEL, fw_physical
 from .physical import Physical, physical, worst_grade
 
 SIH_DT_S = 0.004  # SIH's step: its lag is a per-step Euler update
 SIH_SLOTS = ((1, 1), (-1, -1), (1, -1), (-1, 1))  # signs of (x, y), slots 0 to 3
+FW_SIH_AUTOSTART = 10040  # PX4 v1.15.4 SIH fixed-wing airframe
 TARGET_VERSION = "PX4 v1.15.4 SIH"
 CURVE_NOTED = 0.005  # the thrust curve is named under dropped above this difference
 SPREAD_NOTED = 0.01  # a rotor distance that varies by more than this share is named
@@ -70,6 +72,8 @@ def _spread(values: list[float]) -> float:
 
 
 def export(model: ModelFile, options: ExportOptions) -> Export:
+    if model.type == "fixed_wing":
+        return _export_fixed_wing(model, options)
     p, provenance, notes = physical(model, options.mass_kg)
     sih_slots(p.rotors)  # refuses a layout SIH cannot hold; the arms below are order-free
     co = model.coefficients
@@ -217,3 +221,84 @@ def _damping(p: Physical, det, put, assumed: list[Note], dropped: list[Note]) ->
         dropped.append(Note("per-axis damping", (
             f"SIH has one rotational damping constant (SIH_KDW {kdw:.4g} N m s/rad): KDW / I "
             f"in 1/s is {'; '.join(parts)} (the model's)")))
+
+
+def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
+    """Export a fixed-wing ModelFile to PX4 v1.15.4 SIH fixed-wing (`SIH_VEHICLE_TYPE 1`)."""
+    p, provenance, notes = fw_physical(model, options.mass_kg)
+    by_name = {e.name: e for e in provenance}
+    values: list[Exported] = []
+    assumed = list(notes)
+    dropped: list[Note] = []
+
+    def put(name: str, value: float, unit: str, *names: str, source: str | None = None) -> float:
+        parts = [by_name[k] for k in names if k in by_name]
+        tokens: list[str] = []
+        for text in (e.source for e in parts):
+            for token in text.split(", "):
+                if token not in tokens:
+                    tokens.append(token)
+        values.append(Exported(name, value, unit, source or ", ".join(tokens) or "derived",
+                               worst_grade([e.grade for e in parts]) if parts else "n/a"))
+        return value
+
+    put("SYS_AUTOSTART", float(FW_SIH_AUTOSTART), "", source="PX4 SIH fixed-wing")
+    put("SIH_VEHICLE_TYPE", 1.0, "", source="fixed-wing")
+    put("SIH_MASS", p.mass_kg, "kg", "mass")
+    put("SIH_IXX", p.inertia[0], "kg m^2", "inertia_xx")
+    put("SIH_IYY", p.inertia[1], "kg m^2", "inertia_yy")
+    put("SIH_IZZ", p.inertia[2], "kg m^2", "inertia_zz")
+    put("SIH_T_MAX", p.t_max_n, "N", "t_max")
+
+    # Linearized drag constant around trim speed: dD/dV ~ rho * S * V_trim * (cd0 + k * CL_trim^2)
+    q_trim = 0.5 * RHO_SEA_LEVEL * (p.airspd_trim_m_s ** 2)
+    cl_trim = (p.mass_kg * G) / max(q_trim * p.wing_area_m2, 1e-6)
+    cd_trim = p.cd0 + p.induced_k * (cl_trim ** 2)
+    kdv = RHO_SEA_LEVEL * p.wing_area_m2 * p.airspd_trim_m_s * cd_trim
+    put("SIH_KDV", kdv, "kg/s", "cd0", "induced_k", "mass", "wing_area_m2", "airspd_trim")
+
+    # Mean rotational damping at trim airspeed: q_trim * (L_w / V_trim) * I
+    active_kdw = [
+        q_trim * (d_pa / p.airspd_trim_m_s) * inertia_i
+        for d_pa, inertia_i in zip(p.damping_per_pa, p.inertia, strict=True)
+        if d_pa > 0.0
+    ]
+    if active_kdw:
+        kdw = sum(active_kdw) / len(active_kdw)
+        damp_keys = [k for k, v in zip(("roll_damp", "pitch_damp", "yaw_damp"),
+                                       p.damping_per_pa, strict=True) if v > 0.0]
+        put("SIH_KDW", kdw, "N m s/rad", *damp_keys, "airspd_trim")
+    else:
+        put("SIH_KDW", 0.0, "N m s/rad", source="assumed")
+
+    put("FW_AIRSPD_TRIM", p.airspd_trim_m_s, "m/s", "airspd_trim")
+    put("FW_AIRSPD_MIN", p.airspd_min_m_s, "m/s", "airspd_trim")
+    put("FW_AIRSPD_MAX", p.airspd_max_m_s, "m/s", "airspd_trim")
+
+    dropped.append(Note(
+        "control surface effectiveness",
+        f"PX4 v1.15.4 SIH fixed-wing uses hardcoded airfoil/control-surface tables: identified "
+        f"roll_ctrl_eff {p.roll_ctrl_eff:.4g}, pitch_ctrl_eff {p.pitch_ctrl_eff:.4g}, "
+        f"yaw_ctrl_eff {p.yaw_ctrl_eff:.4g} rad/s^2/Pa are not parameterized in SIH "
+        "(use --to gazebo for custom aerodynamic surfaces)",
+    ))
+    dropped.append(Note(
+        "parabolic drag polar and lift curve",
+        f"SIH_KDV linearizes drag at trim speed ({p.airspd_trim_m_s:.1f} m/s): exact "
+        f"cd0={p.cd0:.4g}, induced_k={p.induced_k:.4g}, cl_0={p.cl_0:.4g}, "
+        f"cl_alpha={p.cl_alpha:.4g} 1/rad are not individually exposed in SIH",
+    ))
+    if p.pitch_alpha is not None:
+        dropped.append(Note(
+            "static pitch stability M_alpha",
+            f"pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) is hardcoded in SIH",
+        ))
+
+    name = options.name or model.vehicle
+    lines = [
+        f"# {TARGET_VERSION} fixed-wing parameters of {name}, exported by spectra-flight",
+        f"# Airframe {FW_SIH_AUTOSTART} (SIH_VEHICLE_TYPE 1); see MANIFEST.md for assumed and "
+        "dropped terms.",
+    ] + [f"{v.name} {_fmt(v.value)}" for v in values]
+    return Export(TARGET_VERSION, {"vehicle.params": "\n".join(lines) + "\n"}, values, assumed,
+                  dropped)

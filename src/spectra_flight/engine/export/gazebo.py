@@ -26,10 +26,14 @@ from ..formatting import text6
 from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
+from .fw_physical import FWPhysical, fw_physical
 from .physical import Physical, physical, worst_grade
 
 TARGET_VERSION = "PX4 v1.15.4 Gazebo (gz-garden)"
 AIRFRAME = 4001  # PX4's gz_x500: a model without an airframe of its own flies on it
+FW_AIRFRAME = 4008  # PX4's gz_advanced_plane
+FW_MAX_DEFLECTION_RAD = 0.5  # full control surface deflection (+/-0.5 rad ~ +/-29 deg)
+FW_SURFACE_MASS_KG = 0.01  # small control surface link mass (kg)
 MAX_ROT_VELOCITY = 1000.0  # rad/s, the x500's; the model has no rotor speed
 ROTOR_MASS_KG = 0.016  # the x500's rotor link (0.016076923 kg)
 ROTOR_MASS_SHARE = 0.01  # a rotor link is at most this share of the mass
@@ -119,6 +123,8 @@ def _sensors() -> str:
 
 
 def export(model: ModelFile, options: ExportOptions) -> Export:
+    if model.type == "fixed_wing":
+        return _export_fixed_wing(model, options)
     p, provenance, notes = physical(model, options.mass_kg)
     n = len(p.rotors)
     if n > MAX_ROTORS:
@@ -436,5 +442,308 @@ def _readme(name: str, rotors: int) -> str:
         "",
         "With spectra-flight's SITL gate: `SIM=gz EXPORT=/path/to/this/export "
         "examples/sitl-gate/run_sitl.sh` does all three.",
+        "",
+    ])
+
+
+# --- fixed-wing Gazebo export (gz_advanced_plane, airframe 4008) -----------------------------
+
+
+def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
+    p, provenance, notes = fw_physical(model, options.mass_kg)
+    by_name = {e.name: e for e in provenance}
+    values: list[Exported] = []
+    assumed = [n for n in notes if n.what != "damping"]
+    dropped: list[Note] = []
+
+    def put(name: str, value: float, unit: str, *names: str, source: str | None = None,
+            extra: Sequence[str] = ()) -> float:
+        parts = [by_name[k] for k in names if k in by_name]
+        tokens: list[str] = []
+        for text in (*(e.source for e in parts), *extra):
+            for token in text.split(", "):
+                if token not in tokens:
+                    tokens.append(token)
+        values.append(Exported(name, value, unit, source or ", ".join(tokens) or "derived",
+                               worst_grade([e.grade for e in parts]) if parts else "n/a"))
+        return value
+
+    # Keep total mass and rigid-body inertia equal to the model's (4 surfaces + 1 prop link)
+    sub_mass = min(FW_SURFACE_MASS_KG, 0.005 * p.mass_kg)
+    sub_j = _own_inertia(sub_mass)
+    base_mass = put("base_link mass", p.mass_kg - 5.0 * sub_mass, "kg", "mass")
+    base_inertia = tuple(
+        put(f"base_link i{ax}{ax}", max(1e-5, p.inertia[k] - 5.0 * sub_j), "kg m^2",
+            f"inertia_{ax}{ax}")
+        for k, ax in enumerate("xyz")
+    )
+    _check_inertia(base_inertia)
+
+    # Wing & tail aerodynamic LiftDrag parameters matching identified polar & control moments
+    half_area = put("wing half_area", 0.5 * p.wing_area_m2, "m^2", "wing_area_m2")
+    a0 = put("wing a0", p.cl_0 / p.cl_alpha, "rad", "cl_0", "cl_alpha")
+    cla = put("wing cla", p.cl_alpha, "1/rad", "cl_alpha")
+    cd0 = put("wing cd0", p.cd0, "", "cd0")
+    cda = put("wing cda", 2.0 * p.induced_k * max(abs(p.cl_0), 0.15) * p.cl_alpha, "1/rad",
+              "induced_k", "cl_0", "cl_alpha")
+
+    # Control-joint rad-to-CL calibrated so full deflection +/-0.5 rad produces exact C_l_da,
+    # C_m_de, C_n_dr moments at the wing/tail centers of pressure
+    tail_arm = 0.45 * p.wing_span_m
+    htail_area = 0.20 * p.wing_area_m2
+    vtail_area = 0.12 * p.wing_area_m2
+    ail_rad_to_cl = put(
+        "aileron control_joint_rad_to_cl",
+        4.0 * abs(p.cl_da) / FW_MAX_DEFLECTION_RAD, "1/rad", "cl_da",
+    )
+    ele_rad_to_cl = put(
+        "elevator control_joint_rad_to_cl",
+        (p.wing_area_m2 * p.mean_chord_m * abs(p.cm_de))
+        / (htail_area * tail_arm * FW_MAX_DEFLECTION_RAD),
+        "1/rad", "cm_de",
+    )
+    rud_rad_to_cl = put(
+        "rudder control_joint_rad_to_cl",
+        (p.wing_area_m2 * p.wing_span_m * abs(p.cn_dr))
+        / (vtail_area * tail_arm * FW_MAX_DEFLECTION_RAD),
+        "1/rad", "cn_dr",
+    )
+    k_motor = put("motorConstant", p.t_max_n / (MAX_ROT_VELOCITY ** 2), "N/(rad/s)^2", "t_max")
+
+    # PX4 parameters for gz_advanced_plane (SYS_AUTOSTART 4008)
+    params: list[Exported] = []
+
+    def param(name: str, value: float, unit: str, *names: str, source: str | None = None) -> float:
+        put(name, value, unit, *names, source=source)
+        params.append(values[-1])
+        return value
+
+    param("SYS_AUTOSTART", float(FW_AIRFRAME), "", source="gz_advanced_plane")
+    param("FW_AIRSPD_TRIM", p.airspd_trim_m_s, "m/s", "airspd_trim")
+    param("FW_AIRSPD_MIN", p.airspd_min_m_s, "m/s", "airspd_trim")
+    param("FW_AIRSPD_MAX", p.airspd_max_m_s, "m/s", "airspd_trim")
+    param("SIM_GZ_EC_FUNC1", 101.0, "", source="thruster motor 1")
+    param("SIM_GZ_EC_MIN1", 0.0, "rad/s", source="nominal")
+    param("SIM_GZ_EC_MAX1", MAX_ROT_VELOCITY, "rad/s", source="assumed")
+    param("SIM_GZ_SV_FUNC1", 201.0, "", source="aileron servo")
+    param("SIM_GZ_SV_FUNC2", 202.0, "", source="elevator servo")
+    param("SIM_GZ_SV_FUNC3", 203.0, "", source="rudder servo")
+    param("FD_ESCS_EN", 0.0, "", source="assumed")
+
+    d_names = [f"{k} {v:.4g} m/(Pa*s^2)"
+               for k, v in zip(("roll_damp", "pitch_damp", "yaw_damp"), p.damping_per_pa,
+                               strict=True)
+               if v > 0.0]
+    dropped.append(Note(
+        "rotational rate damping",
+        f"Gazebo LiftDrag models strip lift/drag rather than explicit body-rate derivatives: "
+        f"{', '.join(d_names)} not directly parameterized" if d_names
+        else "Gazebo LiftDrag has no explicit rotational damping parameters; model determined none",
+    ))
+    if p.pitch_alpha is not None:
+        dropped.append(Note(
+            "static pitch stability M_alpha",
+            f"identified pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) is represented only "
+            "approximately via horizontal-tail geometry in LiftDrag",
+        ))
+    dropped.append(Note(
+        "nonlinear induced drag",
+        f"LiftDrag uses a linear drag slope cda ({cda:.4g} 1/rad) around trim CL0 rather than "
+        f"full parabolic k*CL^2 (k={p.induced_k:.4g})",
+    ))
+    dropped.append(Note(
+        "propwash and stall aerodynamics",
+        "propwash over tail/wing surfaces and post-stall aerodynamics are not modelled",
+    ))
+
+    name = model_name(options, model)
+    sdf = _fw_sdf(name, p, sub_mass, sub_j, base_mass, base_inertia, half_area, a0, cla, cd0,
+                  cda, htail_area, vtail_area, tail_arm, ail_rad_to_cl, ele_rad_to_cl,
+                  rud_rad_to_cl, k_motor)
+    config = _fw_config(name, model.vehicle)
+    lines = [
+        f"# {TARGET_VERSION} fixed-wing parameters of {name}, exported by spectra-flight",
+        f"# For model/{name} on airframe {FW_AIRFRAME}; see MANIFEST.md for assumed/dropped terms.",
+    ] + [f"{v.name} {_fmt(v.value)}" for v in params]
+    files = {
+        f"model/{name}/model.sdf": sdf,
+        f"model/{name}/model.config": config,
+        "vehicle.params": "\n".join(lines) + "\n",
+        "README.md": _fw_readme(name),
+    }
+    return Export(TARGET_VERSION, files, values, assumed, dropped)
+
+
+def _fw_sdf(
+    name: str, p: FWPhysical, sub_mass: float, sub_j: float, base_mass: float,
+    base_inertia: tuple[float, ...], half_area: float, a0: float, cla: float, cd0: float,
+    cda: float, htail_area: float, vtail_area: float, tail_arm: float,
+    ail_rad_to_cl: float, ele_rad_to_cl: float, rud_rad_to_cl: float, k_motor: float,
+) -> str:
+    f = _fmt
+    fuse_len = max(0.6 * p.wing_span_m, 0.5)
+    wing_cp_y = 0.25 * p.wing_span_m
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!-- Exported by spectra-flight (engine/export/gazebo.py) from a fixed-wing model file; "
+        "see MANIFEST.md for what was assumed and dropped. -->",
+        f"<sdf version='{SDF_VERSION}'>",
+        f"  <model name='{name}'>",
+        "    <pose>0 0 0.25 0 0 0</pose>",
+        "    <self_collide>false</self_collide>",
+        "    <static>false</static>",
+        '    <link name="base_link">',
+        "      <inertial>",
+        f"        <mass>{f(base_mass)}</mass>",
+        "        <inertia>",
+        f"          <ixx>{f(base_inertia[0])}</ixx><ixy>0</ixy><ixz>0</ixz>",
+        f"          <iyy>{f(base_inertia[1])}</iyy><iyz>0</iyz>",
+        f"          <izz>{f(base_inertia[2])}</izz>",
+        "        </inertia>",
+        "      </inertial>",
+        "      <gravity>true</gravity>",
+        '      <visual name="fuselage_visual">',
+        f"        <geometry><box><size>{f(fuse_len)} 0.12 0.12</size></box></geometry>",
+        "      </visual>",
+        '      <visual name="wing_visual">',
+        f"        <geometry><box><size>{f(p.mean_chord_m)} {f(p.wing_span_m)} 0.025</size></box></geometry>",
+        "      </visual>",
+        '      <collision name="base_link_collision">',
+        f"        <geometry><box><size>{f(fuse_len)} {f(p.wing_span_m)} 0.12</size></box></geometry>",
+        "      </collision>",
+        _sensors(),
+        '      <sensor name="air_speed_sensor" type="air_speed">',
+        "        <always_on>1</always_on><update_rate>50</update_rate>",
+        "      </sensor>",
+        "    </link>",
+    ]
+
+    surfaces = (
+        ("left_aileron", f"0 {f(wing_cp_y)} 0", "0 1 0"),
+        ("right_aileron", f"0 {f(-wing_cp_y)} 0", "0 1 0"),
+        ("elevator", f"{f(-tail_arm)} 0 0", "0 1 0"),
+        ("rudder", f"{f(-tail_arm)} 0 0.08", "0 0 1"),
+    )
+    for s_name, pose_xyz, axis_xyz in surfaces:
+        out += [
+            f'    <link name="{s_name}">',
+            f"      <pose>{pose_xyz} 0 0 0</pose>",
+            "      <inertial>",
+            f"        <mass>{f(sub_mass)}</mass>",
+            f"        <inertia><ixx>{f(sub_j)}</ixx><ixy>0</ixy><ixz>0</ixz>"
+            f"<iyy>{f(sub_j)}</iyy><iyz>0</iyz><izz>{f(sub_j)}</izz></inertia>",
+            "      </inertial>",
+            "    </link>",
+            f'    <joint name="{s_name}_joint" type="revolute">',
+            "      <parent>base_link</parent>",
+            f"      <child>{s_name}</child>",
+            "      <axis>",
+            f"        <xyz>{axis_xyz}</xyz>",
+            f"        <limit><lower>{f(-FW_MAX_DEFLECTION_RAD)}</lower>"
+            f"<upper>{f(FW_MAX_DEFLECTION_RAD)}</upper></limit>",
+            "      </axis>",
+            "    </joint>",
+        ]
+
+    out += [
+        '    <link name="rotor_0">',
+        f"      <pose>{f(0.5 * fuse_len)} 0 0 0 1.570796 0</pose>",
+        "      <inertial>",
+        f"        <mass>{f(sub_mass)}</mass>",
+        f"        <inertia><ixx>{f(sub_j)}</ixx><ixy>0</ixy><ixz>0</ixz>"
+        f"<iyy>{f(sub_j)}</iyy><iyz>0</iyz><izz>{f(sub_j)}</izz></inertia>",
+        "      </inertial>",
+        "    </link>",
+        '    <joint name="rotor_0_joint" type="revolute">',
+        "      <parent>base_link</parent>",
+        "      <child>rotor_0</child>",
+        "      <axis><xyz>0 0 1</xyz><limit><lower>-1e+16</lower><upper>1e+16</upper></limit></axis>",
+        "    </joint>",
+    ]
+
+    lift_drag_specs = (
+        ("left_wing", half_area, a0, cla, cd0, cda, f"0 {f(wing_cp_y)} 0", "0 0 1",
+         "left_aileron_joint", ail_rad_to_cl),
+        ("right_wing", half_area, a0, cla, cd0, cda, f"0 {f(-wing_cp_y)} 0", "0 0 1",
+         "right_aileron_joint", -ail_rad_to_cl),
+        ("horizontal_tail", htail_area, 0.0, 0.8 * cla, 0.01, 0.05, f"{f(-tail_arm)} 0 0",
+         "0 0 1", "elevator_joint", ele_rad_to_cl),
+        ("vertical_tail", vtail_area, 0.0, 0.7 * cla, 0.01, 0.05, f"{f(-tail_arm)} 0 0.08",
+         "0 1 0", "rudder_joint", rud_rad_to_cl),
+    )
+    for _label, s_area, s_a0, s_cla, s_cd0, s_cda, cp, upward, joint, rad_to_cl in lift_drag_specs:
+        out += [
+            '    <plugin filename="gz-sim-lift-drag-system" name="gz::sim::systems::LiftDrag">',
+            "      <link_name>base_link</link_name>",
+            "      <air_density>1.225</air_density>",
+            f"      <a0>{f(s_a0)}</a0>",
+            f"      <cla>{f(s_cla)}</cla>",
+            f"      <cda>{f(s_cda)}</cda>",
+            f"      <cd0>{f(s_cd0)}</cd0>",
+            f"      <area>{f(s_area)}</area>",
+            "      <forward>1 0 0</forward>",
+            f"      <upward>{upward}</upward>",
+            f"      <cp>{cp}</cp>",
+            f"      <control_joint_name>{joint}</control_joint_name>",
+            f"      <control_joint_rad_to_cl>{f(rad_to_cl)}</control_joint_rad_to_cl>",
+            "    </plugin>",
+        ]
+
+    out += [
+        '    <plugin filename="gz-sim-multicopter-motor-model-system" '
+        'name="gz::sim::systems::MulticopterMotorModel">',
+        "      <jointName>rotor_0_joint</jointName>",
+        "      <linkName>rotor_0</linkName>",
+        "      <turningDirection>ccw</turningDirection>",
+        "      <timeConstantUp>0.02</timeConstantUp>",
+        "      <timeConstantDown>0.02</timeConstantDown>",
+        f"      <maxRotVelocity>{f(MAX_ROT_VELOCITY)}</maxRotVelocity>",
+        f"      <motorConstant>{f(k_motor)}</motorConstant>",
+        "      <momentConstant>0.016</momentConstant>",
+        "      <commandSubTopic>command/motor_speed</commandSubTopic>",
+        "      <motorNumber>0</motorNumber>",
+        "      <rotorDragCoefficient>0</rotorDragCoefficient>",
+        "      <rollingMomentCoefficient>0</rollingMomentCoefficient>",
+        f"      <rotorVelocitySlowdownSim>{_SLOWDOWN}</rotorVelocitySlowdownSim>",
+        "      <motorType>velocity</motorType>",
+        "    </plugin>",
+    ]
+    out += ["  </model>", "</sdf>"]
+    return "\n".join(out) + "\n"
+
+
+def _fw_config(name: str, vehicle: str) -> str:
+    return "\n".join([
+        '<?xml version="1.0"?>',
+        "<model>",
+        f"  <name>{name}</name>",
+        "  <version>1.0</version>",
+        f'  <sdf version="{SDF_VERSION}">model.sdf</sdf>',
+        "  <author>",
+        "    <name>spectra-flight</name>",
+        "  </author>",
+        f"  <description>{escape(vehicle)}, exported by spectra-flight from its fixed-wing "
+        "model file: base link, wing/tail LiftDrag surfaces, control surface joints, airspeed "
+        "sensor, and propeller thruster.</description>",
+        "</model>",
+    ]) + "\n"
+
+
+def _fw_readme(name: str) -> str:
+    return "\n".join([
+        f"# {name} (PX4 v1.15.4 Gazebo fixed-wing)",
+        "",
+        f"Exported by spectra-flight for Gazebo (gz-garden) on PX4 airframe `{FW_AIRFRAME}` "
+        "(gz_advanced_plane). See `MANIFEST.md` for every exported value, assumption, and "
+        "dropped aerodynamic term.",
+        "",
+        "## Quick start",
+        "",
+        "```bash",
+        'export GZ_SIM_RESOURCE_PATH="$PWD/model:$GZ_SIM_RESOURCE_PATH"',
+        f"PX4_GZ_MODEL={name} PX4_SYS_AUTOSTART={FW_AIRFRAME} ./build/px4_sitl_default/bin/px4",
+        "```",
+        "",
+        "Load `vehicle.params` via QGroundControl or the PX4 shell (`param import`).",
         "",
     ])

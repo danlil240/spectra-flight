@@ -94,3 +94,46 @@ checks, fixed-wing logs run the **`stall_airspeed`** suspect:
   while groundspeed stays $\ge 8\ \mathrm{m/s}$).
 - Backtracks onset `t_onset` to the physical stall start before PX4's attitude failure detector
   trips, and downgrades post-impact airspeed drops to `secondary`.
+
+---
+
+## Fixed-wing model identification, validation & simulator export
+
+```bash
+# Fit a fixed-wing aerodynamic & rotational model across one or more logs (holding out 25%)
+spectra-flight model flight1.ulg flight2.ulg --vehicle plane.yaml --holdout-every 4 --out plane.model.yaml
+
+# Score predictions on held-out spans or unseen flights (writes plane.model.validation.json)
+spectra-flight validate plane.model.yaml flight1.ulg unseen_flight.ulg --vehicle plane.yaml
+
+# Or inspect validation plots and findings inside analyze
+spectra-flight analyze unseen_flight.ulg --model plane.model.yaml --vehicle plane.yaml
+
+# Export to PX4 v1.15.4 Gazebo (gz_advanced_plane, airframe 4008) or SIH (airframe 10040)
+spectra-flight export plane.model.yaml --to gazebo --out export-plane-gz/
+spectra-flight export plane.model.yaml --to sih --out export-plane-sih/
+```
+
+### What the fixed-wing model identifies
+- **Without `plane.yaml`:** dynamic-pressure-scaled control effectiveness (`roll_ctrl_eff`,
+  `pitch_ctrl_eff`, `yaw_ctrl_eff`), rate damping (`roll_damp`, `pitch_damp`, `yaw_damp`),
+  static pitch stability (`pitch_alpha`, when angle-of-attack excitation is sufficient and
+  non-collinear), and mass-free glide polar (`ld_max`, `v_bg`, `v_ms`).
+- **With `plane.yaml` (`mass_kg`, `wing.area_m2`, `wing.span_m`, `inertia_kg_m2`):** adds
+  parabolic drag (`cd0`, `induced_k`, `oswald_e`), lift curve (`cl_0`, `cl_alpha`), and
+  dimensionless rotational derivatives (`cl_da`, `cl_p`, `cm_de`, `cm_q`, `cm_alpha`, `cn_dr`,
+  `cn_r`).
+- Any unexcited or underdetermined term is reported honestly as `not_determined` with a note
+  naming the maneuver or `plane.yaml` field required.
+
+### Simulator exports & provenance manifests
+- **Gazebo (`--to gazebo`):** generates a self-contained SDF 1.9 fixed-wing model
+  (`model/<name>/model.sdf`, `model.config`, `vehicle.params`, `README.md`) with wing/tail
+  `gz-sim-lift-drag-system` plugins, revolute aileron/elevator/rudder joints calibrated to the
+  identified control moments, an airspeed sensor, and a propeller thruster.
+- **SIH (`--to sih`):** writes PX4 v1.15.4 SIH fixed-wing parameters (`SYS_AUTOSTART 10040`,
+  `SIH_VEHICLE_TYPE 1`, mass, inertia, linearized trim drag `SIH_KDV`, mean rotational damping
+  `SIH_KDW`, and `FW_AIRSPD_*`).
+- Both targets write `manifest.json` and `MANIFEST.md` listing every exported value, every
+  nominal assumption, and every aerodynamic term dropped by the target simulator.
+

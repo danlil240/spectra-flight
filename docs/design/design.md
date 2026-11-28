@@ -227,7 +227,7 @@ Export
   - PX4's built-in SIH simulator, which is configured by SIH parameters for mass, inertia and thrust. PX4's [SIH documentation](https://docs.px4.io/main/en/sim_sih/) lists only the quadrotor as stable, with other types experimental.
   - Gazebo with PX4: inertial properties, motor model constants and lift and drag settings in the vehicle's model file.
   - MATLAB and Simulink: a parameter file plus a reference block for the dynamics.
-- Built ([design](2026-11-25-validation-export-multicopter.md), [record](2026-11-25-validation-export-multicopter-record.md)): the exporter interface and its plug-in registry, PX4 SIH and Gazebo with PX4 (PX4 v1.15.4), each export with a manifest of every value's source and grade and of what was assumed and dropped, and the closed-loop check by replaying a log's setpoints. Sphera and MATLAB/Simulink come next.
+- Built ([design](2026-11-25-validation-export-multicopter.md), [record](2026-11-25-validation-export-multicopter-record.md), [fixed-wing Phase 2](2026-11-28-fixed-wing-model-export.md)): the exporter interface and its plug-in registry, PX4 SIH and Gazebo with PX4 (PX4 v1.15.4) for both multicopter and fixed-wing models, each export with a manifest of every value's source and grade and of what was assumed and dropped, and the closed-loop check by replaying a log's setpoints (multicopter). Sphera and MATLAB/Simulink come next.
 - Later candidates: a Python and CasADi function of the dynamics for model-predictive control and trajectory optimization, JSBSim for fixed-wing, and others on request.
 
 What the model gives the other jobs
