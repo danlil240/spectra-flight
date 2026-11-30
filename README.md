@@ -4,20 +4,32 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/danlil240/spectra-flight/blob/main/LICENSE)
 
-**PX4 flight log analysis, saved YAML regression checks, and physical vehicle-model
-identification—fully offline, from the command line or a Qt 6 desktop app powered by
-[Spectra](https://github.com/danlil240/Spectra).**
+**An offline Qt 6 desktop application powered by [Spectra](https://github.com/danlil240/Spectra)
+for PX4 flight log analysis, saved YAML regression checks, crash investigation, and physical
+vehicle-model identification—with a headless CLI companion for CI and batch pipelines.**
 
-Instead of dragging twenty signals into a viewer after every flight and judging by eye,
-`spectra-flight` turns a PX4 ULog into graded findings with evidence plots, gates firmware or
-parameter changes in CI with versioned check files, identifies a physical multicopter model
-with honest uncertainty, validates it on held-out flight data, and exports it to PX4 SIH and
-Gazebo.
+Instead of dragging twenty signals into a viewer after every flight and judging by eye, open a
+PX4 ULog in `spectra-flight-app` to get graded findings linked directly to native Spectra evidence
+plots, compare two flights side by side, export standalone offline HTML reports, identify a
+physical vehicle model with honest uncertainty, validate it on held-out flight data, and export
+it to PX4 SIH, Gazebo, or MATLAB / Simulink. Every workflow in the desktop app also runs
+headlessly via `spectra-flight` for automated regression gates.
 
 ---
 
 ## What it does (0.2.0 — multicopters, fixed-wing & VTOL)
 
+- **Interactive Qt 6 + Spectra desktop app** (`spectra-flight-app`):
+  - **Findings panel & linked Spectra plots:** findings grouped by job (failures first); clicking
+    any finding jumps hardware-accelerated Spectra plots straight to its signals and time window.
+  - **Flight timeline & signal browser docks:** modes, VTOL phases, events, and deduplicated log
+    messages linked to the plot time range, plus on-demand raw signal overlays and one-click
+    hand-off to `spectra-px4`.
+  - **Built-in dialogs for every workflow:** HTML report export (**File → Export HTML report**),
+    two-log flight comparison (**Tools → Compare two flights**), vehicle data form editor
+    (**File → Edit vehicle file**), physical model identification, multi-log validation,
+    simulator export (**Tools → Identify / Validate / Export model**), and closed-loop replay
+    planning & comparison (**Tools → Replay plan / Compare replay**).
 - **Flight summary & health** *(all PX4 vehicles)*: duration, distance, max speed/altitude/
   tilt, airspeed & stall margin, battery use across packs, vibration, accelerometer clipping,
   estimator resets, GPS quality, RC/data-link losses, dropouts, and changed parameters.
@@ -27,59 +39,74 @@ Gazebo.
   spectra; and VTOL hover/transition/cruise phase splitting.
 - **Crash investigation** *(all vehicles)*: two-stage onset backtracking, pre-incident
   timeline, 9 ranked evidence-backed suspects (including fixed-wing stall/pitot and VTOL
-  transition failure), and `--model` per-rotor failure counterfactuals (`spectra-flight crash`).
-- **Saved checks, CI gates & two-log diff**: versioned YAML check files (`checks.yaml`) with
-  `when` mode/phase/signal filters, built-in per-class defaults, pass/fail exit codes, and
-  check/parameter/measure diffing across any two flights (`spectra-flight diff`).
+  transition failure), and per-rotor model failure counterfactuals.
+- **Saved checks, two-log diff & CI gates**: versioned YAML check files (`checks.yaml`) with
+  `when` mode/phase/signal filters, built-in per-class defaults, check/parameter/measure diffing
+  across any two flights, and headless pass/fail exit codes in CI.
 - **Drag, power curve & aerodynamics**: multicopter EKF2 drag (`EKF2_BCOEF_X/Y`,
   `EKF2_MCOEF`) + tilt cross-check, steady-level electric power curve (best-endurance &
   best-range speeds), axial vertical drag, and fixed-wing glide ratio & parabolic drag polar.
 - **Physical vehicle model, validation & export**: identifies multicopter, fixed-wing, and
-  unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights
-  (`validate` / `analyze --model`); exports to **PX4 SIH**, **Gazebo**, and **MATLAB /
-  Simulink** (`--to matlab`) with provenance manifests; and renders standalone offline **HTML
-  reports** (`spectra-flight report` / `analyze --html`).
+  unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights; exports to
+  **PX4 SIH**, **Gazebo**, and **MATLAB / Simulink** with provenance manifests; and renders
+  standalone offline **HTML reports**.
 
 ---
 
 ## Quick start
 
-### Install
+### 1. Install the desktop app
 
-| Component | Linux (Ubuntu 22.04 / 24.04) | Windows / macOS |
+| Platform | Command | Notes |
 |---|---|---|
-| Engine & CLI (`spectra-flight`) | `pip install spectra-flight` | `pip install spectra-flight` |
-| Desktop app (`spectra-flight-app`) | `pip install "spectra-flight[app]"` | `pip install "spectra-flight[app]"` + built Spectra checkout (`SPECTRA_ROOT`) |
+| **Linux (Ubuntu 22.04 / 24.04)** | `pip install "spectra-flight[app]"` | Out of the box (`spectra-plot>=0.4.2` bundles `libspectra_embed.so`) |
+| **Windows / macOS** | `pip install "spectra-flight[app]"` | Point `SPECTRA_ROOT` at a built [Spectra](https://github.com/danlil240/Spectra) checkout (default: `../Spectra`) |
+| **Headless CLI / CI only** | `pip install spectra-flight` | Engine + CLI only (`numpy`, `scipy`, `pyulog`, `pyyaml`); no Qt or Spectra needed |
 
-Requires Python 3.10+ and PX4 v1.14+ ULogs. Everything runs locally; no data leaves your
-machine.
+Requires Python 3.10+ and PX4 v1.14+ ULogs. Everything runs locally and offline; no log data
+leaves your machine.
 
-### Analyze a log and check regressions
+### 2. Launch the desktop app
 
 ```bash
-# Run built-in checks, write flight.results.json, and render a standalone HTML report
-spectra-flight analyze flight.ulg --html
-
-# Gate a flight against your vehicle's YAML check file (exit 1 on any fail)
-spectra-flight analyze flight.ulg --checks checks.yaml
-
-# Compare two flights across checks, measures, and changed PX4 parameters
-spectra-flight diff baseline.ulg candidate.ulg --fail-on-regression --html diff.html
-
-# Open the log in the Qt 6 + Spectra desktop app
+# Open the Qt 6 desktop app (or pass a .ulg file directly)
+spectra-flight-app
 spectra-flight-app flight.ulg
 ```
 
-### Identify, validate, and export a multicopter model
+Inside the app:
+
+- **Open a flight:** **File → Open...** (`Ctrl+O`) or drag and drop any `.ulg` file onto the
+  window.
+- **Inspect findings & plots:** select any finding on the left to zoom the Spectra plots to its
+  evidence window; use the **Timeline** and **Signals** docks to explore modes, VTOL phases,
+  events, and raw topics.
+- **Configure vehicle, checks & model scoring:** use **File → Checks file...**, **File → Edit
+  vehicle file...**, **File → Mass for this log...**, and **File → Model file...** (remembered
+  across sessions and cached per configuration).
+- **Export an offline HTML report:** **File → Export HTML report...** (`Ctrl+E`).
+- **Compare two flights:** **Tools → Compare two flights...** (`Ctrl+D`) to inspect check
+  regressions, measure deltas, and changed PX4 parameters, with one-click HTML/JSON export.
+- **Identify, validate & export a vehicle model:** **Tools → Identify vehicle model...**,
+  **Tools → Validate model...**, and **Tools → Export model to simulator...** (PX4 SIH, Gazebo,
+  or MATLAB / Simulink).
+- **Closed-loop replay:** **Tools → Create replay plan...** and **Tools → Compare real vs
+  simulated replay...**.
+
+### 3. Headless CLI (for CI gates & scripting)
+
+Every desktop workflow runs on the same engine from the terminal without Qt or a display:
 
 ```bash
-# Fit across one or more high-rate logs (SDLOG_PROFILE bit 4), holding out every 5th block
+# Run checks, write flight.results.json, and render a standalone HTML report
+spectra-flight analyze flight.ulg --checks checks.yaml --html
+
+# Compare two flights and fail CI on any check regression
+spectra-flight diff baseline.ulg candidate.ulg --fail-on-regression --html diff.html
+
+# Identify, validate, and export a physical vehicle model
 spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --out quad.model.yaml
-
-# Score predictions on held-out spans or unseen flights
 spectra-flight validate quad.model.yaml flight.ulg other_flight.ulg --vehicle quad.yaml
-
-# Export to PX4 Gazebo, SIH, or MATLAB/Simulink with provenance manifest
 spectra-flight export quad.model.yaml --to matlab --out export-quad-matlab/
 
 # Investigate a crash or in-flight failsafe (optionally with per-rotor model counterfactuals)
@@ -93,13 +120,13 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Documentation
 
-- [Getting started & logging](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md) — install, `SDLOG_PROFILE`, CLI reference, exit codes, and desktop app walkthrough
-- [Check files & CI gates](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/checks-and-ci.md) — YAML format, `when` filters, `min_duration_s`, and CI gate examples
-- [Crash investigation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/crash-investigation.md) — onset backtracking, pre-incident timeline, suspects (including fixed-wing stall/pitot), and `--model` per-rotor counterfactuals
-- [Fixed-wing analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/fixed-wing.md) — airspeed & stall margin, TECS tuning, `FW_*` limits, glide & drag polar, rotational derivative ID, hold-out validation, and Gazebo/SIH export
-- [VTOL flight analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/vtol.md) — hover/transition/cruise split across standard (quadplane), tiltrotor, and tailsitter frames, transition quality, `when: phase == ...` checks, VTOL crash investigation, unified hover+cruise physical model ID, hold-out validation, and Gazebo/SIH export
-- [Drag, vehicle model & validation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/drag-and-model.md) — vehicle data file, EKF2 drag proposals, closed-loop model ID, and hold-out grades
-- [Export, replay & compare](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/export-and-replay.md) — SIH & Gazebo exports, manifests, nominal mass, closed-loop replay, and exporter plug-ins
+- [Getting started & desktop app guide](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md) — install, `SDLOG_PROFILE`, desktop app walkthrough, and headless CLI reference
+- [Check files & CI gates](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/checks-and-ci.md) — YAML format, `when` filters, `min_duration_s`, desktop check selection, and CI gate examples
+- [Crash investigation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/crash-investigation.md) — onset backtracking, pre-incident timeline, suspects (including fixed-wing stall/pitot), and model counterfactuals
+- [Fixed-wing analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/fixed-wing.md) — airspeed & stall margin, TECS tuning, `FW_*` limits, glide & drag polar, rotational derivative ID, hold-out validation, and Gazebo/SIH/MATLAB export
+- [VTOL flight analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/vtol.md) — hover/transition/cruise split across standard (quadplane), tiltrotor, and tailsitter frames, transition quality, `when: phase == ...` checks, VTOL crash investigation, unified hover+cruise physical model ID, hold-out validation, and simulator export
+- [Drag, vehicle model & validation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/drag-and-model.md) — vehicle data file & form editor, EKF2 drag proposals, power curve, vertical drag, closed-loop model ID, and hold-out grades
+- [Export, replay & compare](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/export-and-replay.md) — SIH, Gazebo & MATLAB exports, manifests, nominal mass, closed-loop replay, and exporter plug-ins
 - [Examples: CI pipeline](https://github.com/danlil240/spectra-flight/blob/main/examples/pipeline/README.md) & [PX4 SITL gate](https://github.com/danlil240/spectra-flight/blob/main/examples/sitl-gate/README.md)
 - [Design doc](https://github.com/danlil240/spectra-flight/blob/main/docs/design/design.md), [physics model](https://github.com/danlil240/spectra-flight/blob/main/docs/design/physics-model.md), and [Changelog](https://github.com/danlil240/spectra-flight/blob/main/CHANGELOG.md)
 
@@ -107,7 +134,9 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Current status & known limits
 
-`0.2.0` expands `spectra-flight` across multicopters, fixed-wing aircraft, and VTOLs:
+`0.2.0` expands `spectra-flight` across multicopters, fixed-wing aircraft, and VTOLs, with all
+core analysis, reporting, diff, model-ID, validation, export, and replay workflows available in
+both the Qt 6 desktop app and the headless CLI:
 
 - **Proven:** end-to-end model identification, hold-out validation, export, and closed-loop
   replay are verified on simulated vehicles in PX4 v1.15.4 SIH and Gazebo (`gz_x500`); four
@@ -117,13 +146,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
   still open. If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick
   doublets and climbs that you can share publicly, open an issue—it helps directly.
 - **Not yet implemented:** VTOL transition fitting, Sphera exporter (private plug-in), and
-  ground/water/helicopter classes. Multicopters cover the full drag suite (horizontal EKF2
-  drag, power curve with best-endurance/best-range speeds, and axial vertical drag);
-  fixed-wing and VTOL logs (standard/quadplane, tiltrotor, tailsitter) support full analysis,
-  physical model ID, hold-out validation, and simulator export to **PX4 SIH**, **Gazebo**, and
-  **MATLAB / Simulink** (`--to matlab`); any `.results.json` exports to a standalone offline
-  **HTML report** (`spectra-flight report` / `analyze --html`), and any two flights can be
-  compared check-by-check and parameter-by-parameter with `spectra-flight diff`.
+  ground/water/helicopter classes.
 - **Desktop app platforms:** Linux wheels of `spectra-plot>=0.4.2` bundle `libspectra_embed.so`
   out of the box. Windows and macOS GUI support follows Spectra's own wheel builds.
 

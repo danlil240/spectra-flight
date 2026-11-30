@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "spectra-flight"
 dynamic = ["version"]
-description = "PX4 flight log analysis: saved checks, findings with evidence, and an identified vehicle model"
+description = "Offline Qt 6 desktop app (with headless CLI) for PX4 flight log analysis, regression checks, crash investigation, and physical vehicle-model identification"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Daniel Lilintal" }]

@@ -1,9 +1,24 @@
 # Export, replay & compare (multicopter)
 
-`spectra-flight` exports a version 2 model file to PX4 simulators with a full provenance
-manifest, builds setpoint replay plans from any flight log, and compares a real log against
-its closed-loop simulated replay. The engine itself never starts Docker or a simulator;
+`spectra-flight` exports a version 2 model file to PX4 simulators and MATLAB / Simulink with a
+full provenance manifest, builds setpoint replay plans from any flight log, and compares a real
+log against its closed-loop simulated replay. All three workflows are built directly into the
+desktop app under the **Tools** menu, and also run headlessly from the CLI. The engine itself
+never starts Docker or a simulator;
 [`examples/sitl-gate/`](../../examples/sitl-gate/README.md) runs real PX4 v1.15.4 in the loop.
+
+### In the desktop app (`spectra-flight-app`)
+
+- **Export a model:** **Tools → Export model to simulator...** — choose the model YAML, pick a
+  target (`gazebo`, `matlab`, `sih`, or any installed plug-in), choose an output folder, and
+  review the generated files and provenance notes (with an **Open export folder** shortcut).
+- **Create a replay plan:** **Tools → Create replay plan...** — select the real `.ulg` log,
+  target simulator, segment length, and output folder to generate `plan.json` and
+  `controller.params`.
+- **Compare real vs simulated replay:** **Tools → Compare real vs simulated replay...** — select
+  the real log, simulated replay log, and `plan.json` to inspect the segment-by-segment verdict.
+
+### Headless CLI (CI & scripting)
 
 ```bash
 spectra-flight export MODEL.yaml --to sih|gazebo|matlab --out EXPORT/ \

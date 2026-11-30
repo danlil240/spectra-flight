@@ -1,13 +1,16 @@
 # Check files & CI gates
 
 Every warning and failure threshold in `spectra-flight` lives in a YAML check file rather than
-hard-coded constants. A built-in default set runs automatically; passing `--checks FILE`
-tightens, relaxes, or adds vehicle-specific limits and gates CI pipelines through exit code `1`.
+hard-coded constants. A built-in default set runs automatically whenever you open a log in the
+desktop app (`spectra-flight-app`). Select your own file with **File → Checks file...** in the
+desktop app (remembered across sessions, with results cached per check file), or pass
+`--checks FILE` on the headless CLI to gate CI pipelines through exit code `1`.
 
 ## Check file format
 
-Keep a `checks.yaml` beside your airframe's parameters and run
-`spectra-flight analyze flight.ulg --checks checks.yaml`:
+Keep a `checks.yaml` beside your airframe's parameters, load it via **File → Checks file...** in
+`spectra-flight-app` (or compare flights against it via **Tools → Compare two flights...**), or
+run `spectra-flight analyze flight.ulg --checks checks.yaml` in CI:
 
 ```yaml
 vehicle: quad_x500        # optional, shown in the report

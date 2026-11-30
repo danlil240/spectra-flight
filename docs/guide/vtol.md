@@ -9,6 +9,21 @@
 
 ## Quick start
 
+### In the desktop app (`spectra-flight-app`)
+
+1. Open any VTOL `.ulg` via **File → Open...** (`Ctrl+O`) or drag and drop onto the window.
+   The **Timeline** dock highlights hover, transition, and cruise phases, and the **Findings**
+   panel splits hover (`hover.*`), transition, and cruise (`cruise.*`) results with linked
+   Spectra plots (including rotated cruise plots for tailsitters).
+2. *(Optional)* Add mass, reference areas, and wing geometry via **File → Edit vehicle file...**
+   (or **File → Vehicle file...** with a `vtol.yaml`) to compute cruise $C_{D0}$/$k$/Oswald $e$
+   and hover $C_d A$.
+3. Use **Tools → Identify vehicle model...**, **Tools → Validate model...**, and **Tools →
+   Export model to simulator...** to fit, validate, and export a unified hover + cruise VTOL
+   model to Gazebo, PX4 SIH, or MATLAB / Simulink.
+
+### Headless CLI (CI & scripting)
+
 ```bash
 # Analyze a VTOL ULog (summary, hover MC tuning/drag, cruise FW tuning/TECS/polar, transitions, crash)
 spectra-flight analyze vtol.ulg

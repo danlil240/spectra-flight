@@ -24,6 +24,7 @@ from spectra_flight.app.plot_panel import PlotView
 from spectra_flight.app.window_docks import DocksMixin
 from spectra_flight.app.window_model import ModelMixin
 from spectra_flight.app.window_tasks import TasksMixin
+from spectra_flight.app.window_tools import ToolsMixin
 from spectra_flight.app.window_vehicle import VehicleMixin, vehicle_status
 from spectra_flight.app.worker import AnalysisWorker
 from spectra_flight.engine.results import (
@@ -40,7 +41,7 @@ _CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the buil
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
-class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
+class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, QMainWindow):
     """Open a log, list its findings, show a finding's plots at its time window.
 
     Attributes for the docks and tools built on top of this window: `plot_view`,
@@ -63,6 +64,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
         self._checks_path: Path | None = Path(stored) if stored else None
         self._init_vehicle()
         self._init_model()
+        self._init_tools()
         self._tasks: dict[int, tuple] = {}  # tag -> (task, on_done, on_failed, on_finish)
         self._task_counter = 0
         self._open_generation = 0
@@ -96,6 +98,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
 
         self._build_menus()
         self._build_docks()
+        self._build_tool_actions(self.tools_menu, self.tools_toolbar)
         self._wire_docks()
         self.findings_panel.finding_selected.connect(self.show_finding)
         self.setAcceptDrops(True)
@@ -114,6 +117,8 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
         self.reanalyse_action.setEnabled(False)  # until a log has been opened
         self.reanalyse_action.triggered.connect(self.reanalyse)
         file_menu.addAction(self.reanalyse_action)
+        file_menu.addSeparator()
+        self._build_report_action(file_menu)
         file_menu.addSeparator()
         self.checks_action = QAction("&Checks file...", self)
         self.checks_action.triggered.connect(self._choose_checks)
@@ -234,10 +239,12 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
         results = read_results(json_path)
         derived = read_derived(json_path)
         self._plot_request += 1
+        self._results_path = Path(json_path)
         self.results, self.log, self._derived = results, log, derived
         self.plot_view.clear()
         self.findings_panel.set_results(results)
         self._progress.hide()
+        self._update_results_actions()
         name = Path(results.log.get("path") or "").name
         if name:
             self.setWindowTitle(f"{name} - spectra-flight")
@@ -254,12 +261,14 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, QMainWindow):
 
     def _reset_views(self) -> None:
         self._plot_request += 1
+        self._results_path = None
         self.results, self.log, self._derived = None, None, {}
         self.plot_view.clear()
         self.findings_panel.clear()
         self.timeline.clear()
         self.signal_browser.set_log(None)
         self._update_px4_action()
+        self._update_results_actions()
 
     def _show_message(self, text: str) -> None:
         self._message.setText(text)

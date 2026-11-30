@@ -1,22 +1,18 @@
-# Getting started & logging
+# Getting started & desktop app guide
 
-This guide covers installing `spectra-flight`, configuring PX4 logging for tuning and model
-identification, running the command line, and using the desktop app.
+`spectra-flight` is a **Qt 6 desktop application** (`spectra-flight-app`) powered by
+[Spectra](https://github.com/danlil240/Spectra) for offline PX4 flight log analysis, regression
+checking, crash investigation, and physical vehicle-model identification. The underlying engine
+also exposes a headless CLI (`spectra-flight`) for CI gates and automated batch pipelines.
+
+This guide covers installing the desktop app, configuring PX4 logging, using every workflow in
+the GUI, and running the headless CLI companion.
 
 ## Installation
 
-### Command-line engine (Linux, Windows, macOS)
-
-Requires Python 3.10 or later:
-
-```bash
-pip install spectra-flight
-```
-
-This installs the `spectra-flight` command (engine and CLI) with only `numpy`, `scipy`,
-`pyulog`, and `pyyaml`. Everything runs locally and offline; no log leaves the machine.
-
 ### Desktop app (`spectra-flight-app`)
+
+Requires Python 3.10 or later. Everything runs locally and offline; no log leaves the machine.
 
 **Linux (Ubuntu 22.04 / 24.04 — out of the box):**
 
@@ -24,7 +20,7 @@ This installs the `spectra-flight` command (engine and CLI) with only `numpy`, `
 pip install "spectra-flight[app]"
 ```
 
-On Linux, the `app` extra pulls PySide6, `flatbuffers`, and `spectra-plot>=0.4.2`, whose wheel
+On Linux, the `app` extra installs PySide6, `flatbuffers`, and `spectra-plot>=0.4.2`, whose wheel
 bundles `libspectra_embed.so`.
 
 **Windows / macOS (from a Spectra source checkout):**
@@ -36,6 +32,86 @@ the Python dependencies with `pip install "spectra-flight[app]"`, build
 `<root>/build-win/spectra_embed.dll` on Windows or `<root>/build/libspectra_embed.so` on
 Linux/macOS; or set `SPECTRA_EMBED_LIB` to the library file directly). If Spectra cannot be
 located, the app shows every path it tried and exits with code 3.
+
+### Headless CLI / CI engine only (`spectra-flight`)
+
+For CI runners or servers without a GUI:
+
+```bash
+pip install spectra-flight
+```
+
+This installs the `spectra-flight` command with only `numpy`, `scipy`, `pyulog`, and `pyyaml`.
+
+---
+
+## Using the desktop app (`spectra-flight-app`)
+
+Launch the desktop app from a terminal or application shortcut (optionally passing a `.ulg` file):
+
+```bash
+spectra-flight-app
+spectra-flight-app flight.ulg
+```
+
+Open a `.ulg` via **File → Open...** (`Ctrl+O`) or drag and drop a `.ulg` file directly onto
+the window. Analysis runs in a background worker process so the UI stays responsive even on
+large high-rate logs.
+
+### Main workspace
+
+- **Findings panel (left):** grouped by analysis job (`Summary`, `Tuning`, `Crash`, `Commands`,
+  `Drag`, `Model`, `Validation`), with failures first and crash findings in investigation order.
+  Clicking any finding jumps every Spectra plot to its evidence signals and time window.
+- **Plot area (center):** embedded hardware-accelerated Spectra plots with linked time axes,
+  smooth zooming on high-rate logs, highlighted finding windows, and step-response, spectrum,
+  and airspeed-polar views. Press `Ctrl+Home` (**View → Whole flight**) to zoom back out.
+- **Timeline dock (bottom):** flight modes, VTOL hover/transition/cruise phases, events, and
+  deduplicated log messages; clicking or selecting a span moves all plots.
+- **Signals dock (right):** searchable raw ULog signal browser that loads topics lazily on a
+  background thread to overlay any raw field onto the active plot.
+
+### File menu
+
+- **Open... (`Ctrl+O`)** — open and analyse a PX4 `.ulg` flight log.
+- **Re-analyse (`F5`)** — bypass the per-user results cache and re-run analysis.
+- **Export HTML report... (`Ctrl+E`)** — write a self-contained offline HTML report (summary
+  cards, timeline, findings, checks, `param set` proposals, and embedded vector SVG plots) and
+  optionally open it in your browser.
+- **Checks file...** / **Use default checks** — choose a custom YAML checks file (remembered
+  across sessions; results cached per check file).
+- **Vehicle file...** / **Edit vehicle file...** / **No vehicle file** — open or edit your
+  vehicle's physical data YAML in a guided form with live validation (warns before overwriting
+  comments in a hand-written file).
+- **Mass for this log...** — per-log take-off mass override, remembered per log path.
+- **Model file...** / **No model file** — score every opened log against an identified vehicle
+  model, showing the `Validation` job's findings, measured-vs-predicted plots, and crash
+  per-rotor counterfactuals.
+
+### Tools menu & toolbar
+
+- **Compare two flights... (`Ctrl+D`)** — compare any two `.ulg` or `.results.json` files across
+  checks, findings, catalogue measures, and changed PX4 parameters, with job/changed-only
+  filters and one-click HTML and JSON export.
+- **Identify vehicle model...** — fit a physical multicopter, fixed-wing, or VTOL model across
+  one or more logs with optional block or whole-log hold-outs, inspect identified coefficients
+  and grades in a table, and optionally load the new model straight into the main window.
+- **Validate model...** — score a model file across held-out spans or unseen flights and view
+  the pooled axis-by-regime table while writing `<model>.validation.json`.
+- **Export model to simulator...** — export a model file to **PX4 SIH**, **Gazebo**, **MATLAB /
+  Simulink**, or any installed exporter plug-in, reviewing the provenance manifest notes and
+  opening the output folder directly.
+- **Create replay plan...** — build a closed-loop simulator replay plan (`plan.json` and
+  `controller.params`) from the open flight.
+- **Compare real vs simulated replay...** — compare a real flight log against its simulated
+  replay log using `plan.json`.
+- **Open in spectra-px4** — hand the open `.ulg` log off to `spectra-px4` for free-form signal
+  exploration.
+
+Results are cached per user (keyed by log file name, size, modification time, check file,
+vehicle file, mass override, model file, and engine version), making reopening a log instant.
+
+---
 
 ## Logging for tuning and system identification
 
@@ -58,44 +134,41 @@ Practical tips:
   times per flight. Analyses require unbroken stretches (1.5 s for a rate step, 1 s for a
   spectrum), so check the **Dropped log samples** finding if results come back unmeasured.
 
-## What `analyze` measures
+---
 
-- **Flight summary** (all vehicles): vehicle class, firmware and hardware, flight time,
-  distance, maximum speed/altitude/tilt, battery used across all packs and lowest voltage,
-  plus health findings for vibration, accelerometer clipping, estimator resets, GPS quality,
-  RC and data-link losses, logging dropouts, and parameters changed from default. Repeated
-  text log messages collapse into one timeline event with a count.
-- **PID tuning** (multicopters): tracking error for rate, attitude, velocity, and position
-  loops; oscillation peaks in body rates and motor commands; time spent at motor, torque, and
-  integrator limits; gyro noise before and after filtering; and step responses (rise time,
-  overshoot, delay, spread, and fitted curve):
-  - *Attitude:* works from ordinary stabilized flight with stick input.
-  - *Rate:* in Stabilized and Altitude modes, the rate setpoint is driven by the attitude
-    loop reacting to motion, so the response is separated through the pilot's stick
-    (`rate.<axis>.step_instrument`); Acro provides a direct rate setpoint. In Position mode
-    and missions the setpoint is used directly (biased) and is usually refused.
-  - *Velocity and position:* rarely excited cleanly in ordinary flights.
-  - Refused measures produce no number and explain why (too little input, weak stick
-    explanation, low sample rate, closed loop, poor fit, dropouts, or disagreeing windows).
-  - Note: the measure `<loop>.<axis>.overshoot` is a fraction of `<loop>.<axis>.step_gain`;
-    the finding displays the same value in `%`.
-- **Commands** (all vehicles for command/mode checks; multicopters for setpoint response and
-  limits): flight commands against acknowledgements (accepted, refused, unanswered, response
-  time), time in the air not in the requested mode (failsafes), position/altitude/velocity
-  setpoint tracking (RMS, worst moment, RMS per mode), offboard setpoint stream rate/gaps/
-  jumps, and speed, tilt, climb rate, descent rate, and horizontal acceleration against the
-  vehicle's own `MPC_*` parameters. Acro and Offboard are excluded from `MPC_*` limits.
-- **Drag** (multicopters): EKF2 ballistic and momentum drag coefficients (`EKF2_BCOEF_X`,
-  `EKF2_BCOEF_Y`, `EKF2_MCOEF`), wind, tilt cross-check, and copy-paste `param set` proposals.
-  See [Drag & vehicle model](drag-and-model.md).
-- **Vehicle model & validation** (multicopters): reduced-form physical model per log or across
-  multiple logs, plus hold-out scoring with `--model`. See
-  [Drag & vehicle model](drag-and-model.md).
+## What analysis measures
 
-Logs from fixed-wing and VTOL vehicles currently get the flight summary and vehicle-generic
-command checks; multicopter-only analyzers report themselves as not applicable (never as pass).
+`spectra-flight` automatically detects **multicopter**, **fixed-wing**, and **VTOL** (standard
+quadplane, tiltrotor, tailsitter) vehicles and adapts every job accordingly:
 
-## Command-line reference
+- **Flight summary** *(all vehicles)*: vehicle class, firmware and hardware, flight time,
+  distance, maximum speed/altitude/tilt, airspeed & stall margin (fixed-wing/VTOL), battery used
+  across all packs and lowest voltage, plus health findings for vibration, accelerometer
+  clipping, estimator resets, GPS quality, RC and data-link losses, logging dropouts, and
+  parameters changed from default.
+- **PID & TECS tuning** *(multicopters, fixed-wing & VTOL)*: tracking error for rate, attitude,
+  velocity, position, and fixed-wing TECS loops; oscillation peaks in body rates, motors, and
+  control surfaces; saturation and integrator limits; pre-/post-filter gyro noise spectra;
+  closed-loop step responses; and VTOL hover/transition/cruise phase splitting.
+- **Crash investigation** *(all vehicles)*: two-stage onset backtracking, pre-incident timeline,
+  9 ranked evidence-backed suspects (including fixed-wing stall/pitot and VTOL transition
+  failure), and per-rotor model counterfactuals when a model file is active.
+- **Commands** *(all vehicles)*: flight commands against acknowledgements, failsafe mode
+  mismatches, position/altitude/velocity/TECS setpoint tracking, offboard setpoint stream
+  health, and vehicle-class limits (`MPC_*` or `FW_*`).
+- **Drag & aerodynamics**: multicopter EKF2 horizontal drag proposals (`EKF2_BCOEF_X/Y`,
+  `EKF2_MCOEF`), steady-level power curve (best endurance & best range speeds), axial vertical
+  drag, and fixed-wing / VTOL cruise glide ratio & parabolic drag polar.
+- **Vehicle model & validation**: reduced-form physical model identification (multicopter,
+  fixed-wing, and unified VTOL) plus hold-out scoring. See [Drag & vehicle model](drag-and-model.md),
+  [Fixed-wing](fixed-wing.md), and [VTOL](vtol.md).
+
+---
+
+## Headless CLI reference (CI & automation)
+
+Every desktop workflow is also available headlessly through `spectra-flight` for CI pipelines
+and scripting:
 
 ```bash
 spectra-flight analyze LOG [--checks FILE] [--out DIR] [--vehicle FILE] [--mass-kg KG]
@@ -104,6 +177,7 @@ spectra-flight report RESULTS.results.json [--out FILE.html] [--log LOG] [--no-p
 spectra-flight diff BASELINE CANDIDATE [--checks FILE] [--vehicle FILE] [--mass-kg KG]
                     [--job JOB] [--changed-only] [--out FILE.json] [--html FILE.html]
                     [--fail-on-regression] [--quiet]
+spectra-flight crash LOG [--model FILE] [--vehicle FILE] [--mass-kg KG] [--out DIR] [--quiet]
 spectra-flight measures [LOG]
 spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
                      [--holdout-every N] [--holdout-log LOG ...] [--quiet]
@@ -117,43 +191,13 @@ spectra-flight compare REAL SIM --plan PLAN.json [--out FILE] [--quiet]
 `analyze` prints a summary and findings table and writes `<log name>.results.json` (plus
 `<log name>.results.derived.npz` when derived signals exist) into `DIR` (default: the log's
 directory). `--quiet` prints only the output path; `--progress-json` streams JSON progress
-lines ending with `{"done": path}` (used by the desktop app).
+lines ending with `{"done": path}` (used internally by the desktop app).
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Completed; no check of level `fail` was broken (or files written for `model`, `validate`, `export`, `replay-plan`, `compare`) |
-| `1` | Analysis finished and at least one finding has level `fail` |
+| `1` | Analysis finished and at least one finding has level `fail` (or regression found in `diff --fail-on-regression`) |
 | `2` | Usage or input error (missing/unreadable log, invalid YAML file, unusable model or target) |
 | `3` | Internal error (or missing Spectra embed library in `spectra-flight-app`) |
-
-## Desktop app (`spectra-flight-app`)
-
-```bash
-spectra-flight-app [LOG]
-```
-
-Open a `.ulg` via the command line, **File > Open** (`Ctrl+O`), or drag-and-drop onto the
-window. Analysis runs in a separate worker process so the UI stays responsive.
-
-- **Findings panel (left):** grouped by job, failures first. Clicking a finding jumps every
-  Spectra plot to its evidence signals and time window.
-- **Plot area (center):** embedded Spectra plots with linked time axes, smooth zooming on
-  high-rate logs, and step-response/spectrum views.
-- **Timeline & signal browser docks:** flight modes, events, and deduplicated log messages
-  (clicking jumps all plots), plus a signal browser to overlay any raw logged field.
-- **File menu configuration:**
-  - **Checks file...** / **Use default checks** — remembered across sessions; results cached
-    per check file.
-  - **Vehicle file...** / **Edit vehicle file...** / **No vehicle file** — form editor with
-    live unit/range validation matching `--vehicle` (warns before overwriting comments in a
-    hand-written file).
-  - **Mass for this log...** — per-log take-off mass override (`--mass-kg`), remembered per
-    log path.
-  - **Model file...** / **No model file** — scores every opened log with `--model`, showing
-    the `validation` job's findings and measured-vs-predicted plots.
-  - **Re-analyse (`F5`)** — bypasses the per-user results cache.
-
-Results are cached per user (keyed by log file name, size, modification time, check file,
-vehicle file, mass override, model file, and engine version), making reopening a log instant.

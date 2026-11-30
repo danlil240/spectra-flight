@@ -8,6 +8,20 @@ and crash investigation — to airplane physics.
 
 ## Quick start
 
+### In the desktop app (`spectra-flight-app`)
+
+1. Open any fixed-wing `.ulg` via **File → Open...** (`Ctrl+O`) or drag and drop onto the window.
+   Summary, rate/attitude/TECS tuning, `FW_*` limits, mass-free glide polar, and stall/crash
+   findings appear automatically with linked Spectra plots.
+2. *(Optional)* Add mass and wing geometry via **File → Edit vehicle file...** (or **File →
+   Vehicle file...** with a `plane.yaml`) to compute $C_{D0}$, induced drag factor $k$, and
+   Oswald efficiency $e$.
+3. Use **Tools → Identify vehicle model...**, **Tools → Validate model...**, and **Tools →
+   Export model to simulator...** to fit, validate, and export your airplane model to Gazebo,
+   PX4 SIH, or MATLAB / Simulink.
+
+### Headless CLI (CI & scripting)
+
 ```bash
 # Analyze a fixed-wing ULog (summary, rate/attitude/TECS tuning, FW_* limits, glide polar, crash)
 spectra-flight analyze plane.ulg

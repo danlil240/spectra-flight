@@ -9,9 +9,12 @@
    rate damping, and inertia, plus hold-out validation (`spectra-flight validate` /
    `analyze --model`).
 
-## Vehicle data file (`--vehicle`)
+## Vehicle data file (`File → Edit vehicle file...` / `--vehicle`)
 
-Physical quantities not stored in a ULog live in one optional YAML file per vehicle:
+Physical quantities not stored in a ULog live in one optional YAML file per vehicle. In
+`spectra-flight-app`, create or edit it with **File → Edit vehicle file...** (guided form with
+units and live validation) and choose it via **File → Vehicle file...**; set a single flight's
+take-off mass with **File → Mass for this log...** (headless CLI: `--vehicle` / `--mass-kg`).
 
 ```yaml
 vehicle: quad_x500
@@ -42,6 +45,10 @@ any missing field next to uncomputed values. `--mass-kg` overrides `mass_kg` for
 ---
 
 ## Drag (multicopter)
+
+In `spectra-flight-app`, open the log (**File → Open...**) with your vehicle file selected
+(**File → Vehicle file...**) and click any finding under **Drag** to inspect the fitted curves
+and proposed EKF2 parameters. Headless CLI equivalent:
 
 ```bash
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
@@ -121,6 +128,13 @@ under `hover.*`.
 
 ## Vehicle model (multicopter)
 
+In `spectra-flight-app`, single-log model findings appear automatically under **Model** when you
+open a log. To fit a full-rate, multi-log model file (with block or whole-log hold-outs), open
+**Tools → Identify vehicle model...**, add your training logs, configure hold-outs, and click
+**Identify model** (it can also load the resulting model straight into the main window).
+
+Headless CLI equivalent:
+
 ```bash
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] [--mass-kg KG]
@@ -199,6 +213,15 @@ inflow, ground effect, gyroscopic coupling, products of inertia, battery sag dyn
 ---
 
 ## Hold-out validation (multicopter)
+
+In `spectra-flight-app`:
+- **Single flight (with interactive plots):** choose **File → Model file...** to score the open
+  log and inspect the **Validation** job's findings and measured-vs-predicted Spectra plots.
+- **Pooled multi-log validation:** open **Tools → Validate model...**, pick the model YAML and
+  evaluation logs, and view the pooled axis-by-regime table (also writes `MODEL.validation.json`
+  beside the model so simulator exports record the validation grades).
+
+Headless CLI equivalent:
 
 ```bash
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] \

@@ -13,9 +13,22 @@ every finding directly to its underlying signals and Spectra evidence plots.
 
 ## Quick start
 
-Crash investigation runs automatically during `spectra-flight analyze` (on clean flights it emits
-a single `pass` finding: *"No crash or loss of control detected"*). For a dedicated terminal
-report, use the `crash` subcommand:
+### In the desktop app (`spectra-flight-app`)
+
+Crash investigation runs automatically whenever you open a `.ulg` in `spectra-flight-app` (on
+clean flights it shows a single `pass` finding: *"No crash or loss of control detected"*):
+
+1. Open the flight via **File → Open...** (`Ctrl+O`) or drag and drop the `.ulg` onto the window.
+2. *(Optional, multicopters)* Select your vehicle's model via **File → Model file...** to enable
+   physical residual checks and per-rotor failure counterfactuals.
+3. Expand the **Crash** group in the Findings panel. Findings are sorted in investigation order:
+   **Onset** → **Ranked suspects** → **Pre-incident timeline** → **Ruled out / Not checked**.
+   Clicking any suspect jumps the embedded Spectra plots straight to its evidence window.
+4. Use **File → Export HTML report...** (`Ctrl+E`) to share a standalone offline incident report.
+
+### Headless CLI (terminal / CI)
+
+For a fast terminal-only crash report without launching the GUI:
 
 ```bash
 # Fast crash-only report (loads only crash-relevant topics)
@@ -23,15 +36,7 @@ spectra-flight crash flight.ulg
 
 # Add a validated vehicle model for physical residual and per-rotor failure counterfactuals
 spectra-flight crash flight.ulg --model quad.model.yaml
-
-# Save <stem>.results.json + .derived.npz to inspect plots in the desktop app
-spectra-flight crash flight.ulg --model quad.model.yaml --out results/
-spectra-flight-app flight.ulg
 ```
-
-In `spectra-flight-app`, the **Crash** group sorts findings in investigation order:
-**Onset** → **Ranked suspects** → **Pre-incident timeline** → **Ruled out / Not checked**.
-Clicking any suspect jumps embedded Spectra plots straight to its evidence window.
 
 ---
 
