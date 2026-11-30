@@ -118,11 +118,16 @@ def _fw_view(
         fw_co["mass"] = Coefficient(float(mass_override), "kg", "n/a", "default", None, "shared")
     if inertia_override is not None:
         for idx, key in enumerate(("inertia_xx", "inertia_yy", "inertia_zz")):
-            if fw_co[key].value is None:
-                val = float(inertia_override[idx])
-                g = inertia_grades[idx]
-                src = "identified" if g in ("A", "B", "C") else "default"
-                fw_co[key] = Coefficient(val, "kg m^2", g, src, None, "from hover identification")
+            val = float(inertia_override[idx])
+            g = inertia_grades[idx]
+            orig = fw_co[key]
+            if g in ("A", "B", "C"):
+                src = "identified"
+            elif orig.source == "measured":
+                src = "measured"
+            else:
+                src = "default"
+            fw_co[key] = Coefficient(val, "kg m^2", g, src, None, "from hover rigid-body frame")
     return dataclasses.replace(model, type="fixed_wing", geometry=fw_geo, coefficients=fw_co)
 
 

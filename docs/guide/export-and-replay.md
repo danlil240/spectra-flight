@@ -6,7 +6,7 @@ its closed-loop simulated replay. The engine itself never starts Docker or a sim
 [`examples/sitl-gate/`](../../examples/sitl-gate/README.md) runs real PX4 v1.15.4 in the loop.
 
 ```bash
-spectra-flight export MODEL.yaml --to sih|gazebo --out EXPORT/ \
+spectra-flight export MODEL.yaml --to sih|gazebo|matlab --out EXPORT/ \
                       [--mass-kg KG] [--thr-mdl-fac F] [--name NAME] [--list] [--quiet]
 spectra-flight replay-plan LOG --to sih|gazebo --out PLAN/ \
                            [--segment-s S] [--max-s S] [--quiet]
@@ -20,7 +20,7 @@ non-zero exit code), `2` unusable input/model/target, `3` internal error.
 
 ## Exporting a model (`spectra-flight export`)
 
-`export --list` prints every registered target (`gazebo`, `sih`, plus any installed third-party
+`export --list` prints every registered target (`gazebo`, `matlab`, `sih`, plus any installed third-party
 plug-ins). Running `export` writes the simulator files alongside `manifest.json` and
 `MANIFEST.md`, documenting:
 
@@ -67,6 +67,18 @@ mixed with a nominal mass.
   separate spin-up/spin-down times, transport delay as a delay, voltage effect, and thrust
   curve beyond `THR_MDL_FAC` (Gazebo idle speed taken as `0`). Assumes `maxRotVelocity`
   1000 rad/s.
+
+**MATLAB / Simulink (`--to matlab`, R2020b+ / GNU Octave, multicopter, fixed-wing & VTOL):**
+- Writes `<name>_params.m` (SI parameter struct `p` with provenance), `<name>_dynamics.m`
+  (`%#codegen` 6-DOF rigid-body dynamics in NED / body FRD), `build_<name>_simulink.m`
+  (programmatic Simulink `.slx` reference-model builder wiring a MATLAB Function block and
+  state Integrator), `simulate_<name>.m` (5 s `ode45` trim check), and `README.md`.
+- Preserves the exact thrust curve `a`, EKF2 blended body drag + momentum drag + vertical
+  drag, per-axis rotational damping, fixed-wing drag polar & rotational derivatives, and
+  VTOL hover/cruise models (including the tailsitter 90° body-frame rotation).
+- *Dropped:* pure transport delay folded into first-order `lag_s`, battery discharge/voltage
+  sag dynamics (exponent `c` is exported in `p`), fixed-wing post-stall nonlinearity and
+  `C_Y(beta)`, and VTOL transition aerodynamics beyond linear hover/cruise blending.
 
 ### Example SIH export output
 

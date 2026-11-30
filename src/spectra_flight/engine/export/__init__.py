@@ -29,7 +29,8 @@ EXPORT_FORMAT, EXPORT_VERSION = "spectra-flight-export", 2
 _VERSION_1_FILES = ("vehicle.params",)  # a version 1 manifest lists no files: SIH wrote this one
 ENTRY_POINT_GROUP = "spectra_flight.exporters"
 _BUILTIN = {"sih": "spectra_flight.engine.export.sih:export",
-            "gazebo": "spectra_flight.engine.export.gazebo:export"}
+            "gazebo": "spectra_flight.engine.export.gazebo:export",
+            "matlab": "spectra_flight.engine.export.matlab:export"}
 _RESERVED = ("manifest.json", "MANIFEST.md")
 NOT_VALIDATED = "not validated: no hold-out score for this model"
 

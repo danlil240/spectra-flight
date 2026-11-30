@@ -877,6 +877,13 @@ def _export_vtol(model: ModelFile, options: ExportOptions) -> Export:
         ROTOR_INERTIA_SHARE * inertia_body[1] / sy,
         ROTOR_INERTIA_SHARE * inertia_body[2] / sz,
     )
+    # Also preserve rigid-body triangle-inequality margins (I_j + I_k - I_i > 0)
+    s_axes = (sx, sy, sz)
+    for i, j, k in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        margin = inertia_body[j] + inertia_body[k] - inertia_body[i]
+        delta_s = s_axes[j] + s_axes[k] - s_axes[i]
+        if margin > 0.0 and delta_s > 0.0:
+            child_mass = min(child_mass, 0.5 * margin / delta_s)
     child_j = _own_inertia(child_mass)
     pa_x = child_mass * sx
     pa_y = child_mass * sy
