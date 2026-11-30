@@ -58,7 +58,9 @@ def without_file(default_log):
 def test_jobs_have_model_after_drag():
     assert JOBS.index("model") == JOBS.index("drag") + 1
     assert model.ANALYZER in analyzers.ALL
-    assert analyzers.ALL.index(model.ANALYZER) == analyzers.ALL.index(analyzers.drag.ANALYZER) + 1
+    assert analyzers.ALL.index(model.ANALYZER) == (
+        analyzers.ALL.index(analyzers.drag.ANALYZERS[-1]) + 1
+    )
     assert model.ANALYZER.name == "vehicle_model" and model.ANALYZER.job == "model"
     assert model.ANALYZER.vehicle_classes == ("multicopter",)
     assert all(info.selection == "flight" for info in model.MEASURES)

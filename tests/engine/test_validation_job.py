@@ -63,7 +63,7 @@ def test_the_job_and_its_analyzer():
     assert job.ANALYZER not in analyzers.ALL
     assert analyzers.WITH_MODEL == [*analyzers.ALL, job.ANALYZER]
     assert job.ANALYZER.name == "model_validation" and job.ANALYZER.job == "validation"
-    assert job.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing")
+    assert job.ANALYZER.vehicle_classes == ("multicopter", "fixed_wing", "vtol")
     assert all(info.selection == "flight" for info in job.MEASURES)
     known = analyzers.catalogue()
     assert known["validation.roll_error"][1] == "validation"

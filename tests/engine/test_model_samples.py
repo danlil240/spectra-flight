@@ -53,7 +53,7 @@ def samples(log):
 
 
 def test_package_holds_the_vehicle_model_analyzer():
-    assert [a.name for a in ANALYZERS] == ["vehicle_model"]
+    assert [a.name for a in ANALYZERS] == ["vehicle_model", "fw_vehicle_model"]
 
 
 def test_samples_lie_in_the_trimmed_air_above_the_minimum_height(log, samples):
