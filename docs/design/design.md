@@ -406,7 +406,9 @@ After the app shell, show it to a few PX4 users and ask for logs. If nobody want
 
 **Multicopter power curve & vertical drag implemented, 2026-11-30** ([design](2026-11-30-drag-power-and-vertical.md)): multi-pack steady-level electric power curve (`power_curve`) with momentum-theory fit, hover power, non-extrapolated best-endurance and best-range speeds, 95 % block-bootstrap intervals, and `x="airspeed"` plots; axial climb/descent vertical drag (`vertical_drag`) using a three-tier thrust cascade (`--model` -> `vehicle.yaml` `thrust_curve` -> joint self-fit fallback), honest resolution, `CdA_z`/`Cd_z` via `reference_area_m2.top`, and VTOL hover phase support.
 
-Later, in no fixed order: HTML report export, comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
+**Offline HTML report export implemented, 2026-11-30** ([design](2026-11-30-html-report-export.md)): standalone single-file HTML5 report (`spectra-flight report RESULTS.results.json` and `spectra-flight analyze --html`) built from `.results.json` + `.derived.npz` (+ optional `.ulg` raw topics), featuring zero external dependencies, SVG flight timeline, level-filterable findings, checks/proposals/crash/model/validation sections, and peak-preserving decimated vector SVG plots across all `PANEL_X` axes.
+
+Later, in no fixed order: comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made
 

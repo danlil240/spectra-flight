@@ -66,6 +66,7 @@ from spectra_flight.engine.replay import (
     write_plan,
 )
 from spectra_flight.engine.replay import REQUIRED_TOPICS as REPLAY_TOPICS
+from spectra_flight.engine.report import ReportError, write_html_report
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 from spectra_flight.engine.rotors import GeometryError, rotor_geometry
 from spectra_flight.engine.validation import AXES as VALIDATION_AXES
@@ -269,6 +270,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="model file (YAML, from `spectra-flight model`) to score this log against: the "
         "validation job",
     )
+    run.add_argument(
+        "--html",
+        action="store_true",
+        help="also write a standalone offline HTML report (<stem>.html) beside the results file",
+    )
     mode = run.add_mutually_exclusive_group()
     mode.add_argument("--quiet", action="store_true", help="print only the results path")
     mode.add_argument(
@@ -394,6 +400,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="optional output folder to write <stem>.results.json (+ derived signals)",
     )
     crash_cmd.add_argument("--quiet", action="store_true", help="print only the results path")
+    report_cmd = sub.add_parser(
+        "report",
+        help="render a standalone offline HTML report from a .results.json file",
+    )
+    report_cmd.add_argument("results", type=Path, help="path to the .results.json file")
+    report_cmd.add_argument(
+        "--out",
+        type=Path,
+        help="output HTML path (default: <stem>.html beside the results file)",
+    )
+    report_cmd.add_argument(
+        "--log",
+        type=Path,
+        help="optional .ulg file to plot raw topic signals (default: recorded log path if present)",
+    )
+    report_cmd.add_argument(
+        "--no-plots",
+        action="store_true",
+        help="skip SVG plot rendering for a faster summary-only report",
+    )
+    report_cmd.add_argument("--quiet", action="store_true", help="print only the HTML path")
     return parser
 
 
@@ -444,7 +471,9 @@ def _analyze(args: argparse.Namespace) -> int:
             vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
         )
         results = read_results(json_path)
-    except (OSError, InputError, CheckFileError, VehicleFileError, ModelFileError) as exc:
+        html_path = write_html_report(json_path, log_path=args.log) if args.html else None
+    except (OSError, InputError, CheckFileError, VehicleFileError, ModelFileError,
+            ReportError) as exc:
         _write(f"spectra-flight: error: {exc}", sys.stderr)
         return EXIT_USAGE
     except Exception as exc:  # anything else is a bug; keep it apart from "a finding failed"
@@ -458,6 +487,8 @@ def _analyze(args: argparse.Namespace) -> int:
     else:
         for line in format_results(results, json_path):
             _write(line)
+        if html_path is not None:
+            _write(f"HTML report: {html_path}")
     return EXIT_FAIL if results.worst_level() == "fail" else EXIT_OK
 
 
@@ -873,11 +904,32 @@ def _crash(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _report(args: argparse.Namespace) -> int:
+    try:
+        html_path = write_html_report(
+            args.results,
+            args.out,
+            log_path=args.log,
+            include_plots=not args.no_plots,
+        )
+    except (OSError, ReportError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+    if args.quiet:
+        _write(str(html_path))
+    else:
+        _write(f"HTML report written: {html_path}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
-                "crash": _crash}
+                "crash": _crash, "report": _report}
     return commands.get(args.command, _analyze)(args)
 
 
