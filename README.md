@@ -16,27 +16,29 @@ Gazebo.
 
 ---
 
-## What it does (0.1.0 — multicopters)
+## What it does (0.2.0 — multicopters, fixed-wing & VTOL)
 
 - **Flight summary & health** *(all PX4 vehicles)*: duration, distance, max speed/altitude/
-  tilt, battery use, vibration, accelerometer clipping, estimator resets, GPS quality,
-  RC/data-link losses, dropouts, and changed parameters.
-- **PID tuning** *(multicopters)*: tracking error across rate, attitude, velocity, and
-  position loops; stick-instrumented closed-loop step responses (rise time, overshoot, delay);
-  gyro and motor oscillation peaks; saturation; and pre-/post-filter gyro noise spectra.
-- **Saved checks & CI gates**: versioned YAML check files (`checks.yaml`) with `when`
-  mode/flight-condition filters, built-in defaults, and pass/fail exit codes (`0` / `1`).
-- **Drag & EKF2 proposals** *(multicopters)*: fits PX4's `EKF2_BCOEF_X`, `EKF2_BCOEF_Y`,
-  `EKF2_MCOEF`, and steady wind, grades the fit, cross-checks against tilt, and prints
-  copy-paste `param set` lines.
-- **Physical vehicle model & hold-out validation** *(multicopters)*: identifies thrust, thrust
-  curve, motor delay/lag, control effectiveness, damping, and inertia using closed-loop
-  instrumental variables and 90 % block-bootstrap intervals; scores predictions on held-out
-  spans or unseen flights (`validate` / `analyze --model`).
-- **Simulator export & closed-loop comparison** *(multicopters)*: exports models to PX4
-  v1.15.4 **SIH** and **Gazebo** (`gz-garden`) with full provenance manifests, builds attitude
-  + yaw feed-forward replay plans from any log (`replay-plan`), and compares real vs simulated
-  flights (`compare`). Extensible via Python entry points (`spectra_flight.exporters`).
+  tilt, airspeed & stall margin, battery use across packs, vibration, accelerometer clipping,
+  estimator resets, GPS quality, RC/data-link losses, dropouts, and changed parameters.
+- **PID & TECS tuning** *(multicopters, fixed-wing & VTOL)*: tracking error across rate,
+  attitude, velocity, position, and fixed-wing TECS loops; stick-instrumented closed-loop
+  step responses; gyro/motor oscillation peaks; saturation; pre-/post-filter gyro noise
+  spectra; and VTOL hover/transition/cruise phase splitting.
+- **Crash investigation** *(all vehicles)*: two-stage onset backtracking, pre-incident
+  timeline, 9 ranked evidence-backed suspects (including fixed-wing stall/pitot and VTOL
+  transition failure), and `--model` per-rotor failure counterfactuals (`spectra-flight crash`).
+- **Saved checks, CI gates & two-log diff**: versioned YAML check files (`checks.yaml`) with
+  `when` mode/phase/signal filters, built-in per-class defaults, pass/fail exit codes, and
+  check/parameter/measure diffing across any two flights (`spectra-flight diff`).
+- **Drag, power curve & aerodynamics**: multicopter EKF2 drag (`EKF2_BCOEF_X/Y`,
+  `EKF2_MCOEF`) + tilt cross-check, steady-level electric power curve (best-endurance &
+  best-range speeds), axial vertical drag, and fixed-wing glide ratio & parabolic drag polar.
+- **Physical vehicle model, validation & export**: identifies multicopter, fixed-wing, and
+  unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights
+  (`validate` / `analyze --model`); exports to **PX4 SIH**, **Gazebo**, and **MATLAB /
+  Simulink** (`--to matlab`) with provenance manifests; and renders standalone offline **HTML
+  reports** (`spectra-flight report` / `analyze --html`).
 
 ---
 
@@ -55,11 +57,14 @@ machine.
 ### Analyze a log and check regressions
 
 ```bash
-# Run built-in checks and write flight.results.json
-spectra-flight analyze flight.ulg
+# Run built-in checks, write flight.results.json, and render a standalone HTML report
+spectra-flight analyze flight.ulg --html
 
 # Gate a flight against your vehicle's YAML check file (exit 1 on any fail)
 spectra-flight analyze flight.ulg --checks checks.yaml
+
+# Compare two flights across checks, measures, and changed PX4 parameters
+spectra-flight diff baseline.ulg candidate.ulg --fail-on-regression --html diff.html
 
 # Open the log in the Qt 6 + Spectra desktop app
 spectra-flight-app flight.ulg
@@ -74,8 +79,8 @@ spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --out quad
 # Score predictions on held-out spans or unseen flights
 spectra-flight validate quad.model.yaml flight.ulg other_flight.ulg --vehicle quad.yaml
 
-# Export to PX4 Gazebo or SIH with provenance manifest
-spectra-flight export quad.model.yaml --to gazebo --out export-quad/
+# Export to PX4 Gazebo, SIH, or MATLAB/Simulink with provenance manifest
+spectra-flight export quad.model.yaml --to matlab --out export-quad-matlab/
 
 # Investigate a crash or in-flight failsafe (optionally with per-rotor model counterfactuals)
 spectra-flight crash flight.ulg --model quad.model.yaml
@@ -102,7 +107,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Current status & known limits
 
-`0.1.0` is the first public multicopter release:
+`0.2.0` expands `spectra-flight` across multicopters, fixed-wing aircraft, and VTOLs:
 
 - **Proven:** end-to-end model identification, hold-out validation, export, and closed-loop
   replay are verified on simulated vehicles in PX4 v1.15.4 SIH and Gazebo (`gz_x500`); four

@@ -5,6 +5,67 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-30
+
+Major expansion adding crash investigation, fixed-wing and VTOL flight analysis/model/export,
+multicopter power curve and vertical drag, MATLAB/Simulink export, standalone HTML reports,
+and general two-log comparison.
+
+### Added
+- **Crash investigation (`spectra-flight crash` & `analyze` job `crash`):**
+  - Two-stage onset detection with backtracking (`t_onset` vs `t_event`), pre-incident
+    timeline, and 9 evidence-backed suspects with temporal causality (`after_onset`
+    downgraded to `secondary`), including fixed-wing `stall_airspeed` and VTOL
+    `vtol_transition_failure` suspects.
+  - Unfiltered physical model residual and per-rotor failure counterfactuals (`--model`),
+    ranked `FindingsPanel` ordering, and SITL `--pattern crash` failure-injection harness.
+- **Fixed-wing support (Phase 1 & 2):**
+  - PX4 fixed-wing canonicals (`airspeed_validated`, `tecs_status`, `actuator_servos`),
+    summary airspeed & stall margin, TECS tuning (`tecs_tuning`), `FW_*` configured limits,
+    built-in `checks_fixed_wing.yaml`, and energy-rate glide ratio & parabolic drag polar
+    (`C_D0`, `k`, Oswald `e`, `(L/D)_max`, `V_bg`, `V_ms`).
+  - Fixed-wing rotational aerodynamic derivative model ID (`type: fixed_wing`), hold-out
+    validation, and PX4 v1.15.4 Gazebo (`gz_advanced_plane` with 4 `AdvancedLiftDrag` +
+    `JointPositionController` surfaces) & SIH (`10041`) exporters.
+- **VTOL support (Phase 1 & 2 — standard/quadplane, tiltrotor, tailsitter):**
+  - Subtype detection (`vtol_vehicle_status`, `tiltrotor_extra_controls`), hover /
+    transition / cruise phase segmentation, tailsitter $+90^\circ$ cruise body-frame
+    adapter, standard VTOL hover pusher masking, `vtol_transition` analyzer,
+    `when: phase == ...` check selection, built-in `checks_vtol.yaml`, and phase-colored
+    `TimelineWidget`.
+  - Unified hover + cruise `type: vtol` physical model with cross-phase inertia transfer
+    (including tailsitter $I_{xx} \leftrightarrow I_{zz}$ swap), per-phase hold-out
+    validation, and PX4 v1.15.4 Gazebo (`gz_standard_vtol 4004`) & SIH (`10042` tailsitter /
+    `10043` standard) exporters.
+- **Multicopter power curve & vertical drag:**
+  - `power_curve` analyzer: multi-pack steady-level electric power binned by airspeed
+    (solved/autopilot wind or ground-speed fallback), momentum-theory fit with disk-loading
+    or variable-projection $v_h$, 95 % block-bootstrap intervals, hover power,
+    non-extrapolated best-endurance and best-range speeds, and `x="airspeed"` plots.
+  - `vertical_drag` analyzer: axial climb/descent body-$z$ drag with low-horizontal-speed
+    guard, three-tier thrust cascade (`--model` -> `vehicle.yaml` `thrust_curve` -> joint
+    self-fit fallback), honest `BCOEF_Z`/`mu_z` resolution, `CdA_z`/`Cd_z` via
+    `reference_area_m2.top`, and VTOL hover phase support.
+- **MATLAB & Simulink exporter (`--to matlab`):**
+  - Exports multicopter, fixed-wing, and VTOL models to `<name>_params.m`, `%#codegen`
+    6-DOF `<name>_dynamics.m`, programmatic `build_<name>_simulink.m` (`.slx` builder),
+    standalone `simulate_<name>.m`, and `README.md` with full manifest provenance.
+- **Standalone offline HTML report (`spectra-flight report` & `analyze --html`):**
+  - Single-file, zero-dependency HTML5 report built from `.results.json` + `.derived.npz`
+    (+ optional `.ulg` raw topics), featuring SVG flight timeline, level-filterable
+    findings, copyable `param set` proposals, checks/crash/model/validation sections, and
+    peak-preserving decimated vector SVG plots across all `PANEL_X` axes.
+- **General two-log comparison (`spectra-flight diff`):**
+  - Compares any two `.ulg` or `.results.json` flights across PX4 parameter changes, check
+    regressions/improvements, finding level shifts, and every catalogue measure (`delta` &
+    `%`), with terminal tables, versioned JSON (`--out`), offline HTML diff (`--html`), and
+    CI regression gating (`--fail-on-regression`).
+
+### Fixed
+- Tailsitter VTOL cruise inertia override in `vtol_physical.py` now always applies the
+  $I_{xx} \leftrightarrow I_{zz}$ swap, and Gazebo VTOL export preserves rigid-body
+  triangle-inequality margins when sizing child links.
+
 ## [0.1.0] - 2026-11-27
 
 First public multicopter release of `spectra-flight`.

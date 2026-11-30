@@ -15,9 +15,13 @@ keywords = [
     "ulog",
     "drone",
     "multicopter",
+    "fixed-wing",
+    "vtol",
     "flight-analysis",
     "system-identification",
     "gazebo",
+    "matlab",
+    "simulink",
     "pid-tuning",
 ]
 classifiers = [
@@ -64,6 +68,7 @@ spectra-flight-app = "spectra_flight.app.__main__:main"
 [project.entry-points."spectra_flight.exporters"]
 sih = "spectra_flight.engine.export.sih:export"
 gazebo = "spectra_flight.engine.export.gazebo:export"
+matlab = "spectra_flight.engine.export.matlab:export"
 
 [tool.hatch.version]
 path = "src/spectra_flight/__init__.py"

@@ -31,18 +31,21 @@ def test_license_and_pyproject_metadata():
     assert project.get("authors") and project.get("classifiers") and project.get("keywords")
     app_deps = project["optional-dependencies"]["app"]
     assert "spectra-plot>=0.4.2; sys_platform == 'linux'" in app_deps
+    entry_pts = project.get("entry-points", {}).get("spectra_flight.exporters", {})
+    assert {"sih", "gazebo", "matlab"} <= set(entry_pts)
     sdist_include = data["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]
     assert "src" in sdist_include and "LICENSE" in sdist_include
     assert not any("spike" in entry for entry in sdist_include)
 
 
 def test_packaged_data_files_load_via_importlib_resources():
-    """Review Focus 1: checks_default.yaml and gazebo_template.sdf load as package resources."""
-    checks = importlib.resources.files("spectra_flight.engine").joinpath("checks_default.yaml")
+    """Packaged check files and Gazebo SDF template load cleanly as package resources."""
+    for name in ("checks_default.yaml", "checks_fixed_wing.yaml", "checks_vtol.yaml"):
+        checks = importlib.resources.files("spectra_flight.engine").joinpath(name)
+        assert checks.is_file() and checks.read_text(encoding="utf-8").strip(), name
     template = importlib.resources.files("spectra_flight.engine.export").joinpath(
         "gazebo_template.sdf"
     )
-    assert checks.is_file() and checks.read_text(encoding="utf-8").strip()
     assert template.is_file() and "<sensor" in template.read_text(encoding="utf-8")
 
 
@@ -84,6 +87,7 @@ def test_docs_and_readme_links():
     four user guides exist under docs/guide/, and CHANGELOG.md has a [0.1.0] entry."""
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [0.1.0]" in changelog
+    assert "## [0.2.0]" in changelog
 
     guides = (
         "getting-started.md",
@@ -92,6 +96,7 @@ def test_docs_and_readme_links():
         "drag-and-model.md",
         "export-and-replay.md",
         "fixed-wing.md",
+        "vtol.md",
     )
     for name in guides:
         path = REPO_ROOT / "docs" / "guide" / name
