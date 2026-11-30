@@ -201,7 +201,8 @@ def analyze(
     def tracked(analyzer: Analyzer) -> Analyzer:
         def run(ctx: AnalysisContext):
             nonlocal done
-            report(analyzer.name, _LOAD_END + (_ANALYZE_END - _LOAD_END) * done / count)
+            frac = min(done / count, 1.0)
+            report(analyzer.name, _LOAD_END + (_ANALYZE_END - _LOAD_END) * frac)
             done += 1
             return analyzer.run(ctx)
 

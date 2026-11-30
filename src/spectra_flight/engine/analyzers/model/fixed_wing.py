@@ -1101,8 +1101,17 @@ def fw_coefficients(
     drag_measures: Mapping[str, float],
     drag_grade: str,
     drag_reason: str,
+    *,
+    inertia_override: tuple[
+        Coefficient | None, Coefficient | None, Coefficient | None
+    ] | None = None,
 ) -> dict[str, Coefficient]:
-    """Assemble the complete ordered `FW_COEFFICIENTS` dict for a fixed-wing ModelFile."""
+    """Assemble the complete ordered `FW_COEFFICIENTS` dict for a fixed-wing ModelFile.
+
+    When `inertia_override` (in the fixed-wing body FRD frame: `(I_xx, I_yy, I_zz)`) is supplied
+    — e.g. from VTOL hover identification with tailsitter axis mapping applied — it fills any
+    axis not measured in `vehicle.yaml` so dimensionless aerodynamic derivatives can be derived.
+    """
     co: dict[str, Coefficient] = {}
 
     # 1. Drag & glide polar
@@ -1182,6 +1191,13 @@ def fw_coefficients(
         if inert[idx] is not None and inert[idx] > 0:
             co[key] = Coefficient(float(inert[idx]), "kg m^2", "n/a", "measured", None,
                                   "from vehicle.yaml inertia_kg_m2")
+        elif (
+            inertia_override is not None
+            and inertia_override[idx] is not None
+            and inertia_override[idx].value is not None
+            and inertia_override[idx].value > 0
+        ):
+            co[key] = inertia_override[idx]  # type: ignore[assignment]
         else:
             co[key] = _not_det(key, "needs inertia_kg_m2 in vehicle.yaml")
 
@@ -1189,6 +1205,7 @@ def fw_coefficients(
     area = data.wing_area_m2 if (data is not None and data.wing_area_m2) else None
     span = data.wing_span_m if (data is not None and data.wing_span_m) else None
     chord = (area / span) if (area and span) else None
+    grade_rank = {"A": 0, "B": 1, "C": 2, "none": 3}
 
     def derive_dimless(
         key: str, base_key: str, inertia_key: str, scale_fn, extra_need: str
@@ -1207,7 +1224,10 @@ def fw_coefficients(
             a_ci = float(scale_fn(base.interval[0], ix.value, area, span, chord))
             b_ci = float(scale_fn(base.interval[1], ix.value, area, span, chord))
             ci = (min(a_ci, b_ci), max(a_ci, b_ci))
-        co[key] = Coefficient(val, FW_UNITS[key], base.grade, "identified", ci,
+        grade = base.grade
+        if ix.grade in grade_rank and grade in grade_rank:
+            grade = max((grade, ix.grade), key=lambda g: grade_rank[g])
+        co[key] = Coefficient(val, FW_UNITS[key], grade, "identified", ci,
                               f"from {base_key}, {inertia_key}, and wing geometry")
 
     derive_dimless("cl_da", "roll_ctrl_eff", "inertia_xx",

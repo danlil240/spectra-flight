@@ -53,6 +53,9 @@ _COEFFICIENT = {"roll": ("eff_x",), "pitch": ("eff_y",), "yaw": ("eff_z",),
                 "thrust": ("thrust_per_kg",), "drag": ("mcoef", "bcoef_x", "bcoef_y")}
 _FW_COEFFICIENT = {"roll": ("roll_ctrl_eff",), "pitch": ("pitch_ctrl_eff",),
                    "yaw": ("yaw_ctrl_eff",), "thrust": (), "drag": ("ld_max", "cd0")}
+_VTOL_COEFFICIENT = {
+    axis: (*_COEFFICIENT[axis], *_FW_COEFFICIENT[axis]) for axis in _AXES
+}
 _PREDICTS_AT = ("A", "B")  # a coefficient graded so that should predict the flight
 _GRADES = ("A", "B", "C", "none")
 _UNGRADED = ("not scored", "too few windows", "not excited")
@@ -182,7 +185,11 @@ def _detail(score, axis: str, s) -> str:
 def _coefficient(model, axis: str):
     """(name, Coefficient) of the axis's coefficient the model has (a value), the best graded
     of the drag's; None when it has none."""
-    mapping = _FW_COEFFICIENT if model.type == "fixed_wing" else _COEFFICIENT
+    mapping = (
+        _VTOL_COEFFICIENT if model.type == "vtol"
+        else _FW_COEFFICIENT if model.type == "fixed_wing"
+        else _COEFFICIENT
+    )
     have = [(name, model.coefficients[name]) for name in mapping[axis]
             if name in model.coefficients and model.coefficients[name].value is not None]
     order = (*_GRADES, "n/a")
@@ -265,9 +272,12 @@ def _plots(score, window, out: AnalyzerOutput) -> dict[str, tuple[list[str], str
     def pair(axis: str) -> list[str]:
         ch = _CHANNEL[axis]
         refs = []
+        ok = np.isfinite(p.measured[ch]) & np.isfinite(p.predicted[ch])
+        t_ch = p.t[ok] if not ok.all() else p.t
         for kind, source in (("measured", p.measured), ("predicted", p.predicted)):
             ref = f"derived:validation.{ch}.{kind}"
-            out.derived[ref.removeprefix("derived:")] = Signal(ref, p.t, source[ch],
+            y_ch = source[ch][ok] if not ok.all() else source[ch]
+            out.derived[ref.removeprefix("derived:")] = Signal(ref, t_ch, y_ch,
                                                                _CHANNEL_UNIT[ch])
             refs.append(ref)
         return refs
@@ -370,5 +380,5 @@ MEASURES = (
             "or one not matched to the model's flights), else 0"),
 )
 
-ANALYZER = Analyzer("model_validation", "validation", ("multicopter", "fixed_wing"), CANONICALS,
-                    run, MEASURES)
+ANALYZER = Analyzer("model_validation", "validation", ("multicopter", "fixed_wing", "vtol"),
+                    CANONICALS, run, MEASURES)

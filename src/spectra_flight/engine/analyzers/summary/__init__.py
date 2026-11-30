@@ -99,6 +99,9 @@ MEASURES = tuple(
         MeasureInfo("summary.data_link_lost_s", "s",
                     "Time without the ground station link in the air"),
         MeasureInfo("summary.dropout_total_s", "s", "Time lost to logging dropouts"),
+        MeasureInfo("summary.vtol_hover_time_s", "s", "VTOL time spent in hover (multicopter)"),
+        MeasureInfo("summary.vtol_transition_time_s", "s", "VTOL time spent in transitions"),
+        MeasureInfo("summary.vtol_cruise_time_s", "s", "VTOL time spent in cruise (fixed-wing)"),
     )
 )
 

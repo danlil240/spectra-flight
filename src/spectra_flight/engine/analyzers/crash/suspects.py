@@ -151,9 +151,9 @@ def _eval_motor_failure(
     ctx: AnalysisContext, onset: Onset, model_gap: ModelGap | None
 ) -> tuple[Suspect, PlotSpec | None]:
     key, title, plot_id = "motor_failure", "Motor / ESC / propulsion failure", "crash.motor_failure"
-    if ctx.vehicle.vehicle_class != "multicopter":
+    if ctx.vehicle.vehicle_class not in ("multicopter", "vtol"):
         return _finalize(key, title, "not_checked", 0.0, None,
-                         "Applies to multicopter logs.", [], None, {}, onset), None
+                         "Applies to multicopter and VTOL logs.", [], None, {}, onset), None
 
     end = float(ctx.log.duration_s)
     t0, t1 = _win(ctx, onset, end)
@@ -1213,9 +1213,9 @@ def _eval_control_instability(
     key, title, plot_id = (
         "control_instability", "Control oscillation / tuning instability", "crash.instability"
     )
-    if ctx.vehicle.vehicle_class != "multicopter":
+    if ctx.vehicle.vehicle_class not in ("multicopter", "vtol"):
         return _finalize(key, title, "not_checked", 0.0, None,
-                         "Applies to multicopter logs.", [], None, {}, onset), None
+                         "Applies to multicopter and VTOL logs.", [], None, {}, onset), None
 
     end = float(ctx.log.duration_s)
     t0 = max(0.0, onset.t_onset - 4.0)
@@ -1304,12 +1304,24 @@ def _eval_stall_airspeed(
     key, title, plot_id = (
         "stall_airspeed", "Stall / airspeed loss or pitot fault", "crash.stall_airspeed"
     )
-    if ctx.vehicle.vehicle_class != "fixed_wing":
+    if ctx.vehicle.vehicle_class not in ("fixed_wing", "vtol"):
         return _finalize(key, title, "not_checked", 0.0, None,
-                         "Applies to fixed-wing logs.", [], None, {}, onset), None
+                         "Applies to fixed-wing and VTOL cruise logs.", [], None, {}, onset), None
 
     end = float(ctx.log.duration_s)
     t0, t1 = _win(ctx, onset, end)
+    vtol_cruise_spans: list[tuple[float, float]] | None = None
+    if ctx.vehicle.vehicle_class == "vtol":
+        cruise = ctx.segments.phase_spans("cruise")
+        overlap = [(max(a, t0), min(b, t1)) for a, b in cruise if min(b, t1) > max(a, t0)]
+        if not overlap:
+            return _finalize(
+                key, title, "ruled_out", 0.0, None,
+                "Incident did not occur in fixed-wing cruise; "
+                "aerodynamic stall check applies to cruise.",
+                [], None, {}, onset,
+            ), None
+        vtol_cruise_spans = overlap
     # Use raw logged signal name for plot reference, while comparing CAS/IAS to FW_AIRSPD_* (CAS).
     raw_as = (
         sig(ctx, "air.calibrated_airspeed")
@@ -1357,6 +1369,8 @@ def _eval_stall_airspeed(
             bad = vals <= 0
             dropped = np.concatenate([[False], bad[1:] & (~bad[:-1])])
             in_w = (ts_f >= t0) & (ts_f <= t1)
+            if vtol_cruise_spans is not None:
+                in_w &= labels(ts_f, vtol_cruise_spans) >= 0
             th = _first_true(ts_f, dropped & in_w)
             if th is not None:
                 evidence.append(f"Airspeed sensor source went invalid at t = {th:.1f} s.")
@@ -1367,6 +1381,9 @@ def _eval_stall_airspeed(
     # B. Airspeed dropout while groundspeed stays high (pitot blockage / icing) or stall
     if airspeed is not None:
         ta, ya = _slice(airspeed, t0, t1)
+        if vtol_cruise_spans is not None and len(ta):
+            keep_c = labels(ta, vtol_cruise_spans) >= 0
+            ta, ya = ta[keep_c], ya[keep_c]
         if len(ya) >= 3:
             v_lo = float(np.min(ya))
             metrics["min_airspeed_m_s"] = round(v_lo, 2)
@@ -1424,6 +1441,143 @@ def _eval_stall_airspeed(
                      plot_id if plot else None, metrics, onset), plot
 
 
+# --- 11. VTOL transition failure / premature handoff ----------------------------------------
+
+
+def _eval_vtol_transition_failure(
+    ctx: AnalysisContext, onset: Onset
+) -> tuple[Suspect, PlotSpec | None]:
+    key, title, plot_id = (
+        "vtol_transition_failure", "VTOL transition failure / premature handoff",
+        "crash.vtol_transition",
+    )
+    if ctx.vehicle.vehicle_class != "vtol":
+        return _finalize(key, title, "not_checked", 0.0, None,
+                         "Applies to VTOL logs.", [], None, {}, onset), None
+
+    phases = ctx.segments.phases
+    vtol_st = sig(ctx, "vtol.state")
+    fw_fail = sig(ctx, "vtol.fw_system_failure")
+    if not phases and vtol_st is None and fw_fail is None:
+        return _finalize(
+            key, title, "not_checked", 0.0, None,
+            "No VTOL state or transition signals were logged.", [], None, {}, onset,
+        ), None
+
+    end = float(ctx.log.duration_s)
+    t0, t1 = _win(ctx, onset, end)
+    raw_as = (
+        sig(ctx, "air.calibrated_airspeed")
+        or sig(ctx, "air.indicated_airspeed")
+        or sig(ctx, "air.true_airspeed")
+    )
+    airspeed = _calibrated_airspeed(ctx)
+    pos_z = sig(ctx, "position.z")
+    tilt = sig(ctx, "tiltrotor.tilt")
+
+    panels: list[PlotPanel] = []
+    if vtol_st is not None:
+        panels.append(PlotPanel("VTOL state", [vtol_st.name], ["state"]))
+    if raw_as is not None:
+        panels.append(PlotPanel("Airspeed [m/s]", [raw_as.name], ["airspeed"]))
+    if pos_z is not None:
+        panels.append(PlotPanel("NED z [m]", [pos_z.name], ["z"]))
+    if tilt is not None:
+        panels.append(PlotPanel("Nacelle tilt", [tilt.name], ["tilt"]))
+    plot = PlotSpec(plot_id, "crash", "VTOL transition evidence", panels,
+                    _plot_win(onset, end)) if panels else None
+    signals = [s for p in panels for s in p.signals]
+
+    evidence: list[str] = []
+    metrics: dict[str, float | str | list[int] | None] = {}
+    strong_times: list[float] = []
+    possible_times: list[float] = []
+    status, score = "ruled_out", 0.0
+
+    # A. PX4 VTOL fixed-wing / transition system failure flag
+    if fw_fail is not None and len(fw_fail.t) >= 1:
+        tf, yf = _slice(fw_fail, t0, t1)
+        th = _first_true(tf, yf > 0)
+        if th is not None:
+            evidence.append(f"VTOL fixed-wing / transition failure flag raised at t = {th:.1f} s.")
+            strong_times.append(th)
+            status, score = "strong", max(score, 94.0)
+
+    # B. Active or recently completed transition overlapping onset
+    v_trans = float(ctx.log.params.get("VT_ARSP_TRANS", 0.0))
+    if not (v_trans > 0):
+        v_trans = float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))
+
+    for i, seg in enumerate(phases):
+        if seg.name not in ("transition_to_fw", "transition_to_mc"):
+            continue
+        nxt = phases[i + 1] if i + 1 < len(phases) else None
+        in_or_near = (seg.t0 - 1.0 <= onset.t_onset <= seg.t1 + 3.0) or (
+            seg.t1 >= t0 and seg.t0 <= t1
+        )
+        if not in_or_near:
+            continue
+
+        # Aborted front transition (returned directly to hover)
+        if (
+            seg.name == "transition_to_fw"
+            and nxt is not None
+            and nxt.name == "hover"
+            and (nxt.t0 - seg.t1) <= 1.0
+        ):
+            evidence.append(
+                f"Forward transition ({seg.t0:.1f}–{seg.t1:.1f} s) aborted back to hover."
+            )
+            strong_times.append(float(seg.t0))
+            status, score = "strong", max(score, 90.0)
+
+        # Low airspeed at forward transition handoff
+        if seg.name == "transition_to_fw" and airspeed is not None and v_trans > 0:
+            ta, ya = _slice(airspeed, max(seg.t0, seg.t1 - 0.5), min(end, seg.t1 + 2.0))
+            if len(ya):
+                v_lo = float(np.min(ya))
+                metrics["transition_handoff_min_airspeed_m_s"] = round(v_lo, 2)
+                if v_lo < 0.90 * v_trans:
+                    evidence.append(
+                        f"Forward transition handoff airspeed dropped to {v_lo:.1f} m/s "
+                        f"(below 90 % of {v_trans:g} m/s)."
+                    )
+                    strong_times.append(float(ta[int(np.argmin(ya))]))
+                    status, score = "strong", max(score, 89.0)
+
+        # Large altitude loss during transition
+        if pos_z is not None:
+            tz, yz = _slice(pos_z, seg.t0, seg.t1)
+            if len(yz) >= 2:
+                loss = float(np.max(yz) - yz[0])  # NED z increases downward
+                if loss >= 10.0:
+                    metrics["transition_alt_loss_m"] = round(loss, 1)
+                    evidence.append(
+                        f"Vehicle lost {loss:.1f} m altitude during {seg.name} "
+                        f"({seg.t0:.1f}–{seg.t1:.1f} s)."
+                    )
+                    strong_times.append(float(seg.t0))
+                    status, score = "strong", max(score, 87.0)
+
+        if seg.t0 <= onset.t_onset <= seg.t1 + 3.0 and status == "ruled_out":
+            evidence.append(
+                f"Incident onset occurred during/just after {seg.name} "
+                f"({seg.t0:.1f}–{seg.t1:.1f} s)."
+            )
+            possible_times.append(float(seg.t0))
+            status, score = "possible", max(score, 68.0)
+
+    if status == "ruled_out":
+        summary = "No VTOL transition failure or premature handoff near onset."
+        first_t = None
+    else:
+        summary = " ".join(evidence)
+        pick = strong_times if status == "strong" and strong_times else possible_times
+        first_t = min(pick) if pick else onset.t_onset
+    return _finalize(key, title, status, score, first_t, summary, signals,
+                     plot_id if plot else None, metrics, onset), plot
+
+
 # --- Orchestrator & ranking -----------------------------------------------------------------
 
 
@@ -1444,8 +1598,10 @@ def evaluate_suspects(
         _eval_offboard_command(ctx, onset),
         _eval_control_instability(ctx, onset),
     ]
-    if ctx.vehicle.vehicle_class == "fixed_wing":
+    if ctx.vehicle.vehicle_class in ("fixed_wing", "vtol"):
         raw.append(_eval_stall_airspeed(ctx, onset))
+    if ctx.vehicle.vehicle_class == "vtol":
+        raw.append(_eval_vtol_transition_failure(ctx, onset))
     suspects = [s for s, _ in raw]
     plots = {p.id: p for _, p in raw if p is not None}
 

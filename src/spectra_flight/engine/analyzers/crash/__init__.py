@@ -92,6 +92,9 @@ CANONICALS: tuple[str, ...] = (
     "air.true_airspeed",
     "air.rho",
     "air.airspeed_source",
+    "vtol.state",
+    "vtol.fw_system_failure",
+    "tiltrotor.tilt",
 )
 
 _TIER_LEVEL = {"strong": "fail", "possible": "warning", "secondary": "info"}

@@ -27,10 +27,14 @@ _MARKER_SIZE = 10
 _SUMMARY_SHARE = 3  # the summary block takes at most 1/_SUMMARY_SHARE of the panel's height
 _SUMMARY_MIN_HEIGHT = 72
 TUNING_GROUPS = {
+    "hover": "Hover",
+    "cruise": "Cruise",
+    "transition": "Transition",
     "rate": "Rate",
     "attitude": "Attitude",
     "velocity": "Velocity",
     "position": "Position",
+    "tecs": "TECS",
     "oscillation": "Oscillation",
     "limits": "Limits",
     "noise": "Noise",

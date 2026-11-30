@@ -75,7 +75,21 @@ def _build() -> dict[str, list[str]]:
     table["status.arming_state"] = ["vehicle_status.arming_state"]
     table["status.vehicle_type"] = ["vehicle_status.vehicle_type"]
     table["status.is_vtol"] = ["vehicle_status.is_vtol"]
+    table["status.is_vtol_tailsitter"] = ["vehicle_status.is_vtol_tailsitter"]
+    table["status.in_transition_mode"] = ["vehicle_status.in_transition_mode"]
+    table["status.in_transition_to_fw"] = ["vehicle_status.in_transition_to_fw"]
     table["status.failsafe"] = ["vehicle_status.failsafe"]
+    # VTOL vehicle status (VtolVehicleStatus.msg, PX4 1.14–1.16).
+    # vehicle_vtol_state: 0 undefined, 1 transition_to_fw, 2 transition_to_mc, 3 MC, 4 FW.
+    table["vtol.state"] = ["vtol_vehicle_status.vehicle_vtol_state"]
+    table["vtol.fw_system_failure"] = [
+        "vtol_vehicle_status.fixed_wing_system_failure",
+        "vtol_vehicle_status.vtol_transition_failsafe",
+    ]
+    # Tiltrotor nacelle collective tilt setpoint [0..1] (0 = vertical/MC, 1 = forward/FW).
+    table["tiltrotor.tilt"] = [
+        "tiltrotor_extra_controls.collective_tilt_normalized_setpoint",
+    ]
     # Failure detector bitmask (VehicleStatus.msg FAILURE_*): ROLL=1, PITCH=2, ALT=4, EXT=8, ...
     table["status.failure_detector"] = ["vehicle_status.failure_detector_status"]
     table["land.landed"] = ["vehicle_land_detected.landed"]
@@ -307,6 +321,21 @@ NAV_STATES: dict[int, str] = {
 def nav_state_name(value: int) -> str:
     """Name of a nav_state value; unknown values become "NAV_<n>"."""
     return NAV_STATES.get(int(value), f"NAV_{int(value)}")
+
+
+# PX4 1.14+ vtol_vehicle_status.vehicle_vtol_state (VtolVehicleStatus.msg VEHICLE_VTOL_STATE_*).
+VTOL_STATES: dict[int, str] = {
+    0: "undefined",
+    1: "transition_to_fw",
+    2: "transition_to_mc",
+    3: "hover",
+    4: "cruise",
+}
+
+
+def vtol_state_name(value: int) -> str:
+    """Phase name for a vehicle_vtol_state value; unknown values become "undefined"."""
+    return VTOL_STATES.get(int(value), "undefined")
 
 
 def _present(log: FlightLog, ref: str) -> bool:

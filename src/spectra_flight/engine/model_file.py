@@ -94,7 +94,8 @@ MODEL_VERSION = 2  # what the writer writes
 MODEL_VERSIONS = (1, 2)  # what the reader takes
 
 MODEL_TYPE = "multicopter"
-MODEL_TYPES = ("multicopter", "fixed_wing")
+MODEL_TYPES = ("multicopter", "fixed_wing", "vtol")
+VTOL_SUBTYPES = ("standard", "tiltrotor", "tailsitter", "unknown")
 
 SOURCES = ("identified", "measured", "vehicle_file", "override", "log_parameter", "default",
            "not_determined")
@@ -128,10 +129,20 @@ FW_COEFFICIENTS = (
     "cl_da", "cl_p", "cm_de", "cm_q", "cm_alpha", "cn_dr", "cn_r",
     "mass", "inertia_xx", "inertia_yy", "inertia_zz",
 )
+# Every coefficient of a VTOL model file (version 2): shared rigid-body (hover FRD frame),
+# hover multicopter propulsion/dynamics/drag, and cruise fixed-wing aerodynamics/control
+VTOL_COEFFICIENTS = (
+    *COEFFICIENTS,
+    *(k for k in FW_COEFFICIENTS if k not in COEFFICIENTS),
+)
 GEOMETRY_SOURCES = ("vehicle_file", "log_parameters")
 FW_GEOMETRY_SOURCES = ("vehicle_file", "log_parameters", "none")
 EXCITATION_PARTS = ("thrust", "roll", "pitch", "yaw")
 FW_EXCITATION_PARTS = ("roll", "pitch", "yaw", "glide")
+VTOL_EXCITATION_PARTS = (
+    "thrust", "hover_roll", "hover_pitch", "hover_yaw",
+    "cruise_roll", "cruise_pitch", "cruise_yaw", "glide",
+)
 
 _TOP_KEYS = ("format", "version", "vehicle", "type", "engine_version", "created", "flights",
              "geometry", "coefficients", "not_modelled", "excitation")
@@ -140,6 +151,10 @@ _COEFFICIENT_KEYS = ("value", "interval", "unit", "grade", "source", "note")
 _GEOMETRY_KEYS = ("source", "rotor_count", "rotors")
 _FW_GEOMETRY_KEYS = ("source", "wing_area_m2", "wing_span_m", "mean_chord_m", "aspect_ratio",
                      "airspd_trim_m_s")
+_VTOL_GEOMETRY_KEYS = (
+    "source", "vtol_type", "rotor_count", "rotors", "pusher_count", "pusher_indices",
+    "wing_area_m2", "wing_span_m", "mean_chord_m", "aspect_ratio", "airspd_trim_m_s",
+)
 _ROTOR_KEYS = ("x", "y", "spin")
 # a flight's keys: number or null, text or null; log and sha256 are required text
 _FLIGHT_NUMBERS = ("duration_s", "mass_kg", "v_ref")
@@ -147,6 +162,7 @@ _FLIGHT_TEXTS = ("mass_source", "w_z_source")
 _FLIGHT_KEYS_V1 = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2",
                    "v_ref", "w_z_source")
 _FLIGHT_KEYS = (*_FLIGHT_KEYS_V1, "thr_mdl_fac", "holdout_s", "fitted")
+_FLIGHT_KEYS_OPTIONAL_V2 = ("fw_v_ref_m_s", "fw_trim_rad_s2")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -300,7 +316,8 @@ def _flight(i: int, raw: Any, where: str, version: int) -> dict:
     key = f"flights[{i}]"
     if not isinstance(raw, dict):
         raise ModelFileError(f"{where}: {key} must be a mapping, not {raw!r}")
-    _unknown(raw, _FLIGHT_KEYS if version >= 2 else _FLIGHT_KEYS_V1, where, key)
+    allowed_keys = (*_FLIGHT_KEYS, *_FLIGHT_KEYS_OPTIONAL_V2) if version >= 2 else _FLIGHT_KEYS_V1
+    _unknown(raw, allowed_keys, where, key)
     for part in ("log", "sha256"):
         if part not in raw:
             raise ModelFileError(f"{where}: {key}.{part} is missing")
@@ -336,6 +353,22 @@ def _flight(i: int, raw: Any, where: str, version: int) -> dict:
                                  f"not {fac!r}")
         out["thr_mdl_fac"] = None if fac is None else float(fac)
         out["holdout_s"] = _holdout(raw["holdout_s"], where, f"{key}.holdout_s")
+        if "fw_v_ref_m_s" in raw:
+            fw_vr = raw["fw_v_ref_m_s"]
+            if fw_vr is not None and (not _is_number(fw_vr) or float(fw_vr) <= 0.0):
+                raise ModelFileError(f"{where}: {key}.fw_v_ref_m_s must be a positive number or "
+                                     f"null, not {fw_vr!r}")
+            out["fw_v_ref_m_s"] = None if fw_vr is None else float(fw_vr)
+        if "fw_trim_rad_s2" in raw:
+            fw_trim = raw["fw_trim_rad_s2"]
+            if fw_trim is not None and (
+                not isinstance(fw_trim, list) or len(fw_trim) != 3
+                or not all(v is None or _is_number(v) for v in fw_trim)
+            ):
+                raise ModelFileError(
+                    f"{where}: {key}.fw_trim_rad_s2 must be three numbers (or nulls) or null, "
+                    f"not {fw_trim!r}"
+                )
     else:
         out["thr_mdl_fac"], out["holdout_s"], out["fitted"] = None, [], True
     return out
@@ -346,6 +379,8 @@ def _geometry(raw: Any, where: str, model_type: str = MODEL_TYPE) -> dict:
         raise ModelFileError(f"{where}: geometry must be a mapping, not {raw!r}")
     if model_type == "fixed_wing":
         return _fw_geometry(raw, where)
+    if model_type == "vtol":
+        return _vtol_geometry(raw, where)
     _unknown(raw, _GEOMETRY_KEYS, where, "geometry")
     for part in _GEOMETRY_KEYS:
         if part not in raw:
@@ -386,6 +421,67 @@ def _fw_geometry(raw: dict, where: str) -> dict:
                              f"{', '.join(FW_GEOMETRY_SOURCES)}, not {raw['source']!r}")
     out: dict[str, Any] = {"source": raw["source"]}
     for part in _FW_GEOMETRY_KEYS[1:]:
+        val = raw[part]
+        if val is not None:
+            if not _is_number(val) or float(val) <= 0.0:
+                raise ModelFileError(f"{where}: geometry.{part} must be a positive number or "
+                                     f"null, not {val!r}")
+            out[part] = float(val)
+        else:
+            out[part] = None
+    return out
+
+
+def _vtol_geometry(raw: dict, where: str) -> dict:
+    _unknown(raw, _VTOL_GEOMETRY_KEYS, where, "geometry")
+    for part in _VTOL_GEOMETRY_KEYS:
+        if part not in raw:
+            raise ModelFileError(f"{where}: geometry.{part} is missing")
+    if raw["source"] not in FW_GEOMETRY_SOURCES:
+        raise ModelFileError(f"{where}: geometry.source must be one of "
+                             f"{', '.join(FW_GEOMETRY_SOURCES)}, not {raw['source']!r}")
+    vtype = raw["vtol_type"]
+    if vtype not in VTOL_SUBTYPES:
+        raise ModelFileError(f"{where}: geometry.vtol_type must be one of "
+                             f"{', '.join(VTOL_SUBTYPES)}, not {vtype!r}")
+    count = raw["rotor_count"]
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise ModelFileError(f"{where}: geometry.rotor_count must be a non-negative integer, "
+                             f"not {count!r}")
+    rotors = raw["rotors"]
+    if not isinstance(rotors, list) or len(rotors) != count:
+        raise ModelFileError(f"{where}: geometry.rotors must be a list of rotor_count "
+                             f"({count}) rotors")
+    for i, rotor in enumerate(rotors):
+        key = f"geometry.rotors[{i}]"
+        if not isinstance(rotor, dict):
+            raise ModelFileError(f"{where}: {key} must be a mapping of x, y and spin")
+        _unknown(rotor, _ROTOR_KEYS, where, key)
+        for part in ("x", "y"):
+            if not _is_number(rotor.get(part)):
+                raise ModelFileError(f"{where}: {key}.{part} must be a number (m), "
+                                     f"not {rotor.get(part)!r}")
+        spin = rotor.get("spin")
+        if isinstance(spin, bool) or spin not in (1, -1) or not isinstance(spin, int):
+            raise ModelFileError(f"{where}: {key}.spin must be 1 or -1, not {spin!r}")
+    pcount = raw["pusher_count"]
+    if isinstance(pcount, bool) or not isinstance(pcount, int) or pcount < 0:
+        raise ModelFileError(f"{where}: geometry.pusher_count must be a non-negative integer, "
+                             f"not {pcount!r}")
+    pidx = raw["pusher_indices"]
+    if (not isinstance(pidx, list) or len(pidx) != pcount
+            or not all(not isinstance(v, bool) and isinstance(v, int) and v >= 0 for v in pidx)):
+        raise ModelFileError(f"{where}: geometry.pusher_indices must be {pcount} non-negative "
+                             f"integers, not {pidx!r}")
+    out: dict[str, Any] = {
+        "source": raw["source"],
+        "vtol_type": vtype,
+        "rotor_count": count,
+        "rotors": rotors,
+        "pusher_count": pcount,
+        "pusher_indices": list(pidx),
+    }
+    for part in ("wing_area_m2", "wing_span_m", "mean_chord_m", "aspect_ratio", "airspd_trim_m_s"):
         val = raw[part]
         if val is not None:
             if not _is_number(val) or float(val) <= 0.0:
@@ -482,7 +578,11 @@ def _parse(data: Any, where: str) -> ModelFile:
     coefficients = data["coefficients"]
     if not isinstance(coefficients, dict):
         raise ModelFileError(f"{where}: coefficients must be a mapping")
-    expected_coeffs = FW_COEFFICIENTS if model_type == "fixed_wing" else COEFFICIENTS
+    expected_coeffs = (
+        VTOL_COEFFICIENTS if model_type == "vtol"
+        else FW_COEFFICIENTS if model_type == "fixed_wing"
+        else COEFFICIENTS
+    )
     names = [str(name) for name in coefficients]
     for name in expected_coeffs:
         if name not in names:
@@ -497,7 +597,11 @@ def _parse(data: Any, where: str) -> ModelFile:
     excitation = data.get("excitation") or {}
     if not isinstance(excitation, dict):
         raise ModelFileError(f"{where}: excitation must map each part to a number or null")
-    allowed_exc = FW_EXCITATION_PARTS if model_type == "fixed_wing" else EXCITATION_PARTS
+    allowed_exc = (
+        VTOL_EXCITATION_PARTS if model_type == "vtol"
+        else FW_EXCITATION_PARTS if model_type == "fixed_wing"
+        else EXCITATION_PARTS
+    )
     for part, value in excitation.items():
         if part not in allowed_exc:
             raise ModelFileError(f"{where}: excitation.{part} is not a part "

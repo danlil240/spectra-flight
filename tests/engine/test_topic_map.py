@@ -147,12 +147,15 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
             "timestamp": t2, "yaw_sp_move_rate": np.array([0.0, 0.1]),
         }})
     from tests.synth_fw import fixed_wing_flight_log
+    from tests.synth_vtol import vtol_flight_log
 
     fw = fixed_wing_flight_log()
+    vtol = vtol_flight_log(vtol_type="tiltrotor")
     unresolved = [
         name for name in CANONICAL
         if resolve(log, name) is None and resolve(drag, name) is None
         and resolve(hover, name) is None and resolve(fw, name) is None
+        and resolve(vtol, name) is None
     ]
     assert unresolved == []
     assert resolve(log, "velocity_setpoint.z") == "vehicle_local_position_setpoint.vz"

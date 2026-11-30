@@ -65,8 +65,9 @@ from .analyzers.drag.limits import flown as flown_axis
 from .analyzers.drag.samples import DragSamples, prepare_samples
 from .analyzers.model.fit import KEYS, Prediction, predict
 from .analyzers.model.samples import ModelSamples, model_samples, within
+from .analyzers.vtol.frames import standard_hover_log, tailsitter_fw_log
 from .model_file import ModelFile, file_sha256
-from .rotors import GeometryError, rotor_geometry
+from .rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from .validation_file import (  # noqa: F401 (re-exported: the file's I/O lives apart)
     AXES,
     REGIMES,
@@ -176,6 +177,14 @@ class Score:
     # the rotational and thrust scores are on data the fit saw: an in-sample log, or one that
     # could not be matched to the model's flights (it may be one)
     in_sample: bool = False
+    # Optional per-phase (Prediction, Windows) pairs (used by VTOL so hover thrust and hover/cruise
+    # rotational windows pool cleanly without cross-phase channel contamination)
+    extra_parts: tuple[tuple[Prediction, Windows], ...] = ()
+
+    def score_parts(self) -> list[tuple[Prediction, Windows]]:
+        if self.extra_parts:
+            return list(self.extra_parts)
+        return [(self.prediction, self.windows)] if self.prediction is not None else []
 
 
 # --- labels and grades ---------------------------------------------------------------------
@@ -990,14 +999,424 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
                  windows=windows, prediction=pred_compat, **pooling)
 
 
+def _merge_display_parts(
+    hover_part: _Part, cruise_part: _Part
+) -> tuple[Prediction, Windows]:
+    """Concatenate hover and cruise display predictions/windows for single-log plotting."""
+    hp, hw = hover_part
+    cp, cw = cruise_part
+    n_h, n_c = len(hp.t), len(cp.t)
+    t = np.concatenate([hp.t, cp.t])
+    h_st_max = int(hp.stretch.max()) + 1 if n_h else 0
+    stretch = np.concatenate([hp.stretch, cp.stretch + h_st_max])
+    measured: dict[str, np.ndarray] = {}
+    predicted: dict[str, np.ndarray] = {}
+    for ch in ("x", "y", "yaw", "z"):
+        if ch in hp.measured or ch in cp.measured:
+            mh = hp.measured[ch] if ch in hp.measured else np.full(n_h, np.nan)
+            mc = cp.measured[ch] if ch in cp.measured else np.full(n_c, np.nan)
+            ph = hp.predicted[ch] if ch in hp.predicted else np.full(n_h, np.nan)
+            pc = cp.predicted[ch] if ch in cp.predicted else np.full(n_c, np.nan)
+            measured[ch] = np.concatenate([mh, mc])
+            predicted[ch] = np.concatenate([ph, pc])
+    cmd = np.concatenate([hp.command_sum, cp.command_sum])
+    pred = Prediction(
+        t=t, stretch=stretch, dynamic=hp.dynamic or cp.dynamic,
+        measured=measured, predicted=predicted, drive=None, rate=None, command_sum=cmd,
+    )
+
+    n_hw, n_cw = len(hw.t0), len(cw.t0)
+    accel_err: dict[str, np.ndarray] = {}
+    rate_err: dict[str, np.ndarray] = {}
+    rate_end_err: dict[str, np.ndarray] = {}
+    rate_ref: dict[str, np.ndarray] = {}
+    for axis in ("roll", "pitch", "yaw", "thrust"):
+        if axis in hw.accel_err or axis in cw.accel_err:
+            ah = hw.accel_err[axis] if axis in hw.accel_err else np.full(n_hw, np.nan)
+            ac = cw.accel_err[axis] if axis in cw.accel_err else np.full(n_cw, np.nan)
+            accel_err[axis] = np.concatenate([ah, ac])
+    for axis in _ROTATIONAL:
+        if axis in hw.rate_err or axis in cw.rate_err:
+            rh = hw.rate_err[axis] if axis in hw.rate_err else np.full(n_hw, np.nan)
+            rc = cw.rate_err[axis] if axis in cw.rate_err else np.full(n_cw, np.nan)
+            eh = hw.rate_end_err[axis] if axis in hw.rate_end_err else np.full(n_hw, np.nan)
+            ec = cw.rate_end_err[axis] if axis in cw.rate_end_err else np.full(n_cw, np.nan)
+            fh = hw.rate_ref[axis] if axis in hw.rate_ref else np.full(n_hw, np.nan)
+            fc = cw.rate_ref[axis] if axis in cw.rate_ref else np.full(n_cw, np.nan)
+            rate_err[axis] = np.concatenate([rh, rc])
+            rate_end_err[axis] = np.concatenate([eh, ec])
+            rate_ref[axis] = np.concatenate([fh, fc])
+    bounds = (
+        np.vstack([hw.bounds, cw.bounds + n_h])
+        if len(hw.bounds) and len(cw.bounds)
+        else (hw.bounds if len(hw.bounds) else cw.bounds + n_h)
+    )
+    not_scored = {
+        axis: hw.not_scored[axis]
+        for axis in AXES
+        if axis in hw.not_scored and axis in cw.not_scored
+    }
+    win = Windows(
+        t0=np.concatenate([hw.t0, cw.t0]),
+        t1=np.concatenate([hw.t1, cw.t1]),
+        regime=[*hw.regime, *cw.regime],
+        accel_err=accel_err,
+        rate_err=rate_err,
+        rate_end_err=rate_end_err,
+        dv_err=np.concatenate([hw.dv_err, cw.dv_err]),
+        rate_ref=rate_ref,
+        bounds=bounds,
+        not_scored=not_scored,
+    )
+    return pred, win
+
+
+def _same_vtol_rotors(ctx: AnalysisContext, model: ModelFile) -> None:
+    """Verify VTOL hover lift rotor count & spin match the model when the model carries them."""
+    m_rotors = model.geometry.get("rotors") or []
+    if not m_rotors:
+        return
+    try:
+        g, _, _ = hover_rotor_geometry(ctx.log.params, ctx.vehicle_data)
+    except GeometryError:
+        return  # hover geometry absent: hover phase will report not applicable cleanly
+    m_spin = np.array([int(r["spin"]) for r in m_rotors], dtype=np.float64)
+    if g.count != len(m_rotors) or not np.array_equal(g.spin, m_spin):
+        raise NotApplicable(
+            f"the log's hover lift rotors ({g.count}, spins {[int(s) for s in g.spin]}) are not "
+            f"the model's ({len(m_rotors)}, spins {[int(s) for s in m_spin]})"
+        )
+
+
+def _vtol_assumed(model: ModelFile) -> dict[str, str]:
+    mc_a = _assumed(_coefficient_values(model))
+    fw_vals = {k: (None if model.coefficients[k].value is None
+                   else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
+    fw_a = _fw_assumed(fw_vals)
+    out = dict(mc_a)
+    for axis, note in fw_a.items():
+        if note:
+            out[axis] = _with_note(out.get(axis, ""), f"cruise: {note}")
+    return out
+
+
+def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
+    """Score a VTOL log against a `type == 'vtol'` ModelFile across hover and cruise phases."""
+    from .analyzers.model import fixed_wing as fw_model
+
+    _same_vtol_rotors(ctx, model)
+    vtol_type = ctx.vehicle.vtol_type or model.geometry.get("vtol_type") or "unknown"
+    hover_spans = list(ctx.segments.phase_spans("hover"))
+    cruise_spans = list(ctx.segments.phase_spans("cruise"))
+
+    entry = model.flight(log_sha256) if log_sha256 is not None else None
+    unmatched = f" {_UNMATCHED}" if log_sha256 is None else ""
+    if entry is None:
+        scope, spans = "new_flight", None
+    elif entry.get("holdout_s"):
+        scope, spans = "holdout", [(float(a), float(b)) for a, b in entry["holdout_s"]]
+    else:
+        scope, spans = "in_sample", None
+    in_sample = scope == "in_sample" or log_sha256 is None
+    drag_in_sample = log_sha256 is None or (entry is not None and bool(entry.get("fitted", True)))
+
+    # --- 1. Hover (MC) phase scoring ---
+    hover_part: _Part | None = None
+    hover_spans_used: list[tuple[float, float]] = []
+    hover_trim: list[float | None] = [None, None, None]
+    hover_trim_src = "this flight"
+    h_drag_score = AxisScore(0, None, None, None, "none", _NO_DRAG_MODEL, in_sample)
+    h_drag_sums: tuple[float, float] | None = None
+    h_drag_flown = ""
+    hover_why = "no hover phase"
+
+    if hover_spans:
+        h_log = (
+            standard_hover_log(ctx.log, hover_spans, cruise_spans)
+            if vtol_type == "standard"
+            else ctx.log
+        )
+        ctx_hover = replace(
+            ctx,
+            log=h_log,
+            vehicle=replace(ctx.vehicle, vehicle_class="multicopter"),
+            selection=hover_spans,
+        )
+        h_drag = {key: model.coefficients[key].value for key in _DRAG_KEYS}
+        h_ds, no_h_drag = (
+            prepare_samples(ctx_hover)
+            if any(v is not None for v in h_drag.values())
+            else (None, "")
+        )
+        h_drag_score, h_drag_sums, h_drag_flown = _drag_score(
+            h_drag, h_ds, no_h_drag, spans, drag_in_sample, in_sample,
+            unmatched=log_sha256 is None,
+        )
+        try:
+            h_samples = model_samples(ctx_hover)
+            h_geom, _, _ = hover_rotor_geometry(ctx.log.params, ctx.vehicle_data)
+            h_scored = within(h_samples, spans) if spans is not None else h_samples
+            if len(h_scored.t) > 0:
+                values = _coefficient_values(model)
+                given = {
+                    **values,
+                    **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)},
+                    **({"mu_z": 0.0} if _no_mu_z(values) else {}),
+                }
+                file_trim = (
+                    (entry.get("trim_rad_s2") if entry is not None else None)
+                    or (None, None, None)
+                )
+                v_ref = entry.get("v_ref") if entry is not None else None
+                hp = predict(
+                    h_scored, h_geom, given, v_ref=v_ref,
+                    trim=[0.0 if v is None else float(v) for v in file_trim],
+                )
+                from_file = [v is not None for v in file_trim]
+                hover_trim, pred_map = [], dict(hp.predicted)
+                for ch, val in zip(("x", "y", "yaw"), file_trim, strict=True):
+                    if val is not None:
+                        hover_trim.append(float(val))
+                    elif ch in hp.measured:
+                        found = float(np.mean(hp.measured[ch] - hp.predicted[ch]))
+                        pred_map[ch] = hp.predicted[ch] + found
+                        hover_trim.append(found)
+                    else:
+                        hover_trim.append(None)
+                hp = replace(hp, predicted=pred_map)
+                hover_trim_src = (
+                    "model file" if all(from_file)
+                    else "this flight" if not any(from_file)
+                    else _BOTH
+                )
+                flow = _flow(ctx_hover, h_samples, hp.t)
+                rate_hz = min(h_samples.rate_hz, h_samples.motor_rate_hz)
+                hw, _, _ = score_prediction(
+                    hp, flow, values, in_sample=in_sample,
+                    trim=[0.0 if v is None else v for v in hover_trim], rate_hz=rate_hz,
+                )
+                hover_part = (hp, hw)
+                hover_spans_used = _stretch_spans(h_scored)
+                hover_why = ""
+            else:
+                hover_why = "no hover samples in scored spans"
+        except (NotApplicable, GeometryError, ValueError) as error:
+            hover_why = str(error)
+
+    # --- 2. Cruise (FW) phase scoring ---
+    cruise_part: _Part | None = None
+    cruise_spans_used: list[tuple[float, float]] = []
+    c_drag_score = AxisScore(0, None, None, None, "none", _NO_DRAG_MODEL, in_sample)
+    c_drag_sums: tuple[float, float] | None = None
+    c_drag_flown = ""
+    cruise_why = "no cruise phase"
+
+    if cruise_spans:
+        c_log = tailsitter_fw_log(ctx.log)[0] if vtol_type == "tailsitter" else ctx.log
+        ctx_cruise = replace(
+            ctx,
+            log=c_log,
+            vehicle=replace(ctx.vehicle, vehicle_class="fixed_wing"),
+            selection=cruise_spans,
+        )
+        c_drag_score, c_drag_sums, c_drag_flown = _fw_drag_score(
+            model, ctx_cruise, spans, drag_in_sample, in_sample,
+            unmatched=log_sha256 is None,
+        )
+        try:
+            c_samples = fw_model.fw_model_samples(ctx_cruise)
+            c_scored = fw_model.within_fw(c_samples, spans) if spans is not None else c_samples
+            if len(c_scored.t) > 0:
+                fw_vals = {
+                    k: (None if model.coefficients[k].value is None
+                        else float(model.coefficients[k].value))
+                    for k in _FW_ROT_KEYS
+                }
+                fw_file_trim = (
+                    (entry.get("fw_trim_rad_s2") if entry is not None else None)
+                    or (None, None, None)
+                )
+                fw_vref_entry = entry.get("fw_v_ref_m_s") if entry is not None else None
+                v_ref_used = (
+                    float(fw_vref_entry)
+                    if (fw_vref_entry is not None and fw_vref_entry > 0)
+                    else c_scored.v_ref
+                )
+                q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref_used ** 2)
+                p0 = fw_model.predict_fw(
+                    c_scored, fw_vals, v_ref=v_ref_used, trim_rad_s2=fw_file_trim
+                )
+                qbar_at = np.interp(p0.t, c_scored.t, c_scored.qbar)
+                q_denom = float(np.sum(qbar_at * qbar_at))
+                fw_trim: list[float | None] = []
+                for ch, raw_tr in zip(("x", "y", "yaw"), fw_file_trim, strict=True):
+                    if raw_tr is not None:
+                        fw_trim.append(float(raw_tr))
+                    elif ch in p0.measured and q_denom > 1e-6:
+                        tau_pa = float(
+                            np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom
+                        )
+                        fw_trim.append(tau_pa * q_ref)
+                    else:
+                        fw_trim.append(None)
+                fwp = fw_model.predict_fw(
+                    c_scored, fw_vals, v_ref=v_ref_used, trim_rad_s2=fw_trim
+                )
+                skip = {"drag": _NO_DRAG, "thrust": _FW_NO_THRUST}
+                for axis in _ROTATIONAL:
+                    if fw_vals[_FW_AXIS_EFF[axis]] is None:
+                        skip[axis] = (
+                            f"not scored: the model has no cruise {axis} control effectiveness"
+                        )
+                    elif _CHANNEL[axis] not in fwp.measured:
+                        skip[axis] = "not scored: nothing was predicted in cruise"
+                bounds = _windows(fwp.t, fwp.stretch)
+                w = len(bounds)
+                t0 = np.array([b[2] for b in bounds], dtype=np.float64)
+                c_flow = _fw_flow(ctx_cruise, c_scored, fwp.t)
+                regime = [
+                    regime_of(
+                        float(np.max(c_flow.tilt_deg[k0:k1])),
+                        _rms(c_flow.rate_rad_s[k0:k1]),
+                        float(np.mean(c_flow.speed_h[k0:k1])),
+                        float(np.mean(c_flow.speed_v[k0:k1])),
+                    )
+                    for k0, k1, _ in bounds
+                ]
+                accel_err: dict[str, np.ndarray] = {}
+                rate_err: dict[str, np.ndarray] = {}
+                rate_end_err: dict[str, np.ndarray] = {}
+                rate_ref: dict[str, np.ndarray] = {}
+                for axis in _ROTATIONAL:
+                    if axis in skip:
+                        continue
+                    ch = _CHANNEL[axis]
+                    err_acc = fwp.predicted[ch] - fwp.measured[ch]
+                    accel_err[axis] = np.array([_rms(err_acc[k0:k1]) for k0, k1, _ in bounds])
+                    errs, ends, refs = np.empty(w), np.empty(w), np.empty(w)
+                    for j, (k0, k1, _) in enumerate(bounds):
+                        rate = fwp.rate[ch][k0:k1]
+                        pred_r = _integrated_tv(
+                            float(rate[0]), fwp.drive[ch][k0:k1], fwp.t[k0:k1],
+                            fwp.damp_rate[ch][k0:k1],
+                        )
+                        r_err = pred_r - rate
+                        errs[j], ends[j], refs[j] = _rms(r_err), r_err[-1], _rms(rate - rate[0])
+                    rate_err[axis], rate_end_err[axis], rate_ref[axis] = errs, ends, refs
+                cp = Prediction(
+                    t=fwp.t, stretch=fwp.stretch, dynamic=True,
+                    measured=fwp.measured, predicted=fwp.predicted,
+                    drive=None, rate=None, command_sum=np.zeros(len(fwp.t)),
+                )
+                cw = Windows(
+                    t0=t0, t1=t0 + WINDOW_S, regime=regime, accel_err=accel_err,
+                    rate_err=rate_err, rate_end_err=rate_end_err,
+                    dv_err=np.full(w, math.nan), rate_ref=rate_ref,
+                    bounds=np.array([b[:2] for b in bounds], dtype=np.int64).reshape(-1, 2),
+                    not_scored=skip,
+                )
+                cruise_part = (cp, cw)
+                cruise_spans_used = [
+                    (float(c_scored.t[i0]), float(c_scored.t[i1 - 1]))
+                    for i0, i1 in _pieces(c_scored.stretch)
+                ]
+                cruise_why = ""
+            else:
+                cruise_why = "no cruise samples in scored spans"
+        except (NotApplicable, ValueError) as error:
+            cruise_why = str(error)
+
+    # --- 3. Combine drag & rotational/thrust scores ---
+    if c_drag_sums is not None:
+        drag_score, drag_sums, drag_flown = c_drag_score, c_drag_sums, c_drag_flown
+        if h_drag_sums is not None and h_drag_score.error is not None:
+            drag_score = replace(
+                drag_score,
+                note=_with_note(
+                    drag_score.note,
+                    f"hover body drag error {h_drag_score.error:.3g} (grade {h_drag_score.grade})",
+                ),
+            )
+    elif h_drag_sums is not None:
+        drag_score, drag_sums, drag_flown = h_drag_score, h_drag_sums, h_drag_flown
+    else:
+        drag_score = c_drag_score if cruise_spans else h_drag_score
+        drag_sums, drag_flown = None, ""
+
+    parts = [p for p in (hover_part, cruise_part) if p is not None]
+    if not parts and drag_sums is None:
+        raise NotApplicable(
+            f"no scorable VTOL hover ({hover_why}) or cruise ({cruise_why}) windows, "
+            f"and no drag score ({drag_score.note})"
+        )
+
+    pooling = {
+        "drag_sums": drag_sums,
+        "drag_in_sample": drag_in_sample,
+        "in_sample": in_sample,
+        "drag_flown": drag_flown,
+    }
+    regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES, drag_score.in_sample)
+    assumed = _vtol_assumed(model)
+
+    if parts:
+        axes, regimes = _all_scores(parts, assumed, in_sample)
+        if hover_part is not None and cruise_part is not None:
+            disp_pred, disp_win = _merge_display_parts(hover_part, cruise_part)
+            extra_parts: tuple[_Part, ...] = (hover_part, cruise_part)
+        else:
+            disp_pred, disp_win = parts[0]
+            extra_parts = ()
+    else:
+        lost = AxisScore(
+            0, None, None, None, "none",
+            f"not scored: hover ({hover_why}); cruise ({cruise_why})", in_sample,
+        )
+        axes = {axis: lost for axis in AXES if axis != "drag"}
+        regimes = {r: {axis: lost for axis in AXES if axis != "drag"} for r in REGIMES}
+        nothing = np.zeros(0)
+        disp_pred = None
+        disp_win = Windows(
+            t0=nothing, t1=nothing, regime=[], accel_err={}, rate_err={},
+            rate_end_err={}, dv_err=nothing,
+        )
+        extra_parts = ()
+
+    axes["drag"] = drag_score
+    for scores_r in regimes.values():
+        scores_r["drag"] = regime_drag
+
+    used_spans = spans if spans is not None else sorted([*hover_spans_used, *cruise_spans_used])
+    scored_s = _covered(disp_win.t0, disp_win.t1) if len(disp_win.t0) else 0.0
+    n_h_win = len(hover_part[1].t0) if hover_part is not None else 0
+    n_c_win = len(cruise_part[1].t0) if cruise_part is not None else 0
+    phase_bits = []
+    if n_h_win:
+        phase_bits.append(f"{n_h_win} hover windows")
+    if n_c_win:
+        phase_bits.append(f"{n_c_win} cruise windows")
+    phase_desc = " + ".join(phase_bits) if phase_bits else "drag only"
+    note = f"Scored {_what(scope, used_spans)}: VTOL ({vtol_type}), {phase_desc}.{unmatched}"
+    return Score(
+        scope=scope, scope_note=note, scored_s=scored_s, spans=used_spans,
+        trim=tuple(hover_trim), trim_source=hover_trim_src, axes=axes, regimes=regimes,
+        windows=disp_win, prediction=disp_pred, extra_parts=extra_parts, **pooling,
+    )
+
+
 def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
     """The log scored against the model: its model samples' parts and its drag, each when the
-    log has what it needs. Supports both multicopter and fixed-wing models. Raises NotApplicable
+    log has what it needs. Supports multicopter, fixed-wing, and VTOL models. Raises NotApplicable
     with the reason when the vehicle class does not match the model, the model file is of another
     vehicle (_same_vehicle), or the log has neither model samples nor drag samples. A log_sha256
     of None is a log that could not be matched to the model's flights: scored as a new flight,
     and the scope note says it may be in-sample."""
     kind = ctx.vehicle.vehicle_class
+    if model.type == "vtol":
+        if kind != "vtol":
+            raise NotApplicable(f"not a VTOL (the log says {kind}); the model is for VTOL "
+                                "vehicles")
+        return _score_vtol_log(ctx, model, log_sha256)
     if model.type == "fixed_wing":
         if kind != "fixed_wing":
             raise NotApplicable(f"not a fixed-wing (the log says {kind}); the model is for "
@@ -1222,12 +1641,14 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     scores = [score for _, _, score in scored]
     pooled = [s for s in scores if s.scope != "in_sample"] or scores
     scope = "in_sample" if all(s.scope == "in_sample" for s in pooled) else "holdout"
-    parts = [(s.prediction, s.windows) for s in pooled if s.prediction is not None]
+    parts = [part for s in pooled for part in s.score_parts()]
     if parts:
         if model.type == "fixed_wing":
             fw_vals = {k: (None if model.coefficients[k].value is None
                            else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
             assumed = _fw_assumed(fw_vals)
+        elif model.type == "vtol":
+            assumed = _vtol_assumed(model)
         else:
             assumed = _assumed(_coefficient_values(model))
         axes, regimes = _all_scores(parts, assumed, scope == "in_sample")
@@ -1236,6 +1657,13 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
         regimes = {r: dict(v) for r, v in pooled[0].regimes.items()}
     if model.type == "fixed_wing":
         axes["drag"] = _fw_pooled_drag(pooled)
+    elif model.type == "vtol":
+        glide_scored = [s for s in pooled if s.drag_flown == "glide" and s.drag_sums is not None]
+        if glide_scored:
+            axes["drag"] = _fw_pooled_drag(glide_scored)
+        else:
+            axes["drag"] = pooled_drag(pooled, {key: model.coefficients[key].value
+                                                for key in _DRAG_KEYS})
     else:
         axes["drag"] = pooled_drag(pooled, {key: model.coefficients[key].value
                                             for key in _DRAG_KEYS})

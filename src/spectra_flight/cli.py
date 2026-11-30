@@ -112,21 +112,32 @@ def _param_value(value: float) -> str:
     return np.format_float_positional(float(value), trim="-")
 
 
-def _drag_grade(results: Results) -> str | None:
+def _drag_grade(results: Results, key: str = "drag.grade") -> str | None:
     """The drag fit's grade letter (A, B, C or none), or None without a drag grade."""
-    score = results.measures.get("drag.grade")
+    score = results.measures.get(key)
     if score is None or not 0 <= score < len(DRAG_LETTERS):
         return None
     return DRAG_LETTERS[int(score)]
 
 
-def _value_cell(f: Finding, drag_grade: str | None) -> str:
+def _value_cell(f: Finding, results: Results) -> str:
     """The value column. A drag number never goes without its grade: the finding that carries
     the grade shows it ("grade B"), and every other drag value is followed by it."""
     text = value_text(f)
-    if f.job != "drag" or drag_grade is None:
+    if f.job != "drag":
         return text
-    if "drag.grade" in f.measures:
+    if f.id.startswith("drag.hover."):
+        grade_key = "hover.drag.grade"
+    elif f.id.startswith("drag.cruise."):
+        grade_key = "cruise.drag.fw.grade"
+    elif f.id.startswith("drag.fw."):
+        grade_key = "drag.fw.grade"
+    else:
+        grade_key = "drag.grade"
+    drag_grade = _drag_grade(results, grade_key)
+    if drag_grade is None:
+        return text
+    if grade_key in f.measures:
         return f"grade {drag_grade}"
     return f"{text} (grade {drag_grade})" if text else ""
 
@@ -165,8 +176,7 @@ def format_results(results: Results, json_path: Path) -> list[str]:
             found.sort(key=lambda f: _crash_finding_key(f, results.crash))
         lines.append(f"{job.capitalize()} findings")
         rows = [("level", "finding", "value", "limit", "window")]
-        drag_grade = _drag_grade(results)
-        rows += [(f.level, f.title, _value_cell(f, drag_grade), limit_text(f), _window(f))
+        rows += [(f.level, f.title, _value_cell(f, results), limit_text(f), _window(f))
                  for f in found]
         lines += ["  " + line for line in _table(rows)]
         lines.append("")
@@ -272,8 +282,8 @@ def _build_parser() -> argparse.ArgumentParser:
     listing.add_argument("log", type=Path, nargs="?", help="a .ulg file to take the values from")
     fit = sub.add_parser(
         "model",
-        help="fit the vehicle model (multicopter or fixed-wing) to one or more logs and write the "
-        "model file",
+        help="fit the vehicle model (multicopter, fixed-wing, or VTOL) to one or more logs and "
+        "write the model file",
     )
     fit.add_argument("logs", type=Path, nargs="+", metavar="LOG", help="the .ulg files to fit")
     fit.add_argument("--out", type=Path, required=True, help="the model file to write (YAML)")

@@ -61,7 +61,7 @@ CANONICALS = (
     "velocity.z",
     "position.z",
     "tecs.height_rate",
-    *(f"motors.output{i}" for i in range(4)),
+    *(f"motors.output{i}" for i in range(12)),
     *(f"attitude.q{i}" for i in range(4)),
 )
 
@@ -221,7 +221,8 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
         zp = _interp_finite(t, pos_z)
         z_fin = np.isfinite(pos_z.t) & np.isfinite(pos_z.y)
         if np.any(z_fin):
-            z_t0 = float(np.interp(spans[0][0], pos_z.t[z_fin], pos_z.y.astype(np.float64)[z_fin]))
+            ref_t = ctx.segments.takeoff_t if ctx.segments.takeoff_t is not None else spans[0][0]
+            z_t0 = float(np.interp(ref_t, pos_z.t[z_fin], pos_z.y.astype(np.float64)[z_fin]))
             alt = z_t0 - zp
             alt_air = alt[in_air]
             if np.isfinite(alt_air).any() and float(np.nanmax(alt_air)) >= ALT_MIN_M:
@@ -235,9 +236,10 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
         in_att = (t >= att[0][0]) & (t <= att[0][-1])
         base_ok &= in_att & np.isfinite(bank_deg) & (bank_deg <= BANK_MAX_DEG)
 
-    # Check all normalized actuator_motors channels (supports multi-motor fixed-wings and gliders)
+    # Check all normalized actuator_motors channels (supports multi-motor fixed-wings, gliders,
+    # and quadplane VTOL pushers mapped above index 3).
     motor_sigs = [
-        m for i in range(4)
+        m for i in range(12)
         if (m := sig(ctx, f"motors.output{i}")) is not None
         and m.name.startswith("actuator_motors.")
         and np.isfinite(m.y).any()
@@ -246,10 +248,21 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
     thr_primary: np.ndarray | None = None
     if motor_sigs:
         cols = [_interp_finite(t, m) for m in motor_sigs]
-        thr_primary = cols[0]
-        thr_max_mat = np.nanmax(np.stack(cols, axis=1), axis=1)
-        all_nan = np.all(np.isnan(np.stack(cols, axis=1)), axis=1)
+        mat = np.stack(cols, axis=1)
+        all_nan = np.all(np.isnan(mat), axis=1)
+        with np.errstate(all="ignore"):
+            thr_max_mat = np.nanmax(mat, axis=1)
         thr_max_mat[all_nan] = np.nan
+        # Pick the most active channel inside in_air as primary throttle (e.g. quadplane pusher).
+        in_air_mat = mat[in_air]
+        if len(in_air_mat):
+            with np.errstate(all="ignore"):
+                finite_mat = np.where(np.isfinite(in_air_mat), in_air_mat, -np.inf)
+                col_peaks = np.nanmax(finite_mat, axis=0)
+            best_col = int(np.argmax(col_peaks)) if np.any(np.isfinite(col_peaks)) else 0
+            thr_primary = cols[best_col]
+        else:
+            thr_primary = cols[0]
 
     dt_pos = np.diff(t)
     dt_pos = dt_pos[dt_pos > 0]

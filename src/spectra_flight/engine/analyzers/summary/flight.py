@@ -59,15 +59,35 @@ def _altitude(ctx: AnalysisContext) -> Signal | None:
 
 
 def _tilt(ctx: AnalysisContext) -> Signal | None:
-    """Angle between the body z axis and vertical, from the attitude quaternion."""
+    """Angle between the body z axis and vertical, from the attitude quaternion.
+
+    For a tailsitter VTOL, cruise samples are rotated into the wing FRD frame (+90 deg pitch)
+    so level fixed-wing flight reads ~0 deg instead of 90 deg, and transition pitch-over spans
+    are excluded from the tilt metric (NaN).
+    """
     sigs = [_sig(ctx, f"attitude.q{i}") for i in range(4)]
     if any(s is None for s in sigs):
         return None
-    q0, q1, q2, q3 = (s.y.astype(np.float64) for s in sigs if s is not None)
+    t = sigs[0].t  # type: ignore[union-attr]
+    q = np.stack([s.y.astype(np.float64) for s in sigs if s is not None], axis=0)
+    if ctx.vehicle.vtol_type == "tailsitter" and ctx.segments.phases:
+        from ..vtol.frames import quat_mc_to_fw
+
+        cruise = _labels(t, ctx.segments.phase_spans("cruise")) >= 0
+        if np.any(cruise):
+            q = q.copy()
+            q[:, cruise] = quat_mc_to_fw(q[:, cruise])
+        trans = _labels(t, ctx.segments.phase_spans("transition_to_fw", "transition_to_mc")) >= 0
+        if np.any(trans):
+            q = q.copy()
+            q[:, trans] = np.nan
+    q0, q1, q2, q3 = q
     # The (3,3) element of the rotation matrix, normalised, is cos(tilt).
-    cos_tilt = (q0**2 - q1**2 - q2**2 + q3**2) / (q0**2 + q1**2 + q2**2 + q3**2)
+    denom = q0**2 + q1**2 + q2**2 + q3**2
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cos_tilt = (q0**2 - q1**2 - q2**2 + q3**2) / denom
     tilt = np.degrees(np.arccos(np.clip(cos_tilt, -1.0, 1.0)))
-    return Signal("derived:tilt", sigs[0].t, tilt, "deg")  # type: ignore[union-attr]
+    return Signal("derived:tilt", t, tilt, "deg")
 
 
 def _max_in_air(sig: Signal | None, air: list[_Span]) -> float | None:
@@ -236,6 +256,23 @@ def _summary_entries(
     if vehicle.airframe_id is not None:
         entries["airframe_id"] = _entry("Airframe id", int(vehicle.airframe_id))
     measures = {"summary.flight_time_s": flight_time}
+    if vehicle.vehicle_class == "vtol" and vehicle.vtol_type:
+        entries["vtol_type"] = _entry("VTOL type", vehicle.vtol_type)
+    if ctx.segments.phases:
+        hover_s = float(sum(b - a for a, b in ctx.segments.phase_spans("hover")))
+        trans_s = float(sum(
+            b - a for a, b in ctx.segments.phase_spans("transition_to_fw", "transition_to_mc")
+        ))
+        cruise_s = float(sum(b - a for a, b in ctx.segments.phase_spans("cruise")))
+        n_front = len(ctx.segments.in_phase("transition_to_fw"))
+        n_back = len(ctx.segments.in_phase("transition_to_mc"))
+        entries["vtol_hover_time"] = _entry("Hover time", hover_s, "s")
+        entries["vtol_transition_time"] = _entry("Transition time", trans_s, "s")
+        entries["vtol_cruise_time"] = _entry("Cruise time", cruise_s, "s")
+        entries["vtol_transitions"] = _entry("Transitions", f"{n_front} forward, {n_back} back")
+        measures["summary.vtol_hover_time_s"] = hover_s
+        measures["summary.vtol_transition_time_s"] = trans_s
+        measures["summary.vtol_cruise_time_s"] = cruise_s
     derived: dict[str, Signal] = {}
 
     speed, altitude, tilt = _horizontal_speed(ctx), _altitude(ctx), _tilt(ctx)
@@ -263,7 +300,13 @@ def _summary_entries(
     if airspeed is not None and air:
         derived["airspeed"] = airspeed
         max_as = _max_in_air(airspeed, air)
-        min_as = _min_in_air(airspeed, air, trim_s=5.0)
+        if vehicle.vehicle_class == "vtol":
+            cruise_spans = ctx.segments.phase_spans("cruise")
+            min_as = (
+                _min_in_air(airspeed, cruise_spans, trim_s=2.0) if cruise_spans else None
+            )
+        else:
+            min_as = _min_in_air(airspeed, air, trim_s=5.0)
         if max_as is not None:
             entries["max_airspeed"] = _entry("Max airspeed", max_as, "m/s")
             measures["summary.max_airspeed_m_s"] = max_as

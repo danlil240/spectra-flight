@@ -30,7 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ... import topic_map
-from ...rotors import GeometryError, rotor_geometry
+from ...rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from ...signals import parse_ref
 from .._common import air, sig
 from ..base import AnalysisContext, NotApplicable
@@ -191,11 +191,15 @@ def model_samples(
     """The model's samples, or NotApplicable with the reason there are none."""
     log = ctx.log
     try:
-        geometry = rotor_geometry(log.params, ctx.vehicle_data)
+        if ctx.vehicle.vtol_type is not None:
+            geometry, motor_indices, _ = hover_rotor_geometry(log.params, ctx.vehicle_data)
+        else:
+            geometry = rotor_geometry(log.params, ctx.vehicle_data)
+            motor_indices = tuple(range(geometry.count))
     except GeometryError as error:
         raise NotApplicable(str(error)) from error
     n_rotors = geometry.count
-    if n_rotors > MAX_ROTORS:
+    if max(motor_indices, default=-1) >= MAX_ROTORS or n_rotors > MAX_ROTORS:
         raise NotApplicable(f"{n_rotors} rotors: the log names at most {MAX_ROTORS} motor outputs")
 
     # --- inputs -------------------------------------------------------------------------
@@ -204,7 +208,7 @@ def model_samples(
         fallback = "" if ref is None else (
             f"; {parse_ref(ref)[1]} (PWM) is not usable, its units are not the command's")
         raise NotApplicable(f"the log has no actuator_motors (normalised motor commands){fallback}")
-    motors = [topic_map.get(log, f"motors.output{i}") for i in range(n_rotors)]
+    motors = [topic_map.get(log, f"motors.output{i}") for i in motor_indices]
     if any(m is None for m in motors):
         raise NotApplicable(f"actuator_motors does not log {n_rotors} motor channels")
     tm = np.asarray(motors[0].t, dtype=np.float64)

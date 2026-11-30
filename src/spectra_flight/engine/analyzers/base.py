@@ -150,29 +150,39 @@ def run_analyzers(
     merged = AnalyzerOutput()
     not_applicable: list[dict] = []
     vehicle_class = ctx.vehicle.vehicle_class
-    for analyzer in analyzers:
-        if "*" not in analyzer.vehicle_classes and vehicle_class not in analyzer.vehicle_classes:
-            not_applicable.append({
-                "analyzer": analyzer.name,
-                "reason": f"does not apply to a {vehicle_class} vehicle "
-                f"(applies to: {', '.join(analyzer.vehicle_classes)})",
-            })
-            continue
-        try:
-            part = analyzer.run(ctx)
-        except NotApplicable as exc:
-            not_applicable.append({"analyzer": analyzer.name, "reason": str(exc)})
-            continue
-        except Exception as exc:  # one broken analyzer must not cost the rest
-            part = AnalyzerOutput(findings=[Finding(
-                id=f"engine.{analyzer.name}.error",
-                job=analyzer.job,
-                level="warning",
-                title=f"Analyzer {analyzer.name} failed",
-                detail=f"{type(exc).__name__}: {exc}",
-            )])
-        _merge(merged, part)
-        not_applicable.extend({"analyzer": analyzer.name, "reason": r} for r in part.not_applicable)
+    if vehicle_class == "vtol":
+        from .vtol import run_vtol_analyzers
+
+        merged, not_applicable = run_vtol_analyzers(ctx, analyzers)
+    else:
+        for analyzer in analyzers:
+            if (
+                "*" not in analyzer.vehicle_classes
+                and vehicle_class not in analyzer.vehicle_classes
+            ):
+                not_applicable.append({
+                    "analyzer": analyzer.name,
+                    "reason": f"does not apply to a {vehicle_class} vehicle "
+                    f"(applies to: {', '.join(analyzer.vehicle_classes)})",
+                })
+                continue
+            try:
+                part = analyzer.run(ctx)
+            except NotApplicable as exc:
+                not_applicable.append({"analyzer": analyzer.name, "reason": str(exc)})
+                continue
+            except Exception as exc:  # one broken analyzer must not cost the rest
+                part = AnalyzerOutput(findings=[Finding(
+                    id=f"engine.{analyzer.name}.error",
+                    job=analyzer.job,
+                    level="warning",
+                    title=f"Analyzer {analyzer.name} failed",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )])
+            _merge(merged, part)
+            not_applicable.extend(
+                {"analyzer": analyzer.name, "reason": r} for r in part.not_applicable
+            )
     from ..checks import apply_checks, default_checks  # checks reads the analyzers' catalogue
 
     checks = default_checks(vehicle_class) if checks is None else checks
@@ -219,6 +229,10 @@ def _evaluate_selected(
             carrier.setdefault(name, finding)
     rows = {row["name"]: row for row in merged.checks["results"]}
     owner = {info.name: a.name for a in analyzers for info in a.measures}
+    for a in analyzers:
+        for info in a.measures:
+            owner.setdefault(f"hover.{info.name}", a.name)
+            owner.setdefault(f"cruise.{info.name}", a.name)
     taken = {f.id for f in merged.findings}
 
     for (when, kind), group in groups.items():
@@ -231,7 +245,15 @@ def _evaluate_selected(
         rerun, not_applicable = AnalyzerOutput(), []
         if counted:
             wanted = {c.measure for c in counted}
-            needed = [a for a in analyzers if wanted & {info.name for info in a.measures}]
+            needed = [
+                a for a in analyzers
+                if any(
+                    info.name in wanted
+                    or f"hover.{info.name}" in wanted
+                    or f"cruise.{info.name}" in wanted
+                    for info in a.measures
+                )
+            ]
             rerun, not_applicable = run_analyzers(
                 replace(ctx, selection=spans), needed, checks=CheckSet(())
             )

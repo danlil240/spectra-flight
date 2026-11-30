@@ -28,9 +28,11 @@ from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
 from .fw_physical import FWPhysical, fw_physical
 from .physical import Physical, physical, worst_grade
+from .vtol_physical import VTOLPhysical, vtol_physical
 
 TARGET_VERSION = "PX4 v1.15.4 Gazebo (gz-garden)"
 AIRFRAME = 4001  # PX4's gz_x500: a model without an airframe of its own flies on it
+VTOL_AIRFRAME = 4004  # PX4's gz_standard_vtol
 FW_AIRFRAME = 4008  # PX4's gz_advanced_plane
 FW_MAX_DEFLECTION_RAD = 0.5  # full control surface deflection (+/-0.5 rad ~ +/-29 deg)
 FW_SURFACE_MASS_KG = 0.01  # small control surface link mass (kg)
@@ -125,6 +127,8 @@ def _sensors() -> str:
 def export(model: ModelFile, options: ExportOptions) -> Export:
     if model.type == "fixed_wing":
         return _export_fixed_wing(model, options)
+    if model.type == "vtol":
+        return _export_vtol(model, options)
     p, provenance, notes = physical(model, options.mass_kg)
     n = len(p.rotors)
     if n > MAX_ROTORS:
@@ -804,6 +808,492 @@ def _fw_readme(name: str) -> str:
         "```bash",
         'export GZ_SIM_RESOURCE_PATH="$PWD/model:$GZ_SIM_RESOURCE_PATH"',
         f"PX4_SIM_MODEL=gz_{name} PX4_SYS_AUTOSTART={FW_AIRFRAME} "
+        "./build/px4_sitl_default/bin/px4",
+        "```",
+        "",
+        "Load `vehicle.params` via QGroundControl or the PX4 shell (`param import`).",
+        "",
+    ])
+
+
+# --- VTOL Gazebo export (PX4 v1.15.4 gz_standard_vtol, airframe 4004) ------------------------
+
+
+def _export_vtol(model: ModelFile, options: ExportOptions) -> Export:
+    vp, provenance, notes = vtol_physical(model, options.mass_kg)
+    hp, cp = vp.hover, vp.cruise
+    n_lift = len(hp.rotors)
+    n_total = n_lift + 1  # lift rotors + 1 forward pusher thruster
+    if n_total > MAX_ROTORS:
+        raise ExportError(
+            f"Gazebo in PX4 v1.15.4 has {MAX_ROTORS} ESC outputs (SIM_GZ_EC_FUNC1 to "
+            f"{MAX_ROTORS}): VTOL export needs {n_lift} lift rotors + 1 pusher = {n_total}"
+        )
+
+    by_name = {e.name: e for e in provenance}
+    values: list[Exported] = []
+    assumed = [n for n in notes if n.what not in ("drag", "damping")]
+    dropped: list[Note] = []
+
+    def put(name: str, value: float, unit: str, *names: str, source: str | None = None,
+            extra: Sequence[str] = ()) -> float:
+        parts = [by_name[k] for k in names if k in by_name]
+        tokens: list[str] = []
+        for text in (*(e.source for e in parts), *extra):
+            for token in text.split(", "):
+                if token not in tokens:
+                    tokens.append(token)
+        values.append(Exported(name, value, unit, source or ", ".join(tokens) or "derived",
+                               worst_grade([e.grade for e in parts]) if parts else "n/a"))
+        return value
+
+    # Geometry in Gazebo FLU: lift rotors + pusher + 4 control surfaces
+    fuse_len = max(0.6 * cp.wing_span_m, 0.5)
+    wing_cp_y = 0.25 * cp.wing_span_m
+    tail_arm = 0.45 * cp.wing_span_m
+    pusher_x = -0.5 * fuse_len
+
+    # Total vehicle inertia in the gz_standard_vtol (horizontal cruise) body frame
+    inertia_body = cp.inertia
+    lift_poses = [(*flu(x, y), 0.04) for x, y, _ in hp.rotors]
+    surf_poses = [
+        (0.0, wing_cp_y, 0.0),
+        (0.0, -wing_cp_y, 0.0),
+        (-tail_arm, 0.0, 0.0),
+        (-tail_arm, 0.0, 0.08),
+    ]
+    pusher_pose = (pusher_x, 0.0, 0.0)
+    all_child_poses = [*lift_poses, pusher_pose, *surf_poses]
+
+    # Size child link mass small enough that base_link mass & inertia stay physically valid
+    own_unit = len(all_child_poses) * _own_inertia(1.0)
+    sx = sum(y * y + z * z for _, y, z in all_child_poses) + own_unit
+    sy = sum(x * x + z * z for x, _, z in all_child_poses) + own_unit
+    sz = sum(x * x + y * y for x, y, _ in all_child_poses) + own_unit
+    child_mass = min(
+        FW_SURFACE_MASS_KG,
+        0.02 * cp.mass_kg / max(len(all_child_poses), 1),
+        ROTOR_INERTIA_SHARE * inertia_body[0] / sx,
+        ROTOR_INERTIA_SHARE * inertia_body[1] / sy,
+        ROTOR_INERTIA_SHARE * inertia_body[2] / sz,
+    )
+    child_j = _own_inertia(child_mass)
+    pa_x = child_mass * sx
+    pa_y = child_mass * sy
+    pa_z = child_mass * sz
+    base_mass = put(
+        "base_link mass", cp.mass_kg - len(all_child_poses) * child_mass, "kg", "mass"
+    )
+    base_inertia = tuple(
+        put(f"base_link i{ax}{ax}", inertia_body[k] - pa, "kg m^2", f"inertia_{ax}{ax}")
+        for k, (ax, pa) in enumerate(zip("xyz", (pa_x, pa_y, pa_z), strict=True))
+    )
+    _check_inertia(base_inertia)
+
+    # Hover lift rotor propulsion parameters
+    k_lift = put("lift motorConstant", hp.t_max_n / (MAX_ROT_VELOCITY ** 2), "N/(rad/s)^2", "t_max")
+    k_moment = put("lift momentConstant", hp.kappa_m, "m", "kappa")
+    tau_lift = put("lift timeConstant", hp.lag_s, "s", "lag")
+    k_pusher = put(
+        "pusher motorConstant", cp.t_max_n / (MAX_ROT_VELOCITY ** 2), "N/(rad/s)^2", "fw_t_max"
+    )
+
+    # Hover rotor drag coefficient from mcoef (when available)
+    if hp.mcoef is not None and hp.mcoef > 0.0:
+        w_hover = MAX_ROT_VELOCITY * math.sqrt(
+            min(1.0, (cp.mass_kg * GRAVITY) / max(n_lift * hp.t_max_n, 1e-6))
+        )
+        c_drag = put(
+            "lift rotorDragCoefficient",
+            (cp.mass_kg * hp.mcoef) / max(n_lift * w_hover, 1e-6),
+            "N/(m/s)/(rad/s)",
+            "mcoef", "mass", "t_max",
+        )
+    else:
+        c_drag = 0.0
+
+    # Cruise AdvancedLiftDrag aerodynamic surfaces
+    half_area = put("wing half_area", 0.5 * cp.wing_area_m2, "m^2", "wing_area_m2")
+    cl0 = put("wing CL0", cp.cl_0, "", "cl_0")
+    cla = put("wing CLa", cp.cl_alpha, "1/rad", "cl_alpha")
+    cd0 = put("wing CD0", cp.cd0, "", "cd0")
+    oswald_e = max(0.1, min(1.5, 1.0 / (math.pi * cp.aspect_ratio * cp.induced_k)))
+    eff = put("wing eff", oswald_e, "", "induced_k", "wing_area_m2", "wing_span_m")
+
+    htail_area = 0.20 * cp.wing_area_m2
+    vtail_area = 0.12 * cp.wing_area_m2
+    ail_sign = 1.0 if cp.cl_da >= 0.0 else -1.0
+    ele_sign = 1.0 if cp.cm_de >= 0.0 else -1.0
+    rud_sign = 1.0 if cp.cn_dr >= 0.0 else -1.0
+    ail_rad_to_cl = put(
+        "aileron control_joint_rad_to_cl",
+        ail_sign * 4.0 * abs(cp.cl_da) / FW_MAX_DEFLECTION_RAD, "1/rad", "cl_da",
+    )
+    ele_rad_to_cl = put(
+        "elevator control_joint_rad_to_cl",
+        -ele_sign * (cp.wing_area_m2 * cp.mean_chord_m * abs(cp.cm_de))
+        / (htail_area * tail_arm * FW_MAX_DEFLECTION_RAD),
+        "1/rad", "cm_de",
+    )
+    rud_rad_to_cl = put(
+        "rudder control_joint_rad_to_cl",
+        rud_sign * (cp.wing_area_m2 * cp.wing_span_m * abs(cp.cn_dr))
+        / (vtail_area * tail_arm * FW_MAX_DEFLECTION_RAD),
+        "1/rad", "cn_dr",
+    )
+
+    # PX4 v1.15.4 parameters for gz_standard_vtol (SYS_AUTOSTART 4004)
+    params: list[Exported] = []
+
+    def param(name: str, value: float, unit: str, *names: str, source: str | None = None) -> float:
+        put(name, value, unit, *names, source=source)
+        params.append(values[-1])
+        return value
+
+    param("SYS_AUTOSTART", float(VTOL_AIRFRAME), "", source="gz_standard_vtol")
+    param("VT_TYPE", 2.0, "", source="standard VTOL (gz_standard_vtol)")
+    param("VT_ARSP_TRANS", vp.v_trans_m_s, "m/s", "airspd_trim")
+    param("FW_AIRSPD_TRIM", cp.airspd_trim_m_s, "m/s", "airspd_trim")
+    param("FW_AIRSPD_MIN", cp.airspd_min_m_s, "m/s", "airspd_trim")
+    param("FW_AIRSPD_MAX", cp.airspd_max_m_s, "m/s", "airspd_trim")
+    param("CA_ROTOR_COUNT", float(n_total), "", source="lift rotors + pusher")
+
+    for i, (rx, ry, spin) in enumerate(hp.rotors):
+        param(f"CA_ROTOR{i}_PX", rx, "m", source="geometry")
+        param(f"CA_ROTOR{i}_PY", ry, "m", source="geometry")
+        param(f"CA_ROTOR{i}_AX", 0.0, "", source="vertical lift rotor")
+        param(f"CA_ROTOR{i}_AZ", -1.0, "", source="vertical lift rotor")
+        param(f"CA_ROTOR{i}_KM", float(spin) * hp.kappa_m, "m", "kappa")
+        ch = i + 1
+        param(f"SIM_GZ_EC_FUNC{ch}", float(100 + ch), "", source=f"lift motor {ch}")
+        param(f"SIM_GZ_EC_MIN{ch}", 0.0, "rad/s", source="nominal")
+        param(f"SIM_GZ_EC_MAX{ch}", MAX_ROT_VELOCITY, "rad/s", source="assumed")
+
+    # Pusher motor channel
+    p_ch = n_lift + 1
+    param(f"CA_ROTOR{n_lift}_PX", pusher_x, "m", source="assumed")
+    param(f"CA_ROTOR{n_lift}_PY", 0.0, "m", source="assumed")
+    param(f"CA_ROTOR{n_lift}_AX", 1.0, "", source="forward pusher")
+    param(f"CA_ROTOR{n_lift}_AZ", 0.0, "", source="forward pusher")
+    param(f"CA_ROTOR{n_lift}_KM", 0.0, "m", source="assumed")
+    param(f"SIM_GZ_EC_FUNC{p_ch}", float(100 + p_ch), "", source="pusher motor")
+    param(f"SIM_GZ_EC_MIN{p_ch}", 0.0, "rad/s", source="nominal")
+    param(f"SIM_GZ_EC_MAX{p_ch}", MAX_ROT_VELOCITY, "rad/s", source="assumed")
+
+    # 4 control surface servos
+    servo_specs = (
+        (1, 201.0, 1.0, "left aileron"),
+        (2, 202.0, 2.0, "right aileron"),
+        (3, 203.0, 3.0, "elevator"),
+        (4, 204.0, 4.0, "rudder"),
+    )
+    for ch, func, cs_type, label in servo_specs:
+        param(f"SIM_GZ_SV_FUNC{ch}", func, "", source=f"{label} servo")
+        param(f"SIM_GZ_SV_MIN{ch}", -FW_MAX_DEFLECTION_RAD, "rad", source="max deflection")
+        param(f"SIM_GZ_SV_MAX{ch}", FW_MAX_DEFLECTION_RAD, "rad", source="max deflection")
+        param(f"CA_SV_CS{ch - 1}_TYPE", cs_type, "", source=label)
+
+    # Hover thrust curve mapping
+    flown = flown_factor(hp, options.thr_mdl_fac)
+    sim_fac, curve_err = sim_thr_mdl_fac(hp.a, flown, lambda u: u * u)
+    param("THR_MDL_FAC", sim_fac, "", "a")
+    if curve_err > CURVE_NOTED:
+        dropped.append(Note(
+            "hover thrust curve",
+            f"Gazebo MulticopterMotorModel is quadratic in speed; THR_MDL_FAC {sim_fac:.3g} "
+            f"matches hover thrust to within {100.0 * curve_err:.1f} %",
+        ))
+    param("FD_ESCS_EN", 0.0, "", source="assumed")
+
+    # Honest dropped notes
+    if vp.vtol_type == "tiltrotor":
+        dropped.append(Note(
+            "tiltrotor nacelle tilt mechanics",
+            "exported onto PX4 gz_standard_vtol (airframe 4004) with dedicated lift rotors and "
+            "a forward pusher; tilting nacelle servo kinematics are not modelled in the SDF",
+        ))
+    elif vp.vtol_type == "tailsitter":
+        dropped.append(Note(
+            "tailsitter nose-up hover orientation",
+            "exported onto PX4 gz_standard_vtol (airframe 4004) in horizontal fuselage axes with "
+            "inertia mapped to the cruise wing frame; 90-degree nose-up tailsitter hover "
+            "kinematics are not replicated by gz_standard_vtol (use --to sih for native "
+            "tailsitter SIH airframe 10042)",
+        ))
+    dropped.append(Note(
+        "transition aerodynamics and rotor-wing interaction",
+        "transition blending, wing-rotor downwash interference, and post-stall aerodynamics are "
+        "not modelled",
+    ))
+    if any(d > 0.0 for d in hp.damping) or any(d > 0.0 for d in cp.damping_per_pa):
+        dropped.append(Note(
+            "rotational rate damping",
+            "Gazebo MulticopterMotorModel and AdvancedLiftDrag have no explicit body-rate "
+            "damping parameters; identified hover/cruise rotational damping terms are not written",
+        ))
+
+    name = model_name(options, model)
+    sdf = _vtol_sdf(
+        name, vp, child_mass, child_j, base_mass, base_inertia, lift_poses, pusher_pose,
+        k_lift, k_moment, tau_lift, c_drag, k_pusher, half_area, cl0, cla, cd0, eff,
+        htail_area, vtail_area, tail_arm, fuse_len, wing_cp_y,
+        ail_rad_to_cl, ele_rad_to_cl, rud_rad_to_cl,
+    )
+    config = _vtol_config(name, model.vehicle, vp.vtol_type)
+    lines = [
+        f"# {TARGET_VERSION} VTOL ({vp.vtol_type}) parameters of {name}, "
+        "exported by spectra-flight",
+        f"# For model/{name} on airframe {VTOL_AIRFRAME}; "
+        "see MANIFEST.md for assumed/dropped terms.",
+    ] + [f"{v.name} {_fmt(v.value)}" for v in params]
+    files = {
+        f"model/{name}/model.sdf": sdf,
+        f"model/{name}/model.config": config,
+        "vehicle.params": "\n".join(lines) + "\n",
+        "README.md": _vtol_readme(name, vp.vtol_type),
+    }
+    return Export(TARGET_VERSION, files, values, assumed, dropped)
+
+
+def _vtol_sdf(
+    name: str, vp: VTOLPhysical, child_mass: float, child_j: float, base_mass: float,
+    base_inertia: tuple[float, ...], lift_poses: Sequence[tuple[float, float, float]],
+    pusher_pose: tuple[float, float, float], k_lift: float, k_moment: float, tau_lift: float,
+    c_drag: float, k_pusher: float, half_area: float, cl0: float, cla: float, cd0: float,
+    eff: float, htail_area: float, vtail_area: float, tail_arm: float, fuse_len: float,
+    wing_cp_y: float, ail_rad_to_cl: float, ele_rad_to_cl: float, rud_rad_to_cl: float,
+) -> str:
+    f = _fmt
+    hp, cp = vp.hover, vp.cruise
+    n_lift = len(hp.rotors)
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f"<!-- Exported by spectra-flight (engine/export/gazebo.py) from a VTOL ({vp.vtol_type}) "
+        "model file; see MANIFEST.md for what was assumed and dropped. -->",
+        f"<sdf version='{SDF_VERSION}'>",
+        f"  <model name='{name}'>",
+        "    <pose>0 0 0.25 0 0 0</pose>",
+        "    <self_collide>false</self_collide>",
+        "    <static>false</static>",
+        '    <link name="base_link">',
+        "      <inertial>",
+        f"        <mass>{f(base_mass)}</mass>",
+        "        <inertia>",
+        f"          <ixx>{f(base_inertia[0])}</ixx><ixy>0</ixy><ixz>0</ixz>",
+        f"          <iyy>{f(base_inertia[1])}</iyy><iyz>0</iyz>",
+        f"          <izz>{f(base_inertia[2])}</izz>",
+        "        </inertia>",
+        "      </inertial>",
+        "      <gravity>true</gravity>",
+        '      <visual name="fuselage_visual">',
+        f"        <geometry><box><size>{f(fuse_len)} 0.14 0.14</size></box></geometry>",
+        "      </visual>",
+        '      <visual name="wing_visual">',
+        f"        <geometry><box><size>{f(cp.mean_chord_m)} {f(cp.wing_span_m)} 0.025</size>"
+        "</box></geometry>",
+        "      </visual>",
+        '      <collision name="base_link_collision">',
+        f"        <geometry><box><size>{f(fuse_len)} {f(cp.wing_span_m)} 0.14</size>"
+        "</box></geometry>",
+        "      </collision>",
+        _sensors(),
+        '      <sensor name="air_speed_sensor" type="air_speed">',
+        "        <always_on>1</always_on><update_rate>50</update_rate>",
+        "      </sensor>",
+        "    </link>",
+    ]
+
+    # Lift rotors (rotor_0 .. rotor_{n_lift-1})
+    for i, (px, py, pz) in enumerate(lift_poses):
+        out += [
+            f'    <link name="rotor_{i}">',
+            f"      <pose>{f(px)} {f(py)} {f(pz)} 0 0 0</pose>",
+            "      <inertial>",
+            f"        <mass>{f(child_mass)}</mass>",
+            f"        <inertia><ixx>{f(child_j)}</ixx><ixy>0</ixy><ixz>0</ixz>"
+            f"<iyy>{f(child_j)}</iyy><iyz>0</iyz><izz>{f(child_j)}</izz></inertia>",
+            "      </inertial>",
+            "    </link>",
+            f'    <joint name="rotor_{i}_joint" type="revolute">',
+            "      <parent>base_link</parent>",
+            f"      <child>rotor_{i}</child>",
+            "      <axis><xyz>0 0 1</xyz>"
+            "<limit><lower>-1e+16</lower><upper>1e+16</upper></limit></axis>",
+            "    </joint>",
+        ]
+
+    # Forward pusher rotor (rotor_{n_lift}) pitched +pi/2 around Y so +Z thrust points +X FLU
+    out += [
+        f'    <link name="rotor_{n_lift}">',
+        f"      <pose>{f(pusher_pose[0])} {f(pusher_pose[1])} {f(pusher_pose[2])} "
+        "0 1.570796 0</pose>",
+        "      <inertial>",
+        f"        <mass>{f(child_mass)}</mass>",
+        f"        <inertia><ixx>{f(child_j)}</ixx><ixy>0</ixy><ixz>0</ixz>"
+        f"<iyy>{f(child_j)}</iyy><iyz>0</iyz><izz>{f(child_j)}</izz></inertia>",
+        "      </inertial>",
+        "    </link>",
+        f'    <joint name="rotor_{n_lift}_joint" type="revolute">',
+        "      <parent>base_link</parent>",
+        f"      <child>rotor_{n_lift}</child>",
+        "      <axis><xyz>0 0 1</xyz>"
+        "<limit><lower>-1e+16</lower><upper>1e+16</upper></limit></axis>",
+        "    </joint>",
+    ]
+
+    # Control surfaces (left/right aileron, elevator, rudder)
+    surfaces = (
+        ("left_aileron", f"0 {f(wing_cp_y)} 0", "0 1 0", "servo_0"),
+        ("right_aileron", f"0 {f(-wing_cp_y)} 0", "0 1 0", "servo_1"),
+        ("elevator", f"{f(-tail_arm)} 0 0", "0 1 0", "servo_2"),
+        ("rudder", f"{f(-tail_arm)} 0 0.08", "0 0 1", "servo_3"),
+    )
+    for s_name, pose_xyz, axis_xyz, _topic in surfaces:
+        out += [
+            f'    <link name="{s_name}">',
+            f"      <pose>{pose_xyz} 0 0 0</pose>",
+            "      <inertial>",
+            f"        <mass>{f(child_mass)}</mass>",
+            f"        <inertia><ixx>{f(child_j)}</ixx><ixy>0</ixy><ixz>0</ixz>"
+            f"<iyy>{f(child_j)}</iyy><iyz>0</iyz><izz>{f(child_j)}</izz></inertia>",
+            "      </inertial>",
+            "    </link>",
+            f'    <joint name="{s_name}_joint" type="revolute">',
+            "      <parent>base_link</parent>",
+            f"      <child>{s_name}</child>",
+            "      <axis>",
+            f"        <xyz>{axis_xyz}</xyz>",
+            f"        <limit><lower>{f(-FW_MAX_DEFLECTION_RAD)}</lower>"
+            f"<upper>{f(FW_MAX_DEFLECTION_RAD)}</upper></limit>",
+            "      </axis>",
+            "    </joint>",
+        ]
+
+    # AdvancedLiftDrag wings and tail
+    lift_drag_specs = (
+        ("left_wing", half_area, cl0, cla, cd0, cp.aspect_ratio, eff, f"0 {f(wing_cp_y)} 0",
+         "0 0 1", "left_aileron_joint", ail_rad_to_cl),
+        ("right_wing", half_area, cl0, cla, cd0, cp.aspect_ratio, eff, f"0 {f(-wing_cp_y)} 0",
+         "0 0 1", "right_aileron_joint", ail_rad_to_cl),
+        ("horizontal_tail", htail_area, 0.0, 0.0, 0.0, 4.0, 0.8, f"{f(-tail_arm)} 0 0",
+         "0 0 1", "elevator_joint", ele_rad_to_cl),
+        ("vertical_tail", vtail_area, 0.0, 0.0, 0.0, 3.0, 0.8, f"{f(-tail_arm)} 0 0.08",
+         "0 1 0", "rudder_joint", rud_rad_to_cl),
+    )
+    for (
+        _label, s_area, s_cl0, s_cla, s_cd0, s_ar, s_eff, s_cp, upward, joint, rad_to_cl
+    ) in lift_drag_specs:
+        out += [
+            '    <plugin filename="gz-sim-advanced-lift-drag-system" '
+            'name="gz::sim::systems::AdvancedLiftDrag">',
+            "      <link_name>base_link</link_name>",
+            "      <air_density>1.225</air_density>",
+            f"      <CL0>{f(s_cl0)}</CL0>",
+            f"      <CLa>{f(s_cla)}</CLa>",
+            f"      <CD0>{f(s_cd0)}</CD0>",
+            f"      <aspect_ratio>{f(s_ar)}</aspect_ratio>",
+            f"      <eff>{f(s_eff)}</eff>",
+            f"      <area>{f(s_area)}</area>",
+            "      <forward>1 0 0</forward>",
+            f"      <upward>{upward}</upward>",
+            f"      <cp>{s_cp}</cp>",
+            f"      <control_joint_name>{joint}</control_joint_name>",
+            f"      <control_joint_rad_to_cl>{f(rad_to_cl)}</control_joint_rad_to_cl>",
+            "    </plugin>",
+        ]
+
+    # JointPositionController plugins for the 4 control surfaces
+    for s_name, _pose, _axis, topic in surfaces:
+        out += [
+            '    <plugin filename="gz-sim-joint-position-controller-system" '
+            'name="gz::sim::systems::JointPositionController">',
+            f"      <joint_name>{s_name}_joint</joint_name>",
+            f"      <sub_topic>{topic}</sub_topic>",
+            "      <p_gain>10.0</p_gain>",
+            "      <i_gain>0.0</i_gain>",
+            "      <d_gain>0.1</d_gain>",
+            "    </plugin>",
+        ]
+
+    # MulticopterMotorModel plugins for lift rotors
+    for i, (_x, _y, spin) in enumerate(hp.rotors):
+        direction = "cw" if spin > 0 else "ccw"
+        out += [
+            '    <plugin filename="gz-sim-multicopter-motor-model-system" '
+            'name="gz::sim::systems::MulticopterMotorModel">',
+            f"      <jointName>rotor_{i}_joint</jointName>",
+            f"      <linkName>rotor_{i}</linkName>",
+            f"      <turningDirection>{direction}</turningDirection>",
+            f"      <timeConstantUp>{f(tau_lift)}</timeConstantUp>",
+            f"      <timeConstantDown>{f(tau_lift)}</timeConstantDown>",
+            f"      <maxRotVelocity>{f(MAX_ROT_VELOCITY)}</maxRotVelocity>",
+            f"      <motorConstant>{f(k_lift)}</motorConstant>",
+            f"      <momentConstant>{f(k_moment)}</momentConstant>",
+            "      <commandSubTopic>command/motor_speed</commandSubTopic>",
+            f"      <motorNumber>{i}</motorNumber>",
+            f"      <rotorDragCoefficient>{f(c_drag)}</rotorDragCoefficient>",
+            "      <rollingMomentCoefficient>0</rollingMomentCoefficient>",
+            f"      <rotorVelocitySlowdownSim>{_SLOWDOWN}</rotorVelocitySlowdownSim>",
+            "      <motorType>velocity</motorType>",
+            "    </plugin>",
+        ]
+
+    # MulticopterMotorModel plugin for forward pusher
+    out += [
+        '    <plugin filename="gz-sim-multicopter-motor-model-system" '
+        'name="gz::sim::systems::MulticopterMotorModel">',
+        f"      <jointName>rotor_{n_lift}_joint</jointName>",
+        f"      <linkName>rotor_{n_lift}</linkName>",
+        "      <turningDirection>ccw</turningDirection>",
+        "      <timeConstantUp>0.02</timeConstantUp>",
+        "      <timeConstantDown>0.02</timeConstantDown>",
+        f"      <maxRotVelocity>{f(MAX_ROT_VELOCITY)}</maxRotVelocity>",
+        f"      <motorConstant>{f(k_pusher)}</motorConstant>",
+        "      <momentConstant>0.016</momentConstant>",
+        "      <commandSubTopic>command/motor_speed</commandSubTopic>",
+        f"      <motorNumber>{n_lift}</motorNumber>",
+        "      <rotorDragCoefficient>0</rotorDragCoefficient>",
+        "      <rollingMomentCoefficient>0</rollingMomentCoefficient>",
+        f"      <rotorVelocitySlowdownSim>{_SLOWDOWN}</rotorVelocitySlowdownSim>",
+        "      <motorType>velocity</motorType>",
+        "    </plugin>",
+        "  </model>",
+        "</sdf>",
+    ]
+    return "\n".join(out) + "\n"
+
+
+def _vtol_config(name: str, vehicle: str, vtol_type: str) -> str:
+    return "\n".join([
+        '<?xml version="1.0"?>',
+        "<model>",
+        f"  <name>{name}</name>",
+        "  <version>1.0</version>",
+        f'  <sdf version="{SDF_VERSION}">model.sdf</sdf>',
+        "  <author>",
+        "    <name>spectra-flight</name>",
+        "  </author>",
+        f"  <description>{escape(vehicle)} ({escape(vtol_type)} VTOL), exported by "
+        "spectra-flight: base link, vertical lift rotors, forward pusher thruster, wing/tail "
+        "AdvancedLiftDrag surfaces, JointPositionController servos, and airspeed sensor."
+        "</description>",
+        "</model>",
+    ]) + "\n"
+
+
+def _vtol_readme(name: str, vtol_type: str) -> str:
+    return "\n".join([
+        f"# {name} (PX4 v1.15.4 Gazebo VTOL — {vtol_type})",
+        "",
+        f"Exported by spectra-flight for Gazebo (gz-garden) on PX4 airframe `{VTOL_AIRFRAME}` "
+        "(gz_standard_vtol). See `MANIFEST.md` for every exported value, assumption, and "
+        "dropped aerodynamic or architectural term.",
+        "",
+        "## Quick start",
+        "",
+        "```bash",
+        'export GZ_SIM_RESOURCE_PATH="$PWD/model:$GZ_SIM_RESOURCE_PATH"',
+        f"PX4_SIM_MODEL=gz_{name} PX4_SYS_AUTOSTART={VTOL_AIRFRAME} "
         "./build/px4_sitl_default/bin/px4",
         "```",
         "",

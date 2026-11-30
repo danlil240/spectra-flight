@@ -80,3 +80,74 @@ def rotor_geometry(params: dict[str, float], data: VehicleData | None) -> RotorG
     except KeyError as missing:
         raise GeometryError(f"the log has no {missing.args[0]}") from None
     return RotorGeometry(x, y, spin, "log_parameters")
+
+
+def _is_horizontal_pusher(params: dict[str, float], i: int) -> bool:
+    """True when CA_ROTORi points predominantly forward/backward (|ax| > 0.5, |az| < 0.5)."""
+    ax = params.get(f"CA_ROTOR{i}_AX")
+    az = params.get(f"CA_ROTOR{i}_AZ")
+    if ax is None and az is None:
+        return False
+    ax_v = float(ax) if ax is not None else 0.0
+    az_v = float(az) if az is not None else -1.0
+    return math.isfinite(ax_v) and math.isfinite(az_v) and abs(ax_v) > 0.5 and abs(az_v) < 0.5
+
+
+def hover_rotor_geometry(
+    params: dict[str, float], data: VehicleData | None
+) -> tuple[RotorGeometry, tuple[int, ...], tuple[int, ...]]:
+    """VTOL hover lift-rotor geometry: separates vertical lift rotors from forward pusher(s).
+
+    Returns `(geometry, lift_indices, pusher_indices)` where `lift_indices` are the `CA_ROTORn` /
+    `actuator_motors` channel indices matching `geometry` and `pusher_indices` are horizontal
+    forward-flight thrusters (empty for tiltrotor and tailsitter VTOLs).
+    """
+    raw = params.get("CA_ROTOR_COUNT")
+    if raw is None or not math.isfinite(raw) or raw < 1 or raw != int(raw):
+        raise GeometryError("the log has no usable CA_ROTOR_COUNT (the rotor count)")
+    count = int(raw)
+
+    lift_indices: list[int] = []
+    pusher_indices: list[int] = []
+    for i in range(count):
+        if _is_horizontal_pusher(params, i):
+            pusher_indices.append(i)
+            continue
+        tilt = _tilt_deg(params, i)
+        if tilt > TILTED_ROTOR_DEG:
+            raise GeometryError(
+                f"rotor {i} is tilted {tilt:.0f} degrees from body z (CA_ROTOR{i}_AX/AY/AZ); "
+                f"the hover model handles at most {TILTED_ROTOR_DEG:g}"
+            )
+        lift_indices.append(i)
+
+    if not lift_indices:
+        raise GeometryError("no vertical lift rotors found in CA_ROTOR* parameters")
+
+    positions = data.rotor_positions_m if data is not None else ()
+    if positions and len(positions) != len(lift_indices):
+        raise GeometryError(
+            f"the vehicle file's rotor_positions_m has {len(positions)} rotors, "
+            f"the log has {len(lift_indices)} vertical lift rotors"
+        )
+
+    spin = np.empty(len(lift_indices))
+    for k, i in enumerate(lift_indices):
+        km = params.get(f"CA_ROTOR{i}_KM")
+        if km is None or not math.isfinite(km) or km == 0.0:
+            raise GeometryError(f"CA_ROTOR{i}_KM is missing or 0: the spin direction is unknown")
+        spin[k] = math.copysign(1.0, km)
+
+    if positions:
+        x = np.array([p[0] for p in positions], dtype=np.float64)
+        y = np.array([p[1] for p in positions], dtype=np.float64)
+        geom = RotorGeometry(x, y, spin, "vehicle_file")
+    else:
+        try:
+            x = np.array([params[f"CA_ROTOR{i}_PX"] for i in lift_indices], dtype=np.float64)
+            y = np.array([params[f"CA_ROTOR{i}_PY"] for i in lift_indices], dtype=np.float64)
+        except KeyError as missing:
+            raise GeometryError(f"the log has no {missing.args[0]}") from None
+        geom = RotorGeometry(x, y, spin, "log_parameters")
+
+    return geom, tuple(lift_indices), tuple(pusher_indices)

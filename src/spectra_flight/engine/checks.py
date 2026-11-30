@@ -40,7 +40,10 @@ NOT_MEASURED = "not measured"
 OUTCOMES = ("fail", "warning", "pass", NOT_MEASURED)
 DEFAULT_SOURCE = "default"
 _DEFAULT_FILE = "checks_default.yaml"
-_CLASS_DEFAULT_FILES = {"fixed_wing": "checks_fixed_wing.yaml"}
+_CLASS_DEFAULT_FILES = {
+    "fixed_wing": "checks_fixed_wing.yaml",
+    "vtol": "checks_vtol.yaml",
+}
 _FILE_KEYS = {"vehicle", "defaults", "checks"}
 _CHECK_KEYS = {"name", "measure", "max", "min", "level", "required", "when", "min_duration_s"}
 

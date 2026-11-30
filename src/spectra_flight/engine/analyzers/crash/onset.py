@@ -127,14 +127,36 @@ def _attitude_error_deg(
     if len(t) == 0:
         return None
     q = np.stack([s.y.astype(np.float64) for s in qs])
+    is_ts = ctx.vehicle.vtol_type == "tailsitter" and bool(ctx.segments.phases)
+    ts_cruise = (
+        labels(t, ctx.segments.phase_spans("cruise")) >= 0
+        if is_ts else np.zeros(len(t), dtype=bool)
+    )
+    ts_trans = (
+        labels(t, ctx.segments.phase_spans("transition_to_fw", "transition_to_mc")) >= 0
+        if is_ts else np.zeros(len(t), dtype=bool)
+    )
+    if is_ts and np.any(ts_cruise):
+        from ..vtol.frames import quat_mc_to_fw
+
+        q = q.copy()
+        q[:, ts_cruise] = quat_mc_to_fw(q[:, ts_cruise])
     euler = quat_to_euler(q)
     tilt_deg = np.degrees(np.hypot(euler[0], euler[1]))
+    if is_ts and np.any(ts_trans):
+        tilt_deg = np.where(ts_trans, np.nan, tilt_deg)
 
     q_sps = [sig(ctx, f"attitude_setpoint.q{i}") for i in range(4)]
     if any(s is None for s in q_sps):
         return t, np.full(len(t), np.nan), tilt_deg
     q_sp_interp = np.stack([_interp_held(s, t) for s in q_sps])
     sp_ok = np.all(np.isfinite(q_sp_interp), axis=0)
+    if is_ts and np.any(ts_cruise & sp_ok):
+        from ..vtol.frames import quat_mc_to_fw
+
+        q_sp_interp = q_sp_interp.copy()
+        m = ts_cruise & sp_ok
+        q_sp_interp[:, m] = quat_mc_to_fw(q_sp_interp[:, m])
     err_deg = np.full(len(t), np.nan)
     if np.any(sp_ok):
         e = attitude_error(q_sp_interp[:, sp_ok], q[:, sp_ok])
@@ -339,21 +361,37 @@ def _check_log_ends_in_air(ctx: AnalysisContext, spans: list[Span]) -> Trigger |
 
 
 def _check_failsafe(ctx: AnalysisContext, spans: list[Span]) -> Trigger | None:
+    hits: list[tuple[float, str]] = []
     fs = sig(ctx, "status.failsafe")
-    if fs is None or len(fs.t) < 2:
+    if fs is not None and len(fs.t) >= 2:
+        y = fs.y.astype(np.int64)
+        in_air = _in_air_mask(fs.t, spans)
+        rising = np.flatnonzero((np.diff(y) > 0) & in_air[1:]) + 1
+        if len(rising) > 0:
+            t0 = float(fs.t[rising[0]])
+            hits.append((t0, f"Failsafe activated in flight at t = {t0:.1f} s"))
+        else:
+            t0 = sustained_start(fs.t, (y > 0) & in_air, 0.2)
+            if t0 is not None:
+                hits.append((t0, f"Failsafe active in flight at t = {t0:.1f} s"))
+
+    vtol_fail = sig(ctx, "vtol.fw_system_failure")
+    if vtol_fail is not None and len(vtol_fail.t) >= 2:
+        y = vtol_fail.y.astype(np.int64)
+        in_air = _in_air_mask(vtol_fail.t, spans)
+        rising = np.flatnonzero((np.diff(y) > 0) & in_air[1:]) + 1
+        if len(rising) > 0:
+            t0 = float(vtol_fail.t[rising[0]])
+            hits.append((t0, f"VTOL fixed-wing / transition failure flag at t = {t0:.1f} s"))
+        else:
+            t0 = sustained_start(vtol_fail.t, (y > 0) & in_air, 0.2)
+            if t0 is not None:
+                hits.append((t0, f"VTOL fixed-wing / transition failure active at t = {t0:.1f} s"))
+
+    if not hits:
         return None
-    y = fs.y.astype(np.int64)
-    in_air = _in_air_mask(fs.t, spans)
-    rising = np.flatnonzero((np.diff(y) > 0) & in_air[1:]) + 1
-    if len(rising) == 0:
-        # Also catch failsafe already active while in air (after initial takeoff settle)
-        active = (y > 0) & in_air
-        t0 = sustained_start(fs.t, active, 0.2)
-        if t0 is None:
-            return None
-        return Trigger("failsafe", "incident", t0, f"Failsafe active in flight at t = {t0:.1f} s")
-    t0 = float(fs.t[rising[0]])
-    return Trigger("failsafe", "incident", t0, f"Failsafe activated in flight at t = {t0:.1f} s")
+    t_first, detail = min(hits, key=lambda h: h[0])
+    return Trigger("failsafe", "incident", t_first, detail)
 
 
 def _backtrack_onset(ctx: AnalysisContext, t_event: float, spans: list[Span]
@@ -426,14 +464,17 @@ def _backtrack_onset(ctx: AnalysisContext, t_event: float, spans: list[Span]
                 if t0 is not None and t0 < t_event:
                     candidates.append((t0, "battery voltage sag"))
 
-    # 5. Fixed-wing stall / airspeed loss before failure detector or tumble (CAS vs FW_AIRSPD_*)
-    if ctx.vehicle.vehicle_class == "fixed_wing":
+    # 5. Fixed-wing / VTOL-cruise stall or airspeed loss before failure detector or tumble
+    if ctx.vehicle.vehicle_class in ("fixed_wing", "vtol"):
         as_sig = _calibrated_airspeed(ctx)
         if as_sig is not None and len(as_sig.t) > 2:
             v_stall = float(ctx.log.params.get("FW_AIRSPD_STALL", 0.0))
             v_min = float(ctx.log.params.get("FW_AIRSPD_MIN", 0.0))
             thr = v_stall if v_stall > 0 else (0.90 * v_min if v_min > 0 else 8.0)
             win = (as_sig.t >= t_lo) & (as_sig.t <= t_hi) & np.isfinite(as_sig.y)
+            if ctx.vehicle.vehicle_class == "vtol":
+                cruise = ctx.segments.phase_spans("cruise")
+                win &= (labels(as_sig.t, cruise) >= 0) if cruise else False
             if np.any(win):
                 t0 = sustained_start(as_sig.t[win], as_sig.y[win] < thr, 0.25)
                 if t0 is not None and t0 < t_event:

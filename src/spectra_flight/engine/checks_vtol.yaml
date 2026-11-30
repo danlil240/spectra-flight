@@ -1,0 +1,225 @@
+# Built-in checks for PX4 VTOL aircraft (standard/quadplane, tiltrotor, tailsitter).
+# Used automatically when no check file is given on a VTOL log.
+# Format: engine/checks.py. Measures: `spectra-flight measures`.
+
+checks:
+  # Whole-flight health checks (shared across all PX4 vehicles).
+  - name: Vibration
+    measure: summary.vibration_max_m_s2
+    max: 30
+    level: warning
+  - name: Vibration harms the estimator
+    measure: summary.vibration_max_m_s2
+    max: 60
+  - name: Accelerometer clipping
+    measure: summary.accel_clip_count
+    max: 0
+    level: warning
+  - name: GPS fix type
+    measure: summary.gps_min_fix_type
+    min: 3
+    level: warning
+  - name: GPS satellites
+    measure: summary.gps_min_satellites
+    min: 6
+    level: warning
+  - name: GPS horizontal accuracy
+    measure: summary.gps_max_eph_m
+    max: 3.0
+    level: warning
+  - name: RC link loss
+    measure: summary.rc_lost_s
+    max: 0
+    level: warning
+  - name: Data-link loss
+    measure: summary.data_link_lost_s
+    max: 0
+    level: warning
+  - name: Dropped log samples
+    measure: summary.dropout_total_s
+    max: 0.5
+    level: warning
+
+  # Whole-flight command checks.
+  - name: Flight commands accepted
+    measure: commands.rejected_count
+    max: 0
+    level: warning
+  - name: Requested mode flown
+    measure: commands.mode_mismatch_s
+    max: 0
+    level: warning
+  - name: Offboard setpoint stream
+    measure: commands.offboard.max_gap_s
+    max: 0.5
+    level: warning
+
+  # VTOL transition quality.
+  - name: VTOL transitions completed
+    measure: vtol.transition.aborted_count
+    max: 0
+    level: warning
+  - name: Front transition duration
+    measure: vtol.transition.front_max_duration_s
+    max: 15.0
+    level: warning
+  - name: Front transition handoff airspeed
+    measure: vtol.transition.front_end_airspeed_ratio
+    min: 0.90
+    level: warning
+  - name: Front transition altitude loss
+    measure: vtol.transition.front_max_alt_loss_m
+    max: 10.0
+    level: warning
+  - name: Back transition duration
+    measure: vtol.transition.back_max_duration_s
+    max: 15.0
+    level: warning
+  - name: Back transition altitude excursion
+    measure: vtol.transition.back_max_alt_excursion_m
+    max: 15.0
+    level: warning
+  - name: Transition roll excursion
+    measure: vtol.transition.max_roll_deg
+    max: 30.0
+    level: warning
+
+  # Hover (multicopter) tuning and limits.
+  - name: Hover roll rate tracking
+    measure: hover.rate.roll.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Hover pitch rate tracking
+    measure: hover.rate.pitch.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Hover yaw rate tracking
+    measure: hover.rate.yaw.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Hover roll rate overshoot
+    measure: hover.rate.roll.overshoot
+    max: 0.30
+    level: warning
+  - name: Hover pitch rate overshoot
+    measure: hover.rate.pitch.overshoot
+    max: 0.30
+    level: warning
+  - name: Hover yaw rate overshoot
+    measure: hover.rate.yaw.overshoot
+    max: 0.30
+    level: warning
+  - name: Hover motors at their limits
+    measure: hover.limits.motors.at_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Hover unallocated torque
+    measure: hover.limits.torque.unallocated_fraction
+    max: 0.05
+    level: warning
+  - name: Hover roll rate integrator
+    measure: hover.limits.integrator.roll.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Hover pitch rate integrator
+    measure: hover.limits.integrator.pitch.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Hover yaw rate integrator
+    measure: hover.limits.integrator.yaw.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Hover speed within its limit
+    measure: hover.commands.limits.speed_ratio
+    max: 1.2
+    level: warning
+  - name: Hover tilt within its limit
+    measure: hover.commands.limits.tilt_ratio
+    max: 1.2
+    level: warning
+  - name: Hover climb rate within its limit
+    measure: hover.commands.limits.climb_ratio
+    max: 1.2
+    level: warning
+  - name: Hover descent rate within its limit
+    measure: hover.commands.limits.descent_ratio
+    max: 1.2
+    level: warning
+
+  # Cruise (fixed-wing) tuning, TECS, and limits.
+  - name: Cruise roll rate tracking
+    measure: cruise.rate.roll.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Cruise pitch rate tracking
+    measure: cruise.rate.pitch.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Cruise yaw rate tracking
+    measure: cruise.rate.yaw.tracking_error_ratio
+    max: 1
+    level: warning
+  - name: Cruise roll rate overshoot
+    measure: cruise.rate.roll.overshoot
+    max: 0.30
+    level: warning
+  - name: Cruise pitch rate overshoot
+    measure: cruise.rate.pitch.overshoot
+    max: 0.30
+    level: warning
+  - name: Cruise yaw rate overshoot
+    measure: cruise.rate.yaw.overshoot
+    max: 0.30
+    level: warning
+  - name: Cruise control surfaces at their limits
+    measure: cruise.limits.servos.at_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Cruise unallocated torque
+    measure: cruise.limits.torque.unallocated_fraction
+    max: 0.05
+    level: warning
+  - name: Cruise roll rate integrator
+    measure: cruise.limits.integrator.roll.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Cruise pitch rate integrator
+    measure: cruise.limits.integrator.pitch.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Cruise yaw rate integrator
+    measure: cruise.limits.integrator.yaw.near_limit_fraction
+    max: 0.05
+    level: warning
+  - name: Cruise TECS airspeed tracking
+    measure: cruise.tecs.airspeed.tracking_error_rms
+    max: 3.0
+    level: warning
+  - name: Cruise TECS altitude tracking
+    measure: cruise.tecs.altitude.tracking_error_rms
+    max: 5.0
+    level: warning
+  - name: Cruise roll within its limit
+    measure: cruise.commands.limits.fw_roll_ratio
+    max: 1.1
+    level: warning
+  - name: Cruise pitch within its limit
+    measure: cruise.commands.limits.fw_pitch_ratio
+    max: 1.1
+    level: warning
+  - name: Cruise airspeed within maximum limit
+    measure: cruise.commands.limits.fw_airspeed_max_ratio
+    max: 1.1
+    level: warning
+  - name: Cruise airspeed above minimum limit
+    measure: cruise.commands.limits.fw_airspeed_min_ratio
+    min: 0.95
+    level: warning
+  - name: Cruise climb rate within its limit
+    measure: cruise.commands.limits.fw_climb_ratio
+    max: 1.1
+    level: warning
+  - name: Cruise sink rate within its limit
+    measure: cruise.commands.limits.fw_sink_ratio
+    max: 1.1
+    level: warning

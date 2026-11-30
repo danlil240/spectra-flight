@@ -12,6 +12,8 @@ from .signals import FlightLog, Signal
 
 REQUIRED_TOPICS: set[str] = topic_map.topics_for([
     "status.nav_state", "status.arming_state", "status.failure_detector", "land.landed",
+    "vtol.state", "status.is_vtol", "status.vehicle_type",
+    "status.in_transition_mode", "status.in_transition_to_fw",
 ])
 
 ABNORMAL_END_WINDOW_S = 10.0
@@ -29,19 +31,30 @@ class FlightSegments:
     armed: list[Segment] = field(default_factory=list)
     in_air: list[Segment] = field(default_factory=list)
     modes: list[Segment] = field(default_factory=list)  # kind "mode", clipped to armed time
+    phases: list[Segment] = field(default_factory=list)  # kind "phase" (VTOL), clipped to in_air
     takeoff_t: float | None = None
     landing_t: float | None = None  # None when the log ends in the air
     abnormal_end: Segment | None = None  # the last seconds before an abnormal end
 
     def all(self) -> list[Segment]:
         """Every segment in one list, sorted by start time."""
-        flat = [*self.armed, *self.in_air, *self.modes]
+        flat = [*self.armed, *self.in_air, *self.modes, *self.phases]
         if self.abnormal_end is not None:
             flat.append(self.abnormal_end)
         return sorted(flat, key=lambda s: s.t0)
 
     def in_mode(self, name: str) -> list[Segment]:
         return [m for m in self.modes if m.name == name]
+
+    def in_phase(self, *names: str) -> list[Segment]:
+        """VTOL phase segments matching any of `names` (all phases when `names` is empty)."""
+        if not names:
+            return list(self.phases)
+        wanted = set(names)
+        return [p for p in self.phases if p.name in wanted]
+
+    def phase_spans(self, *names: str) -> list[_Span]:
+        return [(p.t0, p.t1) for p in self.in_phase(*names)]
 
 
 def _runs(sig: Signal, states: np.ndarray, end: float) -> list[_Run]:
@@ -114,8 +127,72 @@ def _first_in_air(flag: Signal | None, in_air: list[_Span], end: float) -> float
     return hits[0][0] if hits else None
 
 
+def _step_hold(sig: Signal, t: np.ndarray) -> np.ndarray:
+    idx = np.clip(np.searchsorted(sig.t, t, side="right") - 1, 0, len(sig.t) - 1)
+    return sig.y[idx]
+
+
+def _is_vtol_log(log: FlightLog) -> bool:
+    vtol_flag = topic_map.get(log, "status.is_vtol")
+    if vtol_flag is not None and np.any(vtol_flag.y != 0):
+        return True
+    if "CA_AIRFRAME" in log.params and int(log.params["CA_AIRFRAME"]) in (2, 3, 4):
+        return True
+    if "VT_TYPE" in log.params and int(log.params["VT_TYPE"]) in (0, 1, 2):
+        return True
+    return False
+
+
+def _vtol_phases(log: FlightLog, in_air: list[_Span], end: float) -> list[Segment]:
+    """VTOL flight phases (hover, transition_to_fw, cruise, transition_to_mc), clipped to in_air."""
+    if not in_air:
+        return []
+    runs: list[_Run] = []
+    vtol_state = topic_map.get(log, "vtol.state")
+    if vtol_state is not None and len(vtol_state.t) > 0:
+        vals = vtol_state.y.astype(np.int64)
+        if np.any((vals >= 1) & (vals <= 4)):
+            runs = _merge_short(_runs(vtol_state, vals, end))
+
+    if not runs and _is_vtol_log(log):
+        vtype = topic_map.get(log, "status.vehicle_type")
+        if vtype is not None and len(vtype.t) > 0:
+            vt = vtype.y.astype(np.int64)
+            states = np.where(vt == 1, 3, np.where(vt == 2, 4, 0)).astype(np.int64)
+            in_tr = topic_map.get(log, "status.in_transition_mode")
+            to_fw = topic_map.get(log, "status.in_transition_to_fw")
+            if in_tr is not None and len(in_tr.t) > 0:
+                tr_mask = _step_hold(in_tr, vtype.t).astype(np.int64) != 0
+                if to_fw is not None and len(to_fw.t) > 0:
+                    fw_mask = _step_hold(to_fw, vtype.t).astype(np.int64) != 0
+                    states = np.where(tr_mask, np.where(fw_mask, 1, 2), states)
+                else:
+                    last_steady = 3
+                    for i in range(len(states)):
+                        if tr_mask[i]:
+                            states[i] = 1 if last_steady == 3 else 2
+                        elif states[i] in (3, 4):
+                            last_steady = int(states[i])
+            if np.any((states >= 1) & (states <= 4)):
+                runs = _merge_short(_runs(vtype, states, end))
+
+    if not runs:
+        return []
+
+    phases: list[Segment] = []
+    for a0, a1 in in_air:
+        for p0, p1, state in runs:
+            name = topic_map.vtol_state_name(state)
+            if name == "undefined":
+                continue
+            t0, t1 = max(a0, p0), min(a1, p1)
+            if t1 > t0:
+                phases.append(Segment("phase", name, t0, t1))
+    return phases
+
+
 def segment_flight(log: FlightLog) -> FlightSegments:
-    """Split a flight into armed, in-air and mode segments and find an abnormal end."""
+    """Split a flight into armed, in-air, mode and VTOL phase segments and find an abnormal end."""
     arming = topic_map.get(log, "status.arming_state")
     if arming is None:
         return FlightSegments()
@@ -140,11 +217,14 @@ def segment_flight(log: FlightLog) -> FlightSegments:
                 if t1 > t0:
                     modes.append(Segment("mode", topic_map.nav_state_name(state), t0, t1))
 
+    phases = _vtol_phases(log, in_air, end)
+
     ends_in_air = bool(in_air) and in_air[-1][1] >= end - END_TOLERANCE_S
     result = FlightSegments(
         armed=_segments("armed", armed),
         in_air=_segments("in_air", in_air),
         modes=modes,
+        phases=phases,
         takeoff_t=in_air[0][0] if in_air else None,
         landing_t=in_air[-1][1] if in_air and not ends_in_air else None,
     )

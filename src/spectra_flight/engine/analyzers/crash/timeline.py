@@ -43,6 +43,7 @@ _FLAG_LABELS: tuple[tuple[str, str, str], ...] = (
     ("estimator.gps_fusion_timeout", "estimator", "EKF GPS fusion timeout"),
     ("estimator.stopping_mag_use", "estimator", "EKF stopped using magnetometer"),
     ("estimator.emergency_yaw_reset", "estimator", "EKF emergency yaw reset"),
+    ("vtol.fw_system_failure", "failsafe", "VTOL fixed-wing / transition failure flag raised"),
 )
 
 _RESET_LABELS: tuple[tuple[str, str], ...] = (
@@ -90,7 +91,7 @@ def build_timeline(ctx: AnalysisContext, onset: Onset) -> list[TimelineEntry]:
     def add(t: float, category: str, text: str) -> None:
         entries.append(TimelineEntry(float(t), float(t - onset.t_onset), category, text))
 
-    # 1. Mode transitions
+    # 1. Mode and VTOL phase transitions
     nav = sig(ctx, "status.nav_state")
     if nav is not None and len(nav.t) > 1:
         vals = nav.y.astype(np.int64)
@@ -100,6 +101,17 @@ def build_timeline(ctx: AnalysisContext, onset: Onset) -> list[TimelineEntry]:
                 old = topic_map.nav_state_name(int(vals[i - 1]))
                 new = topic_map.nav_state_name(int(vals[i]))
                 add(float(nav.t[i]), "mode", f"Mode changed: {old} -> {new}")
+
+    vtol_st = sig(ctx, "vtol.state")
+    if vtol_st is not None and len(vtol_st.t) > 1:
+        vvals = vtol_st.y.astype(np.int64)
+        vchanges = np.flatnonzero(np.diff(vvals) != 0) + 1
+        for i in vchanges:
+            if t0 <= vtol_st.t[i] <= t1:
+                old = topic_map.vtol_state_name(int(vvals[i - 1]))
+                new = topic_map.vtol_state_name(int(vvals[i]))
+                if old != new:
+                    add(float(vtol_st.t[i]), "mode", f"VTOL phase changed: {old} -> {new}")
 
     # 2. Boolean / bitmask rising-edge flags
     for cname, cat, label in _FLAG_LABELS:

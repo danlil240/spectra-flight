@@ -254,6 +254,9 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             f"steps, with or without roll 180) are supported, so the raw gyro cannot be put "
             f"in the body frame"
         )
+    if ctx.vehicle.vtol_type == "tailsitter" and ctx.vehicle.vehicle_class == "fixed_wing":
+        # Tailsitter cruise pass: rotate body-frame raw gyro by R_y(-pi/2) to match FW axes.
+        body = np.stack([-body[2], body[1], body[0]], axis=0)
     in_air = air(ctx)
     spans = split_spans(in_air, ctx.log.dropouts)
     if not spans:

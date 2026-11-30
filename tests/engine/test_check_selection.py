@@ -46,7 +46,10 @@ def test_every_measure_declares_a_valid_selection():
     assert kinds["commands.sent_count"] == "event"
     assert kinds["commands.offboard.time_s"] == "mode"
     assert kinds["commands.limits.speed_ratio"] == "mode"
-    whole = ("summary.", "drag.", "model.", "validation.", "crash.")
+    whole = (
+        "summary.", "drag.", "hover.drag.", "cruise.drag.",
+        "vtol.", "model.", "validation.", "crash.",
+    )
     assert {n for n, k in kinds.items() if n.startswith(whole)} == {
         n for n, k in kinds.items() if k == "flight"}
 

@@ -12,6 +12,12 @@ from ..base import AnalysisContext
 MESSAGE_MERGE_GAP_S = 60.0
 
 _BAD_MESSAGE_LEVELS = ("warning", "error", "critical", "alert", "emergency")
+_PHASE_LABELS = {
+    "hover": "VTOL: Hover",
+    "transition_to_fw": "VTOL: Transition to FW",
+    "cruise": "VTOL: Cruise",
+    "transition_to_mc": "VTOL: Transition to MC",
+}
 
 
 # --- timeline --------------------------------------------------------------------------------
@@ -31,6 +37,14 @@ def _events(ctx: AnalysisContext) -> list[dict]:
         if s.t1 < end - 1e-6:
             out.append(event(s.t1, "event", "Landing"))
     out.extend(event(m.t0, "mode", m.name) for m in seg.modes)
+    for idx, phase in enumerate(seg.phases):
+        at_takeoff = (
+            idx == 0 and phase.name == "hover"
+            and seg.takeoff_t is not None and abs(phase.t0 - seg.takeoff_t) < 0.25
+        )
+        if at_takeoff:
+            continue  # initial hover coincides with Takeoff
+        out.append(event(phase.t0, "event", _PHASE_LABELS.get(phase.name, f"VTOL: {phase.name}")))
     failsafe = _sig(ctx, "status.failsafe")
     if failsafe is not None:
         armed = [(s.t0, s.t1) for s in seg.armed]

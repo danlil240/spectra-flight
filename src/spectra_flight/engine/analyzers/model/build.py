@@ -52,13 +52,21 @@ from spectra_flight import __version__
 from ... import pipeline
 from ... import segments as segments_module
 from ... import vehicle as vehicle_module
-from ...model_file import Coefficient, ModelFile, file_sha256
-from ...rotors import GeometryError, RotorGeometry, rotor_geometry
+from ...model_file import (
+    COEFFICIENTS,
+    FW_COEFFICIENTS,
+    VTOL_COEFFICIENTS,
+    Coefficient,
+    ModelFile,
+    file_sha256,
+)
+from ...rotors import GeometryError, RotorGeometry, hover_rotor_geometry, rotor_geometry
 from ...vehicle_file import VehicleData
 from .. import drag as drag_job
 from .. import required_topics
 from ..base import NotApplicable
 from ..drag.grade import LETTERS as DRAG_LETTERS
+from ..vtol.frames import standard_hover_log, tailsitter_fw_log
 from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
 from . import fixed_wing as fw_model
@@ -639,6 +647,519 @@ def _build_fw_model(
     return model, warnings
 
 
+VTOL_NOT_MODELLED = (
+    *NOT_MODELLED,
+    *(item for item in fw_model.FW_NOT_MODELLED if item not in NOT_MODELLED),
+    "transition aerodynamics and lift-to-wing handoff blending",
+    "wing-rotor aerodynamic interference and downwash",
+    "tiltrotor nacelle tilt servo dynamics",
+)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class _VTOLFlight:
+    path: Path
+    sha256: str
+    duration_s: float
+    airframe: str
+    vtol_type: str
+    in_air: list[tuple[float, float]]
+    hover_spans: list[tuple[float, float]]
+    cruise_spans: list[tuple[float, float]]
+    hover_geometry: RotorGeometry | None
+    pusher_indices: tuple[int, ...]
+    hover_samples: ModelSamples | None
+    hover_reason: str
+    hover_drag: _Drag
+    thr_mdl_fac_logged: bool
+    cruise_samples: fw_model.FWModelSamples | None
+    cruise_reason: str
+    cruise_drag_measures: dict[str, float]
+    cruise_drag_grade: str
+    cruise_drag_reason: str
+    fw_geometry: dict
+
+
+def _load_vtol(
+    path: Path, digest: str, log, ctx, vehicle_data: VehicleData | None
+) -> _VTOLFlight:
+    vtol_type = ctx.vehicle.vtol_type or "unknown"
+    hover_spans = list(ctx.segments.phase_spans("hover"))
+    cruise_spans = list(ctx.segments.phase_spans("cruise"))
+    in_air = [(s.t0, s.t1) for s in ctx.segments.in_air]
+
+    # --- Hover (multicopter) extraction ---
+    hover_geom: RotorGeometry | None = None
+    pusher_indices: tuple[int, ...] = ()
+    hover_samples: ModelSamples | None = None
+    hover_reason = ""
+    hover_drag = _Drag("none", {}, {})
+    try:
+        hover_geom, _, pusher_indices = hover_rotor_geometry(log.params, vehicle_data)
+    except GeometryError as error:
+        hover_reason = str(error)
+
+    if hover_spans and hover_geom is not None:
+        h_log = (
+            standard_hover_log(log, hover_spans, cruise_spans)
+            if vtol_type == "standard"
+            else log
+        )
+        ctx_hover = dataclasses.replace(
+            ctx,
+            log=h_log,
+            vehicle=dataclasses.replace(ctx.vehicle, vehicle_class="multicopter"),
+            selection=hover_spans,
+        )
+        hover_drag = _drag(ctx_hover)
+        try:
+            hover_samples = model_samples(ctx_hover, wind_ne=_wind(hover_drag))
+        except NotApplicable as error:
+            hover_reason = str(error)
+    elif not hover_spans:
+        hover_reason = "the flight had no hover (multicopter) phase"
+
+    # --- Cruise (fixed-wing) extraction ---
+    cruise_samples: fw_model.FWModelSamples | None = None
+    cruise_reason = ""
+    c_drag_m: dict[str, float] = {}
+    c_drag_g = "none"
+    c_drag_r = "the flight had no cruise (fixed-wing) phase"
+    if cruise_spans:
+        c_log = tailsitter_fw_log(log)[0] if vtol_type == "tailsitter" else log
+        ctx_cruise = dataclasses.replace(
+            ctx,
+            log=c_log,
+            vehicle=dataclasses.replace(ctx.vehicle, vehicle_class="fixed_wing"),
+            selection=cruise_spans,
+        )
+        c_drag_m, c_drag_g, c_drag_r = fw_model._drag_from_ctx(ctx_cruise)
+        try:
+            cruise_samples = fw_model.fw_model_samples(ctx_cruise)
+        except NotApplicable as error:
+            cruise_reason = str(error)
+    else:
+        cruise_reason = "the flight had no cruise (fixed-wing) phase"
+
+    if hover_samples is None and cruise_samples is None:
+        raise ModelBuildError(
+            _named(
+                path,
+                f"neither hover ({hover_reason}) nor cruise ({cruise_reason}) yielded usable "
+                "model samples",
+            )
+        )
+
+    airframe = ctx.vehicle.sys_name or ""
+    if ctx.vehicle.airframe_id is not None:
+        airframe = f"airframe {ctx.vehicle.airframe_id}"
+
+    return _VTOLFlight(
+        path=path,
+        sha256=digest,
+        duration_s=log.duration_s,
+        airframe=airframe,
+        vtol_type=vtol_type,
+        in_air=in_air,
+        hover_spans=hover_spans,
+        cruise_spans=cruise_spans,
+        hover_geometry=hover_geom,
+        pusher_indices=pusher_indices,
+        hover_samples=hover_samples,
+        hover_reason=hover_reason,
+        hover_drag=hover_drag,
+        thr_mdl_fac_logged="THR_MDL_FAC" in log.params,
+        cruise_samples=cruise_samples,
+        cruise_reason=cruise_reason,
+        cruise_drag_measures=c_drag_m,
+        cruise_drag_grade=c_drag_g,
+        cruise_drag_reason=c_drag_r,
+        fw_geometry=fw_model.fw_geometry_dict(log.params, vehicle_data),
+    )
+
+
+def _vtol_holdout_spans(f: _VTOLFlight, every: int | None) -> list[tuple[float, float]]:
+    """Cut hold-out blocks within hover and cruise spans separately so both phases validate."""
+    if not every:
+        return []
+    spans = [*holdout_spans(f.hover_spans, every), *holdout_spans(f.cruise_spans, every)]
+    spans.sort()
+    merged: list[tuple[float, float]] = []
+    for t0, t1 in spans:
+        if merged and t0 <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], t1))
+        else:
+            merged.append((t0, t1))
+    return merged
+
+
+def _empty_mc_coefficients(data: VehicleData | None, reason: str) -> dict[str, Coefficient]:
+    out: dict[str, Coefficient] = {}
+    for key in COEFFICIENTS:
+        if key == "mass":
+            out[key] = _mass(data)
+        elif key == "torque_to_thrust":
+            out[key] = _kappa(data)
+        elif key in ("inertia_xx", "inertia_yy", "inertia_zz"):
+            meas = measured_inertia(data).get(key[-2:])
+            if meas is not None:
+                out[key] = Coefficient(meas, "kg m^2", "n/a", "measured")
+            else:
+                out[key] = Coefficient(None, "kg m^2", "none", "not_determined", None, reason)
+        elif key in ("bcoef_x", "bcoef_y", "mcoef"):
+            unit = "1/s" if key == "mcoef" else "kg/m^2"
+            out[key] = Coefficient(None, unit, "none", "not_determined", None, reason)
+        else:
+            out[key] = Coefficient(
+                None, UNITS.get(key, ""), "none", "not_determined", None, reason
+            )
+    return {k: _rounded(v) for k, v in out.items()}
+
+
+def _empty_fw_coefficients(reason: str) -> dict[str, Coefficient]:
+    return {
+        k: Coefficient(None, fw_model.FW_UNITS[k], "none", "not_determined", None, reason)
+        for k in FW_COEFFICIENTS
+        if k not in COEFFICIENTS
+    }
+
+
+def _vtol_geometry_dict(flights: Sequence[_VTOLFlight]) -> dict:
+    ref_h = next((f for f in flights if f.hover_geometry is not None), None)
+    fw_g = flights[0].fw_geometry
+    vtype = flights[0].vtol_type
+    if ref_h is not None and ref_h.hover_geometry is not None:
+        g = ref_h.hover_geometry
+        rotors = [
+            {"x": _number(x), "y": _number(y), "spin": int(s)}
+            for x, y, s in zip(g.x, g.y, g.spin, strict=True)
+        ]
+        rotor_count = g.count
+        pusher_indices = list(ref_h.pusher_indices)
+        source = (
+            "vehicle_file"
+            if g.source == "vehicle_file" or fw_g["source"] == "vehicle_file"
+            else "log_parameters"
+        )
+    else:
+        rotors = []
+        rotor_count = 0
+        pusher_indices = []
+        source = fw_g["source"]
+    return {
+        "source": source,
+        "vtol_type": vtype,
+        "rotor_count": rotor_count,
+        "rotors": rotors,
+        "pusher_count": len(pusher_indices),
+        "pusher_indices": pusher_indices,
+        "wing_area_m2": fw_g["wing_area_m2"],
+        "wing_span_m": fw_g["wing_span_m"],
+        "mean_chord_m": fw_g["mean_chord_m"],
+        "aspect_ratio": fw_g["aspect_ratio"],
+        "airspd_trim_m_s": fw_g["airspd_trim_m_s"],
+    }
+
+
+def _build_vtol_model(
+    first_flight: _VTOLFlight,
+    rest: Sequence[Path],
+    held_flag: Sequence[bool],
+    topics: set[str],
+    vehicle_data: VehicleData | None,
+    holdout_every: int | None,
+    report: Callable[[str, float], None],
+) -> tuple[ModelFile, list[str]]:
+    total_logs = 1 + len(rest)
+    loaded: list[_VTOLFlight] = [first_flight]
+    for i, path in enumerate(rest, start=1):
+        report(f"loading {path.name}", _LOAD_END * i / total_logs)
+        try:
+            digest = file_sha256(path)
+        except OSError as error:
+            raise ModelBuildError(
+                f"{path}: cannot read the log: {error.strerror or error}"
+            ) from error
+        twin = next((f for f in loaded if f.sha256 == digest), None)
+        if twin is not None:
+            raise ModelBuildError(
+                f"{twin.path} and {path} are the same log (one SHA-256): give it once"
+            )
+        try:
+            log = pipeline.load_ulog(path, topics)
+        except (OSError, ValueError) as error:
+            raise ModelBuildError(_named(path, f"cannot read the log: {error}")) from error
+        ctx = pipeline.build_context(log, vehicle_data)
+        kind = ctx.vehicle.vehicle_class
+        if kind != "vtol":
+            raise ModelBuildError(
+                f"{path}: vehicle class is {kind}, expected vtol (cannot mix vehicle classes "
+                "in one model)"
+            )
+        loaded.append(_load_vtol(path, digest, log, ctx, vehicle_data))
+
+    warnings: list[str] = []
+    vtol_type = first_flight.vtol_type
+    for f in loaded[1:]:
+        if f.vtol_type != vtol_type:
+            warnings.append(
+                f"{f.path}: VTOL subtype is {f.vtol_type}, whereas {first_flight.path} is "
+                f"{vtol_type}; check that all logs belong to one vehicle"
+            )
+
+    fitted_logs = [f for f, held in zip(loaded, held_flag, strict=True) if not held]
+    held_logs = [f for f, held in zip(loaded, held_flag, strict=True) if held]
+
+    # Check hover rotor consistency across logs that carry hover geometry
+    mc_check_list = [
+        _Flight(
+            path=f.path, sha256=f.sha256, duration_s=f.duration_s,
+            geometry=f.hover_geometry, samples=f.hover_samples, drag=f.hover_drag,
+            airframe=f.airframe, thr_mdl_fac_logged=f.thr_mdl_fac_logged, in_air=f.in_air,
+        )
+        for f in [*fitted_logs, *held_logs]
+        if f.hover_geometry is not None and f.hover_samples is not None
+    ]
+    if len(mc_check_list) > 1:
+        warnings += _same_rotors(mc_check_list)
+
+    # Per-phase hold-out spans
+    spans_of = {id(f): _vtol_holdout_spans(f, holdout_every) for f in fitted_logs}
+    warnings += [
+        f"{f.path}: too short for --holdout-every {holdout_every}: nothing is held out"
+        for f in fitted_logs
+        if holdout_every and not spans_of[id(f)]
+    ]
+
+    # --- 1. Hover (MC) joint fit ---
+    hover_flights: list[_Flight] = []
+    hover_by_sha: dict[str, int] = {}
+    for f in fitted_logs:
+        if f.hover_samples is None or f.hover_geometry is None:
+            continue
+        widened = [(t0 - HOLDOUT_GUARD_S, t1 + HOLDOUT_GUARD_S) for t0, t1 in spans_of[id(f)]]
+        kept_h = without(f.hover_samples, widened)
+        if len(kept_h.t) == 0:
+            continue
+        hover_by_sha[f.sha256] = len(hover_flights)
+        hover_flights.append(_Flight(
+            path=f.path, sha256=f.sha256, duration_s=f.duration_s,
+            geometry=f.hover_geometry, samples=kept_h, drag=f.hover_drag,
+            airframe=f.airframe, thr_mdl_fac_logged=f.thr_mdl_fac_logged,
+            in_air=f.hover_spans,
+        ))
+    if len(hover_flights) > 1:
+        warnings += _same_thr_mdl_fac(hover_flights)
+
+    hover_fit: ModelFit | None = None
+    hover_grades: dict[str, CoefficientGrade] | None = None
+    hover_fail_reason = next(
+        (f.hover_reason for f in fitted_logs if f.hover_reason),
+        "no hover samples available for identification",
+    )
+    if hover_flights:
+        alone_h: list[ModelFit] = []
+        if len(hover_flights) > 1:
+            for i, hf in enumerate(hover_flights):
+                report(
+                    f"fitting hover {hf.path.name} alone",
+                    _LOAD_END + 0.12 * i / len(hover_flights),
+                )
+                alone_h.append(_fit([hf], str(hf.path)))
+        report("fitting hover model", _LOAD_END + 0.15)
+        try:
+            hover_fit = _fit(
+                hover_flights,
+                str(hover_flights[0].path) if len(hover_flights) == 1 else "hover logs together",
+            )
+            hover_fit = _without_setpoints(hover_fit, hover_flights)
+            hover_grades = grade_fit(hover_fit)
+            for hf, own in zip(hover_flights if alone_h else (), alone_h, strict=True):
+                warnings += disagreements(hf.path, hover_fit, hover_grades, own, grade_fit(own))
+        except ModelBuildError as error:
+            hover_fit = None
+            hover_fail_reason = str(error)
+
+    if hover_fit is not None and hover_grades is not None:
+        mc_co = _coefficients(
+            hover_fit, hover_grades, vehicle_data, hover_flights[0].geometry, hover_flights
+        )
+        mc_exc = excitation(hover_fit, [(hf.samples, hf.geometry) for hf in hover_flights])
+    else:
+        mc_co = _empty_mc_coefficients(vehicle_data, hover_fail_reason)
+        mc_exc = {"thrust": None, "roll": None, "pitch": None, "yaw": None}
+
+    # --- 2. Cruise (FW) joint fit ---
+    cruise_flights: list[_VTOLFlight] = []
+    cruise_by_sha: dict[str, int] = {}
+    for f in fitted_logs:
+        if f.cruise_samples is None:
+            continue
+        widened = [(t0 - HOLDOUT_GUARD_S, t1 + HOLDOUT_GUARD_S) for t0, t1 in spans_of[id(f)]]
+        kept_c = fw_model.without_fw(f.cruise_samples, widened)
+        if len(kept_c.t) == 0:
+            continue
+        cruise_by_sha[f.sha256] = len(cruise_flights)
+        cruise_flights.append(dataclasses.replace(f, cruise_samples=kept_c))
+
+    if hover_fit is None and not cruise_flights:
+        raise ModelBuildError(
+            f"neither hover ({hover_fail_reason}) nor cruise could be fitted after hold-out"
+        )
+
+    # Swap measured inertia axes for tailsitter when passing VehicleData into FW calculations
+    fw_data = vehicle_data
+    if vtol_type == "tailsitter" and vehicle_data is not None:
+        fw_data = dataclasses.replace(
+            vehicle_data,
+            inertia_xx_kg_m2=vehicle_data.inertia_zz_kg_m2,
+            inertia_zz_kg_m2=vehicle_data.inertia_xx_kg_m2,
+        )
+
+    # Cross-phase inertia transfer: hover MC -> cruise FW (with tailsitter I_xx <-> I_zz swap)
+    if vtol_type == "tailsitter":
+        fw_inertia_override = (
+            mc_co["inertia_zz"], mc_co["inertia_yy"], mc_co["inertia_xx"],
+        )
+    else:
+        fw_inertia_override = (
+            mc_co["inertia_xx"], mc_co["inertia_yy"], mc_co["inertia_zz"],
+        )
+
+    cruise_fit: fw_model.FWModelFit | None = None
+    cruise_grades: dict[str, fw_model.FWGrade] | None = None
+    cruise_fail_reason = next(
+        (f.cruise_reason for f in fitted_logs if f.cruise_reason),
+        "no cruise samples available for identification",
+    )
+    if cruise_flights:
+        alone_c: list[fw_model.FWModelFit] = []
+        if len(cruise_flights) > 1:
+            for i, cf in enumerate(cruise_flights):
+                report(
+                    f"fitting cruise {cf.path.name} alone",
+                    _FIT_END + 0.12 * i / len(cruise_flights),
+                )
+                try:
+                    alone_c.append(fw_model.fit_fw_model([cf.cruise_samples], fw_data))  # type: ignore[list-item]
+                except ValueError as error:
+                    raise ModelBuildError(
+                        f"{cf.path}: the cruise fixed-wing model could not be fitted: {error}"
+                    ) from error
+        report("fitting cruise model", _FIT_END + 0.18)
+        try:
+            cruise_fit = fw_model.fit_fw_model(
+                [cf.cruise_samples for cf in cruise_flights], fw_data  # type: ignore[misc]
+            )
+            cruise_grades = fw_model.grade_fw_fit(cruise_fit)
+            for cf, own in zip(cruise_flights if alone_c else (), alone_c, strict=True):
+                warnings += _fw_disagreements(
+                    cf.path, cruise_fit, cruise_grades, own, fw_model.grade_fw_fit(own)
+                )
+        except ValueError as error:
+            cruise_fit = None
+            cruise_fail_reason = str(error)
+
+    if hover_fit is None and cruise_fit is None:
+        raise ModelBuildError(
+            f"VTOL model could not be fitted: hover ({hover_fail_reason}); "
+            f"cruise ({cruise_fail_reason})"
+        )
+
+    if cruise_fit is not None and cruise_grades is not None:
+        grade_rank = {"none": 0, "C": 1, "B": 2, "A": 3}
+        best_drag = max(cruise_flights, key=lambda cf: grade_rank.get(cf.cruise_drag_grade, 0))
+        fw_co_all = fw_model.fw_coefficients(
+            cruise_fit, cruise_grades, fw_data, best_drag.cruise_drag_measures,
+            best_drag.cruise_drag_grade, best_drag.cruise_drag_reason,
+            inertia_override=fw_inertia_override,
+        )
+        fw_co = {
+            k: _rounded(v) for k, v in fw_co_all.items() if k not in COEFFICIENTS
+        }
+        glide_s = best_drag.cruise_drag_measures.get("drag.fw.glide_s")
+        fw_exc = fw_model.fw_excitation(cruise_fit, glide_s)
+    else:
+        fw_co = _empty_fw_coefficients(cruise_fail_reason)
+        fw_exc = {"roll": None, "pitch": None, "yaw": None, "glide": None}
+
+    # --- 3. Assemble unified VTOL coefficients, flights, and excitation ---
+    combined = {**mc_co, **fw_co}
+    co = {k: combined[k] for k in VTOL_COEFFICIENTS}
+
+    mass = vehicle_data.mass_kg if vehicle_data is not None else None
+    mass_src = None if mass is None else (vehicle_data.mass_source or "file")
+    flight_entries: list[dict] = []
+    for f, held in zip(loaded, held_flag, strict=True):
+        spans = list(f.in_air) if held else spans_of[id(f)]
+        h_trims: list[float | None] | None = None
+        h_vref: float | None = None
+        if not held and hover_fit is not None and f.sha256 in hover_by_sha:
+            h_idx = hover_by_sha[f.sha256]
+            raw_tr = [_number(v) for v in np.asarray(hover_fit.trims[h_idx], dtype=np.float64)]
+            h_trims = None if all(v is None for v in raw_tr) else raw_tr
+            h_vref = _number(hover_fit.v_ref[h_idx])
+
+        fw_trims: list[float | None] | None = None
+        fw_vref: float | None = None
+        if not held and cruise_fit is not None and f.sha256 in cruise_by_sha:
+            c_idx = cruise_by_sha[f.sha256]
+            raw_ftr = [_number(v) for v in cruise_fit.trims_rad_s2[c_idx]]
+            fw_trims = None if all(v is None for v in raw_ftr) else raw_ftr
+            fw_vref = _number(cruise_fit.v_refs[c_idx])
+
+        w_z_src = (
+            f.hover_samples.w_z_source
+            if f.hover_samples is not None
+            else (f.cruise_samples.rho_source if f.cruise_samples is not None else None)
+        )
+        thr_fac = _number(f.hover_samples.thr_mdl_fac) if f.hover_samples is not None else None
+        flight_entries.append({
+            "log": f.path.as_posix(),
+            "sha256": f.sha256,
+            "duration_s": _number(f.duration_s),
+            "mass_kg": mass,
+            "mass_source": mass_src,
+            "trim_rad_s2": h_trims,
+            "v_ref": h_vref,
+            "w_z_source": w_z_src,
+            "thr_mdl_fac": thr_fac,
+            "holdout_s": spans,
+            "fitted": not held,
+            "fw_v_ref_m_s": fw_vref,
+            "fw_trim_rad_s2": fw_trims,
+        })
+
+    exc = {
+        "thrust": _number(mc_exc.get("thrust")),
+        "hover_roll": _number(mc_exc.get("roll")),
+        "hover_pitch": _number(mc_exc.get("pitch")),
+        "hover_yaw": _number(mc_exc.get("yaw")),
+        "cruise_roll": _number(fw_exc.get("roll")),
+        "cruise_pitch": _number(fw_exc.get("pitch")),
+        "cruise_yaw": _number(fw_exc.get("yaw")),
+        "glide": _number(fw_exc.get("glide")),
+    }
+    name = (
+        vehicle_data.vehicle
+        if vehicle_data is not None and vehicle_data.vehicle
+        else (fitted_logs[0].airframe or fitted_logs[0].path.stem)
+    )
+    model = ModelFile(
+        vehicle=name,
+        type="vtol",
+        engine_version=__version__,
+        created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        flights=flight_entries,
+        geometry=_vtol_geometry_dict(loaded),
+        coefficients=co,
+        not_modelled=list(VTOL_NOT_MODELLED),
+        excitation=exc,
+    )
+    report("done", 1.0)
+    return model, warnings
+
+
 def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
                 progress: Callable[[str, float], None] | None = None, *,
                 holdout_every: int | None = None, holdout_logs: Sequence[Path] = ()
@@ -690,6 +1211,11 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
         first_fw = _load_fw(first_path, first_digest, first_log, first_ctx)
         return _build_fw_model(
             first_fw, everything[1:], held_flag, topics, vehicle_data, holdout_every, report
+        )
+    if first_ctx.vehicle.vehicle_class == "vtol":
+        first_vtol = _load_vtol(first_path, first_digest, first_log, first_ctx, vehicle_data)
+        return _build_vtol_model(
+            first_vtol, everything[1:], held_flag, topics, vehicle_data, holdout_every, report
         )
 
     loaded: list[_Flight] = [_load(

@@ -26,7 +26,9 @@ from ._shared import ALTITUDE_MODES, POSITION_MODES, STICK_TILT_MODES, around, i
 ACCEL_SMOOTH_S = 0.5  # the acceleration estimate is averaged over this before it is compared
 FW_CONTROLLED_MODES = POSITION_MODES | {"ALTCTL", "STAB"}
 # Exclude takeoff roll and landing flare modes when checking FW_AIRSPD_MIN.
-FW_CRUISE_MODES = FW_CONTROLLED_MODES - {"AUTO_TAKEOFF", "AUTO_LAND", "AUTO_PRECLAND"}
+FW_CRUISE_MODES = FW_CONTROLLED_MODES - {
+    "AUTO_TAKEOFF", "AUTO_VTOL_TAKEOFF", "AUTO_LAND", "AUTO_PRECLAND",
+}
 FW_AIRSPD_TRIM_S = 5.0  # ignore takeoff/landing ground roll when checking FW_AIRSPD_MIN
 
 CANONICALS = (

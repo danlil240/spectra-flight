@@ -291,8 +291,11 @@ def test_every_measure_an_analyzer_publishes_is_in_the_catalogue(synth_results):
 
 
 def test_the_catalogue_has_one_entry_per_name_with_a_description():
+    from spectra_flight.engine.analyzers.vtol import vtol_phase_measures
+
     known = catalogue()
-    assert sum(len(a.measures) for a in WITH_MODEL) == len(known)
+    expected = sum(len(a.measures) for a in WITH_MODEL) + len(vtol_phase_measures(WITH_MODEL))
+    assert expected == len(known)
     jobs = ("summary", "tuning", "crash", "commands", "drag", "model", "validation")
     assert all(info.description and job in jobs for info, job in known.values())
     assert known["rate.roll.overshoot"][0].unit == "fraction"

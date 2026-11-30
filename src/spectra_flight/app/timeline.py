@@ -45,6 +45,12 @@ _MIN_RANGE_S = 1e-3
 _ABNORMAL = QColor(198, 40, 40, 70)
 _ARMED = QColor("#9e9e9e")
 _IN_AIR = QColor("#1565c0")
+_PHASE_COLORS = {
+    "hover": QColor("#1565c0"),
+    "transition_to_fw": QColor("#ef6c00"),
+    "transition_to_mc": QColor("#ef6c00"),
+    "cruise": QColor("#2e7d32"),
+}
 _EVENT_TICK = QColor("#616161")
 _WARNING_TICK = QColor("#e08a00")
 _SEVERE_TICK = QColor("#c62828")
@@ -209,6 +215,11 @@ class TimelineStrip(QWidget):
             if seg.kind == "in_air":
                 x0, x1 = self._x_span(seg.t0, seg.t1)
                 painter.fillRect(QRect(x0, y + h // 2, x1 - x0, h - h // 2), _IN_AIR)
+        for seg in self._segments:
+            if seg.kind == "phase":
+                x0, x1 = self._x_span(seg.t0, seg.t1)
+                color = _PHASE_COLORS.get(seg.name, _IN_AIR)
+                painter.fillRect(QRect(x0, y + h // 2, x1 - x0, h - h // 2), color)
 
     def _paint_ticks(self, painter: QPainter) -> None:
         y, h = _TICK_BAND

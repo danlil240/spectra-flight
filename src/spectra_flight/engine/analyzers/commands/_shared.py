@@ -12,7 +12,7 @@ from .._common import Span, labels
 # directly, which those limits do not bound, and the log does not always say which it did.
 POSITION_MODES = frozenset({
     "POSCTL", "POSITION_SLOW", "AUTO_MISSION", "AUTO_LOITER", "AUTO_RTL", "AUTO_TAKEOFF",
-    "AUTO_LAND", "AUTO_FOLLOW_TARGET", "AUTO_PRECLAND", "ORBIT",
+    "AUTO_VTOL_TAKEOFF", "AUTO_LAND", "AUTO_FOLLOW_TARGET", "AUTO_PRECLAND", "ORBIT",
 })
 # Modes that hold or command altitude: the vertical speed limits apply.
 ALTITUDE_MODES = POSITION_MODES | {"ALTCTL"}

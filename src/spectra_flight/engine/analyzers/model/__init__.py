@@ -42,7 +42,7 @@ import numpy as np
 
 from ... import topic_map
 from ...results import Finding, PlotPanel, PlotSpec
-from ...rotors import GeometryError, rotor_geometry
+from ...rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from ...signals import Signal
 from ...vehicle_file import VehicleData
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
@@ -614,7 +614,10 @@ def _plots(fit: ModelFit, s: ModelSamples, window, out: AnalyzerOutput) -> dict[
 
 def run(ctx: AnalysisContext) -> AnalyzerOutput:
     try:
-        geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
+        if ctx.vehicle.vtol_type is not None:
+            geometry = hover_rotor_geometry(ctx.log.params, ctx.vehicle_data)[0]
+        else:
+            geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
     except GeometryError as error:
         raise NotApplicable(str(error)) from error
     samples = model_samples(ctx)

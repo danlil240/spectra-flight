@@ -41,8 +41,22 @@ if TYPE_CHECKING:
 Span = tuple[float, float]
 
 OPERATORS = ("==", "!=", "<=", ">=", "<", ">", "in")
-SPAN_NAMES = frozenset({"mode", "in_air"})
+SPAN_NAMES = frozenset({"mode", "in_air", "phase"})
 SAMPLE_NAMES = frozenset({"speed_setpoint", "speed", "height_m", "climb_setpoint"})
+PHASE_NAMES = frozenset({"hover", "cruise", "transition_to_fw", "transition_to_mc"})
+PHASE_ALIASES: dict[str, tuple[str, ...]] = {
+    "HOVER": ("hover",),
+    "MC": ("hover",),
+    "MULTICOPTER": ("hover",),
+    "CRUISE": ("cruise",),
+    "FW": ("cruise",),
+    "FIXED_WING": ("cruise",),
+    "TRANSITION": ("transition_to_fw", "transition_to_mc"),
+    "TRANSITION_TO_FW": ("transition_to_fw",),
+    "TRANSITION_TO_MC": ("transition_to_mc",),
+    "FRONT_TRANSITION": ("transition_to_fw",),
+    "BACK_TRANSITION": ("transition_to_mc",),
+}
 MODE_ALIASES: dict[str, str] = {
     "POSITION": "POSCTL",
     "ALTITUDE": "ALTCTL",
@@ -91,6 +105,15 @@ def _mode(token: str) -> str:
     return mode
 
 
+def _phase(token: str) -> tuple[str, ...]:
+    word = token.strip().upper()
+    resolved = PHASE_ALIASES.get(word)
+    if resolved is None:
+        known = sorted(PHASE_NAMES | {"mc", "fw", "transition"})
+        raise ValueError(f"{token.strip()!r} is not a VTOL phase (known: {', '.join(known)})")
+    return resolved
+
+
 def _clause(text: str) -> Clause:
     match = _CLAUSE.match(text.strip())
     if match is None:
@@ -112,6 +135,21 @@ def _clause(text: str) -> Clause:
         if op not in ("==", "!="):
             raise ValueError(f"mode takes ==, != or in, not {op}")
         return Clause(name, op, _mode(raw))
+    if name == "phase":
+        if op == "in":
+            if not (raw.startswith("[") and raw.endswith("]")):
+                raise ValueError("phase in needs a list, like phase in [hover, cruise]")
+            items = [part for part in raw[1:-1].split(",") if part.strip()]
+            if not items:
+                raise ValueError("phase in [] names no phase")
+            flat = tuple(dict.fromkeys(p for part in items for p in _phase(part)))
+            return Clause(name, op, flat)
+        if op not in ("==", "!="):
+            raise ValueError(f"phase takes ==, != or in, not {op}")
+        resolved = _phase(raw)
+        if len(resolved) > 1:
+            return Clause(name, "in" if op == "==" else "!=", resolved)
+        return Clause(name, op, resolved[0])
     if op == "in":
         raise ValueError(f"{name} does not take in; use a comparison")
     if name == "in_air":
@@ -267,10 +305,15 @@ def selection_spans(
     else:
         spans = air
         modes = [(m.name, m.t0, m.t1) for m in ctx.segments.modes]
+    phases = [(p.name, p.t0, p.t1) for p in ctx.segments.phases]
     for clause in clauses:
         if clause.name == "mode":
             names = clause.value if clause.op == "in" else (clause.value,)
             keep = [(t0, t1) for name, t0, t1 in modes if (name in names) != (clause.op == "!=")]
+            spans = _intersect(spans, _union(keep))
+        elif clause.name == "phase":
+            names = clause.value if isinstance(clause.value, tuple) else (clause.value,)
+            keep = [(t0, t1) for name, t0, t1 in phases if (name in names) != (clause.op == "!=")]
             spans = _intersect(spans, _union(keep))
         elif clause.name == "in_air":
             flying = clause.value if clause.op == "==" else not clause.value

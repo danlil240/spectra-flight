@@ -13,10 +13,14 @@ VEHICLE_CLASSES = (
     "multicopter", "fixed_wing", "vtol", "helicopter", "rover", "boat", "underwater",
     "airship", "unknown",
 )
+VTOL_TYPES = ("standard", "tiltrotor", "tailsitter", "unknown")
 
 _MOTOR_OUTPUTS = [f"motors.output{i}" for i in range(12)]
 REQUIRED_TOPICS: set[str] = topic_map.topics_for(
-    ["status.vehicle_type", "status.is_vtol", "status.arming_state", *_MOTOR_OUTPUTS]
+    [
+        "status.vehicle_type", "status.is_vtol", "status.is_vtol_tailsitter",
+        "status.arming_state", *_MOTOR_OUTPUTS,
+    ]
 )
 
 _ARMED = 2  # vehicle_status.arming_state ARMING_STATE_ARMED
@@ -24,12 +28,18 @@ _ARMED = 2  # vehicle_status.arming_state ARMING_STATE_ARMED
 _VEHICLE_TYPE_CLASS = {1: "multicopter", 2: "fixed_wing", 3: "rover", 4: "airship"}
 # CA_AIRFRAME: 0 multirotor, 1 fixed wing, 2 standard VTOL, 3 tiltrotor VTOL, 4 tailsitter VTOL.
 _CA_AIRFRAME_CLASS = {0: "multicopter", 1: "fixed_wing", 2: "vtol", 3: "vtol", 4: "vtol"}
+_CA_AIRFRAME_VTOL = {2: "standard", 3: "tiltrotor", 4: "tailsitter"}
+# PX4 VT_TYPE: 0 tailsitter, 1 tiltrotor, 2 standard (quadplane).
+_VT_TYPE_MAP = {0: "tailsitter", 1: "tiltrotor", 2: "standard"}
 # MAV_TYPE (MAVLink), the subset PX4 airframes use.
 _MAV_TYPE_CLASS = {
     1: "fixed_wing", 2: "multicopter", 3: "multicopter", 4: "helicopter", 7: "airship",
     10: "rover", 11: "boat", 12: "underwater", 13: "multicopter", 14: "multicopter",
     15: "multicopter", 19: "vtol", 20: "vtol", 21: "vtol", 22: "vtol", 23: "vtol",
     24: "vtol", 25: "vtol",
+}
+_MAV_TYPE_VTOL = {
+    19: "tailsitter", 20: "tailsitter", 21: "tiltrotor", 22: "standard", 23: "tailsitter",
 }
 _MAX_ROTORS = 12
 
@@ -45,6 +55,7 @@ class VehicleInfo:
     hardware: str = ""
     sys_name: str = ""
     source: str = "unknown"  # which evidence decided the class, e.g. "vehicle_status.vehicle_type"
+    vtol_type: str | None = None  # "standard" | "tiltrotor" | "tailsitter" | "unknown" (VTOL only)
 
 
 def _armed_mode(values: np.ndarray, armed: np.ndarray | None) -> int | None:
@@ -88,7 +99,26 @@ def _param_class(log: FlightLog) -> tuple[str, bool, str] | None:
         if name in log.params and int(log.params[name]) in table:
             cls = table[int(log.params[name])]
             return cls, cls == "vtol", f"param:{name}"
+    if "VT_TYPE" in log.params and int(log.params["VT_TYPE"]) in _VT_TYPE_MAP:
+        return "vtol", True, "param:VT_TYPE"
     return None
+
+
+def _vtol_type(log: FlightLog) -> str:
+    """Resolve VTOL architecture: standard (quadplane), tiltrotor, tailsitter, or unknown."""
+    ts_sig = topic_map.get(log, "status.is_vtol_tailsitter")
+    if ts_sig is not None:
+        armed = _armed_samples(log, ts_sig.t)
+        if _armed_mode(ts_sig.y != 0, armed) == 1:
+            return "tailsitter"
+    for name, table in (
+        ("VT_TYPE", _VT_TYPE_MAP),
+        ("CA_AIRFRAME", _CA_AIRFRAME_VTOL),
+        ("MAV_TYPE", _MAV_TYPE_VTOL),
+    ):
+        if name in log.params and int(log.params[name]) in table:
+            return table[int(log.params[name])]
+    return "unknown"
 
 
 def _firmware(log: FlightLog) -> str:
@@ -142,4 +172,5 @@ def detect_vehicle(log: FlightLog) -> VehicleInfo:
         hardware=str(log.info.get("ver_hw", "")),
         sys_name=str(log.info.get("sys_name", "")),
         source=source,
+        vtol_type=_vtol_type(log) if is_vtol else None,
     )
