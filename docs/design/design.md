@@ -408,7 +408,9 @@ After the app shell, show it to a few PX4 users and ask for logs. If nobody want
 
 **Offline HTML report export implemented, 2026-11-30** ([design](2026-11-30-html-report-export.md)): standalone single-file HTML5 report (`spectra-flight report RESULTS.results.json` and `spectra-flight analyze --html`) built from `.results.json` + `.derived.npz` (+ optional `.ulg` raw topics), featuring zero external dependencies, SVG flight timeline, level-filterable findings, checks/proposals/crash/model/validation sections, and peak-preserving decimated vector SVG plots across all `PANEL_X` axes.
 
-Later, in no fixed order: comparing two logs, MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
+**Two-log comparison (`diff`) implemented, 2026-11-30** ([design](2026-11-30-two-log-diff.md)): `spectra-flight diff BASELINE CANDIDATE` compares any two `.ulg` or `.results.json` flights across PX4 parameter changes, check regressions/improvements, finding level shifts, and every catalogue measure (`delta` and `%`), with terminal tables, versioned JSON (`--out`), standalone offline HTML (`--html`), and CI gating (`--fail-on-regression`).
+
+Later, in no fixed order: MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made
 

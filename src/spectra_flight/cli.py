@@ -38,6 +38,13 @@ from spectra_flight.engine.compare import (
     format_comparison,
     write_comparison,
 )
+from spectra_flight.engine.diff import (
+    DiffError,
+    diff_files,
+    format_diff,
+    write_diff_html,
+    write_diff_json,
+)
 from spectra_flight.engine.export import (
     Export,
     ExportError,
@@ -421,6 +428,35 @@ def _build_parser() -> argparse.ArgumentParser:
         help="skip SVG plot rendering for a faster summary-only report",
     )
     report_cmd.add_argument("--quiet", action="store_true", help="print only the HTML path")
+    diff_cmd = sub.add_parser(
+        "diff",
+        help="compare two flights (.ulg or .results.json): checks, measures, and PX4 parameters",
+    )
+    diff_cmd.add_argument("baseline", type=Path, help="baseline .ulg or .results.json file")
+    diff_cmd.add_argument("candidate", type=Path, help="candidate .ulg or .results.json file")
+    diff_cmd.add_argument(
+        "--checks", type=Path, help="check file (YAML) evaluated on both flights"
+    )
+    diff_cmd.add_argument(
+        "--vehicle", type=Path, help="vehicle data file (YAML) used when analyzing .ulg inputs"
+    )
+    diff_cmd.add_argument(
+        "--mass-kg", type=float, help="take-off mass override when analyzing .ulg inputs"
+    )
+    diff_cmd.add_argument("--job", choices=JOBS, help="filter measures table to one job")
+    diff_cmd.add_argument(
+        "--changed-only", action="store_true", help="show only checks and measures that changed"
+    )
+    diff_cmd.add_argument("--out", type=Path, help="optional path to write diff JSON")
+    diff_cmd.add_argument("--html", type=Path, help="optional path to write offline HTML diff")
+    diff_cmd.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="exit 1 when any check regresses from baseline to candidate",
+    )
+    diff_cmd.add_argument(
+        "--quiet", action="store_true", help="print only the verdict (or --out path)"
+    )
     return parser
 
 
@@ -925,11 +961,44 @@ def _report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _diff(args: argparse.Namespace) -> int:
+    try:
+        checks = None if args.checks is None else load_checks(args.checks)
+        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        if args.mass_kg is not None:
+            vehicle_data = with_mass(vehicle_data, args.mass_kg)
+        diff = diff_files(
+            args.baseline, args.candidate, checks=checks, vehicle_data=vehicle_data,
+            analyzers=ALL,
+        )
+        json_path = None if args.out is None else write_diff_json(diff, args.out)
+        html_path = None if args.html is None else write_diff_html(diff, args.html)
+    except (OSError, DiffError, InputError, CheckFileError, VehicleFileError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.quiet:
+        _write(str(json_path or html_path or diff.verdict))
+    else:
+        for line in format_diff(diff, job=args.job, changed_only=args.changed_only):
+            _write(line)
+        if json_path is not None:
+            _write(f"Diff JSON: {json_path}")
+        if html_path is not None:
+            _write(f"Diff HTML: {html_path}")
+    if args.fail_on_regression and diff.regressed_count > 0:
+        return EXIT_FAIL
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
-                "crash": _crash, "report": _report}
+                "crash": _crash, "report": _report, "diff": _diff}
     return commands.get(args.command, _analyze)(args)
 
 
