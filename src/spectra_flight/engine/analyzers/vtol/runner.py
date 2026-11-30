@@ -32,6 +32,8 @@ HOVER_ANALYZERS: frozenset[str] = frozenset({
     "configured_limits",
     "setpoint_response",
     "drag_fit",
+    "power_curve",
+    "vertical_drag",
     "vehicle_model",
 })
 

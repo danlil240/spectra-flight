@@ -1769,3 +1769,204 @@ def replay_pair(sim_overrides: dict | None = None, cut_short: int | None = None,
                      sample_hz=REPLAY_HZ,
                      feed_forward=None if yaw_turn is None else bool(sim_feed_forward))
     return real, _model_flight(sim_knobs, replay), plan
+
+
+# --- multicopter power curve & vertical drag synthetic flights --------------------------------
+
+
+def power_curve_log(
+    *,
+    p0_w: float = 90.0,
+    pi_w: float = 130.0,
+    c3: float = 0.08,
+    vh_ms: float = 6.0,
+    voltage_v: float = 16.0,
+    n_packs: int = 1,
+    batt_rate_hz: float = 5.0,
+    power_noise_w: float = 2.0,
+    current_override: float | None = None,
+    seed: int = 7,
+    **drag_overrides,
+) -> FlightLog:
+    """A multicopter drag flight with realistic single- or multi-pack battery power following
+    the momentum-theory law P(V) = p0_w + pi_w * phi(V / vh_ms) + c3 * V^3."""
+    from spectra_flight.engine.analyzers.drag.power import eval_power
+
+    defaults = {"speeds": (0.5, 3.0, 6.0, 9.0, 12.0), "wind_ne": (2.5, -1.5)}
+    defaults.update(drag_overrides)
+    log = drag_flight_log(**defaults)
+
+    # Extract true airspeed from local position & wind
+    pos = log.topics[("vehicle_local_position", 0)]
+    t_pos = pos["timestamp"]
+    vx, vy = pos["vx"], pos["vy"]
+    w_n, w_e = defaults["wind_ne"]
+    v_air_xy = np.hypot(vx - w_n, vy - w_e)
+
+    rng = np.random.default_rng(seed)
+    t_batt = _grid(log.duration_s, batt_rate_hz)
+    v_at = np.interp(t_batt, t_pos, v_air_xy)
+    p_true = eval_power(v_at, p0_w, pi_w, c3, vh_ms)
+    p_meas = np.maximum(10.0, p_true + rng.normal(0.0, power_noise_w, len(t_batt)))
+
+    topics = dict(log.topics)
+    # Remove any pre-existing battery_status instances
+    for key in [k for k in topics if k[0] == "battery_status"]:
+        del topics[key]
+    for inst in range(n_packs):
+        v_pack = np.full(len(t_batt), float(voltage_v), dtype=np.float64)
+        if current_override is not None:
+            i_pack = np.full(len(t_batt), float(current_override), dtype=np.float64)
+        else:
+            i_pack = (p_meas / float(n_packs)) / v_pack
+        topics[("battery_status", inst)] = _topic(
+            t_batt,
+            voltage_v=v_pack,
+            current_a=i_pack,
+            remaining=np.linspace(0.95, 0.45, len(t_batt)),
+            discharged_mah=np.linspace(0.0, 1200.0 / n_packs, len(t_batt)),
+        )
+    return replace(log, topics=topics, logged_topics=sorted(topics))
+
+
+def vertical_drag_log(
+    *,
+    bcoef_z: float | None = 18.0,
+    mu_z: float = 0.25,
+    mass_kg: float = 2.0,
+    t_max_n: float = 12.0,
+    a: float = 0.3,
+    thr_mdl_fac: float = 0.3,
+    rho: float = 1.225,
+    vz_amplitudes: tuple[float, ...] = (2.5, 4.0, 5.5),
+    noise_ms2: float = 0.08,
+    static_offset_ms2: float = 0.0,
+    rate_hz: float = 50.0,
+    seed: int = 11,
+) -> FlightLog:
+    """A multicopter executing axial climbs and descents above 10 m with exact vertical force
+    balance: f_z = static_offset - T(c)/m - 0.5*rho*k_z*w_z*|w_z| - mu_z*sqrt(rho/1.225)*w_z."""
+    rng = np.random.default_rng(seed)
+    k_z = 0.0 if (bcoef_z is None or not math.isfinite(bcoef_z)) else 1.0 / float(bcoef_z)
+    t_per_kg = t_max_n / mass_kg
+
+    # Build timeline: arm(2), takeoff(4), climb to 15 m (4..10), cycles of climb/descend, land
+    t_start_prog = 12.0
+    cycle_s = 16.0  # 4s climb up, 4s hold, 4s descend, 4s hold
+    n_cycles = len(vz_amplitudes) * 2
+    t_end_prog = t_start_prog + n_cycles * cycle_s
+    t_land = t_end_prog + 8.0
+    duration_s = t_land + 4.0
+
+    t = _grid(duration_s, rate_hz)
+    n = len(t)
+    z = np.zeros(n, dtype=np.float64)
+    vz = np.zeros(n, dtype=np.float64)
+    az = np.zeros(n, dtype=np.float64)
+
+    # Initial takeoff climb to z = -25 m (25 m altitude)
+    h_base = 25.0
+    for k, ti in enumerate(t):
+        if ti < 4.0:
+            z[k], vz[k], az[k] = 0.0, 0.0, 0.0
+        elif ti < 10.0:
+            u = (ti - 4.0) / 6.0
+            z[k] = -h_base * (0.5 - 0.5 * math.cos(math.pi * u))
+            vz[k] = -h_base * (0.5 * math.pi / 6.0) * math.sin(math.pi * u)
+            az[k] = -h_base * (0.5 * (math.pi / 6.0) ** 2) * math.cos(math.pi * u)
+        elif ti < t_start_prog:
+            z[k], vz[k], az[k] = -h_base, 0.0, 0.0
+        elif ti < t_end_prog:
+            cyc = int((ti - t_start_prog) // cycle_s)
+            amp = vz_amplitudes[cyc % len(vz_amplitudes)]
+            tau = (ti - t_start_prog) - cyc * cycle_s
+            # Smooth sinusoidal velocity pulse up then down (net delta-z = 0 per cycle)
+            omega = 2.0 * math.pi / cycle_s
+            vz[k] = -amp * math.sin(omega * tau)
+            az[k] = -amp * omega * math.cos(omega * tau)
+            z[k] = -h_base - (amp / omega) * (1.0 - math.cos(omega * tau))
+        elif ti < t_land:
+            u = (ti - t_end_prog) / (t_land - t_end_prog)
+            dt_l = t_land - t_end_prog
+            z[k] = -h_base * (0.5 + 0.5 * math.cos(math.pi * u))
+            vz[k] = h_base * (0.5 * math.pi / dt_l) * math.sin(math.pi * u)
+            az[k] = h_base * (0.5 * (math.pi / dt_l) ** 2) * math.cos(math.pi * u)
+        else:
+            z[k], vz[k], az[k] = 0.0, 0.0, 0.0
+
+    # Level hover attitude (q = [1, 0, 0, 0]): body z == NED down, f_z = az - g
+    in_air = (t >= 4.0) & (t < t_land)
+    f_z_true = np.where(in_air, az - GRAVITY, -GRAVITY)
+    w_z = np.where(in_air, vz, 0.0)
+    drag_z = -0.5 * rho * k_z * w_z * np.abs(w_z) - mu_z * math.sqrt(rho / 1.225) * w_z
+
+    # Force balance: f_z_true = static_offset - a_thrust + drag_z
+    a_thrust = np.where(
+        in_air, np.clip(static_offset_ms2 + drag_z - f_z_true, 1.0, 3.8 * t_per_kg), 0.0
+    )
+    # Per-rotor normalised thrust f(c) = a_thrust / (4 * t_per_kg)
+    f_per_rotor = np.clip(a_thrust / (4.0 * t_per_kg), 0.0, 0.98)
+    c_esc = np.array([_curve_inverse(float(fv), a) if fv > 0.0 else 0.0 for fv in f_per_rotor])
+    # Logged actuator_motors is u = (1 - thr_mdl_fac) * c + thr_mdl_fac * c^2
+    u_log = (1.0 - thr_mdl_fac) * c_esc + thr_mdl_fac * (c_esc ** 2)
+
+    f_z_meas = f_z_true + rng.normal(0.0, noise_ms2, n)
+    zeros = np.zeros(n, dtype=np.float64)
+    ones = np.ones(n, dtype=np.float64)
+
+    events = {"arm": 2.0, "takeoff": 4.0, "land": t_land, "disarm": t_land + 2.0}
+    t10 = _grid(duration_s, 10.0)
+    topics = _offboard_state_topics(t10, events)
+    pos = np.column_stack([zeros, zeros, z])
+    vel = np.column_stack([zeros, zeros, vz])
+    topics[("vehicle_local_position", 0)] = _local_position_topic(t, pos, vel)
+    topics[("vehicle_attitude", 0)] = _topic(
+        t, **{"q[0]": ones, "q[1]": zeros, "q[2]": zeros, "q[3]": zeros}
+    )
+    topics[("vehicle_angular_velocity", 0)] = _topic(
+        t, **{"xyz[0]": zeros, "xyz[1]": zeros, "xyz[2]": zeros}
+    )
+    topics[("vehicle_acceleration", 0)] = _topic(
+        t,
+        **{
+            "xyz[0]": rng.normal(0.0, noise_ms2, n),
+            "xyz[1]": rng.normal(0.0, noise_ms2, n),
+            "xyz[2]": f_z_meas,
+        },
+    )
+    topics[("actuator_motors", 0)] = _topic(
+        t, **{f"control[{i}]": u_log for i in range(4)}
+    )
+    topics[("vehicle_air_data", 0)] = _topic(t10, rho=np.full(len(t10), rho))
+    topics[("battery_status", 0)] = _topic(
+        t10, voltage_v=np.full(len(t10), 16.0), current_a=np.full(len(t10), 15.0)
+    )
+
+    params: dict[str, float] = {
+        "SYS_AUTOSTART": 4001.0,
+        "MAV_TYPE": 2.0,
+        "CA_ROTOR_COUNT": 4.0,
+        "THR_MDL_FAC": float(thr_mdl_fac),
+    }
+    for i, ((sx, sy), km) in enumerate(zip(_ROTOR_XY, _ROTOR_KM, strict=True)):
+        params[f"CA_ROTOR{i}_PX"] = sx * _ARM_LENGTH
+        params[f"CA_ROTOR{i}_PY"] = sy * _ARM_LENGTH
+        params[f"CA_ROTOR{i}_PZ"] = 0.0
+        params[f"CA_ROTOR{i}_KM"] = km
+        params[f"CA_ROTOR{i}_AX"] = 0.0
+        params[f"CA_ROTOR{i}_AY"] = 0.0
+        params[f"CA_ROTOR{i}_AZ"] = -1.0
+
+    return FlightLog(
+        path=None,
+        duration_s=duration_s,
+        start_time_utc=START_TIME_UTC,
+        topics=topics,
+        logged_topics=sorted(topics),
+        params=params,
+        default_params={},
+        changed_params=[],
+        messages=[],
+        info={"ver_sw_release": "17826559", "sys_name": "PX4", "ver_hw": "SYNTHETIC"},
+        dropouts=[],
+    )

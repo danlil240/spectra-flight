@@ -85,6 +85,38 @@ param set EKF2_DRAG_CTRL 1
 If drag fusion was already on and a flown parameter differs by more than 2× from the proposal,
 the **EKF2 drag parameters** finding warns. At grade C nothing is proposed.
 
+### Power curve (best endurance & best range)
+
+When the log records valid positive battery current (`battery_status.current_a > 0`, summed
+across all connected packs), `power_curve` bins steady, level electrical power (`V · I`)
+against horizontal airspeed (using solved or autopilot wind, or falling back to ground speed
+flagged at max grade C) and fits a momentum-theory curve:
+
+$$P(V) = P_0 + P_i \cdot \phi(V / v_h) + c_3 V^3$$
+
+where $v_h$ comes from disk loading when `mass_kg`, `prop_diameter_m`, and rotor count are
+given, or is fitted otherwise. It reports **hover power** (`drag.power_hover_w`),
+**best-endurance speed** (`drag.speed_best_endurance_ms`, minimum power), and **best-range
+speed** (`drag.speed_best_range_ms`, minimum Wh/km) with 95 % block-bootstrap intervals and
+plots over airspeed. Speeds whose true minimum lies above the speeds flown are reported as
+unresolved rather than extrapolated. Simulators without battery current (such as PX4 SIH,
+which logs `-1 A`) skip cleanly as not applicable.
+
+### Vertical drag (climb & descent)
+
+When a flight includes axial climbs and/or descents at low horizontal airspeed (`|u_xy| <=
+3.5 m/s`, `p95(|w_z|) >= 1.5 m/s`), `vertical_drag` fits quadratic and linear body-z drag
+(`drag.bcoef_z`, `drag.mu_z`, plus `drag.cda_z_m2` with `mass_kg` and `drag.cd_z` with
+`reference_area_m2.top`). Thrust comes from a three-tier cascade:
+
+1. An identified `--model` file (`thrust_per_kg`, `a`, `c`, and motor lag) — max grade **B**.
+2. `vehicle.yaml`'s `propulsion.thrust_curve` + `mass_kg` — max grade **B**.
+3. Joint self-fit fallback from `actuator_motors` — max grade **C**, noting thrust–drag
+   coupling uncertainty.
+
+Both `power_curve` and `vertical_drag` also run automatically on the hover phase of VTOL logs
+under `hover.*`.
+
 ---
 
 ## Vehicle model (multicopter)

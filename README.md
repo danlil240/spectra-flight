@@ -111,12 +111,14 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
   fits at grade B or better on all axes, so real-vehicle closed-loop round-trip validation is
   still open. If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick
   doublets and climbs that you can share publicly, open an issue—it helps directly.
-- **Not yet implemented:** drag power curve and vertical drag, VTOL physical model & export
-  (Phase 2), HTML report export, two-log comparison, and additional exporters (MATLAB/Simulink,
-  etc.). Fixed-wing logs support the full workflow (analysis, glide/drag polar, rotational model
-  ID, hold-out validation, Gazebo/SIH export), and VTOL logs (standard/quadplane, tiltrotor, and
-  tailsitter) now support full hover/transition/cruise split analysis, transition quality,
-  per-phase tuning/commands/drag, built-in VTOL checks, and crash investigation.
+- **Not yet implemented:** HTML report export, general two-log comparison, additional
+  exporters (MATLAB/Simulink, Sphera), VTOL transition fitting, and ground/water/helicopter
+  classes. Multicopters now cover the full drag suite (horizontal EKF2 drag, power curve with
+  best-endurance/best-range speeds, and axial vertical drag), fixed-wing logs support the full
+  workflow (analysis, glide/drag polar, rotational model ID, hold-out validation, Gazebo/SIH
+  export), and VTOL logs (standard/quadplane, tiltrotor, and tailsitter) support full
+  hover/transition/cruise analysis, unified physical model ID, hold-out validation, and
+  Gazebo/SIH export.
 - **Desktop app platforms:** Linux wheels of `spectra-plot>=0.4.2` bundle `libspectra_embed.so`
   out of the box. Windows and macOS GUI support follows Spectra's own wheel builds.
 

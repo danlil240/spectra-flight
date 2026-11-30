@@ -27,6 +27,9 @@ MEASURES = {
     "drag.bcoef_x", "drag.bcoef_y", "drag.mcoef", "drag.cda_x_m2", "drag.cda_y_m2",
     "drag.cd_x", "drag.cd_y", "drag.wind_speed_ms", "drag.wind_north_ms", "drag.wind_east_ms",
     "drag.airspeed_max_ms", "drag.fit_rms_ms2", "drag.grade",
+    "drag.power_hover_w", "drag.speed_best_endurance_ms", "drag.power_best_endurance_w",
+    "drag.speed_best_range_ms", "drag.energy_best_range_wh_km",
+    "drag.bcoef_z", "drag.mu_z", "drag.cda_z_m2", "drag.cd_z", "drag.vertical_grade",
 }
 
 
