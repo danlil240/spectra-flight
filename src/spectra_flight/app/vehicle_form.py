@@ -38,10 +38,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.engine.vehicle import VEHICLE_CLASSES
 from spectra_flight.engine.vehicle_file import VehicleFileError, parse_vehicle_file
 
-_BAD = "border: 1px solid #d03030;"
+_BAD = f"border: 1px solid {theme.STATUS_FAIL};"
 _YAML_FILTER = "Vehicle files (*.yaml *.yml);;All files (*)"
 
 
@@ -245,7 +246,7 @@ class VehicleFileForm(QDialog):
 
         self.problem = QLabel()
         self.problem.setWordWrap(True)
-        self.problem.setStyleSheet("color: #d03030;")
+        self.problem.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.problem.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         layout.addWidget(self.problem)
         self.note = QLabel()

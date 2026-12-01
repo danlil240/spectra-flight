@@ -134,7 +134,7 @@ def test_a_collapsed_message_shows_its_count_and_draws_a_span(timeline, results)
     middle = image.pixelColor(round(strip.time_to_x(50.0)), y)
     outside = image.pixelColor(round(strip.time_to_x(100.0)), y)
     assert middle.red() > 200 and middle.blue() < 80  # the warning colour along the span
-    assert outside.blue() > 200  # plain background beyond the last occurrence
+    assert outside == strip.palette().base().color()  # plain background beyond the last occurrence
 
 
 def test_two_thousand_events_paint_quickly_and_fill_the_table(timeline, results):
@@ -161,7 +161,8 @@ def test_zero_events_and_an_abnormal_end_paint(timeline, results):
     image = timeline.strip.grab().toImage()
     shaded = image.pixelColor(round(timeline.strip.time_to_x(105.0)), 3)
     plain = image.pixelColor(round(timeline.strip.time_to_x(90.0)), 3)
-    assert shaded.green() < plain.green() - 30  # the red shading over the white background
+    # Red shading shifts the pixel strongly toward red over either dark or light backgrounds.
+    assert (shaded.red() - shaded.green()) > (plain.red() - plain.green()) + 30
     assert timeline.model.rowCount() == 0
 
 

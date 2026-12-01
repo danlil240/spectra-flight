@@ -1,4 +1,4 @@
-"""MainWindow: findings on the left, the plots in the center, progress in the status bar."""
+"""MainWindow: KPI flight header, findings panel, Spectra plots, welcome canvas, and docks."""
 
 from __future__ import annotations
 
@@ -7,7 +7,14 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtCore import Signal as QtSignal
-from PySide6.QtGui import QAction, QDragEnterEvent, QDropEvent, QKeySequence
+from PySide6.QtGui import (
+    QAction,
+    QDragEnterEvent,
+    QDragLeaveEvent,
+    QDropEvent,
+    QIcon,
+    QKeySequence,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -16,12 +23,17 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QSplitter,
     QStackedWidget,
+    QVBoxLayout,
     QWidget,
 )
 
+from spectra_flight.app import icons, theme
 from spectra_flight.app.findings_panel import FindingsPanel
+from spectra_flight.app.header_bar import FindingBanner, FlightHeaderBar
 from spectra_flight.app.plot_panel import PlotView
+from spectra_flight.app.welcome_view import WelcomeView, record_recent_log
 from spectra_flight.app.window_docks import DocksMixin
+from spectra_flight.app.window_help import HelpMixin
 from spectra_flight.app.window_model import ModelMixin
 from spectra_flight.app.window_tasks import TasksMixin
 from spectra_flight.app.window_tools import ToolsMixin
@@ -41,7 +53,9 @@ _CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the buil
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
-class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, QMainWindow):
+class MainWindow(
+    DocksMixin, HelpMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, QMainWindow
+):
     """Open a log, list its findings, show a finding's plots at its time window.
 
     Attributes for the docks and tools built on top of this window: `plot_view`,
@@ -54,12 +68,16 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
 
     def __init__(self, cache_root: Path | None = None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        theme.apply_theme()
+        self.setWindowIcon(QIcon(icons.brand_pixmap(64)))
+
         self._cache_root = Path(cache_root) if cache_root is not None else None
         self.results: Results | None = None
         self.log: FlightLog | None = None
         self._derived: dict[str, Signal] = {}
         self._worker: AnalysisWorker | None = None
         self._log_path: Path | None = None
+        self._active_finding: Finding | None = None
         stored = QSettings().value(_CHECKS_KEY, "", str)
         self._checks_path: Path | None = Path(stored) if stored else None
         self._init_vehicle()
@@ -72,23 +90,47 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
         self._busy_count = 0
         self._closed = False
 
+        self.flight_header = FlightHeaderBar()
         self.findings_panel = FindingsPanel()
+        self.finding_banner = FindingBanner()
         self.plot_view = PlotView(self.resolve_signal)
+        self.welcome_view = WelcomeView()
+
         self._message = QLabel(_HINT)
         self._message.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._message.setWordWrap(True)
         self._message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._message.setStyleSheet(
+            f"background-color: {theme.BG_APP}; color: {theme.TEXT_SECONDARY}; "
+            "font-size: 14px; padding: 32px;"
+        )
+
         self._center = QStackedWidget()
         self._center.addWidget(self.plot_view)
         self._center.addWidget(self._message)
-        self._center.setCurrentWidget(self._message)
+        self._center.addWidget(self.welcome_view)
+        self._center.setCurrentWidget(self.welcome_view)
+
+        right_pane = QWidget()
+        right_lay = QVBoxLayout(right_pane)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+        right_lay.addWidget(self.finding_banner)
+        right_lay.addWidget(self._center, 1)
 
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         self.splitter.addWidget(self.findings_panel)
-        self.splitter.addWidget(self._center)
+        self.splitter.addWidget(right_pane)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([560, 840])
-        self.setCentralWidget(self.splitter)
+        self.splitter.setSizes([500, 940])
+
+        central_root = QWidget()
+        central_lay = QVBoxLayout(central_root)
+        central_lay.setContentsMargins(0, 0, 0, 0)
+        central_lay.setSpacing(0)
+        central_lay.addWidget(self.flight_header)
+        central_lay.addWidget(self.splitter, 1)
+        self.setCentralWidget(central_root)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, 100)
@@ -99,20 +141,36 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
         self._build_menus()
         self._build_docks()
         self._build_tool_actions(self.tools_menu, self.tools_toolbar)
+        self._build_help_menu()
+        self._style_toolbar()
         self._wire_docks()
+
         self.findings_panel.finding_selected.connect(self.show_finding)
+        self.flight_header.checks_clicked.connect(self._choose_checks)
+        self.flight_header.vehicle_clicked.connect(self._choose_vehicle)
+        self.flight_header.model_clicked.connect(self._choose_model)
+        self.finding_banner.fit_whole_flight.connect(self.plot_view.fit_all)
+        self.finding_banner.zoom_to_finding.connect(self._zoom_to_active_finding)
+        self.welcome_view.open_requested.connect(self._choose_log)
+        self.welcome_view.log_selected.connect(self.open_log)
+        self.welcome_view.diff_requested.connect(self.open_diff_dialog)
+        self.welcome_view.identify_requested.connect(self.open_identify_model_dialog)
+
         self.setAcceptDrops(True)
         self.setWindowTitle("spectra-flight")
-        self.resize(1280, 800)
+        self.resize(1440, 880)
 
     def _build_menus(self) -> None:
         """All menus in one place; later features add their entries here."""
         file_menu = self.menuBar().addMenu("&File")
-        self.open_action = QAction("&Open...", self)
+        self.open_action = QAction(icons.icon("open", theme.TEXT_ON_ACCENT, 16), "&Open...", self)
+        self.open_action.setIconText("Open Log")
         self.open_action.setShortcut(QKeySequence.StandardKey.Open)
         self.open_action.triggered.connect(self._choose_log)
         file_menu.addAction(self.open_action)
-        self.reanalyse_action = QAction("&Re-analyse", self)
+        self.reanalyse_action = QAction(
+            icons.icon("refresh", theme.TEXT_SECONDARY, 16), "&Re-analyse", self
+        )
         self.reanalyse_action.setShortcut(QKeySequence("F5"))
         self.reanalyse_action.setEnabled(False)  # until a log has been opened
         self.reanalyse_action.triggered.connect(self.reanalyse)
@@ -137,7 +195,9 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
         file_menu.addAction(quit_action)
 
         view_menu = self.menuBar().addMenu("&View")
-        self.whole_flight_action = QAction("&Whole flight", self)
+        self.whole_flight_action = QAction(
+            icons.icon("fit", theme.TEXT_SECONDARY, 16), "&Whole flight", self
+        )
         # Ctrl+Home, not plain Home: Home must keep moving to the first row in the findings tree.
         self.whole_flight_action.setShortcut(QKeySequence("Ctrl+Home"))
         self.whole_flight_action.triggered.connect(self.plot_view.fit_all)
@@ -190,6 +250,7 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
         self._stop_worker()
         self.setWindowTitle(f"{path.name} - spectra-flight")
         self._reset_views()
+        self._show_message(f"Analysing {path.name}...")
         self.statusBar().showMessage(f"Analysing {path.name}...")
         self._progress.setValue(0)
         self._progress.show()
@@ -225,6 +286,9 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
             self.load_results(json_path, log)
         except (OSError, ValueError, KeyError) as exc:
             self._on_failed(generation, f"The results file could not be read: {exc}")
+            return
+        if self._log_path is not None and self._log_path.is_file():
+            self.welcome_view.refresh_recent(record_recent_log(self._log_path))
 
     def _on_failed(self, generation: int, text: str) -> None:
         if generation != self._open_generation:
@@ -241,8 +305,11 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
         self._plot_request += 1
         self._results_path = Path(json_path)
         self.results, self.log, self._derived = results, log, derived
+        self._active_finding = None
         self.plot_view.clear()
+        self.finding_banner.clear()
         self.findings_panel.set_results(results)
+        self.flight_header.set_results(results, self._log_path)
         self._progress.hide()
         self._update_results_actions()
         name = Path(results.log.get("path") or "").name
@@ -262,8 +329,11 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
     def _reset_views(self) -> None:
         self._plot_request += 1
         self._results_path = None
+        self._active_finding = None
         self.results, self.log, self._derived = None, None, {}
         self.plot_view.clear()
+        self.flight_header.clear()
+        self.finding_banner.clear()
         self.findings_panel.clear()
         self.timeline.clear()
         self.signal_browser.set_log(None)
@@ -319,9 +389,19 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
             return None
         return replace(spec, window=finding.window or spec.window)
 
+    def _zoom_to_active_finding(self) -> None:
+        finding = self._active_finding
+        if finding is None or not finding.window or finding.window[1] <= finding.window[0]:
+            return
+        t0, t1 = finding.window
+        pad = 0.25 * (t1 - t0)
+        self.plot_view.set_time_range(t0 - pad, t1 + pad)
+
     def show_finding(self, finding: Finding) -> None:
         if self.results is None:
             return
+        self._active_finding = finding
+        self.finding_banner.set_finding(finding)
         spec = self.spec_for(finding)
         if spec is None:
             self.statusBar().showMessage(f"{finding.title}: no plot for this finding")
@@ -352,9 +432,15 @@ class MainWindow(DocksMixin, TasksMixin, VehicleMixin, ModelMixin, ToolsMixin, Q
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:  # noqa: N802
         if self._dropped_log(event) is not None:
+            self.welcome_view.set_drag_active(True)
             event.acceptProposedAction()
 
+    def dragLeaveEvent(self, event: QDragLeaveEvent) -> None:  # noqa: N802
+        self.welcome_view.set_drag_active(False)
+        super().dragLeaveEvent(event)
+
     def dropEvent(self, event: QDropEvent) -> None:  # noqa: N802
+        self.welcome_view.set_drag_active(False)
         path = self._dropped_log(event)
         if path is not None:
             event.acceptProposedAction()

@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QDialog, QMenu, QToolBar
 
+from spectra_flight.app import icons, theme
 from spectra_flight.app.diff_dialog import DiffDialog
 from spectra_flight.app.model_dialogs import (
     ModelExportDialog,
@@ -25,27 +26,41 @@ class ToolsMixin:
         self._open_dialogs: dict[str, QDialog] = {}
 
     def _build_report_action(self, file_menu: QMenu) -> None:
-        self.export_html_action = QAction("Export &HTML report...", self)
+        self.export_html_action = QAction(
+            icons.icon("report", theme.TEXT_SECONDARY, 16), "Export &HTML report...", self
+        )
+        self.export_html_action.setIconText("HTML Report")
         self.export_html_action.setShortcut(QKeySequence("Ctrl+E"))
         self.export_html_action.setEnabled(False)  # until results are loaded
         self.export_html_action.triggered.connect(self.open_export_report_dialog)
         file_menu.addAction(self.export_html_action)
 
     def _build_tool_actions(self, tools_menu: QMenu, toolbar: QToolBar) -> None:
-        self.diff_action = QAction("Compare two &flights...", self)
+        self.diff_action = QAction(
+            icons.icon("diff", theme.TEXT_SECONDARY, 16), "Compare two &flights...", self
+        )
+        self.diff_action.setIconText("Compare")
         self.diff_action.setShortcut(QKeySequence("Ctrl+D"))
         self.diff_action.triggered.connect(self.open_diff_dialog)
 
-        self.identify_model_action = QAction("&Identify vehicle model...", self)
+        self.identify_model_action = QAction(
+            icons.icon("model", theme.TEXT_SECONDARY, 16), "&Identify vehicle model...", self
+        )
+        self.identify_model_action.setIconText("Identify Model")
         self.identify_model_action.triggered.connect(self.open_identify_model_dialog)
 
         self.validate_model_action = QAction("&Validate model...", self)
         self.validate_model_action.triggered.connect(self.open_validate_model_dialog)
 
-        self.export_model_action = QAction("&Export model to simulator...", self)
+        self.export_model_action = QAction(
+            icons.icon("export", theme.TEXT_SECONDARY, 16), "&Export model to simulator...", self
+        )
+        self.export_model_action.setIconText("Export Model")
         self.export_model_action.triggered.connect(self.open_export_model_dialog)
 
-        self.replay_plan_action = QAction("Create &replay plan...", self)
+        self.replay_plan_action = QAction(
+            icons.icon("replay", theme.TEXT_SECONDARY, 16), "Create &replay plan...", self
+        )
         self.replay_plan_action.triggered.connect(self.open_replay_plan_dialog)
 
         self.replay_compare_action = QAction("Compare real vs &simulated replay...", self)

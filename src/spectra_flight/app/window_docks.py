@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QDockWidget, QToolBar
+from PySide6.QtWidgets import QDockWidget, QHBoxLayout, QLabel, QSizePolicy, QToolBar, QWidget
 
-from spectra_flight.app import px4_handoff
+from spectra_flight.app import icons, px4_handoff, theme
 from spectra_flight.app.signal_browser import SignalBrowser
 from spectra_flight.app.timeline import TimelineWidget
 from spectra_flight.engine.results import Results
@@ -29,22 +29,72 @@ class DocksMixin:
         self.signal_browser_dock.setObjectName("signal_browser_dock")
         self.signal_browser_dock.setWidget(self.signal_browser)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.signal_browser_dock)
-        self.resizeDocks([self.timeline_dock], [250], Qt.Orientation.Vertical)
-        self.resizeDocks([self.signal_browser_dock], [300], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.timeline_dock], [220], Qt.Orientation.Vertical)
+        self.resizeDocks([self.signal_browser_dock], [290], Qt.Orientation.Horizontal)
 
-        self.px4_action = QAction("Open in spectra-&px4", self)
+        self.px4_action = QAction(
+            icons.icon("external", theme.TEXT_SECONDARY, 16), "Open in spectra-&px4", self
+        )
+        self.px4_action.setIconText("spectra-px4")
         self.px4_action.triggered.connect(self._open_in_px4)
         self.tools_menu = self.menuBar().addMenu("&Tools")
         self.tools_menu.addAction(self.px4_action)
+
         self.tools_toolbar = QToolBar("Tools", self)
         self.tools_toolbar.setObjectName("tools_toolbar")
+        self.tools_toolbar.setMovable(False)
+        self.tools_toolbar.setFloatable(False)
+        self.tools_toolbar.setIconSize(QSize(16, 16))
+        self.tools_toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+
+        # Compact brand mark at the left of the toolbar
+        brand = QWidget()
+        brand_row = QHBoxLayout(brand)
+        brand_row.setContentsMargins(2, 0, 10, 0)
+        brand_row.setSpacing(7)
+        logo = QLabel()
+        logo.setPixmap(icons.brand_pixmap(24))
+        logo.setFixedSize(24, 24)
+        wordmark = QLabel("spectra-flight")
+        wordmark.setStyleSheet(
+            f"font-size: 13px; font-weight: 700; color: {theme.TEXT_PRIMARY}; "
+            "letter-spacing: -0.2px;"
+        )
+        brand_row.addWidget(logo)
+        brand_row.addWidget(wordmark)
+        self.tools_toolbar.addWidget(brand)
+        self.tools_toolbar.addSeparator()
+
         self.tools_toolbar.addAction(self.px4_action)
         self.addToolBar(self.tools_toolbar)
+
         view_menu = next(a.menu() for a in self.menuBar().actions() if a.text() == "&View")
         view_menu.addSeparator()
-        view_menu.addAction(self.timeline_dock.toggleViewAction())
-        view_menu.addAction(self.signal_browser_dock.toggleViewAction())
+        timeline_toggle = self.timeline_dock.toggleViewAction()
+        timeline_toggle.setIcon(icons.icon("timeline", theme.TEXT_SECONDARY, 16))
+        signals_toggle = self.signal_browser_dock.toggleViewAction()
+        signals_toggle.setIcon(icons.icon("signals", theme.TEXT_SECONDARY, 16))
+        view_menu.addAction(timeline_toggle)
+        view_menu.addAction(signals_toggle)
         self._update_px4_action()
+
+    def _style_toolbar(self) -> None:
+        """Apply primary CTA styling to Open Log and right-align dock toggle pills."""
+        open_btn = self.tools_toolbar.widgetForAction(self.open_action)
+        if open_btn is not None:
+            open_btn.setProperty("primary", True)
+            open_btn.style().unpolish(open_btn)
+            open_btn.style().polish(open_btn)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.tools_toolbar.addWidget(spacer)
+        self.tools_toolbar.addAction(self.whole_flight_action)
+        self.tools_toolbar.addSeparator()
+        self.tools_toolbar.addAction(self.timeline_dock.toggleViewAction())
+        self.tools_toolbar.addAction(self.signal_browser_dock.toggleViewAction())
+        self.tools_toolbar.addSeparator()
+        self.tools_toolbar.addAction(self.help_docs_action)
 
     def _wire_docks(self) -> None:
         self.timeline.time_selected.connect(self._centre_on)

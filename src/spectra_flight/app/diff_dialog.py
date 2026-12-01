@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.app.worker import BackgroundTask
 from spectra_flight.engine.analyzers import ALL
 from spectra_flight.engine.checks import load_checks
@@ -45,10 +46,10 @@ _HTML_FILTER = "HTML files (*.html *.htm);;All files (*)"
 _JSON_FILTER = "JSON files (*.json);;All files (*)"
 
 _STATUS_COLORS = {
-    "regressed": QColor("#c0392b"),
-    "improved": QColor("#1f7a3f"),
-    "changed": QColor("#b76e00"),
-    "unchanged": QColor("#666666"),
+    "regressed": QColor(theme.STATUS_FAIL_TEXT),
+    "improved": QColor(theme.STATUS_PASS_TEXT),
+    "changed": QColor(theme.STATUS_WARN_TEXT),
+    "unchanged": QColor(theme.TEXT_MUTED),
 }
 
 
@@ -257,7 +258,7 @@ class DiffDialog(QDialog):
         self._set_busy(False, "")
         self.export_html_button.setEnabled(True)
         self.export_json_button.setEnabled(True)
-        color = _STATUS_COLORS.get(result.verdict, QColor("#222222")).name()
+        color = _STATUS_COLORS.get(result.verdict, QColor(theme.TEXT_PRIMARY)).name()
         self.verdict_label.setStyleSheet(f"font-weight: bold; color: {color};")
         self.verdict_label.setText(
             f"Verdict: {result.verdict.upper()} — "
@@ -273,7 +274,7 @@ class DiffDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.verdict_label.setStyleSheet("color: #d03030;")
+        self.verdict_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.verdict_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:

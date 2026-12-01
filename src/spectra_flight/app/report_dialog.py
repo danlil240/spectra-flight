@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.app.worker import BackgroundTask
 from spectra_flight.engine.model_file import write_text_atomic
 from spectra_flight.engine.report import (
@@ -163,7 +164,7 @@ class ExportReportDialog(QDialog):
         assert isinstance(path, Path)
         self.written_path = path
         self._set_busy(False, f"Saved: {path}")
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         if self.open_after.isChecked():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))
 
@@ -174,7 +175,7 @@ class ExportReportDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:

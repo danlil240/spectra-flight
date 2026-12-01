@@ -14,13 +14,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
+from spectra_flight.app import theme
 from spectra_flight.app.spectra_loader import load_spectra
 from spectra_flight.engine.results import PlotPanel, PlotSpec
 from spectra_flight.engine.signals import Signal
 
 _Y_PAD = 0.05  # fraction of the data span added above and below
 _WINDOW_PAD = 0.25  # fraction of the highlight window added on each side when zooming to it
-_HIGHLIGHT_RGBA = (1.0, 0.6, 0.1, 0.25)
+_HIGHLIGHT_RGBA = (0.39, 0.40, 0.95, 0.22)  # luminous indigo highlight over Spectra night canvas
 _X_LABELS = {
     "time": "time since log start (s)",
     "lag": "time after step (s)",
@@ -203,6 +204,8 @@ class PlotView(QWidget):
         labels = spec.labels if len(spec.labels) == len(spec.signals) else spec.signals
 
         canvas = self._backend.FigureCanvasSpectra(*_CANVAS_SIZE)
+        if hasattr(canvas.surface, "set_theme"):
+            canvas.surface.set_theme("night")
         axes = canvas.axes()
         for sig, label in zip(signals, labels, strict=True):
             axes.line(sig.t, sig.y, label=label)  # numpy arrays go straight to Spectra
@@ -233,6 +236,10 @@ class PlotView(QWidget):
     def _notice(text: str) -> _Panel:
         label = QLabel(text)
         label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label.setStyleSheet(
+            f"background-color: {theme.BG_APP}; color: {theme.TEXT_SECONDARY}; "
+            "font-size: 13px; padding: 16px;"
+        )
         return _Panel(label)
 
     def _has_time_panel(self) -> bool:

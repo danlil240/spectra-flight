@@ -7,8 +7,10 @@ import sys
 from collections.abc import Sequence
 
 from PySide6.QtCore import QCoreApplication, QThreadPool
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
+from spectra_flight.app import icons, theme
 from spectra_flight.app.spectra_loader import SpectraNotFound, load_spectra
 
 EXIT_SPECTRA_MISSING = 3
@@ -22,6 +24,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv[:1])
     QCoreApplication.setOrganizationName("spectra-flight")
     QCoreApplication.setApplicationName("spectra-flight")
+    theme.apply_theme(app)
+    app.setWindowIcon(QIcon(icons.brand_pixmap(64)))
     try:
         load_spectra()
     except SpectraNotFound as exc:

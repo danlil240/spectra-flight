@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.app.worker import BackgroundTask
 from spectra_flight.engine import export as export_module
 from spectra_flight.engine.analyzers.model.build import build_model, same_file
@@ -325,7 +326,7 @@ class ModelIdentifyDialog(QDialog):
         self.written_path = out_path
         self._set_busy(False, "")
         warn_text = f" ({len(warnings)} warning(s): {'; '.join(warnings)})" if warnings else ""
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         self.status_label.setText(
             f"Saved {out_path} — {model.vehicle} ({model.type}), "
             f"{len(model.flights)} flight(s){warn_text}"
@@ -349,7 +350,7 @@ class ModelIdentifyDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:
@@ -505,7 +506,7 @@ class ModelValidateDialog(QDialog):
         self.report = report
         self.written_path = out_path
         self._set_busy(False, "")
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         self.status_label.setText(
             f"Saved {out_path} — scope: {report.scope} ({len(report.logs)} log(s))"
         )
@@ -533,7 +534,7 @@ class ModelValidateDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:
@@ -689,7 +690,7 @@ class ModelExportDialog(QDialog):
         self.export_dir = out_dir
         self._set_busy(False, "")
         self.open_folder_button.setEnabled(True)
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         self.status_label.setText(f"Exported to {out_dir} ({exp.target_version})")
 
         lines = [f"Export: {out_dir} ({exp.target_version})", "", "Files:"]
@@ -708,7 +709,7 @@ class ModelExportDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:

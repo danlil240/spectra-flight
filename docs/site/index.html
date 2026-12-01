@@ -1,0 +1,1320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>spectra-flight — PX4 Flight Analysis &amp; Vehicle Modeling Docs</title>
+  <meta name="description" content="Comprehensive documentation for spectra-flight: offline Qt 6 + Spectra desktop app for PX4 flight log analysis, PID/TECS tuning, crash investigation, YAML regression checks, aerodynamics, and physical model identification." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-app: #0a0d14;
+      --bg-surface: #111622;
+      --bg-surface-alt: #0e131e;
+      --bg-elevated: #171e2e;
+      --bg-hover: #1e273c;
+      --border-subtle: #1b2335;
+      --border-default: #28344d;
+      --border-strong: #364566;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --accent-soft: rgba(99, 102, 241, 0.14);
+      --accent-border: rgba(129, 140, 248, 0.42);
+      --cyan: #38bdf8;
+      --cyan-soft: rgba(56, 189, 248, 0.13);
+      --emerald: #10b981;
+      --emerald-text: #34d399;
+      --emerald-bg: #0d2922;
+      --emerald-border: #165c47;
+      --amber: #f59e0b;
+      --amber-text: #fbbf24;
+      --amber-bg: #2b200d;
+      --amber-border: #6e4d12;
+      --rose: #f43f5e;
+      --rose-text: #fb7185;
+      --rose-bg: #2d111a;
+      --rose-border: #7f1d34;
+      --violet: #a78bfa;
+      --text-primary: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+      --sidebar-w: 272px;
+      --topbar-h: 64px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 84px; }
+    body {
+      margin: 0;
+      background-color: var(--bg-app);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+      background-image:
+        radial-gradient(ellipse 65% 42% at 32% -8%, rgba(99, 102, 241, 0.18), transparent 65%),
+        radial-gradient(ellipse 48% 36% at 86% 12%, rgba(56, 189, 248, 0.12), transparent 62%);
+      background-attachment: fixed;
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { color: var(--accent-hover); text-decoration: underline; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      color: #c7d2fe;
+      padding: 1px 6px;
+      border-radius: 6px;
+    }
+
+    /* ── Topbar ─────────────────────────────────────────────────────── */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      height: var(--topbar-h);
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 0 24px;
+      background: rgba(10, 13, 20, 0.82);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+      color: var(--text-primary);
+      text-decoration: none;
+      flex-shrink: 0;
+    }
+    .brand:hover { text-decoration: none; color: #fff; }
+    .ver-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: var(--accent-soft);
+      color: var(--accent-hover);
+      border: 1px solid var(--accent-border);
+      letter-spacing: 0.02em;
+    }
+    .search-wrap {
+      position: relative;
+      flex: 1;
+      max-width: 440px;
+      margin-left: auto;
+    }
+    .search-wrap input {
+      width: 100%;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: 10px;
+      padding: 8px 54px 8px 36px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      outline: none;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .search-wrap input:focus {
+      border-color: var(--accent);
+      background: var(--bg-elevated);
+    }
+    .search-wrap input::placeholder { color: var(--text-muted); }
+    .search-icon {
+      position: absolute;
+      left: 11px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+    .search-kbd {
+      position: absolute;
+      right: 9px;
+      top: 50%;
+      transform: translateY(-50%);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-subtle);
+      border-radius: 5px;
+      padding: 1px 6px;
+      pointer-events: none;
+    }
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 7px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid var(--border-default);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, transform 0.1s;
+      text-decoration: none;
+    }
+    .btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      text-decoration: none;
+      color: #fff;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #6366f1, #4f46e5);
+      border-color: #818cf8;
+      color: #fff;
+      box-shadow: 0 4px 18px rgba(99, 102, 241, 0.28);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #7c7ff7, #6366f1);
+      border-color: #a5b4fc;
+    }
+    .menu-toggle { display: none; }
+
+    /* ── Shell layout ───────────────────────────────────────────────── */
+    .shell {
+      display: grid;
+      grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+      max-width: 1460px;
+      margin: 0 auto;
+      min-height: calc(100vh - var(--topbar-h));
+    }
+
+    /* ── Sidebar ────────────────────────────────────────────────────── */
+    .sidebar {
+      position: sticky;
+      top: var(--topbar-h);
+      height: calc(100vh - var(--topbar-h));
+      overflow-y: auto;
+      padding: 24px 16px 32px 20px;
+      border-right: 1px solid var(--border-subtle);
+    }
+    .nav-group-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin: 18px 0 8px 10px;
+    }
+    .nav-group-title:first-child { margin-top: 0; }
+    .nav-link {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      padding: 7px 11px;
+      margin-bottom: 2px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      border: 1px solid transparent;
+      transition: all 0.14s;
+      text-decoration: none;
+    }
+    .nav-link:hover {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      text-decoration: none;
+    }
+    .nav-link.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: #fff;
+      font-weight: 600;
+    }
+    .nav-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
+    .nav-link.active .nav-dot {
+      background: var(--accent-hover);
+      box-shadow: 0 0 8px var(--accent);
+    }
+
+    /* ── Main content ───────────────────────────────────────────────── */
+    main {
+      padding: 36px 48px 96px;
+      max-width: 1080px;
+    }
+    .hero {
+      position: relative;
+      padding: 34px 36px;
+      border-radius: 18px;
+      background: linear-gradient(155deg, rgba(23, 30, 46, 0.92), rgba(17, 22, 34, 0.94));
+      border: 1px solid var(--border-default);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.42);
+      margin-bottom: 36px;
+      overflow: hidden;
+    }
+    .hero::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 88% 18%, rgba(99, 102, 241, 0.22), transparent 52%);
+      pointer-events: none;
+    }
+    .hero-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--cyan);
+      background: var(--cyan-soft);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      padding: 4px 12px;
+      border-radius: 99px;
+      margin-bottom: 14px;
+    }
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: clamp(28px, 3.6vw, 40px);
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+      font-weight: 800;
+    }
+    .hero h1 span {
+      background: linear-gradient(90deg, #a5b4fc, #38bdf8);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero p {
+      margin: 0 0 22px;
+      color: var(--text-secondary);
+      font-size: 16px;
+      max-width: 720px;
+    }
+    .hero-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 99px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+    .pill-pass { background: var(--emerald-bg); border-color: var(--emerald-border); color: var(--emerald-text); }
+    .pill-warn { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber-text); }
+    .pill-fail { background: var(--rose-bg); border-color: var(--rose-border); color: var(--rose-text); }
+    .pill-info { background: var(--cyan-soft); border-color: rgba(56, 189, 248, 0.35); color: #7dd3fc; }
+    .pill-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-hover); }
+
+    section.doc-section {
+      margin-bottom: 52px;
+      padding-top: 8px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 10px;
+    }
+    .section-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-hover);
+      flex-shrink: 0;
+    }
+    h2 {
+      margin: 0;
+      font-size: 24px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+    }
+    .section-lead {
+      color: var(--text-secondary);
+      margin: 0 0 20px;
+      font-size: 15px;
+    }
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 16px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    /* ── Cards & grids ──────────────────────────────────────────────── */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 14px;
+      padding: 18px 20px;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .card:hover {
+      border-color: var(--border-default);
+      background: #131927;
+    }
+    .card-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 15px;
+      margin-bottom: 6px;
+      color: var(--text-primary);
+    }
+    .card p { margin: 0; color: var(--text-secondary); font-size: 13.5px; }
+    .card ul {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      color: var(--text-secondary);
+      font-size: 13.5px;
+    }
+    .card li { margin-bottom: 4px; }
+    .accent-top-indigo { border-top: 2px solid var(--accent); }
+    .accent-top-cyan { border-top: 2px solid var(--cyan); }
+    .accent-top-emerald { border-top: 2px solid var(--emerald); }
+    .accent-top-amber { border-top: 2px solid var(--amber); }
+    .accent-top-rose { border-top: 2px solid var(--rose); }
+    .accent-top-violet { border-top: 2px solid var(--violet); }
+
+    /* ── Interactive Workspace Schematic ────────────────────────────── */
+    .workspace-map {
+      background: #0c1018;
+      border: 1px solid var(--border-default);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 18px;
+    }
+    .wm-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 10px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .wm-toolbar:hover, .wm-zone:hover { border-color: var(--accent); }
+    .wm-zone.active, .wm-toolbar.active {
+      border-color: var(--accent-hover);
+      box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22);
+    }
+    .wm-cta {
+      background: var(--accent);
+      color: #fff;
+      padding: 3px 10px;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 11px;
+    }
+    .wm-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--bg-surface-alt);
+      border: 1px solid var(--border-subtle);
+      margin-bottom: 10px;
+      cursor: pointer;
+    }
+    .wm-kpis { display: flex; gap: 6px; flex-wrap: wrap; }
+    .wm-kpi {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-left: 3px solid var(--cyan);
+      border-radius: 7px;
+      padding: 4px 9px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .wm-body {
+      display: grid;
+      grid-template-columns: 1.1fr 2fr 0.85fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .wm-zone {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      padding: 12px;
+      cursor: pointer;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .wm-zone-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+    .wm-plot-box {
+      height: 110px;
+      border-radius: 8px;
+      background: #080b11;
+      border: 1px solid var(--border-subtle);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .wm-timeline {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wm-strip {
+      display: flex;
+      gap: 4px;
+      height: 18px;
+    }
+    .wm-seg {
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 600;
+      display: grid;
+      place-items: center;
+    }
+    .wm-detail {
+      margin-top: 10px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--accent-border);
+      font-size: 13.5px;
+      color: var(--text-primary);
+    }
+    .wm-detail strong { color: var(--accent-hover); }
+
+    /* ── Code blocks & tabs ─────────────────────────────────────────── */
+    .tabs {
+      display: flex;
+      gap: 6px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--font-sans);
+    }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: #fff;
+    }
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .code-wrap {
+      position: relative;
+      margin: 12px 0;
+    }
+    pre {
+      margin: 0;
+      padding: 16px 18px;
+      background: #0c101a;
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: #dbeafe;
+    }
+    pre code {
+      background: none;
+      border: none;
+      padding: 0;
+      color: inherit;
+      font-size: inherit;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      border-radius: 7px;
+      padding: 4px 9px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--font-sans);
+    }
+    .copy-btn:hover { color: #fff; border-color: var(--accent); }
+
+    /* ── Tables ─────────────────────────────────────────────────────── */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      background: var(--bg-surface);
+      margin: 14px 0;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th {
+      text-align: left;
+      padding: 10px 14px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-secondary);
+      background: var(--bg-elevated);
+      border-bottom: 1px solid var(--border-default);
+    }
+    td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    td strong, td b { color: var(--text-primary); }
+    kbd {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      border-bottom-width: 2px;
+      border-radius: 6px;
+      padding: 2px 6px;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+
+    .callout {
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      font-size: 13.5px;
+      color: #e0e7ff;
+      margin: 14px 0;
+    }
+    .callout-cyan {
+      background: var(--cyan-soft);
+      border-color: rgba(56, 189, 248, 0.34);
+      color: #e0f2fe;
+    }
+    .callout strong { color: #fff; }
+
+    .search-status {
+      display: none;
+      margin-bottom: 18px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--accent-border);
+      font-size: 13px;
+      color: var(--text-secondary);
+      justify-content: space-between;
+      align-items: center;
+    }
+    .hidden-by-search { display: none !important; }
+
+    footer {
+      border-top: 1px solid var(--border-subtle);
+      padding-top: 24px;
+      margin-top: 40px;
+      color: var(--text-muted);
+      font-size: 13px;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    @media (max-width: 980px) {
+      .shell { grid-template-columns: 1fr; }
+      .sidebar {
+        display: none;
+        position: fixed;
+        inset: var(--topbar-h) 0 0 0;
+        width: 280px;
+        background: var(--bg-app);
+        z-index: 40;
+      }
+      .sidebar.open { display: block; }
+      .menu-toggle { display: inline-flex; }
+      main { padding: 24px 18px 72px; }
+      .grid-2, .grid-3, .wm-body { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <button class="btn menu-toggle" id="menuToggle" aria-label="Toggle navigation">Menu</button>
+    <a class="brand" href="#top">
+      <svg width="28" height="28" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="sfGrad" x1="0" y1="0" x2="40" y2="40" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#818cf8" />
+            <stop offset="55%" stop-color="#6366f1" />
+            <stop offset="100%" stop-color="#38bdf8" />
+          </linearGradient>
+        </defs>
+        <rect x="1" y="1" width="38" height="38" rx="10" fill="#141a2b" stroke="rgba(129,140,248,0.45)" stroke-width="1.3"/>
+        <path d="M8.8 26.4L20.8 9.6L31.2 13.6L22.4 17.6L29.6 28L21.6 23.2L13.6 29.6Z" fill="url(#sfGrad)"/>
+      </svg>
+      <span>spectra-flight</span>
+      <span class="ver-pill">v0.2.0</span>
+    </a>
+
+    <div class="search-wrap">
+      <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/>
+      </svg>
+      <input id="searchInput" type="search" placeholder="Search any feature, analyzer, shortcut, or CLI command..." autocomplete="off" />
+      <span class="search-kbd">/</span>
+    </div>
+
+    <div class="topbar-actions">
+      <a class="btn" href="https://github.com/danlil240/spectra-flight" target="_blank" rel="noopener">GitHub</a>
+      <a class="btn btn-primary" href="#quickstart">Quick Start</a>
+    </div>
+  </header>
+
+  <div class="shell" id="top">
+    <aside class="sidebar" id="sidebar">
+      <div class="nav-group-title">Start Here</div>
+      <a class="nav-link active" href="#quickstart"><span class="nav-dot"></span>Overview &amp; Quick Start</a>
+      <a class="nav-link" href="#workspace"><span class="nav-dot"></span>Desktop Workspace Tour</a>
+
+      <div class="nav-group-title">Analysis Jobs</div>
+      <a class="nav-link" href="#summary"><span class="nav-dot"></span>Flight Summary &amp; Health</a>
+      <a class="nav-link" href="#tuning"><span class="nav-dot"></span>PID &amp; TECS Tuning</a>
+      <a class="nav-link" href="#crash"><span class="nav-dot"></span>Crash Investigation</a>
+      <a class="nav-link" href="#checks"><span class="nav-dot"></span>Checks, CI Gates &amp; Diff</a>
+      <a class="nav-link" href="#drag"><span class="nav-dot"></span>Drag, Power &amp; Aero</a>
+
+      <div class="nav-group-title">Vehicles &amp; Modeling</div>
+      <a class="nav-link" href="#vehicles"><span class="nav-dot"></span>Fixed-Wing &amp; VTOL Guide</a>
+      <a class="nav-link" href="#model"><span class="nav-dot"></span>Vehicle Model &amp; Export</a>
+
+      <div class="nav-group-title">Reports &amp; Reference</div>
+      <a class="nav-link" href="#shortcuts"><span class="nav-dot"></span>HTML Reports, Shortcuts &amp; CLI</a>
+    </aside>
+
+    <main>
+      <div class="search-status" id="searchStatus">
+        <span id="searchCount"></span>
+        <button class="btn" id="clearSearch" style="padding:3px 10px;font-size:12px;">Clear filter</button>
+      </div>
+
+      <!-- ── HERO / QUICK START ───────────────────────────────────────── -->
+      <section class="hero doc-section" id="quickstart" data-search="install pip linux windows macos spectra-flight-app cli quick start sdlog_profile cache offline px4 ulog">
+        <div class="hero-eyebrow">Offline PX4 Flight Engineering Workbench</div>
+        <h1>Every flight log answer, <span>evidence-linked</span>.</h1>
+        <p>
+          <strong>spectra-flight</strong> is a local Qt 6 desktop app powered by GPU-accelerated
+          <strong>Spectra</strong> plots—with a matching headless CLI for CI pipelines. Open any PX4 v1.14+
+          <code>.ulg</code> log to get graded verdicts across flight health, PID &amp; TECS tuning, crash
+          forensics, command checks, aerodynamics, and physical vehicle-model identification.
+        </p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <a class="btn btn-primary" href="#workspace">Explore the Desktop App</a>
+          <a class="btn" href="#shortcuts">Keyboard Shortcuts &amp; CLI</a>
+        </div>
+        <div class="hero-pills">
+          <span class="pill pill-pass">100% Local &amp; Offline</span>
+          <span class="pill pill-info">Multicopter · Fixed-Wing · VTOL</span>
+          <span class="pill pill-accent">PX4 SIH · Gazebo · MATLAB / Simulink</span>
+          <span class="pill">MIT License</span>
+        </div>
+
+        <h3 style="margin-top:26px;">Install &amp; Launch</h3>
+        <div class="tabs" data-tabs="install">
+          <button class="tab-btn active" data-tab="linux">Linux Desktop App</button>
+          <button class="tab-btn" data-tab="winmac">Windows / macOS</button>
+          <button class="tab-btn" data-tab="cli">Headless CLI / CI</button>
+        </div>
+        <div class="tab-pane active" data-pane="linux">
+          <div class="code-wrap"><button class="copy-btn">Copy</button><pre><code>pip install "spectra-flight[app]"
+spectra-flight-app flight.ulg</code></pre></div>
+          <p style="font-size:13px;color:var(--text-secondary);margin:4px 0 0;">
+            Bundles <code>PySide6</code>, <code>flatbuffers</code>, and <code>spectra-plot&gt;=0.4.2</code> with <code>libspectra_embed.so</code> out of the box on Ubuntu 22.04 / 24.04.
+          </p>
+        </div>
+        <div class="tab-pane" data-pane="winmac">
+          <div class="code-wrap"><button class="copy-btn">Copy</button><pre><code>pip install "spectra-flight[app]"
+# Point SPECTRA_ROOT at a built Spectra checkout (default: ../Spectra)
+spectra-flight-app flight.ulg</code></pre></div>
+          <p style="font-size:13px;color:var(--text-secondary);margin:4px 0 0;">
+            Looks for <code>&lt;SPECTRA_ROOT&gt;/build-win/spectra_embed.dll</code> on Windows or <code>build/libspectra_embed.so</code> on macOS/Linux (or override directly with <code>SPECTRA_EMBED_LIB</code>).
+          </p>
+        </div>
+        <div class="tab-pane" data-pane="cli">
+          <div class="code-wrap"><button class="copy-btn">Copy</button><pre><code>pip install spectra-flight
+spectra-flight analyze flight.ulg --checks checks.yaml --html</code></pre></div>
+          <p style="font-size:13px;color:var(--text-secondary);margin:4px 0 0;">
+            Pure Python engine (<code>numpy</code>, <code>scipy</code>, <code>pyulog</code>, <code>pyyaml</code>) — no Qt or display server required.
+          </p>
+        </div>
+
+        <div class="callout callout-cyan" style="margin-top:16px;margin-bottom:0;">
+          <strong>Recommended PX4 logging profile:</strong> Set <code>SDLOG_PROFILE = 17</code> (Default + High Rate) for crisp step responses, oscillation detection, and vehicle-model identification, or <code>273</code> to also record raw gyro FIFO for pre-/post-filter noise spectra.
+        </div>
+      </section>
+
+      <!-- ── WORKSPACE TOUR ───────────────────────────────────────────── -->
+      <section class="doc-section" id="workspace" data-search="workspace welcome screen recent flights drag drop toolbar kpi cards flight header finding banner spectra plots timeline signal browser spectra-px4 cache">
+        <div class="section-head">
+          <div class="section-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M9 15h12"/></svg>
+          </div>
+          <h2>Desktop Workspace Tour</h2>
+        </div>
+        <p class="section-lead">
+          Click any region of the interactive layout blueprint below to see how every pane of <code>spectra-flight-app</code> works together.
+        </p>
+
+        <div class="workspace-map" id="workspaceMap">
+          <div class="wm-toolbar active" data-zone="toolbar">
+            <span style="font-weight:700;color:#fff;">spectra-flight</span>
+            <span class="wm-cta">Open Log</span>
+            <span>HTML Report</span><span>Compare</span><span>Identify Model</span><span>Export Model</span><span>spectra-px4</span>
+            <span style="margin-left:auto;">Whole flight · Timeline · Signals · Help</span>
+          </div>
+          <div class="wm-header wm-zone" data-zone="header">
+            <div>
+              <div style="font-weight:700;font-size:13px;">x500_outdoor_042.ulg <span class="pill pill-fail" style="font-size:10px;padding:1px 7px;margin-left:6px;">● 1 Failure · 1 Warn</span></div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:3px;">Multicopter · PX4 v1.15.4 · [Checks: default] [Vehicle: quad.yaml] [Model: quad.model.yaml]</div>
+            </div>
+            <div class="wm-kpis">
+              <div class="wm-kpi" style="border-left-color:var(--accent);">TIME 1m 42s</div>
+              <div class="wm-kpi" style="border-left-color:var(--cyan);">DIST 1.42 km</div>
+              <div class="wm-kpi" style="border-left-color:var(--violet);">SPD 9.4 m/s</div>
+              <div class="wm-kpi" style="border-left-color:var(--emerald);">ALT 42.5 m</div>
+            </div>
+          </div>
+          <div class="wm-body">
+            <div class="wm-zone" data-zone="findings">
+              <div class="wm-zone-label">Mission Summary &amp; Findings</div>
+              <div style="font-size:11px;color:var(--text-secondary);margin-bottom:6px;">Search + Chips: <span class="pill pill-accent" style="font-size:10px;padding:1px 6px;">All</span> <span class="pill pill-fail" style="font-size:10px;padding:1px 6px;">Fail</span> <span class="pill pill-warn" style="font-size:10px;padding:1px 6px;">Warn</span> <span class="pill pill-pass" style="font-size:10px;padding:1px 6px;">Pass</span></div>
+              <div style="font-size:11.5px;color:var(--text-primary);padding:4px 6px;border-radius:6px;background:rgba(99,102,241,0.22);">Roll rate tracking &nbsp;<span class="pill pill-fail" style="font-size:9px;padding:0 5px;">FAIL</span></div>
+              <div style="font-size:11.5px;color:var(--text-secondary);padding:4px 6px;">Pitch rate tracking &nbsp;<span class="pill pill-warn" style="font-size:9px;padding:0 5px;">WARN</span></div>
+            </div>
+            <div class="wm-zone" data-zone="plots">
+              <div class="wm-zone-label">Finding Context Banner + GPU Spectra Plots</div>
+              <div class="wm-plot-box">
+                <svg width="100%" height="100%" viewBox="0 0 320 110" preserveAspectRatio="none">
+                  <rect x="92" y="8" width="128" height="94" fill="rgba(99,102,241,0.20)"/>
+                  <path d="M0 62 L60 62 L95 28 L135 28 L160 82 L210 82 L240 55 L320 55" fill="none" stroke="#38bdf8" stroke-width="2"/>
+                  <path d="M0 62 L63 62 L100 22 L138 30 L165 88 L215 80 L245 55 L320 55" fill="none" stroke="#f59e0b" stroke-width="2"/>
+                </svg>
+              </div>
+            </div>
+            <div class="wm-zone" data-zone="signals">
+              <div class="wm-zone-label">Signal Browser</div>
+              <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);">
+                ▸ actuator_motors<br/>
+                ▾ battery_status<br/>
+                &nbsp;&nbsp;<span style="color:var(--cyan);">voltage_v</span><br/>
+                &nbsp;&nbsp;<span style="color:var(--cyan);">current_a</span>
+              </div>
+            </div>
+          </div>
+          <div class="wm-zone wm-timeline" data-zone="timeline">
+            <div class="wm-zone-label">Interactive Flight Timeline &amp; Event Log</div>
+            <div class="wm-strip">
+              <div class="wm-seg" style="flex:1.2;background:#3b2f16;border:1px solid #f59e0b;color:#fef3c7;">POSCTL</div>
+              <div class="wm-seg" style="flex:2;background:#1e3a5f;border:1px solid #3b82f6;color:#dbeafe;">AUTO_MISSION</div>
+              <div class="wm-seg" style="flex:0.8;background:#173d36;border:1px solid #10b981;color:#d1fae5;">RTL</div>
+            </div>
+          </div>
+          <div class="wm-detail" id="wmDetail">
+            <strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and Help.
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Welcome Screen &amp; Recent Flights <span class="pill pill-accent">Startup</span></div>
+            <p>Drop any <code>.ulg</code> file anywhere on the window (the drop zone lights up on drag-over), launch <strong>Compare Flights</strong> or <strong>Identify Model</strong> directly, or reopen any of your last 6 flights from the remembered <strong>Recent Flights</strong> card.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Background Worker &amp; Smart Cache <span class="pill pill-pass">Fast</span></div>
+            <p>Log analysis runs in a separate worker process so the GUI never freezes. Results are cached per user keyed on file content, check file, vehicle file, per-log mass, model file, and engine version—press <kbd>F5</kbd> to force re-analysis.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Finding Search &amp; Severity Chips <span class="pill pill-info">Triage</span></div>
+            <p>Filter the findings tree live by text or click <code>All</code>, <code>Fail</code>, <code>Warn</code>, <code>Info</code>, or <code>Pass</code> chips (with live counts). On load, the app automatically focuses the first failure (or warning) and jumps the plots straight to its evidence window.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">Lazy Signal Overlay &amp; spectra-px4 <span class="pill">Explore</span></div>
+            <p>Expand any ULog topic in the <strong>Signals</strong> dock to load its numeric fields off the GUI thread; double-click or press <kbd>Enter</kbd> to overlay any field onto the active Spectra plot—or click <strong>spectra-px4</strong> to open the raw log in Spectra's standalone viewer.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── FLIGHT SUMMARY ───────────────────────────────────────────── -->
+      <section class="doc-section" id="summary" data-search="flight summary health duration distance speed altitude tilt battery voltage vibration clipping estimator reset gps rc loss dropouts parameters">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--emerald-text);background:var(--emerald-bg);border-color:var(--emerald-border);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          </div>
+          <h2>Flight Summary &amp; Health</h2>
+        </div>
+        <p class="section-lead">Runs on every PX4 vehicle class automatically and feeds both the Mission Summary card and the 4 top KPI cards.</p>
+        <div class="grid-3">
+          <div class="card accent-top-indigo">
+            <div class="card-title">Mission Envelope</div>
+            <p>Vehicle class, firmware, hardware, airframe ID, total &amp; in-air duration, distance flown, max speed (ground &amp; airspeed), max altitude above takeoff, max tilt, and fixed-wing stall margin.</p>
+          </div>
+          <div class="card accent-top-emerald">
+            <div class="card-title">Power &amp; Avionics Health</div>
+            <p>Multi-pack battery usage &amp; minimum voltage under load, peak IMU vibration metric, accelerometer clipping counts, EKF2 estimator resets, and GPS fix type, satellite count &amp; horizontal accuracy (EPH).</p>
+          </div>
+          <div class="card accent-top-cyan">
+            <div class="card-title">Links, Logging &amp; Params</div>
+            <p>RC link losses, telemetry data-link losses, ULog dropout duration, deduplicated autopilot warning/error timeline, and parameters modified from PX4 defaults.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── PID & TECS TUNING ────────────────────────────────────────── -->
+      <section class="doc-section" id="tuning" data-search="pid tuning tecs rate attitude velocity position step response overshoot rise time delay oscillation fft vibration saturation integrator noise gyro filter">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--cyan);background:var(--cyan-soft);border-color:rgba(56,189,248,0.35);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 17l6-6 4 4 8-8"/></svg>
+          </div>
+          <h2>PID &amp; TECS Tuning</h2>
+        </div>
+        <p class="section-lead">Quantifies every control loop with concrete evidence windows and dedicated time, step-lag, and frequency plots—never black-box guesses.</p>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Loop Tracking &amp; Step Response</div>
+            <ul>
+              <li><strong>Rate, Attitude, Velocity &amp; Position:</strong> RMS tracking error per axis (roll, pitch, yaw; north, east, down) grouped cleanly by loop.</li>
+              <li><strong>Closed-loop Step Response:</strong> Stick-instrumented deconvolution estimating rise time, overshoot %, setpoint-to-response delay, and spread over a dedicated <code>time after step (s)</code> plot.</li>
+              <li><strong>Fixed-Wing TECS:</strong> Dedicated <code>tecs_tuning</code> analyzer scoring altitude, airspeed, and total-energy tracking.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title">Oscillations, Limits &amp; Noise Spectra</div>
+            <ul>
+              <li><strong>Oscillations:</strong> Dominant spectral peaks in gyro rates and motor commands to catch P/D oscillations or structural resonances.</li>
+              <li><strong>Saturation:</strong> Time fraction spent with motors, control-allocator torque, or rate integrators pinned at their limits.</li>
+              <li><strong>Gyro Noise (FIFO):</strong> Pre-filter vs. post-filter gyro PSD over <code>frequency (Hz)</code> when logged with <code>SDLOG_PROFILE=273</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── CRASH INVESTIGATION ──────────────────────────────────────── -->
+      <section class="doc-section" id="crash" data-search="crash investigation forensics onset backtracking timeline suspects motor esc failure battery sag estimator divergence gps mag vibration rc loss pilot offboard stall pitot vtol transition counterfactual model residual">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--rose-text);background:var(--rose-bg);border-color:var(--rose-border);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </div>
+          <h2>Crash Investigation Forensics</h2>
+        </div>
+        <p class="section-lead">
+          Automatically activates on abnormal landings, attitude failure flags, in-flight failsafes, sudden impacts, or logs ending in the air—presenting ranked evidence so the engineer decides.
+        </p>
+        <div class="grid-3">
+          <div class="card accent-top-rose">
+            <div class="card-title">Two-Stage Onset Backtracking</div>
+            <p>Separates the catastrophic event (<code>t_event</code>) from the true root-cause onset (<code>t_onset</code>) by backtracking through divergence, failsafes, and control loss, then builds a clean pre-incident timeline.</p>
+          </div>
+          <div class="card accent-top-amber">
+            <div class="card-title">9+ Evidence-Backed Suspects</div>
+            <p>Tests motor/ESC failure, battery sag, estimator divergence/reset, GPS/mag anomaly, vibration/clipping, RC loss, pilot input, offboard setpoint jump, fixed-wing <code>stall_airspeed</code> / pitot, and <code>vtol_transition_failure</code>. Events occurring <code>after_onset</code> are automatically downgraded to <em>secondary</em>.</p>
+          </div>
+          <div class="card accent-top-indigo">
+            <div class="card-title">Model Residual &amp; Rotor Counterfactuals</div>
+            <p>Load a vehicle model (<strong>File → Model file...</strong> or <code>--model</code>) to compare measured motion against unfiltered 6-DOF predictions and test single-rotor loss counterfactuals to pinpoint which motor failed.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── CHECKS & TWO-LOG DIFF ────────────────────────────────────── -->
+      <section class="doc-section" id="checks" data-search="command checks yaml checks.yaml when min_duration_s ci gate exit code diff compare two flights regression parameters">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--amber-text);background:var(--amber-bg);border-color:var(--amber-border);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+          </div>
+          <h2>Command Checks, YAML Files &amp; Two-Log Diff</h2>
+        </div>
+        <p class="section-lead">
+          Keep engineering judgment in versioned YAML check files next to your airframe config. Built-in per-class defaults run automatically; custom files work identically in the GUI (<strong>File → Checks file...</strong>) and CI.
+        </p>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">Command Checks Job</div>
+            <ul>
+              <li>Command acknowledgements (accepted, rejected, unanswered, ack latency).</li>
+              <li>Requested vs. actual flight mode &amp; failsafe transitions.</li>
+              <li>Setpoint tracking per mode &amp; offboard stream rate, gaps, and jumps.</li>
+              <li>Configured limits respected against the log's own <code>MPC_*</code> and <code>FW_*</code> parameters.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <div class="card-title">Compare Two Flights (<kbd>Ctrl+D</kbd>) <span class="pill pill-accent">Diff</span></div>
+            <p>Open <strong>Tools → Compare two flights...</strong> (or <code>spectra-flight diff BASELINE CANDIDATE</code>) to compare any two <code>.ulg</code> or <code>.results.json</code> flights across:</p>
+            <ul>
+              <li>Check regressions &amp; improvements (with <code>--fail-on-regression</code> CI gating)</li>
+              <li>Every catalogue measure (<code>delta</code> and <code>%</code>), finding level shifts, and changed PX4 parameters</li>
+              <li>One-click standalone HTML &amp; JSON diff export</li>
+            </ul>
+          </div>
+        </div>
+
+        <h3>YAML Check File Example (<code>when</code> &amp; <code>min_duration_s</code>)</h3>
+        <div class="code-wrap"><button class="copy-btn">Copy</button><pre><code>vehicle: quad_x500
+defaults: extend            # extend built-ins (default) or replace
+checks:
+  - name: Roll rate overshoot
+    measure: rate.roll.overshoot
+    max: 0.20
+    level: fail             # exit code 1 in CI if breached
+
+  - name: Hover position hold
+    measure: commands.position.horizontal_error_rms_m
+    max: 0.40
+    when: mode == POSITION and speed_setpoint &lt; 0.2
+    min_duration_s: 15
+
+  - name: VTOL hover roll tracking
+    measure: hover.rate.roll.tracking_rms
+    max: 0.12
+    when: phase == hover</code></pre></div>
+        <p style="font-size:13px;color:var(--text-secondary);">
+          CLI exit codes: <code>0</code> all passed · <code>1</code> a <code>fail</code> check failed · <code>2</code> bad input/file · <code>3</code> missing Spectra (GUI). Run <code>spectra-flight measures [LOG]</code> to list every catalogue measure.
+        </p>
+      </section>
+
+      <!-- ── DRAG, POWER & AERO ───────────────────────────────────────── -->
+      <section class="doc-section" id="drag" data-search="drag aerodynamics ekf2_bcoef_x ekf2_bcoef_y ekf2_mcoef wind ballistic momentum tilt cross check power curve endurance range vertical drag thrust cascade glide ratio drag polar oswald">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--violet);background:rgba(167,139,250,0.14);border-color:rgba(167,139,250,0.38);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.59 4.59A2 2 0 1 1 11 8H2m10.59 11.41A2 2 0 1 0 14 16H2m15.73-8.27A2.5 2.5 0 1 1 19.5 12H2"/></svg>
+          </div>
+          <h2>Drag, Power Curve &amp; Aerodynamics</h2>
+        </div>
+        <p class="section-lead">
+          Fits aerodynamic resistance and electric efficiency directly from flight data—with explicit wind separation, quality grades (A–C), and honest handling of missing physical measurements.
+        </p>
+        <div class="grid-3">
+          <div class="card accent-top-cyan">
+            <div class="card-title">Multicopter EKF2 Drag</div>
+            <p>Fits body quadratic drag &amp; rotor momentum drag per axis while separating steady wind across multi-heading legs, cross-checked against steady-level tilt. Outputs <code>CdA</code>, <code>Cd</code> (with vehicle areas), and copyable <code>param set</code> proposals for <code>EKF2_BCOEF_X/Y</code> &amp; <code>EKF2_MCOEF</code>.</p>
+          </div>
+          <div class="card accent-top-emerald">
+            <div class="card-title">Power Curve &amp; Vertical Drag</div>
+            <p><strong>Power curve:</strong> Multi-pack steady-level electric power binned vs. airspeed with momentum-theory fit, hover power, 95% block-bootstrap CIs, best-endurance and best-range speeds.<br/><strong>Vertical drag:</strong> Axial climb/descent body-<em>z</em> drag via a 3-tier thrust cascade (<code>--model</code> → <code>thrust_curve</code> → joint self-fit) giving <code>CdA_z</code> &amp; <code>Cd_z</code>.</p>
+          </div>
+          <div class="card accent-top-violet">
+            <div class="card-title">Fixed-Wing Drag Polar</div>
+            <p>Energy-rate glide ratio and sink rate from throttle-off glides (no vehicle file required), plus parabolic drag polar (<code>C_D0</code>, induced drag <code>k</code>, Oswald <code>e</code>, <code>(L/D)_max</code>, best-glide <code>V_bg</code>, min-sink <code>V_ms</code>) with mass &amp; wing area.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── FIXED-WING & VTOL ────────────────────────────────────────── -->
+      <section class="doc-section" id="vehicles" data-search="fixed-wing plane vtol quadplane tiltrotor tailsitter hover transition cruise phase segmentation airspeed stall margin">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--cyan);background:var(--cyan-soft);border-color:rgba(56,189,248,0.35);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.8 19.2L16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>
+          </div>
+          <h2>Fixed-Wing &amp; VTOL Guide</h2>
+        </div>
+        <p class="section-lead">Every analyzer adapts automatically to the vehicle type read from the ULog; unsupported analyzers are reported transparently as <em>Not applicable</em>.</p>
+        <div class="grid-2">
+          <div class="card accent-top-cyan">
+            <div class="card-title">Fixed-Wing (Plane, Flying Wing, V-Tail)</div>
+            <ul>
+              <li>Airspeed validation, stall margin monitoring, and <code>stall_airspeed</code> / pitot crash suspect.</li>
+              <li>Shared rate/attitude/oscillation/noise/limits tuning + dedicated <code>tecs_tuning</code> and <code>FW_*</code> configured limits.</li>
+              <li>Built-in <code>checks_fixed_wing.yaml</code>, glide ratio &amp; drag polar, rotational aerodynamic derivative model ID, and Gazebo <code>gz_advanced_plane</code> / PX4 SIH (<code>10041</code>) / MATLAB export.</li>
+            </ul>
+          </div>
+          <div class="card accent-top-amber">
+            <div class="card-title">VTOL (Standard / Quadplane, Tiltrotor, Tailsitter)</div>
+            <ul>
+              <li>Automatic subtype detection via <code>vtol_vehicle_status</code> &amp; <code>tiltrotor_extra_controls</code>.</li>
+              <li>4-phase segmentation (<code>hover</code>, <code>transition_to_fw</code>, <code>cruise</code>, <code>transition_to_mc</code>) shown directly on the color-coded Timeline strip.</li>
+              <li>Runner-level phase dispatch (<code>hover.*</code> multicopter + <code>cruise.*</code> fixed-wing), tailsitter <code>+90°</code> body-frame rotation, standard VTOL hover pusher masking, <code>vtol_transition</code> analyzer, <code>when: phase == ...</code> checks, and unified hover+cruise physical model with cross-phase inertia transfer.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── VEHICLE MODEL, VALIDATION, EXPORT & REPLAY ───────────────── -->
+      <section class="doc-section" id="model" data-search="vehicle data file form mass override model identification closed-loop instrumental variables bootstrap holdout validation export sih gazebo matlab simulink manifest replay plan compare">
+        <div class="section-head">
+          <div class="section-icon">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          </div>
+          <h2>Vehicle Data, Physical Model ID, Validation &amp; Export</h2>
+        </div>
+        <p class="section-lead">
+          Build one versioned, physical vehicle model with honest uncertainty from ordinary or maneuver flights, prove it on held-out data, export it to simulators, and run closed-loop replay checks—all from the GUI or CLI.
+        </p>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-title">1. Vehicle Data Form &amp; Per-Log Mass</div>
+            <p><strong>File → Edit vehicle file...</strong> opens a live-validated form for mass, reference areas, rotor geometry, thrust curve, inertia, and wing dimensions (no hand-editing YAML required). Use <strong>File → Mass for this log...</strong> to override take-off mass for a single payload/battery flight.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">2. Identify Vehicle Model</div>
+            <p><strong>Tools → Identify vehicle model...</strong> fits multicopter, fixed-wing, or unified VTOL models across one or multiple logs with closed-loop IV estimation, 90% block-bootstrap intervals, excitation grading, and explicit <code>not_determined</code> reporting when data only pins down a ratio.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">3. Hold-Out Validation</div>
+            <p><strong>Tools → Validate model...</strong> scores a model on unseen logs or held-out time blocks across short open-loop windows by axis and flight regime, writing <code>&lt;model&gt;.validation.json</code>. Load the model via <strong>File → Model file...</strong> to score every opened flight live.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">4. Simulator Export &amp; Closed-Loop Replay</div>
+            <p><strong>Tools → Export model to simulator...</strong> writes ready-to-run models with full <code>manifest.json</code> / <code>MANIFEST.md</code> provenance (what was identified, assumed, or dropped) for <strong>PX4 SIH</strong>, <strong>Gazebo (gz-garden)</strong>, <strong>MATLAB / Simulink</strong> (<code>%#codegen</code> 6-DOF + programmatic <code>.slx</code> builder), or custom plug-ins via the <code>spectra_flight.exporters</code> entry point. Verify closed-loop fidelity via <strong>Create replay plan...</strong> and <strong>Compare real vs simulated replay...</strong>.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── REPORTS, SHORTCUTS & CLI ─────────────────────────────────── -->
+      <section class="doc-section" id="shortcuts" data-search="html report export standalone svg keyboard shortcuts menu reference cli commands analyze report diff crash measures model validate export replay-plan compare">
+        <div class="section-head">
+          <div class="section-icon" style="color:var(--emerald-text);background:var(--emerald-bg);border-color:var(--emerald-border);">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          </div>
+          <h2>Offline HTML Reports, Shortcuts &amp; CLI Reference</h2>
+        </div>
+        <p class="section-lead">
+          Share flight reviews with teammates who don't have the app installed via zero-dependency HTML5 reports, or automate every workflow headlessly.
+        </p>
+
+        <div class="callout">
+          <strong>Standalone Offline HTML Reports (<kbd>Ctrl+E</kbd>):</strong> Use <strong>File → Export HTML report...</strong> (or <code>spectra-flight analyze flight.ulg --html</code>) to generate a single self-contained <code>.html</code> file with KPI summary cards, interactive SVG timeline, level-filterable findings, copyable <code>param set</code> proposals, crash &amp; model tables, and peak-preserving vector SVG plots.
+        </div>
+
+        <h3>Desktop App Keyboard Shortcuts</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Shortcut</th><th>Menu Path</th><th>Action</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><kbd>Ctrl+O</kbd></td><td>File → Open...</td><td>Open and analyse a PX4 <code>.ulg</code> flight log</td></tr>
+              <tr><td><kbd>F5</kbd></td><td>File → Re-analyse</td><td>Bypass cache and re-run analysis on the open log</td></tr>
+              <tr><td><kbd>Ctrl+E</kbd></td><td>File → Export HTML report...</td><td>Render standalone offline HTML5 report with vector SVG plots</td></tr>
+              <tr><td><kbd>Ctrl+D</kbd></td><td>Tools → Compare two flights...</td><td>Open two-log diff dialog (checks, measures, findings, params)</td></tr>
+              <tr><td><kbd>Ctrl+Home</kbd></td><td>View → Whole flight</td><td>Zoom all linked time-axis Spectra plots back to full flight span</td></tr>
+              <tr><td><kbd>F1</kbd></td><td>Help → Documentation</td><td>Open this interactive GitHub Pages feature guide</td></tr>
+              <tr><td><kbd>Enter</kbd></td><td>Signals dock</td><td>Overlay the selected raw ULog field onto the active plot</td></tr>
+              <tr><td><kbd>Ctrl+Q</kbd></td><td>File → Quit</td><td>Close the desktop application cleanly</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Headless CLI Subcommands</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Command</th><th>Purpose</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>spectra-flight analyze LOG [--checks F] [--vehicle V] [--model M] [--html]</code></td><td>Run all applicable analyzers, evaluate checks (exit <code>0</code>/<code>1</code>), write <code>.results.json</code> &amp; optional HTML report</td></tr>
+              <tr><td><code>spectra-flight report RESULTS.results.json [--out F.html]</code></td><td>Render a standalone offline HTML report from an existing results file</td></tr>
+              <tr><td><code>spectra-flight diff BASELINE CANDIDATE [--fail-on-regression] [--html F]</code></td><td>Compare two <code>.ulg</code> or <code>.results.json</code> files across params, checks, findings &amp; measures</td></tr>
+              <tr><td><code>spectra-flight crash LOG [--model M]</code></td><td>Focused crash onset backtracking, ranked suspects, and per-rotor counterfactuals</td></tr>
+              <tr><td><code>spectra-flight measures [LOG]</code></td><td>List all catalogue check measures (and measured values when a log is given)</td></tr>
+              <tr><td><code>spectra-flight model LOG... --vehicle V --out M.model.yaml</code></td><td>Identify a physical multicopter, fixed-wing, or VTOL model across one or more logs</td></tr>
+              <tr><td><code>spectra-flight validate MODEL LOG... --vehicle V</code></td><td>Score a model file on held-out spans or unseen flights</td></tr>
+              <tr><td><code>spectra-flight export MODEL --to sih|gazebo|matlab --out DIR</code></td><td>Export an identified model with provenance manifest to target simulator</td></tr>
+              <tr><td><code>spectra-flight replay-plan LOG --target sih|gazebo --out DIR</code></td><td>Extract closed-loop setpoint replay plan (<code>plan.json</code> &amp; <code>controller.params</code>)</td></tr>
+              <tr><td><code>spectra-flight compare REAL.ulg SIM.ulg --plan plan.json</code></td><td>Compare real flight response against its closed-loop simulated replay</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <footer>
+          <span><strong>spectra-flight</strong> · MIT License · 100% Local &amp; Offline PX4 Flight Analysis</span>
+          <span>
+            <a href="https://github.com/danlil240/spectra-flight" target="_blank" rel="noopener">GitHub Repository</a>
+            &nbsp;·&nbsp;
+            <a href="https://github.com/danlil240/spectra-flight/issues" target="_blank" rel="noopener">Report an Issue</a>
+            &nbsp;·&nbsp;
+            <a href="https://github.com/danlil240/Spectra" target="_blank" rel="noopener">Spectra Plot Engine</a>
+          </span>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    // ── Interactive Workspace Blueprint ──────────────────────────────────
+    const ZONE_TEXT = {
+      toolbar: "<strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and Help.",
+      header: "<strong>Flight Header &amp; KPI Strip:</strong> Shows filename, overall verdict pill (Failures / Warnings / All Checks Passed), vehicle &amp; firmware metadata, clickable active config chips (<code>Checks</code>, <code>Vehicle</code>, <code>Model</code>), and 4 live KPI cards (Flight Time, Distance, Max Speed, Max Altitude / Min Battery).",
+      findings: "<strong>Mission Summary &amp; Findings Panel:</strong> Scrollable Mission Summary card above a live-searchable findings tree with clickable severity filter chips (All / Fail / Warn / Info / Pass), rounded pill status badges, and right-aligned monospace values &amp; limits.",
+      plots: "<strong>Finding Context Banner &amp; GPU Spectra Plots:</strong> Displays the active finding's severity badge, measured value vs. limit, full detail explanation, quick <em>Finding Window</em> / <em>Whole Flight</em> zoom controls, and linked hardware-accelerated Spectra plots in seamless <code>night</code> mode.",
+      signals: "<strong>Raw Signal Browser:</strong> Searchable tree of every ULog topic and multi-instance ID. Expanding a topic loads its numeric fields lazily on a background thread; double-click or press Enter to overlay any signal onto the active plot.",
+      timeline: "<strong>Interactive Flight Timeline:</strong> Jewel-toned rounded mode pills, armed/in-air/VTOL phase bar, warning &amp; error ticks, hover cursor with live time badge, cyan viewport bracket, click-to-jump / drag-to-zoom, and a filterable event table (All events / Warnings &amp; Errors / Modes &amp; Events)."
+    };
+    const wmDetail = document.getElementById("wmDetail");
+    document.querySelectorAll("[data-zone]").forEach(el => {
+      el.addEventListener("click", () => {
+        document.querySelectorAll("[data-zone]").forEach(z => z.classList.remove("active"));
+        el.classList.add("active");
+        wmDetail.innerHTML = ZONE_TEXT[el.dataset.zone] || "";
+      });
+    });
+
+    // ── Tabs ─────────────────────────────────────────────────────────────
+    document.querySelectorAll("[data-tabs]").forEach(group => {
+      const buttons = group.querySelectorAll(".tab-btn");
+      buttons.forEach(btn => {
+        btn.addEventListener("click", () => {
+          buttons.forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          const target = btn.dataset.tab;
+          group.parentElement.querySelectorAll(".tab-pane").forEach(p => {
+            p.classList.toggle("active", p.dataset.pane === target);
+          });
+        });
+      });
+    });
+
+    // ── Copy Buttons ─────────────────────────────────────────────────────
+    document.querySelectorAll(".copy-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const code = btn.nextElementSibling?.innerText || "";
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+        } catch {
+          btn.textContent = "Copy failed";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1400);
+        }
+      });
+    });
+
+    // ── Instant Client-Side Search ───────────────────────────────────────
+    const searchInput = document.getElementById("searchInput");
+    const searchStatus = document.getElementById("searchStatus");
+    const searchCount = document.getElementById("searchCount");
+    const clearSearch = document.getElementById("clearSearch");
+    const sections = Array.from(document.querySelectorAll("section.doc-section"));
+
+    function applySearch() {
+      const q = searchInput.value.trim().toLowerCase();
+      if (!q) {
+        sections.forEach(s => s.classList.remove("hidden-by-search"));
+        searchStatus.style.display = "none";
+        return;
+      }
+      const terms = q.split(/\s+/).filter(Boolean);
+      let shown = 0;
+      sections.forEach(sec => {
+        const hay = ((sec.dataset.search || "") + " " + sec.textContent).toLowerCase();
+        const match = terms.every(t => hay.includes(t));
+        sec.classList.toggle("hidden-by-search", !match);
+        if (match) shown++;
+      });
+      searchCount.textContent = shown
+        ? `Showing ${shown} of ${sections.length} sections matching "${searchInput.value.trim()}"`
+        : `No sections match "${searchInput.value.trim()}"`;
+      searchStatus.style.display = "flex";
+    }
+    searchInput.addEventListener("input", applySearch);
+    clearSearch.addEventListener("click", () => { searchInput.value = ""; applySearch(); searchInput.focus(); });
+
+    document.addEventListener("keydown", e => {
+      if ((e.key === "/" || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) && document.activeElement !== searchInput) {
+        e.preventDefault();
+        searchInput.focus();
+      } else if (e.key === "Escape" && document.activeElement === searchInput) {
+        searchInput.value = "";
+        applySearch();
+        searchInput.blur();
+      }
+    });
+
+    // ── Sidebar Scrollspy & Mobile Drawer ────────────────────────────────
+    const navLinks = Array.from(document.querySelectorAll(".nav-link"));
+    const observer = new IntersectionObserver(entries => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = entry.target.id;
+          navLinks.forEach(l => l.classList.toggle("active", l.getAttribute("href") === "#" + id));
+        }
+      });
+    }, { rootMargin: "-20% 0px -65% 0px" });
+    sections.forEach(sec => observer.observe(sec));
+
+    const sidebar = document.getElementById("sidebar");
+    document.getElementById("menuToggle").addEventListener("click", () => sidebar.classList.toggle("open"));
+    navLinks.forEach(l => l.addEventListener("click", () => sidebar.classList.remove("open")));
+  </script>
+</body>
+</html>

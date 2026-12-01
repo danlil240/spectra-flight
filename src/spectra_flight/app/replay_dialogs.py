@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.app.worker import BackgroundTask
 from spectra_flight.engine import export as export_module
 from spectra_flight.engine import pipeline as pipeline_module
@@ -229,7 +230,7 @@ class ReplayPlanDialog(QDialog):
         self._set_busy(False, "")
         self.open_folder_button.setEnabled(True)
         seconds = sum(len(s.roll_deg) for s in plan.segments) / plan.sample_hz
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         self.status_label.setText(
             f"Saved replay plan to {out_dir} ({len(plan.segments)} segment(s), {seconds:.1f} s)"
         )
@@ -260,7 +261,7 @@ class ReplayPlanDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:
@@ -414,7 +415,7 @@ class ReplayCompareDialog(QDialog):
         self.comparison = comparison
         self.written_path = out_path
         self._set_busy(False, "")
-        self.status_label.setStyleSheet("color: #1f7a3f;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
         self.status_label.setText(f"Saved comparison to {out_path}")
         self.output_view.setPlainText("\n".join(lines))
 
@@ -425,7 +426,7 @@ class ReplayCompareDialog(QDialog):
         self._show_error(text)
 
     def _show_error(self, text: str) -> None:
-        self.status_label.setStyleSheet("color: #d03030;")
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.status_label.setText(text)
 
     def _set_busy(self, busy: bool, message: str) -> None:

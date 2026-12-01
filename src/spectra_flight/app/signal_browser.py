@@ -7,9 +7,17 @@ from collections.abc import Callable
 import numpy as np
 from PySide6.QtCore import QModelIndex, QSortFilterProxyModel, Qt
 from PySide6.QtCore import Signal as QtSignal
-from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QAbstractItemView, QLineEdit, QTreeView, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QLabel,
+    QLineEdit,
+    QTreeView,
+    QVBoxLayout,
+    QWidget,
+)
 
+from spectra_flight.app import icons, theme
 from spectra_flight.engine.signals import FlightLog
 
 # Callable(refs, callback): call `callback` on the GUI thread once the topics behind `refs` are
@@ -81,8 +89,12 @@ class SignalBrowser(QWidget):
         self._topic_items: dict[tuple[str, int], QStandardItem] = {}
 
         self.filter_edit = QLineEdit()
-        self.filter_edit.setPlaceholderText("Filter topics and signals")
+        self.filter_edit.setPlaceholderText("Filter topics and signals...")
         self.filter_edit.setClearButtonEnabled(True)
+        self.filter_edit.addAction(
+            icons.icon("search", theme.TEXT_MUTED, 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
         self._model = QStandardItemModel(self)
         self._filter = _FilterModel(self)
         self._filter.setSourceModel(self._model)
@@ -91,11 +103,17 @@ class SignalBrowser(QWidget):
         self.tree.setHeaderHidden(True)
         self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tree.setUniformRowHeights(True)
+        self.tree.setIndentation(16)
+
+        hint = QLabel("Double-click or press Enter to overlay on plot")
+        hint.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px; padding: 2px 4px;")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
         layout.addWidget(self.filter_edit)
         layout.addWidget(self.tree, 1)
+        layout.addWidget(hint)
 
         self.filter_edit.textChanged.connect(self._filter.set_needle)
         self.tree.expanded.connect(self._on_expanded)
@@ -166,9 +184,13 @@ class SignalBrowser(QWidget):
             return
         item.removeRows(0, item.rowCount())
         fields = plottable_fields(self._log, topic, multi_id)
+        field_font = theme.mono_font(9)
+        field_color = QColor(theme.CYAN)
         for name in fields:
             child = QStandardItem(name)
             child.setEditable(False)
+            child.setFont(field_font)
+            child.setForeground(field_color)
             child.setData(signal_ref(topic, multi_id, name), _REF_ROLE)
             item.appendRow(child)
         if not fields:

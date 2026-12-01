@@ -120,6 +120,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Documentation
 
+- **[Interactive Feature Guide (GitHub Pages)](https://danlil240.github.io/spectra-flight/)** — modern searchable walkthrough of every desktop app panel, analysis job, dialog, keyboard shortcut, and CLI command (also reachable from **Help → Documentation** / `F1` inside `spectra-flight-app`)
 - [Getting started & desktop app guide](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md) — install, `SDLOG_PROFILE`, desktop app walkthrough, and headless CLI reference
 - [Check files & CI gates](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/checks-and-ci.md) — YAML format, `when` filters, `min_duration_s`, desktop check selection, and CI gate examples
 - [Crash investigation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/crash-investigation.md) — onset backtracking, pre-incident timeline, suspects (including fixed-wing stall/pitot), and model counterfactuals

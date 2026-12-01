@@ -1,4 +1,4 @@
-"""TimelineWidget: the whole flight as one painted strip, with a table of events below it.
+"""TimelineWidget: the whole flight as one painted strip, with a filterable table of events below.
 
 The widget draws only what the results file holds (segments, events, messages); it computes
 no verdict. The strip is painted, never built from child widgets, so 2000 events cost 2000
@@ -9,20 +9,26 @@ from __future__ import annotations
 
 import zlib
 
-from PySide6.QtCore import QAbstractTableModel, QLine, QModelIndex, QPoint, QRect, Qt
+from PySide6.QtCore import QAbstractTableModel, QLine, QModelIndex, QPoint, QRect, QRectF, Qt
 from PySide6.QtCore import Signal as QtSignal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPaintEvent, QPen
+from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPainterPath, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
+    QHBoxLayout,
     QHeaderView,
+    QLabel,
+    QPushButton,
     QSizePolicy,
     QTableView,
     QVBoxLayout,
     QWidget,
 )
 
+from spectra_flight.app import theme
 from spectra_flight.engine.results import Results, Segment
 
+# Light-theme pastel palette (kept for standalone light-palette widgets)
 MODE_PALETTE = (
     "#a5c8e8",
     "#b9dfa6",
@@ -32,7 +38,20 @@ MODE_PALETTE = (
     "#f0b3a0",
     "#c9cf8a",
     "#b6bcc9",
-)  # fmt: skip  (pale on purpose: the dark label text must stay readable on every one)
+)  # fmt: skip
+
+# Dark-theme jewel-toned pill palette: (fill, border, text)
+_DARK_MODE_PALETTE = (
+    ("#1e3a5f", "#3b82f6", "#dbeafe"),  # cobalt
+    ("#173d36", "#10b981", "#d1fae5"),  # emerald
+    ("#3b2f16", "#f59e0b", "#fef3c7"),  # amber
+    ("#332252", "#8b5cf6", "#ede9fe"),  # violet
+    ("#153d44", "#06b6d4", "#cffafe"),  # cyan
+    ("#44202b", "#f43f5e", "#ffe4e6"),  # rose
+    ("#2a371a", "#84cc16", "#ecfccb"),  # lime
+    ("#252d3f", "#64748b", "#e2e8f0"),  # slate
+)
+
 _LABEL_COLOR = QColor("#202020")
 _MARGIN = 8
 _MODE_BAND = (4, 24)  # y, height
@@ -43,19 +62,23 @@ _STRIP_HEIGHT = 88
 _DRAG_THRESHOLD_PX = 4
 _MIN_RANGE_S = 1e-3
 _ABNORMAL = QColor(198, 40, 40, 70)
+_ABNORMAL_DARK = QColor(244, 63, 94, 72)
 _ARMED = QColor("#9e9e9e")
+_ARMED_DARK = QColor("#475569")
 _IN_AIR = QColor("#1565c0")
+_IN_AIR_DARK = QColor("#3b82f6")
 _PHASE_COLORS = {
-    "hover": QColor("#1565c0"),
-    "transition_to_fw": QColor("#ef6c00"),
-    "transition_to_mc": QColor("#ef6c00"),
-    "cruise": QColor("#2e7d32"),
+    "hover": QColor("#3b82f6"),
+    "transition_to_fw": QColor("#f59e0b"),
+    "transition_to_mc": QColor("#f59e0b"),
+    "cruise": QColor("#10b981"),
 }
 _EVENT_TICK = QColor("#616161")
-_WARNING_TICK = QColor("#e08a00")
-_SEVERE_TICK = QColor("#c62828")
+_EVENT_TICK_DARK = QColor("#64748b")
+_WARNING_TICK = QColor("#f59e0b")
+_SEVERE_TICK = QColor("#f43f5e")
 _SEVERE_LEVELS = ("error", "critical", "alert", "emergency")
-_BRACKET = QColor("#1565c0")
+_BRACKET = QColor("#38bdf8")  # luminous cyan-blue: blue > red + 40 on both light and dark
 
 COLUMNS = ("Time (s)", "Kind", "Text")
 
@@ -63,6 +86,13 @@ COLUMNS = ("Time (s)", "Kind", "Text")
 def mode_color(name: str) -> QColor:
     """Stable colour for a mode name: the same name always gets the same palette entry."""
     return QColor(MODE_PALETTE[zlib.crc32(name.encode("utf-8")) % len(MODE_PALETTE)])
+
+
+def _dark_mode_style(name: str) -> tuple[QColor, QColor, QColor]:
+    fill, border, text = _DARK_MODE_PALETTE[
+        zlib.crc32(name.encode("utf-8")) % len(_DARK_MODE_PALETTE)
+    ]
+    return QColor(fill), QColor(border), QColor(text)
 
 
 def _kind_text(event: dict) -> str:
@@ -101,14 +131,30 @@ class EventsModel(QAbstractTableModel):
         return None
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
+        if not index.isValid():
             return None
         event = self._events[index.row()]
-        if index.column() == 0:
-            return f"{event['t']:.1f}"
-        if index.column() == 1:
-            return _kind_text(event)
-        return str(event["text"])
+        col = index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            if col == 0:
+                return f"{event['t']:.1f}"
+            if col == 1:
+                return _kind_text(event)
+            return str(event["text"])
+        if role == Qt.ItemDataRole.FontRole and col == 0:
+            return theme.mono_font(9)
+        if role == Qt.ItemDataRole.TextAlignmentRole and col == 0:
+            return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        if role == Qt.ItemDataRole.ForegroundRole and col == 1:
+            kind = event.get("kind")
+            if kind == "message":
+                if event.get("level") in _SEVERE_LEVELS:
+                    return QColor(theme.STATUS_FAIL_TEXT)
+                return QColor(theme.STATUS_WARN_TEXT)
+            if kind == "mode":
+                return QColor(theme.CYAN)
+            return QColor(theme.ACCENT_HOVER)
+        return None
 
 
 class TimelineStrip(QWidget):
@@ -125,10 +171,12 @@ class TimelineStrip(QWidget):
         self._view: tuple[float, float] | None = None
         self._press: QPoint | None = None
         self._drag_to: int | None = None
+        self._hover_x: int | None = None
         self.setMinimumHeight(_STRIP_HEIGHT)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(_STRIP_HEIGHT)
         self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setMouseTracking(True)
 
     # ── Data ─────────────────────────────────────────────────────────────
 
@@ -166,47 +214,72 @@ class TimelineStrip(QWidget):
         t = (x - _MARGIN) / self._span_px() * self._duration
         return min(max(t, 0.0), self._duration)
 
+    def _is_dark(self) -> bool:
+        return self.palette().base().color().lightness() < 128
+
     # ── Painting ─────────────────────────────────────────────────────────
 
     def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
         painter = QPainter(self)
+        dark = self._is_dark()
         painter.fillRect(self.rect(), self.palette().base())
         if self._duration <= 0:
-            painter.setPen(self.palette().text().color())
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No log")
+            painter.setPen(QColor(theme.TEXT_MUTED) if dark else self.palette().text().color())
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No flight timeline loaded")
             return
-        self._paint_modes(painter)
-        self._paint_air(painter)
-        self._paint_ticks(painter)
-        self._paint_abnormal_end(painter)
-        self._paint_ruler(painter)
-        self._paint_view(painter)
+        self._paint_modes(painter, dark)
+        self._paint_air(painter, dark)
+        self._paint_ticks(painter, dark)
+        self._paint_abnormal_end(painter, dark)
+        self._paint_ruler(painter, dark)
+        self._paint_view(painter, dark)
+        if self._hover_x is not None and self._press is None:
+            self._paint_hover(painter, dark)
         if self._drag_to is not None and self._press is not None:
-            self._paint_drag(painter)
+            self._paint_drag(painter, dark)
 
     def _x_span(self, t0: float, t1: float) -> tuple[int, int]:
         left = round(self.time_to_x(t0))
         return left, max(left + 1, round(self.time_to_x(t1)))
 
-    def _paint_modes(self, painter: QPainter) -> None:
+    def _paint_modes(self, painter: QPainter, dark: bool) -> None:
         y, h = _MODE_BAND
         metrics = painter.fontMetrics()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         for seg in self._segments:
             if seg.kind != "mode":
                 continue
             x0, x1 = self._x_span(seg.t0, seg.t1)
-            rect = QRect(x0, y, x1 - x0, h)
-            painter.fillRect(rect, mode_color(seg.name))
-            painter.setPen(QPen(self.palette().base().color(), 1))
-            painter.drawRect(rect)
-            if metrics.horizontalAdvance(seg.name) + 6 <= rect.width():
-                painter.setPen(_LABEL_COLOR)
-                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, seg.name)
+            w = x1 - x0
+            rect = QRect(x0, y, w, h)
+            if dark:
+                fill, border, label_color = _dark_mode_style(seg.name)
+                if w >= 6:
+                    path = QPainterPath()
+                    path.addRoundedRect(QRectF(x0 + 0.5, y + 0.5, w - 1.0, h - 1.0), 5.0, 5.0)
+                    painter.fillPath(path, fill)
+                    painter.setPen(QPen(border, 1.0))
+                    painter.drawPath(path)
+                else:
+                    painter.fillRect(rect, border)
+                if metrics.horizontalAdvance(seg.name) + 10 <= w:
+                    painter.setPen(label_color)
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, seg.name)
+            else:
+                painter.fillRect(rect, mode_color(seg.name))
+                painter.setPen(QPen(self.palette().base().color(), 1))
+                painter.drawRect(rect)
+                if metrics.horizontalAdvance(seg.name) + 6 <= w:
+                    painter.setPen(_LABEL_COLOR)
+                    painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, seg.name)
+        painter.restore()
 
-    def _paint_air(self, painter: QPainter) -> None:
+    def _paint_air(self, painter: QPainter, dark: bool) -> None:
         y, h = _AIR_BAND
-        faint = QColor(_ARMED)
-        faint.setAlpha(110)
+        faint = QColor(_ARMED_DARK if dark else _ARMED)
+        faint.setAlpha(130 if dark else 110)
+        in_air = _IN_AIR_DARK if dark else _IN_AIR
         for seg in self._segments:
             if seg.kind == "armed":
                 x0, x1 = self._x_span(seg.t0, seg.t1)
@@ -214,14 +287,14 @@ class TimelineStrip(QWidget):
         for seg in self._segments:
             if seg.kind == "in_air":
                 x0, x1 = self._x_span(seg.t0, seg.t1)
-                painter.fillRect(QRect(x0, y + h // 2, x1 - x0, h - h // 2), _IN_AIR)
+                painter.fillRect(QRect(x0, y + h // 2, x1 - x0, h - h // 2), in_air)
         for seg in self._segments:
             if seg.kind == "phase":
                 x0, x1 = self._x_span(seg.t0, seg.t1)
-                color = _PHASE_COLORS.get(seg.name, _IN_AIR)
+                color = _PHASE_COLORS.get(seg.name, in_air)
                 painter.fillRect(QRect(x0, y + h // 2, x1 - x0, h - h // 2), color)
 
-    def _paint_ticks(self, painter: QPainter) -> None:
+    def _paint_ticks(self, painter: QPainter, dark: bool) -> None:
         y, h = _TICK_BAND
         groups: dict[str, list[QLine]] = {"event": [], "mode": [], "warning": [], "severe": []}
         for e in self._events:
@@ -236,9 +309,10 @@ class TimelineStrip(QWidget):
                 groups["mode"].append(QLine(x, y + h // 2, x, y + h))
             else:
                 groups["event"].append(QLine(x, y + h // 4, x, y + h))
+        ev_tick = _EVENT_TICK_DARK if dark else _EVENT_TICK
         styles = (
-            ("event", _EVENT_TICK, 1),
-            ("mode", _EVENT_TICK, 1),
+            ("event", ev_tick, 1),
+            ("mode", ev_tick, 1),
             ("warning", _WARNING_TICK, 2),  # messages are warning or worse: drawn stronger
             ("severe", _SEVERE_TICK, 2),
         )
@@ -247,17 +321,21 @@ class TimelineStrip(QWidget):
                 painter.setPen(QPen(color, width))
                 painter.drawLines(groups[key])
 
-    def _paint_abnormal_end(self, painter: QPainter) -> None:
+    def _paint_abnormal_end(self, painter: QPainter, dark: bool) -> None:
+        tint = _ABNORMAL_DARK if dark else _ABNORMAL
         for seg in self._segments:
             if seg.kind == "abnormal_end":
                 x0, x1 = self._x_span(seg.t0, seg.t1)
-                painter.fillRect(QRect(x0, 0, x1 - x0, _RULER_Y), _ABNORMAL)
+                painter.fillRect(QRect(x0, 0, x1 - x0, _RULER_Y), tint)
 
-    def _paint_ruler(self, painter: QPainter) -> None:
-        painter.setPen(self.palette().text().color())
+    def _paint_ruler(self, painter: QPainter, dark: bool) -> None:
+        line_col = QColor(theme.BORDER_DEFAULT) if dark else self.palette().text().color()
+        text_col = QColor(theme.TEXT_MUTED) if dark else self.palette().text().color()
+        painter.setPen(line_col)
         painter.drawLine(_MARGIN, _RULER_Y, self.width() - _MARGIN, _RULER_Y)
+        painter.setPen(text_col)
         metrics = painter.fontMetrics()
-        label_w = metrics.horizontalAdvance(f"{self._duration:.0f}s") + 24
+        label_w = metrics.horizontalAdvance(f"{self._duration:.0f}s") + 28
         step = self._nice_step(self._duration * label_w / self._span_px())
         t = 0.0
         while t <= self._duration + 1e-9:
@@ -273,7 +351,7 @@ class TimelineStrip(QWidget):
                 return float(step)
         return 3600.0
 
-    def _paint_view(self, painter: QPainter) -> None:
+    def _paint_view(self, painter: QPainter, dark: bool) -> None:
         if self._view is None:
             return
         t0, t1 = self._view
@@ -281,15 +359,45 @@ class TimelineStrip(QWidget):
         x1 = round(self.time_to_x(min(max(t1, 0.0), self._duration)))
         rect = QRect(x0, 1, max(x1 - x0, 2), _RULER_Y - 2)
         fill = QColor(_BRACKET)
-        fill.setAlpha(36)
+        fill.setAlpha(40 if dark else 36)
         painter.fillRect(rect, fill)
         painter.setPen(QPen(_BRACKET, 2))
         painter.drawRect(rect)
 
-    def _paint_drag(self, painter: QPainter) -> None:
+    def _paint_hover(self, painter: QPainter, dark: bool) -> None:
+        if self._hover_x is None:
+            return
+        x = min(max(self._hover_x, _MARGIN), self.width() - _MARGIN)
+        t = self.x_to_time(x)
+        cursor_col = QColor(theme.CYAN) if dark else QColor("#1565c0")
+        cursor_col.setAlpha(180)
+        painter.save()
+        painter.setPen(QPen(cursor_col, 1, Qt.PenStyle.DashLine))
+        painter.drawLine(x, 0, x, _RULER_Y)
+
+        label = f"{t:.1f} s"
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(label) + 12
+        th = 18
+        bx = min(max(x - tw // 2, _MARGIN), max(_MARGIN, self.width() - _MARGIN - tw))
+        badge = QRectF(bx, 2, tw, th)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setBrush(QColor(theme.BG_ELEVATED if dark else "#ffffff"))
+        painter.setPen(QPen(QColor(theme.CYAN if dark else "#1565c0"), 1))
+        painter.drawRoundedRect(badge, 4, 4)
+        painter.setPen(QColor(theme.TEXT_PRIMARY if dark else "#111111"))
+        painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
+        painter.restore()
+
+    def _paint_drag(self, painter: QPainter, dark: bool) -> None:
         a, b = sorted((self._press.x(), self._drag_to))
-        painter.setPen(QPen(self.palette().text().color(), 1, Qt.PenStyle.DashLine))
-        painter.drawRect(QRect(a, 1, max(b - a, 1), _RULER_Y - 2))
+        col = QColor(theme.ACCENT_HOVER) if dark else self.palette().text().color()
+        fill = QColor(col)
+        fill.setAlpha(45)
+        rect = QRect(a, 1, max(b - a, 1), _RULER_Y - 2)
+        painter.fillRect(rect, fill)
+        painter.setPen(QPen(col, 1, Qt.PenStyle.DashLine))
+        painter.drawRect(rect)
 
     # ── Mouse ────────────────────────────────────────────────────────────
 
@@ -299,12 +407,21 @@ class TimelineStrip(QWidget):
             self._drag_to = None
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if self._press is None:
-            return
         x = event.position().toPoint().x()
+        if self._press is None:
+            if self._duration > 0:
+                self._hover_x = x
+                self.update()
+            return
         if self._drag_to is not None or abs(x - self._press.x()) >= _DRAG_THRESHOLD_PX:
             self._drag_to = x
             self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: ANN001, N802
+        if self._hover_x is not None:
+            self._hover_x = None
+            self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         press, self._press = self._press, None
@@ -322,7 +439,7 @@ class TimelineStrip(QWidget):
 
 
 class TimelineWidget(QWidget):
-    """Strip above a table of events and messages.
+    """Strip above a filterable table of events and messages.
 
     `time_selected(t)` on a click on the strip or a row; `range_selected(t0, t1)` (ordered)
     after a drag on the strip.
@@ -333,6 +450,7 @@ class TimelineWidget(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        self._event_filter: str = "all"
         self.strip = TimelineStrip()
         self.model = EventsModel(self)
         self.table = QTableView()
@@ -344,15 +462,43 @@ class TimelineWidget(QWidget):
         self.table.setWordWrap(False)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-        self.table.verticalHeader().setDefaultSectionSize(20)
+        self.table.verticalHeader().setDefaultSectionSize(24)
         self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setColumnWidth(0, 80)
-        self.table.setColumnWidth(1, 130)
+        self.table.setColumnWidth(0, 82)
+        self.table.setColumnWidth(1, 148)
+
+        # Compact event filter bar
+        bar = QWidget()
+        bar_row = QHBoxLayout(bar)
+        bar_row.setContentsMargins(8, 3, 8, 3)
+        bar_row.setSpacing(6)
+        hint = QLabel("Click strip to jump · drag to zoom")
+        hint.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px;")
+        bar_row.addWidget(hint)
+        bar_row.addStretch(1)
+
+        self._filter_group = QButtonGroup(self)
+        self._filter_group.setExclusive(True)
+        for key, label in (
+            ("all", "All events"),
+            ("messages", "Warnings && Errors"),
+            ("flight", "Modes && Events"),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("chip", True)
+            if key == "all":
+                btn.setChecked(True)
+            btn.clicked.connect(lambda _c=False, k=key: self._set_event_filter(k))
+            self._filter_group.addButton(btn)
+            bar_row.addWidget(btn)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(2)
+        layout.setContentsMargins(4, 2, 4, 4)
+        layout.setSpacing(3)
         layout.addWidget(self.strip)
+        layout.addWidget(bar)
         layout.addWidget(self.table, 1)
 
         self.strip.time_selected.connect(self.time_selected)
@@ -364,12 +510,27 @@ class TimelineWidget(QWidget):
         self.strip.set_results(results)
         self.model.set_events([] if results is None else results.events)
         self.table.resizeColumnToContents(1)  # "message (warning) x184" must not be cut off
+        self._apply_event_filter()
 
     def clear(self) -> None:
         self.set_results(None)
 
     def set_view_range(self, t0: float, t1: float) -> None:
         self.strip.set_view_range(t0, t1)
+
+    def _set_event_filter(self, mode: str) -> None:
+        self._event_filter = mode
+        self._apply_event_filter()
+
+    def _apply_event_filter(self) -> None:
+        mode = self._event_filter
+        for row in range(self.model.rowCount()):
+            if mode == "all":
+                self.table.setRowHidden(row, False)
+                continue
+            kind = self.model.event_at(row).get("kind")
+            show = (kind == "message") if mode == "messages" else (kind != "message")
+            self.table.setRowHidden(row, not show)
 
     def _row_chosen(self, index: QModelIndex) -> None:
         if index.isValid():
