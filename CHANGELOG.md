@@ -5,6 +5,38 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-01
+
+Modern obsidian dark desktop UI overhaul, usability/layout upgrades, Help menu, and interactive
+GitHub Pages documentation site.
+
+### Added
+- **Obsidian dark desktop UI & vector icons (`spectra-flight-app`):**
+  - Cohesive obsidian-dark Qt 6 design system matched to Spectra's `night` plot canvas, with
+    installed-font detection for UI and monospace stacks and 2× HiDPI `QPainter` vector icons.
+  - Welcome / empty-state canvas with interactive drag-and-drop card, quick workflow actions,
+    and persisted recent flights (`QSettings`).
+  - Top flight overview header bar with verdict pill, clickable config chips (`Checks`,
+    `Vehicle`, `Model`), and 4 live telemetry KPI cards (**Flight Time**, **Distance**,
+    **Max Speed**, **Max Altitude / Min Battery**).
+  - Dedicated finding detail banner above Spectra plots with level pill, measured value vs.
+    limit, full detail text, and quick **Finding Window** / **Whole Flight** zoom buttons.
+  - Live finding search bar, clickable severity filter chips with counts (`All`, `Fail`,
+    `Warn`, `Info`, `Pass`), and rounded semantic status pill badges in the findings tree.
+  - Dark-palette interactive timeline with rounded jewel-toned mode pills, hover cursor time
+    readout, event filter chips, and color-coded event table.
+  - Dark-mode semantic colors across all tool and vehicle dialogs.
+- **Help menu & interactive GitHub Pages documentation:**
+  - **Help → Documentation (GitHub Pages)** (`F1`), **Help → Feature Guides** section jump
+    links, toolbar Help button, and obsidian **About** dialog.
+  - Comprehensive standalone GitHub Pages documentation portal (`docs/site/index.html`) with
+    interactive workspace blueprint, instant search, install tabs, copyable snippets, and
+    automated Pages deployment workflow (`.github/workflows/pages.yml`).
+
+### Fixed
+- Wired GUI menu/toolbar actions for HTML report export, two-log diff, model identification,
+  validation, simulator export, and closed-loop replay into `spectra-flight-app`.
+
 ## [0.2.0] - 2026-11-30
 
 Major expansion adding crash investigation, fixed-wing and VTOL flight analysis/model/export,
