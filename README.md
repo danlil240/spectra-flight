@@ -46,6 +46,10 @@ headlessly via `spectra-flight` for automated regression gates.
 - **Drag, power curve & aerodynamics**: multicopter EKF2 drag (`EKF2_BCOEF_X/Y`,
   `EKF2_MCOEF`) + tilt cross-check, steady-level electric power curve (best-endurance &
   best-range speeds), axial vertical drag, and fixed-wing glide ratio & parabolic drag polar.
+- **Offline propulsion hardware catalog (`spectra-flight catalog` & Vehicle Form)**: curated
+  offline library of standard COTS motors, ESCs, propellers, batteries, and official static bench
+  tables, with a two-tier physics propulsion solver, compatibility checks, honest provenance into
+  `model.yaml` & exports, and offline APC `.dat` / RCbenchmark-Tyto CSV importers.
 - **Physical vehicle model, validation & export**: identifies multicopter, fixed-wing, and
   unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights; exports to
   **PX4 SIH**, **Gazebo**, and **MATLAB / Simulink** with provenance manifests; and renders
@@ -127,6 +131,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 - [Fixed-wing analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/fixed-wing.md) — airspeed & stall margin, TECS tuning, `FW_*` limits, glide & drag polar, rotational derivative ID, hold-out validation, and Gazebo/SIH/MATLAB export
 - [VTOL flight analysis, model & export](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/vtol.md) — hover/transition/cruise split across standard (quadplane), tiltrotor, and tailsitter frames, transition quality, `when: phase == ...` checks, VTOL crash investigation, unified hover+cruise physical model ID, hold-out validation, and simulator export
 - [Drag, vehicle model & validation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/drag-and-model.md) — vehicle data file & form editor, EKF2 drag proposals, power curve, vertical drag, closed-loop model ID, and hold-out grades
+- [Propulsion hardware catalog](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/propulsion-catalog.md) — offline COTS motors, ESCs, propellers, batteries, bench tables, physics solver, and APC `.dat` / RCbenchmark-Tyto CSV importers
 - [Export, replay & compare](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/export-and-replay.md) — SIH, Gazebo & MATLAB exports, manifests, nominal mass, closed-loop replay, and exporter plug-ins
 - [Examples: CI pipeline](https://github.com/danlil240/spectra-flight/blob/main/examples/pipeline/README.md) & [PX4 SITL gate](https://github.com/danlil240/spectra-flight/blob/main/examples/sitl-gate/README.md)
 - [Design doc](https://github.com/danlil240/spectra-flight/blob/main/docs/design/design.md), [physics model](https://github.com/danlil240/spectra-flight/blob/main/docs/design/physics-model.md), and [Changelog](https://github.com/danlil240/spectra-flight/blob/main/CHANGELOG.md)

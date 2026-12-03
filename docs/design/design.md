@@ -410,6 +410,12 @@ After the app shell, show it to a few PX4 users and ask for logs. If nobody want
 
 **Two-log comparison (`diff`) implemented, 2026-11-30** ([design](2026-11-30-two-log-diff.md)): `spectra-flight diff BASELINE CANDIDATE` compares any two `.ulg` or `.results.json` flights across PX4 parameter changes, check regressions/improvements, finding level shifts, and every catalogue measure (`delta` and `%`), with terminal tables, versioned JSON (`--out`), standalone offline HTML (`--html`), and CI gating (`--fail-on-regression`).
 
+**Propulsion Core Component Catalog implemented, 2026-12-03** ([design](2026-12-03-propulsion-catalog.md)): offline, citation-backed YAML library of widely used COTS motors, ESCs, propellers, batteries, and official static bench tables (`engine/catalog`), with a two-tier propulsion physics solver (bench combo match + coupled steady-state motor/ESC/prop/battery quadratic solver), compatibility diagnostics, declarative `propulsion.components` / `propulsion.pusher` / `propulsion.derived_sources` in `vehicle.yaml` (explicit overrides always win), honest `catalog_bench` / `catalog_derived` provenance and grade caps into `model.yaml`, `vertical_drag`, fixed-wing/VTOL cruise guards, export manifests, and HTML reports, APC `.dat` and RCbenchmark/Tyto CSV offline importers, `spectra-flight catalog` CLI + `--catalog` overlay flag, interactive Propulsion Builder in `VehicleFileForm`, and user guide (`docs/guide/propulsion-catalog.md`).
+
+**Future development notes (component catalog & model assembly):**
+- Expand the hardware catalog beyond propulsion core to **servos** (speed/delay/torque limits for fixed-wing & VTOL control surfaces) and **standard airframe kits** (e.g., Holybro X500/S500 reference rotor geometries, areas, and mass/inertia priors).
+- **Pre-flight model assembly:** synthesize a complete exportable `.model.yaml` (PX4 SIH, Gazebo, MATLAB/Simulink) directly from catalog components + airframe layout prior to first flight, then refine and validate it once flight logs arrive.
+
 Later, in no fixed order: MCAP and ROS 2 data, helicopters, rovers, boats and underwater vehicles, transition fitting for VTOL, a PlotJuggler extension that reads the results file, Windows.
 
 ## Risks, open questions and calls made

@@ -1,7 +1,7 @@
 # Propulsion Core Component Catalog: Design
 
 **Date:** 2026-12-03
-**Status:** Ready for approval
+**Status:** Implemented
 **Covers:** Vehicle setup for flight-log analysis & model ID (multicopters, fixed-wing, VTOL)
 
 ## 1. Intent & Why

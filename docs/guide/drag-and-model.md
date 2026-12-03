@@ -41,6 +41,10 @@ any missing field next to uncomputed values. `--mass-kg` overrides `mass_kg` for
   allocates at ±1 m while flying 0.2 m arms).
 - **With `torque_to_thrust_m` (κ):** yaw inertia `I_zz`.
 - **With `inertia_kg_m2`:** cross-checked against identified inertia (warns if >20 % apart).
+- **With standard COTS hardware (`propulsion.components`):** pick your motor, ESC, propeller, and
+  battery from the offline catalog to automatically derive `prop_diameter_m`, `thrust_curve`, and
+  `torque_to_thrust_m` with honest provenance — see the
+  [Propulsion Hardware Catalog guide](propulsion-catalog.md).
 
 ---
 
