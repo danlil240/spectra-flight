@@ -79,22 +79,24 @@ def _iter_yaml_paths(path: Path, *, required: bool) -> list[Path]:
 
 def _load_path_layer(paths: Sequence[Path], *, required: bool) -> list[CatalogEntry]:
     entries: list[CatalogEntry] = []
-    seen_in_layer: dict[str, str] = {}
+    seen_in_layer: dict[str, tuple[str, str]] = {}  # lower key -> (entry.id, origin)
     for raw_path in paths:
         for file_path in _iter_yaml_paths(raw_path, required=required):
             try:
                 text = file_path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError) as exc:
                 raise CatalogError(f"{file_path}: cannot read catalog file: {exc}") from exc
-            for entry in parse_catalog_file(text, str(file_path)):
+            origin = str(file_path)
+            for entry in parse_catalog_file(text, origin):
                 for key_str in (entry.id, *entry.aliases):
                     low = key_str.lower()
-                    if low in seen_in_layer and seen_in_layer[low] != entry.id:
+                    if low in seen_in_layer:
+                        prev_id, prev_origin = seen_in_layer[low]
                         raise CatalogError(
                             f"{file_path}, {entry.id}: duplicate id/alias {key_str!r} in layer "
-                            f"(already used by {seen_in_layer[low]})"
+                            f"(already defined by {prev_id} in {prev_origin})"
                         )
-                    seen_in_layer[low] = entry.id
+                    seen_in_layer[low] = (entry.id, origin)
                 entries.append(entry)
     return entries
 
@@ -116,7 +118,14 @@ class Catalog:
                 self._entries[entry.id] = entry
                 self._aliases[entry.id.lower()] = entry.id
                 for alias in entry.aliases:
-                    self._aliases[alias.lower()] = entry.id
+                    low = alias.lower()
+                    # If an alias collides with a lower-layer canonical ID, evict that shadowed ID
+                    prev_target = self._aliases.get(low)
+                    if prev_target is not None and prev_target != entry.id:
+                        shadowed = self._entries.get(prev_target)
+                        if shadowed is not None and shadowed.id.lower() == low:
+                            del self._entries[prev_target]
+                    self._aliases[low] = entry.id
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -188,16 +197,20 @@ class Catalog:
                 matched.append(entry)
         return matched
 
+    def _resolve_id(self, key: str) -> str:
+        low = key.strip().lower()
+        return self._aliases.get(low, low)
+
     def find_combos(self, motor_id: str, propeller_id: str) -> list[BenchComboSpec]:
-        """All bench combos matching `(motor_id, propeller_id)` (accepting aliases)."""
-        m = self.get(motor_id, category="motor")
-        p = self.get(propeller_id, category="propeller")
-        m_id = m.id if m is not None else motor_id.strip().lower()
-        p_id = p.id if p is not None else propeller_id.strip().lower()
+        """All bench combos matching `(motor_id, propeller_id)` (accepting aliases on both)."""
+        m_id = self._resolve_id(motor_id)
+        p_id = self._resolve_id(propeller_id)
         return [
             e
             for e in self._entries.values()
-            if isinstance(e, BenchComboSpec) and e.motor_id == m_id and e.propeller_id == p_id
+            if isinstance(e, BenchComboSpec)
+            and self._resolve_id(e.motor_id) == m_id
+            and self._resolve_id(e.propeller_id) == p_id
         ]
 
     def suggest(self, key: str, *, category: str | None = None, n: int = 3) -> list[str]:

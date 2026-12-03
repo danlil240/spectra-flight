@@ -225,3 +225,44 @@ entries:
         load_catalog([tmp_path / "missing.yaml"], include_bundled=False, include_user=False)
 
     assert isinstance(user_catalog_dir(), Path)
+
+
+def test_same_layer_duplicate_id_raises_and_find_combos_resolves_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dup_dir = tmp_path / "layer"
+    dup_dir.mkdir()
+    (dup_dir / "a.yaml").write_text(
+        "format: spectra-flight-catalog\nversion: 1\nentries:\n"
+        "  - id: same_motor\n    category: motor\n    brand: A\n    model: M1\n"
+        "    kv_rpm_v: 500\n    max_current_a: 20\n    mass_g: 50\n    source_note: A\n",
+        encoding="utf-8",
+    )
+    (dup_dir / "b.yaml").write_text(
+        "format: spectra-flight-catalog\nversion: 1\nentries:\n"
+        "  - id: same_motor\n    category: motor\n    brand: B\n    model: M2\n"
+        "    kv_rpm_v: 600\n    max_current_a: 25\n    mass_g: 55\n    source_note: B\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(CatalogError, match="duplicate"):
+        load_catalog([dup_dir], include_bundled=False, include_user=False, include_env=False)
+
+    # find_combos must resolve aliases stored inside combo motor_id / propeller_id
+    alias_file = tmp_path / "alias_combo.yaml"
+    alias_file.write_text(
+        "format: spectra-flight-catalog\nversion: 1\nentries:\n"
+        "  - id: m_canon\n    category: motor\n    brand: A\n    model: M\n"
+        "    aliases: ['m_alias']\n    kv_rpm_v: 500\n    max_current_a: 20\n"
+        "    mass_g: 50\n    source_note: A\n"
+        "  - id: p_canon\n    category: propeller\n    brand: A\n    model: P\n"
+        "    aliases: ['p_alias']\n    diameter_in: 10\n    pitch_in: 4.5\n"
+        "    blades: 2\n    source_note: A\n"
+        "  - id: c_alias\n    category: bench_combo\n    motor_id: m_alias\n"
+        "    propeller_id: p_alias\n    voltage_v: 14.8\n    source_note: A\n"
+        "    points:\n"
+        "      - {throttle: 0.5, thrust_n: 4.0}\n"
+        "      - {throttle: 1.0, thrust_n: 10.0}\n",
+        encoding="utf-8",
+    )
+    cat = load_catalog([alias_file], include_bundled=False, include_user=False, include_env=False)
+    assert len(cat.find_combos("m_canon", "p_canon")) == 1

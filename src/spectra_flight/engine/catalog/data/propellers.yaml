@@ -233,12 +233,12 @@ entries:
     diameter_in: 13.0
     pitch_in: 4.4
     blades: 2
-    ct0: 0.096
-    cq0: 0.0054
+    ct0: 0.078
+    cq0: 0.0041
     coeff_source: bench_electrical_fit
     mass_g: 15.0
     material: carbon
-    source_note: "T-Motor P13x4.4 datasheet; C_T0/C_Q0 fitted from T-Motor MN3508 KV700 bench table"
+    source_note: "T-Motor P13x4.4 datasheet; C_T0/C_Q0 fitted from T-Motor MN3508 4S bench table"
 
   - id: tmotor_p15x5_cf
     category: propeller
@@ -249,12 +249,12 @@ entries:
     diameter_in: 15.0
     pitch_in: 5.0
     blades: 2
-    ct0: 0.095
-    cq0: 0.0053
+    ct0: 0.078
+    cq0: 0.0041
     coeff_source: bench_electrical_fit
     mass_g: 21.0
     material: carbon
-    source_note: "T-Motor P15x5 datasheet; C_T0/C_Q0 fitted from T-Motor MN3508 KV580 6S bench table"
+    source_note: "T-Motor P15x5 datasheet; C_T0/C_Q0 fitted from T-Motor U5 KV400 6S bench table"
 
   - id: tmotor_p16x5.4_cf
     category: propeller
@@ -265,8 +265,8 @@ entries:
     diameter_in: 16.0
     pitch_in: 5.4
     blades: 2
-    ct0: 0.098
-    cq0: 0.0055
+    ct0: 0.080
+    cq0: 0.0041
     coeff_source: bench_electrical_fit
     mass_g: 26.0
     material: carbon
@@ -281,8 +281,8 @@ entries:
     diameter_in: 18.0
     pitch_in: 6.1
     blades: 2
-    ct0: 0.097
-    cq0: 0.0054
+    ct0: 0.079
+    cq0: 0.0041
     coeff_source: bench_electrical_fit
     mass_g: 36.0
     material: carbon
@@ -297,8 +297,8 @@ entries:
     diameter_in: 22.0
     pitch_in: 6.6
     blades: 2
-    ct0: 0.095
-    cq0: 0.0052
+    ct0: 0.077
+    cq0: 0.0039
     coeff_source: bench_electrical_fit
     mass_g: 56.0
     material: carbon
@@ -313,8 +313,8 @@ entries:
     diameter_in: 28.0
     pitch_in: 9.2
     blades: 2
-    ct0: 0.098
-    cq0: 0.0054
+    ct0: 0.076
+    cq0: 0.0038
     coeff_source: bench_electrical_fit
     mass_g: 103.0
     material: carbon

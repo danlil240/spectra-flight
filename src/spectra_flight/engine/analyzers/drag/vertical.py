@@ -475,7 +475,7 @@ def fit_vertical_drag(
     col_l = -np.sqrt(rho / RHO_REF) * w_z
     unit_w = np.ones(len(idx), dtype=np.float64)
 
-    if source in ("model_file", "thrust_curve"):
+    if source in ("model_file", "thrust_curve", "catalog_derived"):
         assert a_thrust_all is not None
         y = f_z + a_thrust_all[idx]
         design = np.column_stack([col_q, col_l, np.ones_like(w_z)])
@@ -489,7 +489,7 @@ def fit_vertical_drag(
     theta, _ = _fit_columns(design, y, unit_w, require_pos)
     k_z, mu_z, third = float(theta[0]), float(theta[1]), float(theta[2])
 
-    if source in ("model_file", "thrust_curve"):
+    if source in ("model_file", "thrust_curve", "catalog_derived"):
         offset_ms2: float | None = third
         tau_per_kg: float | None = None
         drag_meas = y - third

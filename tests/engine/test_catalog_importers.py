@@ -116,3 +116,34 @@ def test_importers_reject_malformed_files(tmp_path: Path):
     bad_csv.write_text("foo,bar\n1,2\n", encoding="utf-8")
     with pytest.raises(CatalogError, match="throttle|column|thrust"):
         import_thrust_stand_csv(bad_csv, motor_id="m", propeller_id="p")
+
+
+def test_import_csv_percent_throttle_and_user_header_word_boundary(tmp_path: Path):
+    pct_csv = tmp_path / "pct.csv"
+    pct_csv.write_text(
+        "Throttle (%),Thrust (N),Voltage (V),Current (A)\n"
+        "20,2.0,22.2,1.5\n"
+        "50,7.5,22.0,6.0\n"
+        "80,14.5,21.8,14.0\n"
+        "100,20.0,21.5,22.0\n",
+        encoding="utf-8",
+    )
+    entry = import_thrust_stand_csv(
+        pct_csv, motor_id="tmotor_mn4014_kv330", propeller_id="tmotor_p16x5.4_cf"
+    )
+    throttles = [p["throttle"] for p in entry["points"]]
+    assert throttles == [0.2, 0.5, 0.8, 1.0]
+
+    # Header containing "user" must NOT trigger microsecond "us" substring match
+    user_csv = tmp_path / "user.csv"
+    user_csv.write_text(
+        "User Throttle,Thrust (N),Voltage (V)\n"
+        "0.25,2.5,14.8\n"
+        "0.75,8.5,14.6\n"
+        "1.0,12.0,14.4\n",
+        encoding="utf-8",
+    )
+    entry2 = import_thrust_stand_csv(
+        user_csv, motor_id="holybro_2216_kv920", propeller_id="holybro_1045"
+    )
+    assert [p["throttle"] for p in entry2["points"]] == [0.25, 0.75, 1.0]

@@ -10,11 +10,11 @@ entries:
     source_note: "Holybro Air2216 KV920 + 1045 prop 4S (14.8V) static test table"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.4, thrust_n: 3.14, current_a: 3.2, rpm: 4850}
-      - {throttle: 0.5, thrust_n: 4.51, current_a: 5.0, rpm: 5800}
-      - {throttle: 0.65, thrust_n: 6.77, current_a: 8.6, rpm: 7100}
-      - {throttle: 0.8, thrust_n: 9.22, current_a: 13.4, rpm: 8300}
-      - {throttle: 1.0, thrust_n: 12.26, current_a: 20.8, rpm: 9550}
+      - {throttle: 0.4, thrust_n: 3.14, current_a: 3.2, rpm: 4550}
+      - {throttle: 0.5, thrust_n: 4.51, current_a: 5.0, rpm: 5450}
+      - {throttle: 0.65, thrust_n: 6.77, current_a: 8.6, rpm: 6680}
+      - {throttle: 0.8, thrust_n: 9.22, current_a: 13.4, rpm: 7800}
+      - {throttle: 1.0, thrust_n: 12.26, current_a: 20.8, rpm: 9000}
 
   - id: combo_holybro_2216_kv880_1045_4s
     category: bench_combo
@@ -25,24 +25,23 @@ entries:
     source_note: "Holybro Air2216 KV880 + 1045 prop 4S (14.8V) static test table"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 4.12, current_a: 4.4, rpm: 5550}
-      - {throttle: 0.65, thrust_n: 6.18, current_a: 7.7, rpm: 6780}
-      - {throttle: 0.8, thrust_n: 8.43, current_a: 11.9, rpm: 7920}
-      - {throttle: 1.0, thrust_n: 11.18, current_a: 18.2, rpm: 9120}
+      - {throttle: 0.5, thrust_n: 4.12, current_a: 4.4, rpm: 5200}
+      - {throttle: 0.65, thrust_n: 6.18, current_a: 7.7, rpm: 6380}
+      - {throttle: 0.8, thrust_n: 8.43, current_a: 11.9, rpm: 7450}
+      - {throttle: 1.0, thrust_n: 11.18, current_a: 18.2, rpm: 8580}
 
-  - id: combo_tmotor_mn3508_kv580_p15x5_6s
+  - id: combo_tmotor_mn3508_kv580_p13x4.4_4s
     category: bench_combo
     motor_id: tmotor_mn3508_kv580
-    propeller_id: tmotor_p15x5_cf
-    voltage_v: 22.2
-    source_note: "T-Motor MN3508 KV580 + P15x5 CF 6S (22.2V) official test data"
+    propeller_id: tmotor_p13x4.4_cf
+    voltage_v: 14.8
+    source_note: "T-Motor MN3508 KV580 + P13x4.4 CF 4S (14.8V) static test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.4, thrust_n: 4.90, current_a: 3.1, rpm: 3750}
-      - {throttle: 0.5, thrust_n: 7.55, current_a: 5.5, rpm: 4650}
-      - {throttle: 0.65, thrust_n: 11.47, current_a: 9.8, rpm: 5720}
-      - {throttle: 0.8, thrust_n: 15.69, current_a: 15.4, rpm: 6700}
-      - {throttle: 1.0, thrust_n: 21.18, current_a: 23.6, rpm: 7780}
+      - {throttle: 0.5, thrust_n: 5.59, current_a: 3.8, rpm: 4450}
+      - {throttle: 0.65, thrust_n: 8.43, current_a: 6.6, rpm: 5470}
+      - {throttle: 0.8, thrust_n: 11.47, current_a: 10.4, rpm: 6380}
+      - {throttle: 1.0, thrust_n: 14.71, current_a: 15.1, rpm: 7220}
 
   - id: combo_tmotor_mn3508_kv700_p13x4.4_4s
     category: bench_combo
@@ -52,10 +51,10 @@ entries:
     source_note: "T-Motor MN3508 KV700 + P13x4.4 CF 4S (14.8V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 5.20, current_a: 4.9, rpm: 5150}
-      - {throttle: 0.65, thrust_n: 8.14, current_a: 8.9, rpm: 6430}
-      - {throttle: 0.8, thrust_n: 11.18, current_a: 13.8, rpm: 7530}
-      - {throttle: 1.0, thrust_n: 14.91, current_a: 21.2, rpm: 8680}
+      - {throttle: 0.5, thrust_n: 7.36, current_a: 6.0, rpm: 5110}
+      - {throttle: 0.65, thrust_n: 11.28, current_a: 10.8, rpm: 6320}
+      - {throttle: 0.8, thrust_n: 15.30, current_a: 16.9, rpm: 7360}
+      - {throttle: 1.0, thrust_n: 19.61, current_a: 24.4, rpm: 8340}
 
   - id: combo_tmotor_mn4014_kv330_p16x5.4_6s
     category: bench_combo
@@ -65,10 +64,11 @@ entries:
     source_note: "T-Motor MN4014 KV330 + P16x5.4 CF 6S (22.2V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 9.22, current_a: 6.2, rpm: 4420}
-      - {throttle: 0.65, thrust_n: 13.93, current_a: 10.9, rpm: 5430}
-      - {throttle: 0.8, thrust_n: 18.83, current_a: 16.9, rpm: 6320}
-      - {throttle: 1.0, thrust_n: 24.71, current_a: 25.1, rpm: 7240}
+      - {throttle: 0.5, thrust_n: 9.32, current_a: 4.3, rpm: 3700}
+      - {throttle: 0.65, thrust_n: 13.93, current_a: 7.0, rpm: 4400}
+      - {throttle: 0.75, thrust_n: 17.16, current_a: 9.6, rpm: 4900}
+      - {throttle: 0.85, thrust_n: 20.20, current_a: 12.5, rpm: 5400}
+      - {throttle: 1.0, thrust_n: 23.44, current_a: 14.7, rpm: 5600}
 
   - id: combo_tmotor_mn4014_kv400_p15x5_6s
     category: bench_combo
@@ -78,23 +78,24 @@ entries:
     source_note: "T-Motor MN4014 KV400 + P15x5 CF 6S (22.2V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 10.30, current_a: 7.8, rpm: 5420}
-      - {throttle: 0.65, thrust_n: 15.69, current_a: 13.9, rpm: 6700}
-      - {throttle: 0.8, thrust_n: 21.08, current_a: 21.4, rpm: 7770}
-      - {throttle: 1.0, thrust_n: 27.95, current_a: 32.5, rpm: 8940}
+      - {throttle: 0.5, thrust_n: 11.47, current_a: 6.4, rpm: 4650}
+      - {throttle: 0.65, thrust_n: 17.46, current_a: 11.4, rpm: 5740}
+      - {throttle: 0.8, thrust_n: 23.83, current_a: 17.9, rpm: 6710}
+      - {throttle: 1.0, thrust_n: 30.89, current_a: 26.8, rpm: 7640}
 
   - id: combo_tmotor_mn5008_kv340_p18x6.1_6s
     category: bench_combo
     motor_id: tmotor_mn5008_kv340
     propeller_id: tmotor_p18x6.1_cf
     voltage_v: 22.2
-    source_note: "T-Motor MN5008 KV340 + P18x6.1 CF 6S (22.2V) official test data"
+    source_note: "T-Motor MN5008 KV340 + P18x6.1 CF 6S (22.2V) static bench test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 12.16, current_a: 7.7, rpm: 4030}
-      - {throttle: 0.65, thrust_n: 18.44, current_a: 13.6, rpm: 4960}
-      - {throttle: 0.8, thrust_n: 24.81, current_a: 21.2, rpm: 5760}
-      - {throttle: 1.0, thrust_n: 32.17, current_a: 31.0, rpm: 6560}
+      - {throttle: 0.4, thrust_n: 9.41, current_a: 3.7, rpm: 2880}
+      - {throttle: 0.5, thrust_n: 14.71, current_a: 6.8, rpm: 3600}
+      - {throttle: 0.6, thrust_n: 20.10, current_a: 10.9, rpm: 4210}
+      - {throttle: 0.8, thrust_n: 29.42, current_a: 19.2, rpm: 5090}
+      - {throttle: 1.0, thrust_n: 37.85, current_a: 29.0, rpm: 5770}
 
   - id: combo_tmotor_u5_kv400_p15x5_6s
     category: bench_combo
@@ -104,24 +105,26 @@ entries:
     source_note: "T-Motor U5 KV400 + P15x5 CF 6S (22.2V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 9.81, current_a: 7.1, rpm: 5300}
-      - {throttle: 0.65, thrust_n: 15.00, current_a: 12.8, rpm: 6550}
-      - {throttle: 0.8, thrust_n: 20.59, current_a: 20.1, rpm: 7680}
-      - {throttle: 1.0, thrust_n: 27.65, current_a: 30.2, rpm: 8900}
+      - {throttle: 0.5, thrust_n: 9.81, current_a: 4.9, rpm: 4300}
+      - {throttle: 0.65, thrust_n: 14.71, current_a: 8.6, rpm: 5270}
+      - {throttle: 0.8, thrust_n: 19.61, current_a: 12.9, rpm: 6080}
+      - {throttle: 1.0, thrust_n: 24.32, current_a: 17.2, rpm: 6780}
 
   - id: combo_tmotor_u8_ii_kv100_g28x9.2_12s
     category: bench_combo
     motor_id: tmotor_u8_ii_kv100
     propeller_id: tmotor_g28x9.2_cf
     esc_id: tmotor_flame_60a_hv
-    voltage_v: 44.4
-    source_note: "T-Motor U8 II KV100 + G28x9.2 CF 12S (44.4V) official test data"
+    voltage_v: 47.0
+    source_note: "T-Motor U8 II KV100 + G28x9.2 CF 12S (47.0V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 25.01, current_a: 7.2, rpm: 2370}
-      - {throttle: 0.65, thrust_n: 38.25, current_a: 13.0, rpm: 2930}
-      - {throttle: 0.8, thrust_n: 51.49, current_a: 20.2, rpm: 3400}
-      - {throttle: 1.0, thrust_n: 68.65, current_a: 31.8, rpm: 3930}
+      - {throttle: 0.4, thrust_n: 22.16, current_a: 3.92, rpm: 1900}
+      - {throttle: 0.5, thrust_n: 32.43, current_a: 6.71, rpm: 2277}
+      - {throttle: 0.65, thrust_n: 47.57, current_a: 11.71, rpm: 2729}
+      - {throttle: 0.8, thrust_n: 63.54, current_a: 17.96, rpm: 3120}
+      - {throttle: 0.9, thrust_n: 75.15, current_a: 23.31, rpm: 3367}
+      - {throttle: 1.0, thrust_n: 89.46, current_a: 31.11, rpm: 3673}
 
   - id: combo_tmotor_mn4004_kv300_p15x5_6s
     category: bench_combo
@@ -131,10 +134,10 @@ entries:
     source_note: "T-Motor Antigravity 4004 KV300 + P15x5 CF 6S (22.2V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 5.59, current_a: 3.4, rpm: 4000}
-      - {throttle: 0.65, thrust_n: 8.43, current_a: 6.1, rpm: 4920}
-      - {throttle: 0.8, thrust_n: 11.47, current_a: 9.6, rpm: 5730}
-      - {throttle: 1.0, thrust_n: 15.20, current_a: 14.5, rpm: 6600}
+      - {throttle: 0.5, thrust_n: 6.67, current_a: 2.9, rpm: 3550}
+      - {throttle: 0.65, thrust_n: 10.10, current_a: 5.2, rpm: 4370}
+      - {throttle: 0.8, thrust_n: 13.53, current_a: 8.1, rpm: 5050}
+      - {throttle: 1.0, thrust_n: 17.16, current_a: 11.9, rpm: 5690}
 
   - id: combo_tmotor_mn6007_ii_kv160_p22x6.6_12s
     category: bench_combo
@@ -144,10 +147,10 @@ entries:
     source_note: "T-Motor Antigravity 6007 II KV160 + P22x6.6 CF 12S (44.4V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 21.08, current_a: 6.4, rpm: 3560}
-      - {throttle: 0.65, thrust_n: 32.36, current_a: 11.6, rpm: 4410}
-      - {throttle: 0.8, thrust_n: 43.64, current_a: 18.2, rpm: 5120}
-      - {throttle: 1.0, thrust_n: 57.37, current_a: 27.6, rpm: 5870}
+      - {throttle: 0.5, thrust_n: 30.40, current_a: 6.9, rpm: 3440}
+      - {throttle: 0.65, thrust_n: 46.58, current_a: 12.6, rpm: 4260}
+      - {throttle: 0.8, thrust_n: 62.76, current_a: 19.8, rpm: 4940}
+      - {throttle: 1.0, thrust_n: 80.41, current_a: 29.1, rpm: 5590}
 
   - id: combo_kde_2315xf_885_apc_10x4.5_4s
     category: bench_combo
@@ -155,13 +158,13 @@ entries:
     propeller_id: apc_10x4.5_mr
     esc_id: kde_uas35hvc
     voltage_v: 14.8
-    source_note: "KDE Direct KDE2315XF-885 + 10x4.5 MR 4S (14.8V) static test table"
+    source_note: "KDE Direct KDE2315XF-885 + APC 10x4.5 MR 4S (14.8V) static test table"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 4.51, current_a: 4.8, rpm: 5750}
-      - {throttle: 0.65, thrust_n: 6.96, current_a: 8.5, rpm: 7140}
-      - {throttle: 0.8, thrust_n: 9.41, current_a: 13.1, rpm: 8300}
-      - {throttle: 1.0, thrust_n: 12.55, current_a: 20.1, rpm: 9590}
+      - {throttle: 0.5, thrust_n: 6.28, current_a: 6.3, rpm: 6200}
+      - {throttle: 0.65, thrust_n: 9.61, current_a: 11.2, rpm: 7670}
+      - {throttle: 0.8, thrust_n: 13.04, current_a: 17.1, rpm: 8940}
+      - {throttle: 1.0, thrust_n: 16.97, current_a: 25.0, rpm: 10200}
 
   - id: combo_kde_3510xf_475_p15x5_6s
     category: bench_combo
@@ -172,10 +175,10 @@ entries:
     source_note: "KDE Direct KDE3510XF-475 + 15x5 CF 6S (22.2V) static test table"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 8.63, current_a: 6.0, rpm: 4970}
-      - {throttle: 0.65, thrust_n: 13.14, current_a: 10.7, rpm: 6130}
-      - {throttle: 0.8, thrust_n: 17.85, current_a: 16.8, rpm: 7150}
-      - {throttle: 1.0, thrust_n: 23.93, current_a: 26.2, rpm: 8280}
+      - {throttle: 0.5, thrust_n: 13.73, current_a: 8.1, rpm: 5090}
+      - {throttle: 0.65, thrust_n: 21.08, current_a: 14.8, rpm: 6310}
+      - {throttle: 0.8, thrust_n: 28.44, current_a: 23.0, rpm: 7330}
+      - {throttle: 1.0, thrust_n: 36.28, current_a: 33.4, rpm: 8280}
 
   - id: combo_dji_e310_9450_4s
     category: bench_combo
@@ -197,9 +200,9 @@ entries:
     source_note: "EMAX ECO II 2207 KV1900 + 51466 3-blade 6S (22.2V) official test data"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 5.49, current_a: 9.2, rpm: 19900}
-      - {throttle: 0.75, thrust_n: 10.79, current_a: 22.8, rpm: 27900}
-      - {throttle: 1.0, thrust_n: 16.48, current_a: 40.5, rpm: 34500}
+      - {throttle: 0.5, thrust_n: 6.37, current_a: 9.8, rpm: 20500}
+      - {throttle: 0.75, thrust_n: 12.75, current_a: 24.5, rpm: 29000}
+      - {throttle: 1.0, thrust_n: 18.63, current_a: 42.5, rpm: 35000}
 
   - id: combo_tmotor_at2820_1050_apc_11x7_4s
     category: bench_combo
@@ -210,6 +213,6 @@ entries:
     source_note: "T-Motor AT2820 KV1050 + APC 11x7E 4S (14.8V) static bench table"
     points:
       - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
-      - {throttle: 0.5, thrust_n: 7.45, current_a: 12.0, rpm: 6750}
-      - {throttle: 0.75, thrust_n: 14.22, current_a: 28.5, rpm: 9320}
-      - {throttle: 1.0, thrust_n: 21.57, current_a: 50.2, rpm: 11480}
+      - {throttle: 0.5, thrust_n: 10.79, current_a: 15.8, rpm: 6780}
+      - {throttle: 0.75, thrust_n: 20.59, current_a: 37.5, rpm: 9360}
+      - {throttle: 1.0, thrust_n: 29.42, current_a: 61.5, rpm: 11200}

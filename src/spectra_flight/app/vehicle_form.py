@@ -533,6 +533,7 @@ class VehicleFileForm(QDialog):
             row = self.curve.rowCount() - 1
         if row >= 0:
             self.curve.removeRow(row)
+            self._clear_derived_source("thrust_curve")
             self._changed()
 
     # ── Rotor position rows ──────────────────────────────────────────────

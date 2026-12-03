@@ -223,14 +223,14 @@ def import_thrust_stand_csv(
     rpm_col = _find_col(headers, (r"\brpm\b", r"rotation\s*speed", r"electrical\s*speed"))
     power_col = _find_col(headers, (r"electrical\s*power", r"\bpower\b"))
 
-    is_pwm = ("us" in thr_col[1]) or ("µs" in thr_col[1]) or ("pwm" in thr_col[1]) or (
-        "esc signal" in thr_col[1]
+    is_pwm_header = bool(
+        re.search(r"(\b(us|µs|usec|pwm)\b|esc\s*signal|\(us\)|\(µs\))", thr_col[1])
     )
+    is_pct_header = bool(re.search(r"(%|\bpct\b|\bpercent\b)", thr_col[1]))
     t_scale = _thrust_scale(thrust_col[1])
 
-    buckets: dict[float, list[dict[str, float | None]]] = defaultdict(list)
-    voltages: list[float] = []
-
+    # Pre-scan valid throttle values to determine column-level scale cleanly
+    raw_rows: list[tuple[float, float, list[str]]] = []
     for row in rows[1:]:
         if len(row) <= max(thr_col[0], thrust_col[0]):
             continue
@@ -238,9 +238,26 @@ def import_thrust_stand_csv(
         raw_thrust = _to_float(row[thrust_col[0]])
         if raw_thr is None or raw_thrust is None:
             continue
-        if is_pwm or raw_thr > 10.0:
+        raw_rows.append((raw_thr, raw_thrust, row))
+
+    if not raw_rows:
+        raise CatalogError(f"{file_path}: no valid numeric throttle/thrust rows found in CSV")
+
+    max_thr = max(r[0] for r in raw_rows)
+    if is_pwm_header or (not is_pct_header and max_thr > 200.0):
+        thr_mode = "pwm"
+    elif is_pct_header or max_thr > 1.0:
+        thr_mode = "percent"
+    else:
+        thr_mode = "unit"
+
+    buckets: dict[float, list[dict[str, float | None]]] = defaultdict(list)
+    voltages: list[float] = []
+
+    for raw_thr, raw_thrust, row in raw_rows:
+        if thr_mode == "pwm":
             u = (raw_thr - pwm_min) / (pwm_max - pwm_min)
-        elif raw_thr > 1.0:
+        elif thr_mode == "percent":
             u = raw_thr / 100.0
         else:
             u = raw_thr

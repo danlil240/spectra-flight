@@ -9,7 +9,12 @@ import pytest
 
 from spectra_flight.engine.analyzers.base import AnalysisContext
 from spectra_flight.engine.analyzers.drag.fixed_wing import _extract_glides
-from spectra_flight.engine.analyzers.drag.vertical import _grade_vertical, _select_thrust_source
+from spectra_flight.engine.analyzers.drag.samples import DragSamples
+from spectra_flight.engine.analyzers.drag.vertical import (
+    _grade_vertical,
+    _select_thrust_source,
+    fit_vertical_drag,
+)
 from spectra_flight.engine.analyzers.model import coefficient_block, identified_inertia
 from spectra_flight.engine.analyzers.model.build import _kappa
 from spectra_flight.engine.analyzers.model.fit import KEYS, ModelFit
@@ -328,6 +333,105 @@ propulsion:
         src, 4.0, 0.85, 0.05, (0.045, 0.055), True, 0.0, (0.0, 0.0), False
     )
     assert letter == "C"
+
+    # End-to-end fit_vertical_drag must use the catalog_derived thrust curve (not self_fit!)
+    n = 200
+    t2 = np.linspace(0.0, 20.0, n)
+    w_z = 3.0 * np.sin(2.0 * np.pi * t2 / 8.0)  # axial climb/descent +-3 m/s
+    u_cmd = np.full((n, 4), 0.55)
+    t_curve_pts = sorted(vd_der.thrust_curve, key=lambda p: p[0])
+    thr_at_055 = float(
+        np.interp(0.55, [p[0] for p in t_curve_pts], [p[1] for p in t_curve_pts])
+    )
+    a_thr_true = 4.0 * thr_at_055 / 3.0
+    k_z_true = 0.04
+    mu_z_true = 0.15
+    f_z = -a_thr_true - 0.5 * 1.225 * k_z_true * w_z * np.abs(w_z) - mu_z_true * w_z
+    motor_topics = {
+        ("actuator_motors", 0): {
+            "timestamp": t2,
+            **{f"control[{i}]": u_cmd[:, i] for i in range(4)},
+        }
+    }
+    log2 = _bare_log("vert.ulg", 20.0, motor_topics)
+    log2.params.update(
+        {
+            "CA_ROTOR_COUNT": 4.0,
+            "CA_ROTOR0_PX": 0.2,
+            "CA_ROTOR0_PY": 0.2,
+            "CA_ROTOR0_KM": 0.05,
+            "CA_ROTOR1_PX": -0.2,
+            "CA_ROTOR1_PY": -0.2,
+            "CA_ROTOR1_KM": 0.05,
+            "CA_ROTOR2_PX": 0.2,
+            "CA_ROTOR2_PY": -0.2,
+            "CA_ROTOR2_KM": -0.05,
+            "CA_ROTOR3_PX": -0.2,
+            "CA_ROTOR3_PY": 0.2,
+            "CA_ROTOR3_KM": -0.05,
+        }
+    )
+    ctx2 = AnalysisContext(
+        log=log2,
+        vehicle=VehicleInfo(
+            vehicle_class="multicopter", is_vtol=False, airframe_id=None, rotor_count=4
+        ),
+        segments=FlightSegments(in_air=[Segment("in_air", "in_air", 0.0, 20.0)]),
+        vehicle_data=vd_der,
+    )
+    r_bn = np.broadcast_to(np.eye(3), (n, 3, 3)).copy()
+    v_ned = np.column_stack([np.zeros(n), np.zeros(n), w_z])
+    drag_s = DragSamples(
+        t=t2,
+        v_ned=v_ned,
+        r_bn=r_bn,
+        yaw=np.zeros(n),
+        f_xy=np.zeros((n, 2)),
+        f_z=f_z,
+        rho=np.full(n, 1.225),
+        tilt=np.zeros(n),
+        rho_source="default",
+        accel_source="vehicle_acceleration",
+        stretches=[(0.0, 20.0)],
+        autopilot_wind=None,
+        wind_fusion=None,
+    )
+    vfit = fit_vertical_drag(ctx2, drag_s, bootstrap=20)
+    assert vfit.thrust_source == "catalog_derived"
+    assert vfit.tau_per_kg is None
+    assert vfit.offset_ms2 is not None
+    assert vfit.grade == "C"
+    assert vfit.k_z == pytest.approx(k_z_true, rel=0.1)
+
+
+def test_vtol_pusher_own_cells_and_unreferenced_catalog_files_validated(tmp_path: Path):
+    # VTOL with 6S hover battery and 4S pusher battery_cells must NOT conflict
+    vd = parse_vehicle_file(
+        """
+type: vtol
+mass_kg: 4.5
+propulsion:
+  rotor_count: 4
+  components:
+    motor: tmotor_mn4014_kv330
+    propeller: tmotor_p16x5.4_cf
+    battery: tattu_6s_5000mah_25c
+  pusher:
+    motor: tmotor_at2820_kv1050
+    propeller: apc_11x7_e
+    battery_cells: 4
+    count: 1
+""",
+        "vtol_dual.yaml",
+    )
+    assert vd.pusher_solution is not None
+    assert vd.pusher_solution.cells_s == 4
+
+    # Broken catalog_files path must raise VehicleFileError even without components
+    with pytest.raises(VehicleFileError, match="not found|catalog"):
+        parse_vehicle_file(
+            "catalog_files:\n  - ./does_not_exist.yaml\n", "bad_cat.yaml", base_dir=tmp_path
+        )
 
 
 def test_static_catalog_curve_blocked_in_fixed_wing_and_vtol_cruise():

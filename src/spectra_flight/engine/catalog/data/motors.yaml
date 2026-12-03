@@ -41,18 +41,18 @@ entries:
     aliases: ["mn3508_580", "tmotor_mn3508_580"]
     tags: ["multicopter", "px4", "commercial"]
     kv_rpm_v: 580
-    resistance_ohm: 0.130
+    resistance_ohm: 0.110
     no_load_current_a: 0.5
     no_load_voltage_v: 10.0
     max_current_a: 24
-    max_continuous_current_a: 20
-    max_power_w: 440
+    max_continuous_current_a: 18
+    max_power_w: 400
     mass_g: 82
     cells_min: 3
-    cells_max: 6
+    cells_max: 4
     stator_mm: "3508"
     poles: 14
-    source_note: "T-Motor Navigator MN3508 KV580 official datasheet"
+    source_note: "T-Motor Navigator MN3508 KV580 official datasheet (3-4S)"
 
   - id: tmotor_mn3508_kv700
     category: motor
@@ -141,14 +141,14 @@ entries:
     aliases: ["u5_kv400", "tmotor_u5_400"]
     tags: ["multicopter", "px4", "commercial"]
     kv_rpm_v: 400
-    resistance_ohm: 0.067
-    no_load_current_a: 0.7
+    resistance_ohm: 0.116
+    no_load_current_a: 0.3
     no_load_voltage_v: 10.0
     max_current_a: 30
-    max_continuous_current_a: 25
+    max_continuous_current_a: 30
     max_power_w: 720
     mass_g: 195
-    cells_min: 4
+    cells_min: 3
     cells_max: 6
     stator_mm: "4012"
     poles: 24
@@ -338,13 +338,13 @@ entries:
     aliases: ["eco2_2207_1900"]
     tags: ["multicopter", "fpv", "6s"]
     kv_rpm_v: 1900
-    resistance_ohm: 0.056
-    no_load_current_a: 1.1
+    resistance_ohm: 0.059
+    no_load_current_a: 1.4
     no_load_voltage_v: 10.0
-    max_current_a: 42
-    max_power_w: 980
-    mass_g: 33.4
-    cells_min: 4
+    max_current_a: 45
+    max_power_w: 1130
+    mass_g: 33.6
+    cells_min: 3
     cells_max: 6
     stator_mm: "2207"
     poles: 14

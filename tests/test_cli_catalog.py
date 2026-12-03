@@ -16,7 +16,7 @@ def test_cli_catalog_list_search_show_and_solve(capsys):
 
     assert main(["catalog", "list", "--category", "combo"]) == 0
     out = capsys.readouterr().out
-    assert "combo_tmotor_mn3508_kv580_p15x5_6s" in out
+    assert "combo_tmotor_mn4014_kv330_p16x5.4_6s" in out
 
     assert main(["catalog", "search", "tekko32"]) == 0
     out = capsys.readouterr().out
@@ -58,9 +58,9 @@ def test_cli_catalog_list_search_show_and_solve(capsys):
                 "catalog",
                 "solve",
                 "--motor",
-                "tmotor_mn3508_kv580",
+                "tmotor_mn4014_kv330",
                 "--propeller",
-                "tmotor_p15x5_cf",
+                "tmotor_p16x5.4_cf",
                 "--cells",
                 "6",
                 "--rotors",
@@ -72,6 +72,26 @@ def test_cli_catalog_list_search_show_and_solve(capsys):
     table_out = capsys.readouterr().out
     assert "catalog_bench" in table_out
     assert "Throttle" in table_out
+
+    # Invalid --rho 0 returns exit code 2 (not unhandled ZeroDivisionError / exit 3)
+    assert (
+        main(
+            [
+                "catalog",
+                "solve",
+                "--motor",
+                "tmotor_mn4014_kv330",
+                "--propeller",
+                "tmotor_p16x5.4_cf",
+                "--cells",
+                "6",
+                "--rho",
+                "0",
+            ]
+        )
+        == 2
+    )
+    capsys.readouterr()
 
 
 def test_cli_catalog_unknown_id_returns_exit_usage(capsys):

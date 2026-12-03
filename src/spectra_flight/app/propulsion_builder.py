@@ -472,6 +472,9 @@ class PropulsionBuilderWidget(QWidget):
     def solution(self) -> PropulsionSolution | None:
         return self._solution
 
+    def pusher_solution(self) -> PropulsionSolution | None:
+        return self._pusher_solution
+
     def _on_changed(self, *_args) -> None:
         if self._suppress:
             return
@@ -487,44 +490,15 @@ class PropulsionBuilderWidget(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.reload_catalog()
 
-    def _recompute(self) -> None:
-        comp = self.components_dict()
-        if not comp:
-            self._solution = None
-            self.preview_label.setText("No catalog components selected.")
-            self.warning_label.setVisible(False)
-            self.freeze_btn.setEnabled(False)
-            return
-        cells = comp.get("battery_cells")
-        volt = comp.get("voltage_v")
-        try:
-            sol = solve_propulsion(
-                self._catalog,
-                PropulsionSpec(
-                    motor_id=comp.get("motor"),
-                    esc_id=comp.get("esc"),
-                    propeller_id=comp.get("propeller"),
-                    battery_id=comp.get("battery"),
-                    battery_cells=cells if isinstance(cells, int) else None,
-                    voltage_v=volt if isinstance(volt, float) else None,
-                    rotor_count=self._rotor_count,
-                    mass_kg=self._mass_kg,
-                ),
-            )
-        except (CatalogError, ValueError) as exc:
-            self._solution = None
-            self.preview_label.setText(f"Catalog lookup error: {exc}")
-            self.warning_label.setVisible(False)
-            self.freeze_btn.setEnabled(False)
-            return
-
-        self._solution = sol
+    @staticmethod
+    def _format_solution_summary(sol: PropulsionSolution, *, prefix: str = "") -> str:
         tier_label = {
             "catalog_bench": "Bench table",
             "catalog_derived": "Physics solver",
             "partial": "Partial specs",
         }.get(sol.tier, sol.tier)
-        bits = [f"<b>{tier_label}</b>"]
+        head = f"<b>{prefix}{tier_label}</b>"
+        bits = [head]
         if sol.voltage_v is not None:
             bits.append(f"{sol.voltage_v:.1f} V")
         if sol.prop_diameter_m is not None:
@@ -543,16 +517,92 @@ class PropulsionBuilderWidget(QWidget):
             bits.append(f"Max {sol.max_current_per_motor_a:.1f} A/motor")
         if sol.propulsion_mass_kg is not None:
             bits.append(f"Propulsion + pack: {sol.propulsion_mass_kg:.2f} kg")
+        return "  ·  ".join(bits)
 
-        self.preview_label.setText("  ·  ".join(bits))
-        if sol.warnings:
-            self.warning_label.setText("⚠ " + "\n⚠ ".join(sol.warnings))
+    def _recompute(self) -> None:
+        comp = self.components_dict()
+        pusher = self.pusher_dict()
+        if not comp and not pusher:
+            self._solution = None
+            self._pusher_solution = None
+            self.preview_label.setText("No catalog components selected.")
+            self.warning_label.setVisible(False)
+            self.freeze_btn.setEnabled(False)
+            return
+
+        lines: list[str] = []
+        warnings: list[str] = []
+
+        self._solution = None
+        if comp:
+            cells = comp.get("battery_cells")
+            volt = comp.get("voltage_v")
+            try:
+                sol = solve_propulsion(
+                    self._catalog,
+                    PropulsionSpec(
+                        motor_id=comp.get("motor"),
+                        esc_id=comp.get("esc"),
+                        propeller_id=comp.get("propeller"),
+                        battery_id=comp.get("battery"),
+                        battery_cells=cells if isinstance(cells, int) else None,
+                        voltage_v=volt if isinstance(volt, float) else None,
+                        rotor_count=self._rotor_count,
+                        mass_kg=self._mass_kg,
+                        vehicle_type=self._vehicle_type,
+                    ),
+                )
+            except (CatalogError, ValueError) as exc:
+                lines.append(f"Catalog lookup error: {exc}")
+            else:
+                self._solution = sol
+                lines.append(self._format_solution_summary(sol))
+                warnings.extend(sol.warnings)
+
+        self._pusher_solution = None
+        if pusher:
+            p_count = pusher.get("count")
+            p_rotors = p_count if isinstance(p_count, int) and p_count >= 1 else 1
+            p_batt = comp.get("battery") if comp else None
+            p_cells = comp.get("battery_cells") if comp else None
+            p_volt = comp.get("voltage_v") if comp else None
+            try:
+                psol = solve_propulsion(
+                    self._catalog,
+                    PropulsionSpec(
+                        motor_id=pusher.get("motor"),
+                        esc_id=pusher.get("esc"),
+                        propeller_id=pusher.get("propeller"),
+                        battery_id=p_batt,
+                        battery_cells=p_cells if isinstance(p_cells, int) else None,
+                        voltage_v=p_volt if isinstance(p_volt, float) else None,
+                        rotor_count=p_rotors,
+                        mass_kg=None,
+                        vehicle_type="fixed_wing",
+                    ),
+                )
+            except (CatalogError, ValueError) as exc:
+                lines.append(f"Pusher catalog error: {exc}")
+            else:
+                self._pusher_solution = psol
+                lines.append(self._format_solution_summary(psol, prefix="Pusher — "))
+                warnings.extend(f"[Pusher] {w}" for w in psol.warnings)
+
+        self.preview_label.setText(
+            "<br>".join(lines) if lines else "No catalog components selected."
+        )
+        if warnings:
+            self.warning_label.setText("⚠ " + "\n⚠ ".join(warnings))
             self.warning_label.setVisible(True)
         else:
             self.warning_label.setVisible(False)
+        sol_ref = self._solution
         has_any_derived = bool(
-            sol.prop_diameter_m is not None
-            or sol.thrust_curve
-            or sol.torque_to_thrust_m is not None
+            sol_ref is not None
+            and (
+                sol_ref.prop_diameter_m is not None
+                or sol_ref.thrust_curve
+                or sol_ref.torque_to_thrust_m is not None
+            )
         )
         self.freeze_btn.setEnabled(has_any_derived)

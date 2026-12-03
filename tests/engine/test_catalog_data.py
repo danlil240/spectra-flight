@@ -12,6 +12,7 @@ from spectra_flight.engine.catalog.schema import (
     MotorSpec,
     PropellerSpec,
 )
+from spectra_flight.engine.catalog.solver import PropulsionSpec, solve_propulsion
 
 
 def test_bundled_catalog_populates_all_categories():
@@ -66,3 +67,33 @@ def test_bundled_catalog_physical_sanity_citations_and_foreign_keys():
         assert thrusts[-1] > thrusts[0]
         assert combo.voltage_v == pytest.approx(combo.voltage_v)
         assert 6.0 <= combo.voltage_v <= 60.0
+
+        # Physical electrical & Tier 1 vs Tier 2 consistency on every bundled combo
+        top = combo.points[-1]
+        if top.rpm is not None and top.rpm > 0.0:
+            e_emf = top.rpm / motor.kv_rpm_v
+            assert e_emf < combo.voltage_v, (
+                f"{combo.id}: back-EMF {e_emf:.2f} V >= test voltage {combo.voltage_v} V"
+            )
+            if top.current_a is not None and motor.resistance_ohm is not None:
+                v_needed = e_emf + top.current_a * motor.resistance_ohm
+                assert v_needed <= 1.02 * combo.voltage_v, (
+                    f"{combo.id}: E+IR={v_needed:.2f} V > test voltage {combo.voltage_v} V"
+                )
+        s2 = solve_propulsion(
+            cat,
+            PropulsionSpec(
+                motor_id=combo.motor_id,
+                esc_id=combo.esc_id,
+                propeller_id=combo.propeller_id,
+                voltage_v=combo.voltage_v,
+                rho_kg_m3=combo.rho_kg_m3,
+                physics_only=True,
+            ),
+        )
+        if s2.max_thrust_per_rotor_n is not None and top.thrust_n > 0.0:
+            ratio = s2.max_thrust_per_rotor_n / top.thrust_n
+            assert 0.70 <= ratio <= 1.35, (
+                f"{combo.id}: Tier 2 ({s2.max_thrust_per_rotor_n:.2f} N) vs "
+                f"Tier 1 ({top.thrust_n:.2f} N) diverge (ratio={ratio:.2f})"
+            )

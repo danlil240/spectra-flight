@@ -288,6 +288,7 @@ def _validate_and_solve(
     where: str,
     rotor_count: int,
     mass_kg: float | None,
+    vehicle_type: str | None = None,
     fallback_battery: str | None = None,
     fallback_cells: int | None = None,
     fallback_voltage: float | None = None,
@@ -300,7 +301,12 @@ def _validate_and_solve(
         if comp.propeller is not None:
             catalog.require(comp.propeller, category="propeller")
         batt_entry: BatterySpec | None = None
-        batt_id = comp.battery or fallback_battery
+        # Only inherit fallback_battery if this block specifies neither battery nor battery_cells
+        batt_id = (
+            comp.battery
+            if comp.battery is not None
+            else (fallback_battery if comp.battery_cells is None else None)
+        )
         if batt_id is not None:
             entry = catalog.require(batt_id, category="battery")
             assert isinstance(entry, BatterySpec)
@@ -316,19 +322,23 @@ def _validate_and_solve(
                 f"{batt_entry.id} ({batt_entry.cells_s}S)"
             )
     voltage = comp.voltage_v if comp.voltage_v is not None else fallback_voltage
-    return solve_propulsion(
-        catalog,
-        PropulsionSpec(
-            motor_id=comp.motor,
-            esc_id=comp.esc,
-            propeller_id=comp.propeller,
-            battery_id=batt_id,
-            battery_cells=cells,
-            voltage_v=voltage,
-            rotor_count=rotor_count,
-            mass_kg=mass_kg,
-        ),
-    )
+    try:
+        return solve_propulsion(
+            catalog,
+            PropulsionSpec(
+                motor_id=comp.motor,
+                esc_id=comp.esc,
+                propeller_id=comp.propeller,
+                battery_id=batt_id,
+                battery_cells=cells,
+                voltage_v=voltage,
+                rotor_count=rotor_count,
+                mass_kg=mass_kg,
+                vehicle_type=vehicle_type,
+            ),
+        )
+    except CatalogError as exc:
+        raise VehicleFileError(f"{where}: {exc}") from exc
 
 
 def parse_vehicle_file(
@@ -384,7 +394,7 @@ def parse_vehicle_file(
 
     prop_sol: PropulsionSolution | None = None
     pusher_sol: PropulsionSolution | None = None
-    if components is not None or pusher is not None:
+    if components is not None or pusher is not None or cat_files:
         resolved_cat_paths: list[Path] = []
         root_dir = base_dir if base_dir is not None else Path.cwd()
         for rel in cat_files:
@@ -405,6 +415,7 @@ def parse_vehicle_file(
                 where=f"{source}, propulsion.components",
                 rotor_count=n_rotors,
                 mass_kg=mass,
+                vehicle_type=kind,
             )
         if pusher is not None:
             pusher_sol = _validate_and_solve(
@@ -413,6 +424,7 @@ def parse_vehicle_file(
                 where=f"{source}, propulsion.pusher",
                 rotor_count=pusher.count or 1,
                 mass_kg=None,
+                vehicle_type="fixed_wing",
                 fallback_battery=components.battery if components else None,
                 fallback_cells=components.battery_cells if components else None,
                 fallback_voltage=components.voltage_v if components else None,

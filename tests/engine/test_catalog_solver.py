@@ -75,16 +75,16 @@ def test_tier1_bench_combo_preferred_voltage_and_density_scaled():
     sol_exact = solve_propulsion(
         cat,
         PropulsionSpec(
-            motor_id="tmotor_mn3508_kv580",
-            propeller_id="tmotor_p15x5_cf",
+            motor_id="tmotor_mn4014_kv330",
+            propeller_id="tmotor_p16x5.4_cf",
             battery_cells=6,
             rotor_count=4,
         ),
     )
     assert sol_exact.tier == "catalog_bench"
     assert sol_exact.thrust_curve_source == "catalog_bench"
-    assert sol_exact.combo_id == "combo_tmotor_mn3508_kv580_p15x5_6s"
-    assert sol_exact.max_thrust_per_rotor_n == pytest.approx(21.18, rel=1e-3)
+    assert sol_exact.combo_id == "combo_tmotor_mn4014_kv330_p16x5.4_6s"
+    assert sol_exact.max_thrust_per_rotor_n == pytest.approx(23.44, rel=1e-3)
     # Bench combo has no torque column, so kappa falls back to propeller C_Q0/C_T0
     assert sol_exact.torque_to_thrust_source == "catalog_derived"
 
@@ -92,15 +92,15 @@ def test_tier1_bench_combo_preferred_voltage_and_density_scaled():
     sol_scaled = solve_propulsion(
         cat,
         PropulsionSpec(
-            motor_id="tmotor_mn3508_kv580",
-            propeller_id="tmotor_p15x5_cf",
+            motor_id="tmotor_mn4014_kv330",
+            propeller_id="tmotor_p16x5.4_cf",
             voltage_v=24.0,
             rotor_count=4,
             rho_kg_m3=1.0,
         ),
     )
     assert sol_scaled.tier == "catalog_bench"
-    expected_max = 21.18 * (24.0 / 22.2) ** 2 * (1.0 / 1.225)
+    expected_max = 23.44 * (24.0 / 22.2) ** 2 * (1.0 / 1.225)
     assert sol_scaled.max_thrust_per_rotor_n == pytest.approx(expected_max, rel=1e-3)
     assert any("scaled" in n.lower() for n in sol_scaled.notes)
 
@@ -210,3 +210,32 @@ def test_compatibility_warnings_overcurrent_cells_tip_mach_battery_and_twr():
     joined_fast = " | ".join(sol_fast.warnings).lower()
     assert "motor" in joined_fast and "current" in joined_fast
     assert "tip" in joined_fast or "mach" in joined_fast or "rpm" in joined_fast
+
+
+def test_solver_validates_positive_inputs_and_skips_hover_twr_for_fixed_wing():
+    from spectra_flight.engine.catalog.schema import CatalogError
+
+    cat = load_catalog(include_user=False, include_env=False)
+    with pytest.raises(CatalogError, match="rho"):
+        solve_propulsion(
+            cat,
+            PropulsionSpec(
+                motor_id="tmotor_at2820_kv1050",
+                propeller_id="apc_11x7_e",
+                voltage_v=14.8,
+                rho_kg_m3=0.0,
+            ),
+        )
+    sol_fw = solve_propulsion(
+        cat,
+        PropulsionSpec(
+            motor_id="tmotor_at2820_kv1050",
+            propeller_id="apc_11x7_e",
+            battery_cells=4,
+            rotor_count=1,
+            mass_kg=5.0,
+            vehicle_type="fixed_wing",
+        ),
+    )
+    joined = " | ".join(sol_fw.warnings).lower()
+    assert "twr" not in joined and "hover throttle" not in joined

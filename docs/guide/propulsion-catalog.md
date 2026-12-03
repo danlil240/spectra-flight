@@ -27,17 +27,17 @@ instead of hand-typing propeller diameters, thrust curves, and torque-to-thrust 
 ## Declarative `vehicle.yaml` format
 
 ```yaml
-vehicle: quad_mn3508
+vehicle: quad_mn4014
 type: multicopter
-mass_kg: 3.2
+mass_kg: 3.6
 catalog_files:               # optional project-local custom parts (relative to this file)
   - ./custom_parts.yaml
 propulsion:
   rotor_count: 4
   components:
-    motor: tmotor_mn3508_kv580
+    motor: tmotor_mn4014_kv330
     esc: holybro_tekko32_f4_45a
-    propeller: tmotor_p15x5_cf
+    propeller: tmotor_p16x5.4_cf
     battery: tattu_6s_5000mah_25c   # or battery_cells: 6 (optional voltage_v override)
   # Explicit numeric fields ALWAYS win over catalog-derived values:
   # torque_to_thrust_m: 0.0195

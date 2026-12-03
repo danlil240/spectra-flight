@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from statistics import median
 
 from .loader import Catalog
-from .schema import BatterySpec, BenchComboSpec, EscSpec, MotorSpec, PropellerSpec
+from .schema import BatterySpec, BenchComboSpec, CatalogError, EscSpec, MotorSpec, PropellerSpec
 
 RHO_ISA = 1.225
 GRAVITY_MS2 = 9.80665
@@ -48,6 +48,7 @@ class PropulsionSpec:
     mass_kg: float | None = None
     rho_kg_m3: float = RHO_ISA
     physics_only: bool = False
+    vehicle_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -322,6 +323,19 @@ def _compute_mass_rollup(
 
 def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSolution:
     """Resolve propulsion parameters, thrust curve, kappa, mass rollup, and safety warnings."""
+    if not math.isfinite(spec.rho_kg_m3) or spec.rho_kg_m3 <= 0.0:
+        raise CatalogError(f"rho_kg_m3 must be a positive finite number, not {spec.rho_kg_m3!r}")
+    if spec.voltage_v is not None and (not math.isfinite(spec.voltage_v) or spec.voltage_v <= 0.0):
+        raise CatalogError(f"voltage_v must be a positive finite number, not {spec.voltage_v!r}")
+    if spec.mass_kg is not None and (not math.isfinite(spec.mass_kg) or spec.mass_kg <= 0.0):
+        raise CatalogError(f"mass_kg must be a positive finite number, not {spec.mass_kg!r}")
+    if isinstance(spec.rotor_count, bool) or spec.rotor_count < 1:
+        raise CatalogError(f"rotor_count must be at least 1, not {spec.rotor_count!r}")
+    if spec.battery_cells is not None and (
+        isinstance(spec.battery_cells, bool) or spec.battery_cells < 1
+    ):
+        raise CatalogError(f"battery_cells must be at least 1, not {spec.battery_cells!r}")
+
     motor = (
         catalog.require(spec.motor_id, category="motor") if spec.motor_id is not None else None
     )
@@ -340,6 +354,12 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
     assert esc is None or isinstance(esc, EscSpec)
     assert prop is None or isinstance(prop, PropellerSpec)
     assert battery is None or isinstance(battery, BatterySpec)
+    if battery is not None and spec.battery_cells is not None:
+        if spec.battery_cells != battery.cells_s:
+            raise CatalogError(
+                f"battery_cells ({spec.battery_cells}) disagrees with battery "
+                f"{battery.id} ({battery.cells_s}S)"
+            )
 
     rotor_count = max(1, int(spec.rotor_count))
     rho = float(spec.rho_kg_m3)
@@ -475,16 +495,17 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
                 f"({prop.max_rpm:.0f}) for {prop.id}."
             )
 
-    if twr is not None and twr < MIN_RECOMMENDED_TWR:
-        warnings.append(
-            f"Low thrust-to-weight ratio (TWR {twr:.2f} < {MIN_RECOMMENDED_TWR:.1f}); "
-            "vehicle may lack control authority."
-        )
-    if hover_throttle is not None and hover_throttle > MAX_RECOMMENDED_HOVER_THROTTLE:
-        warnings.append(
-            f"High estimated hover throttle ({hover_throttle:.2f} > "
-            f"{MAX_RECOMMENDED_HOVER_THROTTLE:.2f})."
-        )
+    if spec.vehicle_type != "fixed_wing":
+        if twr is not None and twr < MIN_RECOMMENDED_TWR:
+            warnings.append(
+                f"Low thrust-to-weight ratio (TWR {twr:.2f} < {MIN_RECOMMENDED_TWR:.1f}); "
+                "vehicle may lack control authority."
+            )
+        if hover_throttle is not None and hover_throttle > MAX_RECOMMENDED_HOVER_THROTTLE:
+            warnings.append(
+                f"High estimated hover throttle ({hover_throttle:.2f} > "
+                f"{MAX_RECOMMENDED_HOVER_THROTTLE:.2f})."
+            )
 
     prop_mass_kg = _compute_mass_rollup(motor, esc, prop, battery, rotor_count)
 

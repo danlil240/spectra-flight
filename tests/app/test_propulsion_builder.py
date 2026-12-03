@@ -73,6 +73,24 @@ def test_freeze_then_manual_edit_clears_derived_source(qtbot):
     # Unedited frozen fields keep their derived provenance
     assert doc_edited["propulsion"]["derived_sources"]["thrust_curve"] == "catalog_derived"
 
+    # Deleting a row from a frozen thrust_curve must also clear its derived_sources entry
+    form.curve.setCurrentCell(0, 0)
+    form.remove_point.click()
+    assert "thrust_curve" not in form.document()["propulsion"].get("derived_sources", {})
+
+
+def test_pusher_only_selection_updates_preview_and_pusher_solution(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.type_combo.setCurrentIndex(form.type_combo.findData("fixed_wing"))
+    form.builder.set_components(
+        None,
+        {"motor": "tmotor_at2820_kv1050", "propeller": "apc_11x7_e", "count": 1},
+    )
+    assert form.builder.pusher_solution() is not None
+    assert "No catalog components selected." not in form.builder.preview_label.text()
+    assert "Pusher" in form.builder.preview_label.text()
+
 
 def test_pusher_section_visibility_and_roundtrip(qtbot, tmp_path: Path):
     form = VehicleFileForm()
