@@ -24,6 +24,17 @@ from spectra_flight.engine.analyzers import crash as crash_module
 from spectra_flight.engine.analyzers import tuning as tuning_module
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
+from spectra_flight.engine.catalog import (
+    RHO_ISA,
+    CatalogError,
+    PropulsionSpec,
+    dump_catalog_entries,
+    import_apc_dat,
+    import_thrust_stand_csv,
+    load_catalog,
+    save_user_entry,
+    solve_propulsion,
+)
 from spectra_flight.engine.checks import (
     NOT_MEASURED,
     CheckFileError,
@@ -269,6 +280,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="vehicle data file (YAML): mass, reference areas, propulsion, wing",
     )
     run.add_argument(
+        "--catalog",
+        action="append",
+        type=Path,
+        default=[],
+        help="extra propulsion catalog YAML file or directory (repeatable)",
+    )
+    run.add_argument(
         "--mass-kg", type=float, help="take-off mass for this log; overrides the vehicle file"
     )
     run.add_argument(
@@ -306,6 +324,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="vehicle data file (YAML): mass, rotor positions, torque per thrust, inertia",
     )
     fit.add_argument(
+        "--catalog",
+        action="append",
+        type=Path,
+        default=[],
+        help="extra propulsion catalog YAML file or directory (repeatable)",
+    )
+    fit.add_argument(
         "--mass-kg", type=float, help="take-off mass for all the logs; overrides the vehicle file"
     )
     fit.add_argument(
@@ -334,6 +359,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vehicle",
         type=Path,
         help="vehicle data file (YAML): mass, rotor positions, torque per thrust, inertia",
+    )
+    check.add_argument(
+        "--catalog",
+        action="append",
+        type=Path,
+        default=[],
+        help="extra propulsion catalog YAML file or directory (repeatable)",
     )
     check.add_argument("--out", type=Path, help="the validation file to write (JSON; default: "
                        "MODEL.validation.json beside the model)")
@@ -400,6 +432,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vehicle", type=Path, help="vehicle data file (YAML) for rotor geometry / mass"
     )
     crash_cmd.add_argument(
+        "--catalog",
+        action="append",
+        type=Path,
+        default=[],
+        help="extra propulsion catalog YAML file or directory (repeatable)",
+    )
+    crash_cmd.add_argument(
         "--mass-kg", type=float, help="take-off mass for this log; overrides the vehicle file"
     )
     crash_cmd.add_argument(
@@ -441,6 +480,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--vehicle", type=Path, help="vehicle data file (YAML) used when analyzing .ulg inputs"
     )
     diff_cmd.add_argument(
+        "--catalog",
+        action="append",
+        type=Path,
+        default=[],
+        help="extra propulsion catalog YAML file or directory (repeatable)",
+    )
+    diff_cmd.add_argument(
         "--mass-kg", type=float, help="take-off mass override when analyzing .ulg inputs"
     )
     diff_cmd.add_argument("--job", choices=JOBS, help="filter measures table to one job")
@@ -457,6 +503,67 @@ def _build_parser() -> argparse.ArgumentParser:
     diff_cmd.add_argument(
         "--quiet", action="store_true", help="print only the verdict (or --out path)"
     )
+
+    cat_cmd = sub.add_parser(
+        "catalog",
+        help="browse, solve, and import standard propulsion hardware (motors, ESCs, props, packs)",
+    )
+    cat_sub = cat_cmd.add_subparsers(dest="catalog_action", required=True)
+    cat_choices = ("motor", "esc", "propeller", "battery", "combo", "bench_combo")
+
+    cat_list = cat_sub.add_parser("list", help="list catalog components")
+    cat_list.add_argument("--category", choices=cat_choices, help="filter to one category")
+    cat_list.add_argument("--tag", help="filter to entries carrying this tag")
+    cat_list.add_argument("--catalog", action="append", type=Path, default=[])
+
+    cat_search = cat_sub.add_parser("search", help="search catalog entries by keyword")
+    cat_search.add_argument("query", help="search text (matched across id, brand, model, tags)")
+    cat_search.add_argument("--category", choices=cat_choices, help="filter to one category")
+    cat_search.add_argument("--catalog", action="append", type=Path, default=[])
+
+    cat_show = cat_sub.add_parser("show", help="show full datasheet fields for one component ID")
+    cat_show.add_argument("id", help="component ID or alias")
+    cat_show.add_argument("--catalog", action="append", type=Path, default=[])
+
+    cat_solve = cat_sub.add_parser("solve", help="solve thrust curve, kappa & margins for a setup")
+    cat_solve.add_argument("--motor", help="motor catalog ID")
+    cat_solve.add_argument("--esc", help="ESC catalog ID")
+    cat_solve.add_argument("--propeller", help="propeller catalog ID")
+    cat_solve.add_argument("--battery", help="battery catalog ID")
+    cat_solve.add_argument("--cells", type=int, help="LiPo cell count (S)")
+    cat_solve.add_argument("--voltage", type=float, help="explicit pack nominal voltage [V]")
+    cat_solve.add_argument("--rotors", type=int, default=1, help="number of rotors (default 1)")
+    cat_solve.add_argument("--mass-kg", type=float, help="take-off mass [kg] for hover/TWR check")
+    cat_solve.add_argument("--rho", type=float, default=RHO_ISA, help="air density [kg/m^3]")
+    cat_solve.add_argument(
+        "--physics-only", action="store_true", help="skip bench combo tables and use physics solver"
+    )
+    cat_solve.add_argument("--json", action="store_true", help="output solution as JSON")
+    cat_solve.add_argument("--catalog", action="append", type=Path, default=[])
+
+    cat_apc = cat_sub.add_parser("import-apc", help="import an APC PER3_*.dat file to catalog YAML")
+    cat_apc.add_argument("file", type=Path, help="APC .dat file")
+    cat_apc.add_argument("--id", dest="entry_id", help="custom component ID slug")
+    cat_apc.add_argument("--blades", type=int, default=2, help="blade count (default 2)")
+    cat_apc.add_argument("--brand", default="APC", help="brand label (default APC)")
+    cat_apc.add_argument("--out", type=Path, help="output YAML file (default: user catalog dir)")
+
+    cat_csv = cat_sub.add_parser(
+        "import-csv", help="import an RCbenchmark / Tyto thrust-stand CSV to catalog YAML"
+    )
+    cat_csv.add_argument("file", type=Path, help="thrust-stand CSV file")
+    cat_csv.add_argument("--motor", required=True, help="motor catalog ID")
+    cat_csv.add_argument("--propeller", required=True, help="propeller catalog ID")
+    cat_csv.add_argument("--esc", help="optional ESC catalog ID")
+    cat_csv.add_argument("--voltage", type=float, help="test voltage [V] if CSV has no voltage col")
+    cat_csv.add_argument(
+        "--pwm-min", type=float, default=1000.0, help="PWM min [us] (default 1000)"
+    )
+    cat_csv.add_argument(
+        "--pwm-max", type=float, default=2000.0, help="PWM max [us] (default 2000)"
+    )
+    cat_csv.add_argument("--id", dest="entry_id", help="custom bench_combo ID slug")
+    cat_csv.add_argument("--out", type=Path, help="output YAML file (default: user catalog dir)")
     return parser
 
 
@@ -493,7 +600,11 @@ def _analyze(args: argparse.Namespace) -> int:
 
     try:
         checks = None if args.checks is None else load_checks(args.checks)
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        vehicle_data = (
+            None
+            if args.vehicle is None
+            else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
+        )
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
         model = model_sha256 = None
@@ -564,7 +675,11 @@ def _model(args: argparse.Namespace) -> int:
                "model file would overwrite it", sys.stderr)
         return EXIT_USAGE
     try:
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        vehicle_data = (
+            None
+            if args.vehicle is None
+            else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
+        )
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
         model, warnings = build_model(
@@ -658,7 +773,11 @@ def _validate(args: argparse.Namespace) -> int:
                "validation file would overwrite it", sys.stderr)
         return EXIT_USAGE
     try:
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        vehicle_data = (
+            None
+            if args.vehicle is None
+            else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
+        )
         model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
         report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -901,7 +1020,11 @@ def format_crash(results: Results, json_path: Path | None = None) -> list[str]:
 
 def _crash(args: argparse.Namespace) -> int:
     try:
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        vehicle_data = (
+            None
+            if args.vehicle is None
+            else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
+        )
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
         model = model_sha256 = None
@@ -964,7 +1087,11 @@ def _report(args: argparse.Namespace) -> int:
 def _diff(args: argparse.Namespace) -> int:
     try:
         checks = None if args.checks is None else load_checks(args.checks)
-        vehicle_data = None if args.vehicle is None else load_vehicle_file(args.vehicle)
+        vehicle_data = (
+            None
+            if args.vehicle is None
+            else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
+        )
         if args.mass_kg is not None:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
         diff = diff_files(
@@ -994,11 +1121,193 @@ def _diff(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _norm_cat(category: str | None) -> str | None:
+    return "bench_combo" if category == "combo" else category
+
+
+def _catalog(args: argparse.Namespace) -> int:
+    action = args.catalog_action
+    try:
+        if action in ("list", "search"):
+            cat = load_catalog(args.catalog)
+            category = _norm_cat(args.category)
+            entries = (
+                cat.list(category=category, tag=args.tag)
+                if action == "list"
+                else cat.search(args.query, category=category)
+            )
+            if not entries:
+                _write("No matching catalog entries.")
+                return EXIT_OK
+            rows = [("id", "category", "label", "tags")]
+            for e in entries:
+                rows.append((e.id, e.category, e.label, ", ".join(e.tags)))
+            for line in _table(rows):
+                _write(line)
+            return EXIT_OK
+
+        if action == "show":
+            cat = load_catalog(args.catalog)
+            entry = cat.require(args.id)
+            _write(f"id: {entry.id}")
+            _write(f"category: {entry.category}")
+            _write(f"label: {entry.label}")
+            for field_name in entry.__dataclass_fields__:
+                if field_name in ("id", "category", "brand", "model", "origin", "points"):
+                    continue
+                val = getattr(entry, field_name)
+                if val is None or val == "" or val == ():
+                    continue
+                _write(f"{field_name}: {val}")
+            if hasattr(entry, "points"):
+                _write(f"points: {len(entry.points)}")
+                p_rows = [("throttle", "thrust_n", "current_a", "rpm", "torque_nm")]
+                for pt in entry.points:
+                    p_rows.append(
+                        (
+                            f"{pt.throttle:.2f}",
+                            f"{pt.thrust_n:.2f}",
+                            "-" if pt.current_a is None else f"{pt.current_a:.1f}",
+                            "-" if pt.rpm is None else f"{pt.rpm:.0f}",
+                            "-" if pt.torque_nm is None else f"{pt.torque_nm:.4f}",
+                        )
+                    )
+                for line in _table(p_rows):
+                    _write("  " + line)
+            return EXIT_OK
+
+        if action == "solve":
+            cat = load_catalog(args.catalog)
+            sol = solve_propulsion(
+                cat,
+                PropulsionSpec(
+                    motor_id=args.motor,
+                    esc_id=args.esc,
+                    propeller_id=args.propeller,
+                    battery_id=args.battery,
+                    battery_cells=args.cells,
+                    voltage_v=args.voltage,
+                    rotor_count=args.rotors,
+                    mass_kg=args.mass_kg,
+                    rho_kg_m3=args.rho,
+                    physics_only=args.physics_only,
+                ),
+            )
+            if args.json:
+                payload = {
+                    "tier": sol.tier,
+                    "voltage_v": sol.voltage_v,
+                    "voltage_source": sol.voltage_source,
+                    "cells_s": sol.cells_s,
+                    "rho_kg_m3": sol.rho_kg_m3,
+                    "prop_diameter_m": sol.prop_diameter_m,
+                    "thrust_curve": [
+                        {"throttle": u, "thrust_n": t} for u, t in sol.thrust_curve
+                    ],
+                    "thrust_curve_source": sol.thrust_curve_source,
+                    "torque_to_thrust_m": sol.torque_to_thrust_m,
+                    "torque_to_thrust_source": sol.torque_to_thrust_source,
+                    "max_thrust_per_rotor_n": sol.max_thrust_per_rotor_n,
+                    "total_max_thrust_n": sol.total_max_thrust_n,
+                    "max_current_per_motor_a": sol.max_current_per_motor_a,
+                    "hover_throttle": sol.hover_throttle,
+                    "twr": sol.twr,
+                    "propulsion_mass_kg": sol.propulsion_mass_kg,
+                    "combo_id": sol.combo_id,
+                    "warnings": list(sol.warnings),
+                    "notes": list(sol.notes),
+                }
+                _write(json.dumps(payload, indent=2))
+                return EXIT_OK
+            _write(f"Source tier:      {sol.tier}" + (f" ({sol.combo_id})" if sol.combo_id else ""))
+            if sol.voltage_v is not None:
+                _write(f"Pack voltage:     {sol.voltage_v:.2f} V ({sol.voltage_source})")
+            if sol.prop_diameter_m is not None:
+                _write(f"Prop diameter:    {sol.prop_diameter_m:.4f} m")
+            if sol.torque_to_thrust_m is not None:
+                _write(
+                    f"Torque/thrust k:  {sol.torque_to_thrust_m:.5f} m "
+                    f"[{sol.torque_to_thrust_source}]"
+                )
+            if sol.max_thrust_per_rotor_n is not None:
+                _write(
+                    f"Max thrust:       {sol.max_thrust_per_rotor_n:.2f} N/rotor "
+                    f"({sol.total_max_thrust_n:.2f} N total)"
+                )
+            if sol.max_current_per_motor_a is not None:
+                _write(f"Max current:      {sol.max_current_per_motor_a:.1f} A/motor")
+            if sol.twr is not None:
+                ht = "-" if sol.hover_throttle is None else f"{sol.hover_throttle:.2f}"
+                _write(f"TWR / Hover thr:  {sol.twr:.2f} / {ht}")
+            if sol.propulsion_mass_kg is not None:
+                _write(f"Propulsion mass:  {sol.propulsion_mass_kg:.3f} kg")
+            if sol.points:
+                _write("")
+                rows = [("Throttle", "Thrust [N]", "RPM", "Current [A]", "Torque [Nm]")]
+                for pt in sol.points:
+                    rows.append(
+                        (
+                            f"{pt.throttle:.2f}",
+                            f"{pt.thrust_n:.2f}",
+                            "-" if pt.rpm is None else f"{pt.rpm:.0f}",
+                            "-" if pt.current_a is None else f"{pt.current_a:.1f}",
+                            "-" if pt.torque_nm is None else f"{pt.torque_nm:.4f}",
+                        )
+                    )
+                for line in _table(rows):
+                    _write(line)
+            for note in sol.notes:
+                _write(f"Note: {note}")
+            for warn in sol.warnings:
+                _write(f"Warning: {warn}")
+            return EXIT_OK
+
+        if action == "import-apc":
+            entry = import_apc_dat(
+                args.file, entry_id=args.entry_id, blades=args.blades, brand=args.brand
+            )
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(dump_catalog_entries([entry]), encoding="utf-8")
+                written = args.out
+            else:
+                written = save_user_entry(entry)
+            _write(f"Imported propeller {entry['id']} -> {written}")
+            return EXIT_OK
+
+        if action == "import-csv":
+            entry = import_thrust_stand_csv(
+                args.file,
+                motor_id=args.motor,
+                propeller_id=args.propeller,
+                esc_id=args.esc,
+                voltage_v=args.voltage,
+                pwm_min=args.pwm_min,
+                pwm_max=args.pwm_max,
+                entry_id=args.entry_id,
+            )
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(dump_catalog_entries([entry]), encoding="utf-8")
+                written = args.out
+            else:
+                written = save_user_entry(entry)
+            _write(f"Imported bench combo {entry['id']} -> {written}")
+            return EXIT_OK
+    except (OSError, CatalogError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+    return EXIT_USAGE
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
-                "crash": _crash, "report": _report, "diff": _diff}
+                "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog}
     return commands.get(args.command, _analyze)(args)
 
 
