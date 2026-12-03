@@ -829,6 +829,46 @@ _JS = """
 """
 
 
+def _render_vehicle_hardware(vehicle_file: dict | None) -> str:
+    if not vehicle_file:
+        return ""
+    components = vehicle_file.get("components")
+    pusher = vehicle_file.get("pusher_components")
+    warnings = vehicle_file.get("propulsion_warnings") or []
+    sources = vehicle_file.get("field_sources") or {}
+    if not components and not pusher and not warnings:
+        return ""
+
+    parts: list[str] = ["<section><h2>Propulsion hardware</h2>"]
+    rows: list[str] = []
+    if isinstance(components, dict):
+        for role in ("motor", "esc", "propeller", "battery", "battery_cells", "voltage_v"):
+            if role in components:
+                rows.append(
+                    f"<tr><td>{_esc(role)}</td><td><code>{_esc(str(components[role]))}</code></td></tr>"
+                )
+    if isinstance(pusher, dict):
+        for role in ("motor", "esc", "propeller", "count", "battery", "battery_cells", "voltage_v"):
+            if role in pusher:
+                rows.append(
+                    f"<tr><td>pusher.{_esc(role)}</td>"
+                    f"<td><code>{_esc(str(pusher[role]))}</code></td></tr>"
+                )
+    if rows:
+        parts.append(
+            "<table><thead><tr><th>Component</th><th>ID / Value</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+    if sources:
+        src_text = ", ".join(f"{k}: {v}" for k, v in sorted(sources.items()))
+        parts.append(f'<p class="muted">Field provenance: {_esc(src_text)}</p>')
+    if warnings:
+        items = "".join(f"<li>{_esc(str(w))}</li>" for w in warnings)
+        parts.append(f'<h3>Propulsion warnings</h3><ul class="muted">{items}</ul>')
+    parts.append("</section>")
+    return "\n".join(parts)
+
+
 def render_html(
     results: Results,
     derived: Mapping[str, Signal] | None = None,
@@ -873,6 +913,7 @@ def render_html(
   <span class="badge badge-{_esc(worst)} verdict-lg">{_esc(worst.upper())}</span>
 </header>""",
         _render_summary(results.summary),
+        _render_vehicle_hardware(results.vehicle_file),
         timeline_section,
         f"<section><h2>Findings</h2>\n{_render_findings(results.findings)}\n</section>",
         _render_crash(results.crash),

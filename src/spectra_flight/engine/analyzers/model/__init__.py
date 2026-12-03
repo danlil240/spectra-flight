@@ -560,12 +560,26 @@ def coefficient_block(data: VehicleData | None, fit: ModelFit,
             thrust["value"] * mass, None if interval is None else [v * mass for v in interval],
             thrust["grade"], "identified", "N", f"with mass {_mass_text(data)}")
     kappa = data.torque_to_thrust_m if data is not None else None
+    kappa_source = (
+        data.field_sources.get("torque_to_thrust_m", "vehicle_file")
+        if data is not None
+        else "vehicle_file"
+    )
     for axis in "xyz":
         ii = axis * 2
         value, why = identified[ii]
         interval, grade = None, "none"
         if value is not None:
             grade = _worst(grades["thrust_per_kg"].grade, grades[f"eff_{axis}"].grade)
+            if axis == "z" and kappa_source == "catalog_bench":
+                grade = _worst(grade, "B")
+                why = f"{why}; uses catalog bench torque_to_thrust (capped at grade B)"
+            elif axis == "z" and kappa_source == "catalog_derived":
+                grade = _worst(grade, "C")
+                why = (
+                    f"{why}; uses catalog-derived torque_to_thrust (capped at grade C; "
+                    "measure on a thrust stand for higher confidence)"
+                )
             t_lo, t_hi = fit.intervals["thrust_per_kg"]
             e_lo, e_hi = fit.intervals[f"eff_{axis}"]
             k = mass * (kappa if axis == "z" else 1.0)

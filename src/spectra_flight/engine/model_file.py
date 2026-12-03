@@ -97,8 +97,8 @@ MODEL_TYPE = "multicopter"
 MODEL_TYPES = ("multicopter", "fixed_wing", "vtol")
 VTOL_SUBTYPES = ("standard", "tiltrotor", "tailsitter", "unknown")
 
-SOURCES = ("identified", "measured", "vehicle_file", "override", "log_parameter", "default",
-           "not_determined")
+SOURCES = ("identified", "measured", "vehicle_file", "catalog_bench", "catalog_derived",
+           "override", "log_parameter", "default", "not_determined")
 GRADES = ("A", "B", "C", "none", "n/a")
 # The grades each source allows: fitted values are graded, given ones are not (n/a), and a
 # value held at the autopilot's or a default is one the logs did not determine (none)
@@ -106,6 +106,8 @@ GRADES_BY_SOURCE = {
     "identified": ("A", "B", "C"),
     "measured": ("n/a",),
     "vehicle_file": ("n/a",),
+    "catalog_bench": ("n/a",),
+    "catalog_derived": ("n/a",),
     "override": ("n/a",),
     "log_parameter": ("none", "n/a"),
     "default": ("none", "n/a"),

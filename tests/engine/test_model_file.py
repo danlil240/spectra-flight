@@ -318,6 +318,7 @@ def test_the_contract_names_every_coefficient_the_build_writes():
         "bcoef_x", "bcoef_y", "mcoef"}
     assert GRADES_BY_SOURCE == {
         "identified": ("A", "B", "C"), "measured": ("n/a",), "vehicle_file": ("n/a",),
+        "catalog_bench": ("n/a",), "catalog_derived": ("n/a",),
         "override": ("n/a",), "log_parameter": ("none", "n/a"), "default": ("none", "n/a"),
         "not_determined": ("none",)}
 

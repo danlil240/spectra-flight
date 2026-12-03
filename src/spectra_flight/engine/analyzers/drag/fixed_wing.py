@@ -336,7 +336,8 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
         dur = 0.0 if unpowered is None else unpowered.duration_s
         return f"only {dur:.1f} s of steady glider flight found (need at least 6 s)"
 
-    # 2. Fallback: powered cruise segments ONLY when vehicle_data gives mass + thrust_curve
+    # 2. Fallback: powered cruise segments ONLY when vehicle_data gives an explicit cruise
+    #    thrust_curve (static V=0 catalog curves overestimate cruise thrust and are excluded).
     vd = ctx.vehicle_data
     if (
         thr_primary is not None
@@ -344,6 +345,7 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
         and vd.mass_kg is not None
         and vd.mass_kg > 0
         and len(vd.thrust_curve) >= 2
+        and vd.field_sources.get("thrust_curve", "vehicle_file") == "vehicle_file"
     ):
         pts = sorted(vd.thrust_curve, key=lambda p: p[0])
         curve_thr = np.array([p[0] for p in pts], dtype=np.float64)

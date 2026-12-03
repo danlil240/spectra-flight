@@ -317,7 +317,7 @@ def _select_thrust_source(
                 "command)",
             )
 
-    # 2. Vehicle file bench thrust_curve + mass_kg
+    # 2. Vehicle file / catalog static thrust_curve + mass_kg
     vd = ctx.vehicle_data
     if (
         vd is not None
@@ -330,6 +330,21 @@ def _select_thrust_source(
         f_pts = np.array([p[1] for p in pts], dtype=np.float64)
         t_rotors = np.interp(c_bin, thr_pts, f_pts)
         a_thrust = np.sum(t_rotors, axis=1) * (rho / RHO_REF) / vd.mass_kg
+        curve_src = vd.field_sources.get("thrust_curve", "vehicle_file")
+        if curve_src == "catalog_derived":
+            return (
+                "catalog_derived",
+                a_thrust,
+                f"thrust from physics-solved catalog thrust_curve ({len(pts)} points) with mass "
+                f"{vd.mass_kg:g} kg (capped at grade C)",
+            )
+        if curve_src == "catalog_bench":
+            return (
+                "thrust_curve",
+                a_thrust,
+                f"thrust from catalog bench table ({len(pts)} points) with mass "
+                f"{vd.mass_kg:g} kg",
+            )
         return (
             "thrust_curve",
             a_thrust,
@@ -382,12 +397,19 @@ def _grade_vertical(
             return "C"
         return "none"
 
+    thrust_reason = (
+        "vertical drag rests on the thrust model"
+        if source in ("model_file", "thrust_curve")
+        else (
+            "vertical drag rests on a physics-solved catalog thrust curve"
+            if source == "catalog_derived"
+            else "thrust and vertical drag were fitted jointly without an external thrust model"
+        )
+    )
     parts: dict[str, tuple[str, str]] = {
         "thrust": (
             "B" if source in ("model_file", "thrust_curve") else "C",
-            "vertical drag rests on the thrust model"
-            if source in ("model_file", "thrust_curve")
-            else "thrust and vertical drag were fitted jointly without an external thrust model",
+            thrust_reason,
         ),
         "speed": (
             _bc_ge(vz_p95, VZ_P95_GRADES),

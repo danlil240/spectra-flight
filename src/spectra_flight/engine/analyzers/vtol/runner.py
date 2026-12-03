@@ -13,6 +13,7 @@ from dataclasses import replace
 from ...results import Finding, PlotPanel, PlotSpec
 from ...segments import _intersect
 from ...signals import Signal
+from ...vehicle_file import VehicleData
 from ..base import (
     AnalysisContext,
     Analyzer,
@@ -188,6 +189,14 @@ def _run_one(
     not_applicable.extend({"analyzer": analyzer.name, "reason": r} for r in part.not_applicable)
 
 
+def _cruise_vehicle_data(vd: VehicleData | None) -> VehicleData | None:
+    """Strip hover lift-rotor thrust_curve so it never leaks into fixed-wing cruise drag."""
+    if vd is None or not vd.thrust_curve:
+        return vd
+    sources = {k: v for k, v in vd.field_sources.items() if k != "thrust_curve"}
+    return replace(vd, thrust_curve=(), field_sources=sources)
+
+
 def run_vtol_analyzers(
     ctx: AnalysisContext, analyzers: Sequence[Analyzer]
 ) -> tuple[AnalyzerOutput, list[dict]]:
@@ -250,6 +259,7 @@ def run_vtol_analyzers(
                 log=cruise_log,
                 vehicle=replace(ctx.vehicle, vehicle_class="fixed_wing"),
                 selection=cruise_spans,
+                vehicle_data=_cruise_vehicle_data(ctx.vehicle_data),
             )
             for analyzer in cruise_list:
                 _run_one(

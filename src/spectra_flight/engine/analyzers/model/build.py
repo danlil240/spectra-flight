@@ -67,6 +67,7 @@ from .. import required_topics
 from ..base import NotApplicable
 from ..drag.grade import LETTERS as DRAG_LETTERS
 from ..vtol.frames import standard_hover_log, tailsitter_fw_log
+from ..vtol.runner import _cruise_vehicle_data
 from . import ANALYZER as MODEL_ANALYZER
 from . import UNITS, coefficient_block, identified_inertia, measured_inertia
 from . import fixed_wing as fw_model
@@ -259,6 +260,26 @@ def _kappa(data: VehicleData | None) -> Coefficient:
     if kappa is None:
         return Coefficient(None, "m", "none", "not_determined", None,
                            "needs torque_to_thrust_m in the vehicle file (from a thrust stand)")
+    assert data is not None
+    src = data.field_sources.get("torque_to_thrust_m", "vehicle_file")
+    if src == "catalog_bench":
+        sol_note = (
+            data.propulsion_solution.torque_to_thrust_note
+            if data.propulsion_solution is not None
+            else ""
+        )
+        note = sol_note or "from catalog bench table (torque_to_thrust_m)"
+        return Coefficient(kappa, "m", "n/a", "catalog_bench", None, note)
+    if src == "catalog_derived":
+        sol_note = (
+            data.propulsion_solution.torque_to_thrust_note
+            if data.propulsion_solution is not None
+            else ""
+        )
+        note = sol_note or (
+            "from catalog propeller C_Q0/C_T0 * D; measure on a thrust stand for higher confidence"
+        )
+        return Coefficient(kappa, "m", "n/a", "catalog_derived", None, note)
     return Coefficient(kappa, "m", "n/a", "measured", None,
                        "the vehicle file's torque_to_thrust_m")
 
@@ -732,6 +753,7 @@ def _load_vtol(
             log=c_log,
             vehicle=dataclasses.replace(ctx.vehicle, vehicle_class="fixed_wing"),
             selection=cruise_spans,
+            vehicle_data=_cruise_vehicle_data(ctx.vehicle_data),
         )
         c_drag_m, c_drag_g, c_drag_r = fw_model._drag_from_ctx(ctx_cruise)
         try:

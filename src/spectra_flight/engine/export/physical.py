@@ -132,6 +132,16 @@ def physical(model: ModelFile, mass_kg: float | None = None
     else:
         kappa_names = ["torque_to_thrust"]
         used.append("torque_to_thrust")
+        k_entry = co["torque_to_thrust"]
+        if k_entry.source in ("catalog_bench", "catalog_derived"):
+            extra = f": {k_entry.note}" if k_entry.note else ""
+            notes.append(
+                Note(
+                    "torque to thrust",
+                    f"torque_to_thrust ({kappa:g} m) comes from {k_entry.source}{extra}; "
+                    "it scales yaw inertia and rotor torque together",
+                )
+            )
         exported.append(Exported("kappa", kappa, "m", "torque_to_thrust",
                                  grade_of("torque_to_thrust")))
 
