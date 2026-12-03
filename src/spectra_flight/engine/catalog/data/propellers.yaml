@@ -1,0 +1,415 @@
+format: spectra-flight-catalog
+version: 1
+entries:
+  # ── APC Multirotor (MR), Slow Flyer (SF), and Thin Electric (E) ────────────
+  - id: apc_8x4.5_mr
+    category: propeller
+    brand: APC
+    model: 8x4.5 MR
+    aliases: ["apc_8045_mr"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 8.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.122
+    cq0: 0.0078
+    coeff_source: apc_static
+    mass_g: 8.5
+    material: glass_nylon
+    max_rpm: 18750
+    source_note: "APC Propellers static performance data (PER3_8x45MR.dat)"
+
+  - id: apc_9x4.5_mr
+    category: propeller
+    brand: APC
+    model: 9x4.5 MR
+    aliases: ["apc_9045_mr"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 9.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.118
+    cq0: 0.0072
+    coeff_source: apc_static
+    mass_g: 10.5
+    material: glass_nylon
+    max_rpm: 16600
+    source_note: "APC Propellers static performance data (PER3_9x45MR.dat)"
+
+  - id: apc_10x4.5_mr
+    category: propeller
+    brand: APC
+    model: 10x4.5 MR
+    aliases: ["apc_1045_mr", "10x4.5mr"]
+    tags: ["multicopter", "px4", "x500", "apc"]
+    diameter_in: 10.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.115
+    cq0: 0.0068
+    coeff_source: apc_static
+    mass_g: 12.8
+    material: glass_nylon
+    max_rpm: 15000
+    source_note: "APC Propellers static performance data (PER3_10x45MR.dat)"
+
+  - id: apc_10x4.7_sf
+    category: propeller
+    brand: APC
+    model: 10x4.7 SF
+    aliases: ["apc_1047_sf"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 10.0
+    pitch_in: 4.7
+    blades: 2
+    ct0: 0.132
+    cq0: 0.0086
+    coeff_source: apc_static
+    mass_g: 11.4
+    material: glass_nylon
+    max_rpm: 6500
+    source_note: "APC Propellers static performance data (PER3_10x47SF.dat) & UIUC vol. 1"
+
+  - id: apc_11x4.7_sf
+    category: propeller
+    brand: APC
+    model: 11x4.7 SF
+    aliases: ["apc_1147_sf"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 11.0
+    pitch_in: 4.7
+    blades: 2
+    ct0: 0.127
+    cq0: 0.0079
+    coeff_source: apc_static
+    mass_g: 14.5
+    material: glass_nylon
+    max_rpm: 5900
+    source_note: "APC Propellers static performance data (PER3_11x47SF.dat) & UIUC vol. 1"
+
+  - id: apc_12x4.5_mr
+    category: propeller
+    brand: APC
+    model: 12x4.5 MR
+    aliases: ["apc_1245_mr"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 12.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.107
+    cq0: 0.0060
+    coeff_source: apc_static
+    mass_g: 18.7
+    material: glass_nylon
+    max_rpm: 12500
+    source_note: "APC Propellers static performance data (PER3_12x45MR.dat)"
+
+  - id: apc_13x4.5_mr
+    category: propeller
+    brand: APC
+    model: 13x4.5 MR
+    aliases: ["apc_1345_mr"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 13.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.102
+    cq0: 0.0056
+    coeff_source: apc_static
+    mass_g: 23.0
+    material: glass_nylon
+    max_rpm: 11500
+    source_note: "APC Propellers static performance data (PER3_13x45MR.dat)"
+
+  - id: apc_14x4.7_sf
+    category: propeller
+    brand: APC
+    model: 14x4.7 SF
+    aliases: ["apc_1447_sf"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 14.0
+    pitch_in: 4.7
+    blades: 2
+    ct0: 0.118
+    cq0: 0.0070
+    coeff_source: apc_static
+    mass_g: 24.5
+    material: glass_nylon
+    max_rpm: 4600
+    source_note: "APC Propellers static performance data (PER3_14x47SF.dat)"
+
+  - id: apc_15x5.5_mr
+    category: propeller
+    brand: APC
+    model: 15x5.5 MR
+    aliases: ["apc_1555_mr"]
+    tags: ["multicopter", "commercial", "apc"]
+    diameter_in: 15.0
+    pitch_in: 5.5
+    blades: 2
+    ct0: 0.108
+    cq0: 0.0063
+    coeff_source: apc_static
+    mass_g: 32.0
+    material: glass_nylon
+    max_rpm: 10000
+    source_note: "APC Propellers static performance data (PER3_15x55MR.dat)"
+
+  - id: apc_10x5_e
+    category: propeller
+    brand: APC
+    model: 10x5 E
+    aliases: ["apc_1005_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 10.0
+    pitch_in: 5.0
+    blades: 2
+    ct0: 0.104
+    cq0: 0.0070
+    coeff_source: apc_static
+    mass_g: 16.0
+    material: glass_nylon
+    max_rpm: 14500
+    source_note: "APC Propellers static performance data (PER3_10x5E.dat) & UIUC vol. 1"
+
+  - id: apc_11x7_e
+    category: propeller
+    brand: APC
+    model: 11x7 E
+    aliases: ["apc_1107_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 11.0
+    pitch_in: 7.0
+    blades: 2
+    ct0: 0.112
+    cq0: 0.0099
+    coeff_source: apc_static
+    mass_g: 21.0
+    material: glass_nylon
+    max_rpm: 13100
+    source_note: "APC Propellers static performance data (PER3_11x7E.dat) & UIUC vol. 1"
+
+  - id: apc_12x6_e
+    category: propeller
+    brand: APC
+    model: 12x6 E
+    aliases: ["apc_1206_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 12.0
+    pitch_in: 6.0
+    blades: 2
+    ct0: 0.106
+    cq0: 0.0078
+    coeff_source: apc_static
+    mass_g: 24.0
+    material: glass_nylon
+    max_rpm: 12000
+    source_note: "APC Propellers static performance data (PER3_12x6E.dat)"
+
+  - id: apc_13x6.5_e
+    category: propeller
+    brand: APC
+    model: 13x6.5 E
+    aliases: ["apc_1365_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 13.0
+    pitch_in: 6.5
+    blades: 2
+    ct0: 0.105
+    cq0: 0.0076
+    coeff_source: apc_static
+    mass_g: 31.0
+    material: glass_nylon
+    max_rpm: 11100
+    source_note: "APC Propellers static performance data (PER3_13x65E.dat)"
+
+  # ── T-Motor Carbon Fiber Propellers ────────────────────────────────────────
+  - id: tmotor_p13x4.4_cf
+    category: propeller
+    brand: T-Motor
+    model: P13x4.4 Carbon
+    aliases: ["p13x4.4", "tmotor_13x4.4"]
+    tags: ["multicopter", "commercial", "carbon"]
+    diameter_in: 13.0
+    pitch_in: 4.4
+    blades: 2
+    ct0: 0.096
+    cq0: 0.0054
+    coeff_source: bench_electrical_fit
+    mass_g: 15.0
+    material: carbon
+    source_note: "T-Motor P13x4.4 datasheet; C_T0/C_Q0 fitted from T-Motor MN3508 KV700 bench table"
+
+  - id: tmotor_p15x5_cf
+    category: propeller
+    brand: T-Motor
+    model: P15x5 Carbon
+    aliases: ["p15x5", "tmotor_15x5"]
+    tags: ["multicopter", "px4", "commercial", "carbon"]
+    diameter_in: 15.0
+    pitch_in: 5.0
+    blades: 2
+    ct0: 0.095
+    cq0: 0.0053
+    coeff_source: bench_electrical_fit
+    mass_g: 21.0
+    material: carbon
+    source_note: "T-Motor P15x5 datasheet; C_T0/C_Q0 fitted from T-Motor MN3508 KV580 6S bench table"
+
+  - id: tmotor_p16x5.4_cf
+    category: propeller
+    brand: T-Motor
+    model: P16x5.4 Carbon
+    aliases: ["p16x5.4", "tmotor_16x5.4"]
+    tags: ["multicopter", "px4", "commercial", "carbon"]
+    diameter_in: 16.0
+    pitch_in: 5.4
+    blades: 2
+    ct0: 0.098
+    cq0: 0.0055
+    coeff_source: bench_electrical_fit
+    mass_g: 26.0
+    material: carbon
+    source_note: "T-Motor P16x5.4 datasheet; C_T0/C_Q0 fitted from T-Motor MN4014 KV330 6S bench table"
+
+  - id: tmotor_p18x6.1_cf
+    category: propeller
+    brand: T-Motor
+    model: P18x6.1 Carbon
+    aliases: ["p18x6.1", "tmotor_18x6.1"]
+    tags: ["multicopter", "heavy_lift", "carbon"]
+    diameter_in: 18.0
+    pitch_in: 6.1
+    blades: 2
+    ct0: 0.097
+    cq0: 0.0054
+    coeff_source: bench_electrical_fit
+    mass_g: 36.0
+    material: carbon
+    source_note: "T-Motor P18x6.1 datasheet; C_T0/C_Q0 fitted from T-Motor MN5008 KV340 6S bench table"
+
+  - id: tmotor_p22x6.6_cf
+    category: propeller
+    brand: T-Motor
+    model: P22x6.6 Carbon
+    aliases: ["p22x6.6", "tmotor_22x6.6"]
+    tags: ["multicopter", "heavy_lift", "carbon"]
+    diameter_in: 22.0
+    pitch_in: 6.6
+    blades: 2
+    ct0: 0.095
+    cq0: 0.0052
+    coeff_source: bench_electrical_fit
+    mass_g: 56.0
+    material: carbon
+    source_note: "T-Motor P22x6.6 datasheet; C_T0/C_Q0 fitted from T-Motor MN6007 II KV160 12S bench table"
+
+  - id: tmotor_g28x9.2_cf
+    category: propeller
+    brand: T-Motor
+    model: G28x9.2 Carbon
+    aliases: ["g28x9.2", "tmotor_28x9.2"]
+    tags: ["multicopter", "heavy_lift", "carbon"]
+    diameter_in: 28.0
+    pitch_in: 9.2
+    blades: 2
+    ct0: 0.098
+    cq0: 0.0054
+    coeff_source: bench_electrical_fit
+    mass_g: 103.0
+    material: carbon
+    source_note: "T-Motor G28x9.2 datasheet; C_T0/C_Q0 fitted from T-Motor U8 II KV100 12S bench table"
+
+  # ── Holybro / Reference Kit & FPV Propellers ───────────────────────────────
+  - id: holybro_1045
+    category: propeller
+    brand: Holybro
+    model: 1045 (10x4.5 X500 Kit)
+    aliases: ["x500_1045", "1045_kit"]
+    tags: ["multicopter", "px4", "x500"]
+    diameter_in: 10.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.112
+    cq0: 0.0067
+    coeff_source: bench_electrical_fit
+    mass_g: 13.0
+    material: nylon
+    source_note: "Holybro X500 v2 1045 kit propeller (C_T0/C_Q0 matched to 10x4.5 static bench class)"
+
+  - id: dji_9450
+    category: propeller
+    brand: DJI
+    model: 9450 (9.4x5.0 E310)
+    aliases: ["9450", "e310_9450"]
+    tags: ["multicopter", "px4"]
+    diameter_in: 9.4
+    pitch_in: 5.0
+    blades: 2
+    mass_g: 13.0
+    material: nylon
+    source_note: "DJI E310 9450 self-tightening propeller spec sheet (C_T0/C_Q0 omitted)"
+
+  - id: gemfan_51466_3
+    category: propeller
+    brand: Gemfan
+    model: Hurricane 51466 (5.1x3.6x3)
+    aliases: ["hurricane_51466", "51466"]
+    tags: ["multicopter", "fpv", "5inch"]
+    diameter_in: 5.1
+    pitch_in: 3.6
+    blades: 3
+    ct0: 0.158
+    cq0: 0.0155
+    coeff_source: bench_electrical_fit
+    mass_g: 4.1
+    material: polycarbonate
+    source_note: "Gemfan Hurricane 51466; C_T0/C_Q0 fitted from EMAX ECO II 2207 KV1900 6S bench table"
+
+  - id: hqprop_ethix_s5_5x4x3
+    category: propeller
+    brand: HQProp
+    model: Ethix S5 5x4x3
+    aliases: ["ethix_s5", "hq_5x4x3"]
+    tags: ["multicopter", "fpv", "5inch"]
+    diameter_in: 5.0
+    pitch_in: 4.0
+    blades: 3
+    ct0: 0.162
+    cq0: 0.0165
+    coeff_source: bench_electrical_fit
+    mass_g: 3.7
+    material: polycarbonate
+    source_note: "HQProp Ethix S5 5x4x3; C_T0/C_Q0 fitted from T-Motor F60 Pro IV KV1750 6S bench table"
+
+  - id: hqprop_dp_7x4x3
+    category: propeller
+    brand: HQProp
+    model: DP 7x4x3
+    aliases: ["hq_7x4x3", "7040_3"]
+    tags: ["multicopter", "fpv", "long_range", "7inch"]
+    diameter_in: 7.0
+    pitch_in: 4.0
+    blades: 3
+    ct0: 0.145
+    cq0: 0.0120
+    coeff_source: bench_electrical_fit
+    mass_g: 9.1
+    material: glass_nylon
+    source_note: "HQProp 7x4x3; C_T0/C_Q0 fitted from BrotherHobby Avenger 2806.5 KV1300 6S bench table"
+
+  - id: gemfan_7040_3
+    category: propeller
+    brand: Gemfan
+    model: Flash 7040-3 (7x4x3)
+    aliases: ["flash_7040"]
+    tags: ["multicopter", "fpv", "long_range", "7inch"]
+    diameter_in: 7.0
+    pitch_in: 4.0
+    blades: 3
+    ct0: 0.148
+    cq0: 0.0124
+    coeff_source: bench_electrical_fit
+    mass_g: 7.9
+    material: polycarbonate
+    source_note: "Gemfan Flash 7040-3; C_T0/C_Q0 fitted from 7-inch 1300KV 6S static bench table"

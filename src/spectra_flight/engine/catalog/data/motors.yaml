@@ -1,0 +1,508 @@
+format: spectra-flight-catalog
+version: 1
+entries:
+  # ── PX4 / Commercial Multirotor Motors ─────────────────────────────────────
+  - id: holybro_2216_kv920
+    category: motor
+    brand: Holybro
+    model: 2216 KV920 (X500 v2)
+    aliases: ["air2216_kv920", "holybro_x500_2216_920"]
+    tags: ["multicopter", "px4", "x500"]
+    kv_rpm_v: 920
+    max_current_a: 25
+    max_power_w: 350
+    mass_g: 65
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2216"
+    poles: 14
+    source_note: "Holybro X500 v2 / Air2216 KV920 datasheet (R_m and I_0 omitted by manufacturer)"
+
+  - id: holybro_2216_kv880
+    category: motor
+    brand: Holybro
+    model: 2216 KV880 (S500)
+    aliases: ["air2216_kv880", "holybro_s500_2216_880"]
+    tags: ["multicopter", "px4", "s500"]
+    kv_rpm_v: 880
+    max_current_a: 22
+    max_power_w: 320
+    mass_g: 65
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2216"
+    poles: 14
+    source_note: "Holybro S500 / Air2216 KV880 datasheet (R_m and I_0 omitted by manufacturer)"
+
+  - id: tmotor_mn3508_kv580
+    category: motor
+    brand: T-Motor
+    model: MN3508 KV580
+    aliases: ["mn3508_580", "tmotor_mn3508_580"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 580
+    resistance_ohm: 0.130
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 24
+    max_continuous_current_a: 20
+    max_power_w: 440
+    mass_g: 82
+    cells_min: 3
+    cells_max: 6
+    stator_mm: "3508"
+    poles: 14
+    source_note: "T-Motor Navigator MN3508 KV580 official datasheet"
+
+  - id: tmotor_mn3508_kv700
+    category: motor
+    brand: T-Motor
+    model: MN3508 KV700
+    aliases: ["mn3508_700", "tmotor_mn3508_700"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 700
+    resistance_ohm: 0.088
+    no_load_current_a: 0.6
+    no_load_voltage_v: 10.0
+    max_current_a: 28
+    max_continuous_current_a: 23
+    max_power_w: 430
+    mass_g: 82
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "3508"
+    poles: 14
+    source_note: "T-Motor Navigator MN3508 KV700 official datasheet"
+
+  - id: tmotor_mn4014_kv330
+    category: motor
+    brand: T-Motor
+    model: MN4014 KV330
+    aliases: ["mn4014_330"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    kv_rpm_v: 330
+    resistance_ohm: 0.125
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 30
+    max_continuous_current_a: 24
+    max_power_w: 720
+    mass_g: 150
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4014"
+    poles: 24
+    source_note: "T-Motor Navigator MN4014 KV330 official datasheet"
+
+  - id: tmotor_mn4014_kv400
+    category: motor
+    brand: T-Motor
+    model: MN4014 KV400
+    aliases: ["mn4014_400"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    kv_rpm_v: 400
+    resistance_ohm: 0.085
+    no_load_current_a: 0.7
+    no_load_voltage_v: 10.0
+    max_current_a: 35
+    max_continuous_current_a: 28
+    max_power_w: 840
+    mass_g: 150
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4014"
+    poles: 24
+    source_note: "T-Motor Navigator MN4014 KV400 official datasheet"
+
+  - id: tmotor_mn5008_kv340
+    category: motor
+    brand: T-Motor
+    model: MN5008 KV340 (Antigravity)
+    aliases: ["mn5008_340"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 340
+    resistance_ohm: 0.089
+    no_load_current_a: 0.6
+    no_load_voltage_v: 10.0
+    max_current_a: 32
+    max_continuous_current_a: 26
+    max_power_w: 770
+    mass_g: 132
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "5008"
+    poles: 24
+    source_note: "T-Motor Antigravity MN5008 KV340 official datasheet"
+
+  - id: tmotor_u5_kv400
+    category: motor
+    brand: T-Motor
+    model: U5 KV400
+    aliases: ["u5_kv400", "tmotor_u5_400"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 400
+    resistance_ohm: 0.067
+    no_load_current_a: 0.7
+    no_load_voltage_v: 10.0
+    max_current_a: 30
+    max_continuous_current_a: 25
+    max_power_w: 720
+    mass_g: 195
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4012"
+    poles: 24
+    source_note: "T-Motor U-Power U5 KV400 official datasheet"
+
+  - id: tmotor_u8_ii_kv100
+    category: motor
+    brand: T-Motor
+    model: U8 II KV100
+    aliases: ["u8_ii_100", "tmotor_u8_kv100"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    kv_rpm_v: 100
+    resistance_ohm: 0.146
+    no_load_current_a: 0.6
+    no_load_voltage_v: 10.0
+    max_current_a: 34
+    max_continuous_current_a: 27
+    max_power_w: 1550
+    mass_g: 255
+    cells_min: 6
+    cells_max: 12
+    stator_mm: "8108"
+    poles: 42
+    source_note: "T-Motor U-Power U8 II KV100 official datasheet"
+
+  - id: tmotor_mn4004_kv300
+    category: motor
+    brand: T-Motor
+    model: Antigravity 4004 KV300
+    aliases: ["ag4004_300", "tmotor_ag4004_kv300"]
+    tags: ["multicopter", "px4", "endurance"]
+    kv_rpm_v: 300
+    resistance_ohm: 0.250
+    no_load_current_a: 0.3
+    no_load_voltage_v: 10.0
+    max_current_a: 15
+    max_continuous_current_a: 12
+    max_power_w: 360
+    mass_g: 53
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4004"
+    poles: 24
+    source_note: "T-Motor Antigravity MN4004 KV300 official datasheet"
+
+  - id: tmotor_mn6007_ii_kv160
+    category: motor
+    brand: T-Motor
+    model: Antigravity 6007 II KV160
+    aliases: ["ag6007_160", "tmotor_ag6007_kv160"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    kv_rpm_v: 160
+    resistance_ohm: 0.128
+    no_load_current_a: 0.45
+    no_load_voltage_v: 10.0
+    max_current_a: 28
+    max_continuous_current_a: 22
+    max_power_w: 1300
+    mass_g: 164
+    cells_min: 6
+    cells_max: 12
+    stator_mm: "6007"
+    poles: 24
+    source_note: "T-Motor Antigravity MN6007 II KV160 official datasheet"
+
+  - id: kde_2315xf_885
+    category: motor
+    brand: KDE Direct
+    model: KDE2315XF-885
+    aliases: ["kde2315xf_885"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 885
+    resistance_ohm: 0.088
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 24
+    max_continuous_current_a: 18
+    max_power_w: 385
+    mass_g: 75
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2315"
+    poles: 14
+    source_note: "KDE Direct KDE2315XF-885 official specification sheet"
+
+  - id: kde_3510xf_475
+    category: motor
+    brand: KDE Direct
+    model: KDE3510XF-475
+    aliases: ["kde3510xf_475"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 475
+    resistance_ohm: 0.085
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 28
+    max_continuous_current_a: 22
+    max_power_w: 645
+    mass_g: 125
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "3510"
+    poles: 14
+    source_note: "KDE Direct KDE3510XF-475 official specification sheet"
+
+  - id: kde_4215xf_465
+    category: motor
+    brand: KDE Direct
+    model: KDE4215XF-465
+    aliases: ["kde4215xf_465"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    kv_rpm_v: 465
+    resistance_ohm: 0.044
+    no_load_current_a: 0.8
+    no_load_voltage_v: 10.0
+    max_current_a: 48
+    max_continuous_current_a: 38
+    max_power_w: 1125
+    mass_g: 195
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4215"
+    poles: 14
+    source_note: "KDE Direct KDE4215XF-465 official specification sheet"
+
+  - id: sunnysky_x2212_kv980
+    category: motor
+    brand: SunnySky
+    model: X2212-III KV980
+    aliases: ["x2212_980"]
+    tags: ["multicopter", "px4", "budget"]
+    kv_rpm_v: 980
+    resistance_ohm: 0.109
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 24
+    max_continuous_current_a: 18
+    max_power_w: 320
+    mass_g: 56
+    cells_min: 2
+    cells_max: 4
+    stator_mm: "2212"
+    poles: 14
+    source_note: "SunnySky X2212-III KV980 official datasheet"
+
+  - id: sunnysky_x3508s_kv580
+    category: motor
+    brand: SunnySky
+    model: X3508S KV580
+    aliases: ["x3508s_580"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 580
+    resistance_ohm: 0.116
+    no_load_current_a: 0.5
+    no_load_voltage_v: 10.0
+    max_current_a: 26
+    max_continuous_current_a: 20
+    max_power_w: 480
+    mass_g: 106
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "3508"
+    poles: 14
+    source_note: "SunnySky X3508S KV580 official datasheet"
+
+  - id: dji_e310_2312_kv960
+    category: motor
+    brand: DJI
+    model: E310 2312 KV960
+    aliases: ["dji_2312_960", "e310_960"]
+    tags: ["multicopter", "px4"]
+    kv_rpm_v: 960
+    max_current_a: 20
+    max_power_w: 280
+    mass_g: 60
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2312"
+    poles: 14
+    source_note: "DJI Tuned Propulsion System E310 2312 KV960 spec sheet (R_m/I_0 omitted)"
+
+  # ── 5"-7" FPV / Agile Multirotor Motors ────────────────────────────────────
+  - id: emax_eco2_2207_kv1900
+    category: motor
+    brand: EMAX
+    model: ECO II 2207 KV1900
+    aliases: ["eco2_2207_1900"]
+    tags: ["multicopter", "fpv", "6s"]
+    kv_rpm_v: 1900
+    resistance_ohm: 0.056
+    no_load_current_a: 1.1
+    no_load_voltage_v: 10.0
+    max_current_a: 42
+    max_power_w: 980
+    mass_g: 33.4
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "2207"
+    poles: 14
+    source_note: "EMAX ECO II Series 2207 KV1900 official datasheet"
+
+  - id: emax_eco2_2207_kv2400
+    category: motor
+    brand: EMAX
+    model: ECO II 2207 KV2400
+    aliases: ["eco2_2207_2400"]
+    tags: ["multicopter", "fpv", "4s"]
+    kv_rpm_v: 2400
+    resistance_ohm: 0.043
+    no_load_current_a: 1.4
+    no_load_voltage_v: 10.0
+    max_current_a: 46
+    max_power_w: 750
+    mass_g: 33.4
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2207"
+    poles: 14
+    source_note: "EMAX ECO II Series 2207 KV2400 official datasheet"
+
+  - id: brotherhobby_avenger_2806.5_kv1300
+    category: motor
+    brand: BrotherHobby
+    model: Avenger 2806.5 KV1300
+    aliases: ["avenger_2806.5_1300"]
+    tags: ["multicopter", "fpv", "long_range"]
+    kv_rpm_v: 1300
+    resistance_ohm: 0.068
+    no_load_current_a: 1.0
+    no_load_voltage_v: 10.0
+    max_current_a: 45
+    max_power_w: 1050
+    mass_g: 49.5
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "2806.5"
+    poles: 14
+    source_note: "BrotherHobby Avenger 2806.5 KV1300 official datasheet"
+
+  - id: tmotor_f60_pro4_kv1750
+    category: motor
+    brand: T-Motor
+    model: F60 Pro IV KV1750
+    aliases: ["f60_pro4_1750"]
+    tags: ["multicopter", "fpv", "6s"]
+    kv_rpm_v: 1750
+    resistance_ohm: 0.064
+    no_load_current_a: 1.0
+    no_load_voltage_v: 10.0
+    max_current_a: 44
+    max_power_w: 1020
+    mass_g: 32.3
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "2207"
+    poles: 14
+    source_note: "T-Motor F60 Pro IV KV1750 official datasheet"
+
+  - id: tmotor_f40_pro4_kv1950
+    category: motor
+    brand: T-Motor
+    model: F40 Pro IV KV1950
+    aliases: ["f40_pro4_1950"]
+    tags: ["multicopter", "fpv", "6s"]
+    kv_rpm_v: 1950
+    resistance_ohm: 0.063
+    no_load_current_a: 1.2
+    no_load_voltage_v: 10.0
+    max_current_a: 42
+    max_power_w: 980
+    mass_g: 30.8
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "2306"
+    poles: 14
+    source_note: "T-Motor F40 Pro IV KV1950 official datasheet"
+
+  # ── Fixed-Wing / VTOL Pusher Motors ────────────────────────────────────────
+  - id: tmotor_at2820_kv1050
+    category: motor
+    brand: T-Motor
+    model: AT2820 KV1050
+    aliases: ["at2820_1050"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 1050
+    resistance_ohm: 0.032
+    no_load_current_a: 1.8
+    no_load_voltage_v: 10.0
+    max_current_a: 60
+    max_continuous_current_a: 48
+    max_power_w: 900
+    mass_g: 140
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2820"
+    poles: 14
+    source_note: "T-Motor AT Series AT2820 KV1050 official datasheet"
+
+  - id: tmotor_at3520_kv550
+    category: motor
+    brand: T-Motor
+    model: AT3520 KV550
+    aliases: ["at3520_550"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 550
+    resistance_ohm: 0.042
+    no_load_current_a: 1.1
+    no_load_voltage_v: 10.0
+    max_current_a: 62
+    max_continuous_current_a: 50
+    max_power_w: 1400
+    mass_g: 218
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "3520"
+    poles: 14
+    source_note: "T-Motor AT Series AT3520 KV550 official datasheet"
+
+  - id: sunnysky_x2820_kv800
+    category: motor
+    brand: SunnySky
+    model: X2820-III KV800
+    aliases: ["x2820_800"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 800
+    resistance_ohm: 0.035
+    no_load_current_a: 1.5
+    no_load_voltage_v: 10.0
+    max_current_a: 55
+    max_continuous_current_a: 45
+    max_power_w: 880
+    mass_g: 145
+    cells_min: 3
+    cells_max: 5
+    stator_mm: "2820"
+    poles: 14
+    source_note: "SunnySky X2820-III KV800 official datasheet"
+
+  - id: kde_2814xf_515
+    category: motor
+    brand: KDE Direct
+    model: KDE2814XF-515
+    aliases: ["kde2814xf_515"]
+    tags: ["multicopter", "fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 515
+    resistance_ohm: 0.072
+    no_load_current_a: 0.6
+    no_load_voltage_v: 10.0
+    max_current_a: 35
+    max_continuous_current_a: 28
+    max_power_w: 840
+    mass_g: 120
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "2814"
+    poles: 14
+    source_note: "KDE Direct KDE2814XF-515 official specification sheet"

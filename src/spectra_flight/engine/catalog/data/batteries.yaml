@@ -1,0 +1,170 @@
+format: spectra-flight-catalog
+version: 1
+entries:
+  - id: tattu_3s_2200mah_45c
+    category: battery
+    brand: Tattu
+    model: 3S 2200mAh 45C LiPo
+    aliases: ["3s_2200"]
+    tags: ["fixed_wing", "small"]
+    chemistry: lipo
+    cells_s: 3
+    capacity_mah: 2200
+    c_rating: 45
+    mass_g: 185
+    internal_resistance_mohm: 18
+    source_note: "Tattu 11.1V 2200mAh 45C 3S LiPo datasheet"
+
+  - id: tattu_rline_4s_1550mah_120c
+    category: battery
+    brand: Tattu
+    model: R-Line 4S 1550mAh 120C LiPo
+    aliases: ["4s_1550_fpv"]
+    tags: ["fpv", "4s"]
+    chemistry: lipo
+    cells_s: 4
+    capacity_mah: 1550
+    c_rating: 120
+    mass_g: 178
+    internal_resistance_mohm: 12
+    source_note: "Tattu R-Line V3 14.8V 1550mAh 120C 4S LiPo datasheet"
+
+  - id: tattu_4s_4000mah_30c
+    category: battery
+    brand: Tattu
+    model: 4S 4000mAh 30C LiPo
+    aliases: ["4s_4000"]
+    tags: ["multicopter", "px4", "x500"]
+    chemistry: lipo
+    cells_s: 4
+    capacity_mah: 4000
+    c_rating: 30
+    mass_g: 415
+    internal_resistance_mohm: 14
+    source_note: "Tattu 14.8V 4000mAh 30C 4S LiPo datasheet"
+
+  - id: tattu_4s_5000mah_25c
+    category: battery
+    brand: Tattu
+    model: 4S 5000mAh 25C LiPo
+    aliases: ["4s_5000"]
+    tags: ["multicopter", "px4", "x500"]
+    chemistry: lipo
+    cells_s: 4
+    capacity_mah: 5000
+    c_rating: 25
+    mass_g: 495
+    internal_resistance_mohm: 13
+    source_note: "Tattu 14.8V 5000mAh 25C 4S LiPo datasheet"
+
+  - id: tattu_rline_6s_1300mah_120c
+    category: battery
+    brand: Tattu
+    model: R-Line 6S 1300mAh 120C LiPo
+    aliases: ["6s_1300_fpv"]
+    tags: ["fpv", "6s"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 1300
+    c_rating: 120
+    mass_g: 210
+    internal_resistance_mohm: 18
+    source_note: "Tattu R-Line V4 22.2V 1300mAh 120C 6S LiPo datasheet"
+
+  - id: tattu_6s_4500mah_25c
+    category: battery
+    brand: Tattu
+    model: 6S 4500mAh 25C LiPo
+    aliases: ["6s_4500"]
+    tags: ["multicopter", "px4", "commercial"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 4500
+    c_rating: 25
+    mass_g: 685
+    internal_resistance_mohm: 18
+    source_note: "Tattu 22.2V 4500mAh 25C 6S LiPo datasheet"
+
+  - id: tattu_6s_5000mah_25c
+    category: battery
+    brand: Tattu
+    model: 6S 5000mAh 25C LiPo
+    aliases: ["6s_5000"]
+    tags: ["multicopter", "px4", "commercial"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 5000
+    c_rating: 25
+    mass_g: 735
+    internal_resistance_mohm: 16
+    source_note: "Tattu 22.2V 5000mAh 25C 6S LiPo datasheet"
+
+  - id: tattu_6s_10000mah_25c
+    category: battery
+    brand: Tattu
+    model: 6S 10000mAh 25C LiPo
+    aliases: ["6s_10000"]
+    tags: ["multicopter", "px4", "commercial", "endurance"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 10000
+    c_rating: 25
+    mass_g: 1350
+    internal_resistance_mohm: 12
+    source_note: "Tattu 22.2V 10000mAh 25C 6S LiPo datasheet"
+
+  - id: tattu_6s_16000mah_15c
+    category: battery
+    brand: Tattu
+    model: 6S 16000mAh 15C LiPo
+    aliases: ["6s_16000"]
+    tags: ["multicopter", "px4", "heavy_lift", "endurance"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 16000
+    c_rating: 15
+    mass_g: 1930
+    internal_resistance_mohm: 10
+    source_note: "Tattu 22.2V 16000mAh 15C 6S LiPo datasheet"
+
+  - id: molicel_p42a_6s1p_4200mah
+    category: battery
+    brand: Molicel
+    model: P42A 6S1P 4200mAh Li-Ion (21700)
+    aliases: ["6s_4200_liion", "p42a_6s1p"]
+    tags: ["multicopter", "fixed_wing", "vtol", "long_range", "liion"]
+    chemistry: liion
+    cells_s: 6
+    capacity_mah: 4200
+    max_discharge_a: 45
+    mass_g: 435
+    internal_resistance_mohm: 96
+    source_note: "Molicel INR-21700-P42A cell datasheet (6S1P pack, ~16 mOhm/cell)"
+
+  - id: tattu_12s_16000mah_15c
+    category: battery
+    brand: Tattu
+    model: 12S 16000mAh 15C LiPo
+    aliases: ["12s_16000"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    chemistry: lipo
+    cells_s: 12
+    capacity_mah: 16000
+    c_rating: 15
+    mass_g: 3900
+    internal_resistance_mohm: 20
+    source_note: "Tattu Plus 44.4V 16000mAh 15C 12S LiPo datasheet"
+
+  - id: tattu_12s_22000mah_25c
+    category: battery
+    brand: Tattu
+    model: 12S 22000mAh 25C LiPo
+    aliases: ["12s_22000"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    chemistry: lipo
+    cells_s: 12
+    capacity_mah: 22000
+    c_rating: 25
+    mass_g: 5500
+    internal_resistance_mohm: 16
+    source_note: "Tattu Plus 44.4V 22000mAh 25C 12S LiPo datasheet"

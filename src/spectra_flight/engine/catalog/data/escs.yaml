@@ -1,0 +1,306 @@
+format: spectra-flight-catalog
+version: 1
+entries:
+  - id: holybro_tekko32_f4_45a
+    category: esc
+    brand: Holybro
+    model: Tekko32 F4 45A
+    aliases: ["tekko32_45a"]
+    tags: ["multicopter", "px4", "blheli32"]
+    max_current_a: 45
+    burst_current_a: 55
+    cells_min: 3
+    cells_max: 6
+    mass_g: 7.2
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "DShot300", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Holybro Tekko32 F4 45A BLHeli_32 official specification"
+
+  - id: holybro_tekko32_f4_metal_65a
+    category: esc
+    brand: Holybro
+    model: Tekko32 F4 Metal 65A
+    aliases: ["tekko32_65a"]
+    tags: ["multicopter", "px4", "blheli32"]
+    max_current_a: 65
+    burst_current_a: 80
+    cells_min: 3
+    cells_max: 6
+    mass_g: 10.5
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "DShot300", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Holybro Tekko32 F4 Metal 65A official specification"
+
+  - id: holybro_blheli_s_20a
+    category: esc
+    brand: Holybro
+    model: BLHeli_S 20A (X500/S500 Kit)
+    aliases: ["holybro_20a", "x500_esc_20a"]
+    tags: ["multicopter", "px4", "x500"]
+    max_current_a: 20
+    burst_current_a: 25
+    cells_min: 2
+    cells_max: 4
+    mass_g: 9.0
+    resistance_ohm: 0.008
+    efficiency: 0.94
+    delay_s: 0.0025
+    protocols: ["DShot600", "DShot300", "OneShot125", "PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "Holybro X500/S500 20A BLHeli_S kit ESC datasheet"
+
+  - id: hobbywing_xrotor_micro_40a
+    category: esc
+    brand: Hobbywing
+    model: XRotor Micro 40A BLHeli_32
+    aliases: ["xrotor_micro_40a"]
+    tags: ["multicopter", "fpv", "px4"]
+    max_current_a: 40
+    burst_current_a: 60
+    cells_min: 3
+    cells_max: 6
+    mass_g: 10.0
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Hobbywing XRotor Micro 40A BLHeli_32 datasheet"
+
+  - id: hobbywing_xrotor_micro_60a
+    category: esc
+    brand: Hobbywing
+    model: XRotor Micro 60A 4in1 (per channel)
+    aliases: ["xrotor_60a_4in1"]
+    tags: ["multicopter", "fpv"]
+    max_current_a: 60
+    burst_current_a: 80
+    cells_min: 3
+    cells_max: 6
+    mass_g: 4.5
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Hobbywing XRotor Micro 60A 4in1 datasheet (mass divided per motor channel)"
+
+  - id: hobbywing_xrotor_pro_40a
+    category: esc
+    brand: Hobbywing
+    model: XRotor Pro 40A (3-6S)
+    aliases: ["xrotor_pro_40a"]
+    tags: ["multicopter", "px4", "commercial"]
+    max_current_a: 40
+    burst_current_a: 60
+    cells_min: 3
+    cells_max: 6
+    mass_g: 34.0
+    resistance_ohm: 0.005
+    efficiency: 0.95
+    delay_s: 0.003
+    protocols: ["PWM", "OneShot125"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing XRotor Pro 40A official datasheet"
+
+  - id: hobbywing_xrotor_pro_80a_hv
+    category: esc
+    brand: Hobbywing
+    model: XRotor Pro 80A HV (6-12S)
+    aliases: ["xrotor_pro_80a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 80
+    burst_current_a: 100
+    cells_min: 6
+    cells_max: 12
+    mass_g: 105.0
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.003
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing XRotor Pro 80A HV V3 official datasheet"
+
+  - id: hobbywing_platinum_60a_v4
+    category: esc
+    brand: Hobbywing
+    model: Platinum 60A V4 (3-6S)
+    aliases: ["platinum_60a_v4"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    max_current_a: 60
+    burst_current_a: 80
+    cells_min: 3
+    cells_max: 6
+    mass_g: 49.0
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.004
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing Platinum Pro 60A V4 official datasheet"
+
+  - id: tmotor_flame_60a_hv
+    category: esc
+    brand: T-Motor
+    model: Flame 60A HV (6-12S)
+    aliases: ["flame_60a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 60
+    burst_current_a: 80
+    cells_min: 6
+    cells_max: 12
+    mass_g: 73.5
+    resistance_ohm: 0.004
+    efficiency: 0.95
+    delay_s: 0.003
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "T-Motor Flame 60A HV official datasheet"
+
+  - id: tmotor_flame_80a_hv
+    category: esc
+    brand: T-Motor
+    model: Flame 80A HV (6-12S)
+    aliases: ["flame_80a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 80
+    burst_current_a: 100
+    cells_min: 6
+    cells_max: 12
+    mass_g: 98.0
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.003
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "T-Motor Flame 80A HV official datasheet"
+
+  - id: tmotor_alpha_40a_lv
+    category: esc
+    brand: T-Motor
+    model: Alpha 40A LV (4-6S)
+    aliases: ["alpha_40a_lv"]
+    tags: ["multicopter", "px4", "commercial"]
+    max_current_a: 40
+    burst_current_a: 60
+    cells_min: 4
+    cells_max: 6
+    mass_g: 39.0
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.0025
+    protocols: ["PWM", "DroneCAN"]
+    active_braking: true
+    telemetry: true
+    source_note: "T-Motor Alpha 40A LV FOC official datasheet"
+
+  - id: tmotor_alpha_60a_hv
+    category: esc
+    brand: T-Motor
+    model: Alpha 60A HV (6-12S)
+    aliases: ["alpha_60a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 60
+    burst_current_a: 80
+    cells_min: 6
+    cells_max: 12
+    mass_g: 85.0
+    resistance_ohm: 0.0035
+    efficiency: 0.96
+    delay_s: 0.0025
+    protocols: ["PWM", "DroneCAN"]
+    active_braking: true
+    telemetry: true
+    source_note: "T-Motor Alpha 60A HV FOC official datasheet"
+
+  - id: tmotor_f55a_pro2
+    category: esc
+    brand: T-Motor
+    model: F55A Pro II 4in1 (per channel)
+    aliases: ["f55a_pro2"]
+    tags: ["multicopter", "fpv"]
+    max_current_a: 55
+    burst_current_a: 75
+    cells_min: 3
+    cells_max: 6
+    mass_g: 4.4
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "T-Motor F55A Pro II 4in1 datasheet (mass divided per motor channel)"
+
+  - id: kde_uas35hvc
+    category: esc
+    brand: KDE Direct
+    model: KDE-UAS35HVC (3-6S)
+    aliases: ["uas35hvc"]
+    tags: ["multicopter", "px4", "commercial"]
+    max_current_a: 35
+    burst_current_a: 55
+    cells_min: 3
+    cells_max: 6
+    mass_g: 42.0
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.0025
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "KDE Direct KDE-UAS35HVC official specification sheet"
+
+  - id: kde_uas55hvc
+    category: esc
+    brand: KDE Direct
+    model: KDE-UAS55HVC (4-8S)
+    aliases: ["uas55hvc"]
+    tags: ["multicopter", "px4", "commercial"]
+    max_current_a: 55
+    burst_current_a: 80
+    cells_min: 4
+    cells_max: 8
+    mass_g: 68.0
+    resistance_ohm: 0.0035
+    efficiency: 0.96
+    delay_s: 0.0025
+    protocols: ["PWM"]
+    active_braking: true
+    telemetry: false
+    source_note: "KDE Direct KDE-UAS55HVC official specification sheet"
+
+  - id: zubax_myxa
+    category: esc
+    brand: Zubax Robotics
+    model: Myxa B1 (DroneCAN FOC)
+    aliases: ["myxa"]
+    tags: ["multicopter", "px4", "dronecan"]
+    max_current_a: 35
+    burst_current_a: 50
+    cells_min: 4
+    cells_max: 12
+    mass_g: 18.0
+    resistance_ohm: 0.004
+    efficiency: 0.96
+    delay_s: 0.002
+    protocols: ["DroneCAN", "UAVCAN", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Zubax Robotics Myxa B1 official datasheet"
