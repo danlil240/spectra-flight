@@ -21,6 +21,13 @@ from .schema import (
     PropellerSpec,
     parse_catalog_file,
 )
+from .solver import (
+    RHO_ISA,
+    PropulsionSolution,
+    PropulsionSpec,
+    SolvedPoint,
+    solve_propulsion,
+)
 
 __all__ = [
     "CATALOG_FORMAT",
@@ -30,6 +37,7 @@ __all__ = [
     "COEFF_SOURCES",
     "INCH_TO_M",
     "MATERIALS",
+    "RHO_ISA",
     "BatterySpec",
     "BenchComboSpec",
     "BenchPoint",
@@ -39,8 +47,12 @@ __all__ = [
     "EscSpec",
     "MotorSpec",
     "PropellerSpec",
+    "PropulsionSolution",
+    "PropulsionSpec",
+    "SolvedPoint",
     "clear_catalog_cache",
     "load_catalog",
     "parse_catalog_file",
+    "solve_propulsion",
     "user_catalog_dir",
 ]
