@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -39,6 +41,8 @@ from PySide6.QtWidgets import (
 )
 
 from spectra_flight.app import theme
+from spectra_flight.app.propulsion_builder import PropulsionBuilderWidget
+from spectra_flight.engine.catalog import PropulsionSolution
 from spectra_flight.engine.vehicle import VEHICLE_CLASSES
 from spectra_flight.engine.vehicle_file import VehicleFileError, parse_vehicle_file
 
@@ -76,15 +80,28 @@ _FIELDS = (
     _Field("inertia_kg_m2.zz", "Inertia zz", "kg·m²", "About the down axis, at the CoM."),
 )
 _ORDER = (
-    "vehicle", "type", "mass_kg", "inertia_kg_m2", "reference_area_m2", "propulsion", "wing"
+    "vehicle",
+    "type",
+    "mass_kg",
+    "catalog_files",
+    "inertia_kg_m2",
+    "reference_area_m2",
+    "propulsion",
+    "wing",
 )
 _KNOWN = {
     "": set(_ORDER),
     "inertia_kg_m2": {"xx", "yy", "zz"},
     "reference_area_m2": {"front", "side", "top"},
     "propulsion": {
-        "rotor_count", "prop_diameter_m", "thrust_curve", "rotor_positions_m",
+        "rotor_count",
+        "prop_diameter_m",
+        "thrust_curve",
+        "rotor_positions_m",
         "torque_to_thrust_m",
+        "components",
+        "pusher",
+        "derived_sources",
     },
     "wing": {"area_m2", "span_m"},
 }
@@ -123,10 +140,10 @@ def _get(doc: dict, key: str) -> Any:
     return part.get(leaf) if isinstance(part, dict) else None
 
 
-def _engine_problem(doc: dict) -> str | None:
+def _engine_problem(doc: dict, *, base_dir: Path | None = None) -> str | None:
     """The engine's objection to `doc`, without the file name it would start with; None."""
     try:
-        parse_vehicle_file(yaml.safe_dump(doc, sort_keys=False), "-")
+        parse_vehicle_file(yaml.safe_dump(doc, sort_keys=False), "-", base_dir=base_dir)
     except VehicleFileError as exc:
         return str(exc).removeprefix("-: ").removeprefix("-, ")
     return None
@@ -158,15 +175,27 @@ class VehicleFileForm(QDialog):
         self.path: Path | None = None
         self._confirmed: Path | None = None  # the file whose comments may be dropped
         self._loading = False
+        self._catalog_files: list[str] = []
+        self._derived_sources: dict[str, str] = {}
         self.edits: dict[str, QLineEdit] = {}
+        self.resize(700, 760)
 
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
         intro = QLabel(
             "Physical data the log does not hold. Every field is optional: leave one empty "
             "and the results that need it say so."
         )
         intro.setWordWrap(True)
-        layout.addWidget(intro)
+        outer.addWidget(intro)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 6, 0)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
         general = QGroupBox("Vehicle")
         form = QFormLayout(general)
@@ -194,7 +223,14 @@ class VehicleFileForm(QDialog):
         layout.addWidget(inertia)
 
         propulsion = QGroupBox("Propulsion")
-        form = QFormLayout(propulsion)
+        prop_layout = QVBoxLayout(propulsion)
+        self.builder = PropulsionBuilderWidget()
+        self.builder.changed.connect(self._changed)
+        self.builder.freeze_requested.connect(self.freeze_derived_values)
+        prop_layout.addWidget(self.builder)
+
+        form = QFormLayout()
+        prop_layout.addLayout(form)
         self._add_fields(form, "propulsion.rotor_count", "propulsion.prop_diameter_m")
         self.curve = QTableWidget(0, 2)
         self.curve.setHorizontalHeaderLabels(["Throttle [0 to 1]", "Thrust [N]"])
@@ -202,7 +238,7 @@ class VehicleFileForm(QDialog):
         self.curve.verticalHeader().setVisible(False)
         self.curve.setMinimumHeight(110)
         self.curve.setToolTip("Optional: from a bench test or the maker's table.")
-        self.curve.itemChanged.connect(self._changed)
+        self.curve.itemChanged.connect(self._on_curve_edited)
         add = QPushButton("Add point")
         add.clicked.connect(lambda: self.add_curve_point())
         self.remove_point = QPushButton("Remove point")
@@ -244,14 +280,22 @@ class VehicleFileForm(QDialog):
         self._add_fields(form, "wing.area_m2", "wing.span_m")
         layout.addWidget(wing)
 
+        # Manual edits on frozen fields clear their catalog provenance so user values win
+        self.edits["propulsion.prop_diameter_m"].textEdited.connect(
+            lambda _t: self._clear_derived_source("prop_diameter_m")
+        )
+        self.edits["propulsion.torque_to_thrust_m"].textEdited.connect(
+            lambda _t: self._clear_derived_source("torque_to_thrust_m")
+        )
+
         self.problem = QLabel()
         self.problem.setWordWrap(True)
         self.problem.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
         self.problem.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(self.problem)
+        outer.addWidget(self.problem)
         self.note = QLabel()
         self.note.setWordWrap(True)
-        layout.addWidget(self.note)
+        outer.addWidget(self.note)
 
         self.buttons = QDialogButtonBox()
         self.open_button = self.buttons.addButton("Open...", QDialogButtonBox.ButtonRole.ActionRole)
@@ -264,7 +308,7 @@ class VehicleFileForm(QDialog):
         self.save_button.clicked.connect(self.save)
         self.save_as_button.clicked.connect(self.save_as)
         self.buttons.rejected.connect(self.reject)
-        layout.addWidget(self.buttons)
+        outer.addWidget(self.buttons)
 
         if path is not None:
             self.load(path)
@@ -313,6 +357,54 @@ class VehicleFileForm(QDialog):
             rows.append([_value(t, "") if t else None for t in texts])
         return rows
 
+    def _clear_derived_source(self, field_name: str) -> None:
+        if not self._loading and field_name in self._derived_sources:
+            self._derived_sources.pop(field_name, None)
+
+    def _on_curve_edited(self, *_args) -> None:
+        self._clear_derived_source("thrust_curve")
+        self._changed()
+
+    def freeze_derived_values(self, solution: PropulsionSolution | None = None) -> None:
+        """Copy catalog-derived values into explicit fields, clear components, and retain
+        honest catalog provenance in `propulsion.derived_sources`."""
+        sol = solution if solution is not None else self.builder.solution()
+        if sol is None:
+            return
+        self._loading = True
+        try:
+            if (
+                not self.edits["propulsion.prop_diameter_m"].text().strip()
+                and sol.prop_diameter_m is not None
+            ):
+                self.edits["propulsion.prop_diameter_m"].setText(
+                    f"{sol.prop_diameter_m:.4f}".rstrip("0").rstrip(".")
+                )
+                self._derived_sources["prop_diameter_m"] = "catalog_derived"
+            if (
+                not self.edits["propulsion.torque_to_thrust_m"].text().strip()
+                and sol.torque_to_thrust_m is not None
+            ):
+                self.edits["propulsion.torque_to_thrust_m"].setText(
+                    f"{sol.torque_to_thrust_m:.5f}".rstrip("0").rstrip(".")
+                )
+                self._derived_sources["torque_to_thrust_m"] = (
+                    sol.torque_to_thrust_source or "catalog_derived"
+                )
+            if not self._curve_rows() and sol.thrust_curve:
+                self.curve.setRowCount(0)
+                for u, thrust_n in sol.thrust_curve:
+                    self.add_curve_point(f"{u:g}", f"{thrust_n:.4f}".rstrip("0").rstrip("."))
+                self._derived_sources["thrust_curve"] = (
+                    sol.thrust_curve_source or "catalog_derived"
+                )
+            # Clear components so the YAML becomes standalone while keeping pusher if present
+            pusher = self.builder.pusher_dict()
+            self.builder.set_components(None, pusher or None)
+        finally:
+            self._loading = False
+        self._changed()
+
     def document(self) -> dict:
         """The vehicle file the form holds, as the mapping that will be written."""
         doc: dict = {}
@@ -322,39 +414,61 @@ class VehicleFileForm(QDialog):
         kind = self.type_combo.currentData()
         if kind is not None:
             doc["type"] = kind
+        if self._catalog_files:
+            doc["catalog_files"] = list(self._catalog_files)
+        comp = self.builder.components_dict()
+        if comp:
+            doc.setdefault("propulsion", {})["components"] = comp
+        pusher = self.builder.pusher_dict()
+        if pusher:
+            doc.setdefault("propulsion", {})["pusher"] = pusher
         curve = self._curve_rows()
         if curve:
             doc.setdefault("propulsion", {})["thrust_curve"] = curve
         positions = self._position_rows()
         if positions:
             doc.setdefault("propulsion", {})["rotor_positions_m"] = positions
+        # Keep derived_sources only for fields that actually hold an explicit value
+        active_derived = {
+            k: v
+            for k, v in self._derived_sources.items()
+            if (
+                (k == "thrust_curve" and bool(curve))
+                or (k != "thrust_curve" and bool(self.edits[f"propulsion.{k}"].text().strip()))
+            )
+        }
+        if active_derived:
+            doc.setdefault("propulsion", {})["derived_sources"] = active_derived
         return {key: doc[key] for key in _ORDER if key in doc}
 
     def problems(self) -> dict[str, str]:
         """What is wrong, by field; each field is checked alone by the engine's own rules."""
         found: dict[str, str] = {}
         doc = self.document()
+        base_dir = self.path.parent if self.path is not None else None
         for key in self.edits:
             value = _get(doc, key)
             if value is None:
                 continue
             single: dict = {}
             _set(single, key, value)
-            problem = _engine_problem(single)
+            problem = _engine_problem(single, base_dir=base_dir)
             if problem:
                 found[key] = problem
         curve = _get(doc, "propulsion.thrust_curve")
         if curve:
-            problem = _engine_problem({"propulsion": {"thrust_curve": curve}})
+            problem = _engine_problem({"propulsion": {"thrust_curve": curve}}, base_dir=base_dir)
             if problem:
                 found["thrust_curve"] = problem
         positions = _get(doc, "propulsion.rotor_positions_m")
         if positions:
-            problem = _engine_problem({"propulsion": {"rotor_positions_m": positions}})
+            problem = _engine_problem(
+                {"propulsion": {"rotor_positions_m": positions}}, base_dir=base_dir
+            )
             if problem:
                 found["rotor_positions"] = problem
         if not found:
-            problem = _engine_problem(doc)
+            problem = _engine_problem(doc, base_dir=base_dir)
             if problem:
                 # the one whole-file rule that belongs to a field: positions against rotors
                 found["rotor_positions" if "rotor_positions_m" in problem else ""] = problem
@@ -363,7 +477,29 @@ class VehicleFileForm(QDialog):
     def is_valid(self) -> bool:
         return not self.problems()
 
+    def _sync_builder_context(self) -> None:
+        raw_rotors = _value(self.edits["propulsion.rotor_count"].text(), "")
+        rotors = raw_rotors if isinstance(raw_rotors, int) and raw_rotors >= 1 else None
+        raw_mass = _value(self.edits["mass_kg"].text(), "")
+        mass = float(raw_mass) if isinstance(raw_mass, int | float) and raw_mass > 0 else None
+        self.builder.set_vehicle_context(self.type_combo.currentData(), rotors, mass)
+
+        sol = self.builder.solution()
+        if sol is not None and sol.prop_diameter_m is not None:
+            self.edits["propulsion.prop_diameter_m"].setPlaceholderText(
+                f"catalog: {sol.prop_diameter_m:.4f}".rstrip("0").rstrip(".")
+            )
+        else:
+            self.edits["propulsion.prop_diameter_m"].setPlaceholderText("not given")
+        if sol is not None and sol.torque_to_thrust_m is not None:
+            self.edits["propulsion.torque_to_thrust_m"].setPlaceholderText(
+                f"catalog: {sol.torque_to_thrust_m:.5f}".rstrip("0").rstrip(".")
+            )
+        else:
+            self.edits["propulsion.torque_to_thrust_m"].setPlaceholderText("not given")
+
     def _changed(self, *_args) -> None:
+        self._sync_builder_context()
         problems = self.problems()
         for key, edit in self.edits.items():
             edit.setStyleSheet(_BAD if key in problems else "")
@@ -454,6 +590,25 @@ class VehicleFileForm(QDialog):
             kind = data.get("type")
             index = self.type_combo.findData(kind) if kind is not None else 0
             self.type_combo.setCurrentIndex(max(index, 0))
+            cat_files = data.get("catalog_files")
+            self._catalog_files = (
+                [str(p) for p in cat_files if isinstance(p, str)]
+                if isinstance(cat_files, list)
+                else []
+            )
+            resolved_extra = [
+                Path(p) if Path(p).is_absolute() else (path.parent / p)
+                for p in self._catalog_files
+            ]
+            self.builder.reload_catalog(resolved_extra)
+            ds = _get(data, "propulsion.derived_sources")
+            self._derived_sources = (
+                {str(k): str(v) for k, v in ds.items()} if isinstance(ds, dict) else {}
+            )
+            self.builder.set_components(
+                _get(data, "propulsion.components"),
+                _get(data, "propulsion.pusher"),
+            )
             self.curve.setRowCount(0)
             curve = _get(data, "propulsion.thrust_curve")
             for point in curve if isinstance(curve, list) else []:

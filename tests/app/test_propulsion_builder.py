@@ -1,0 +1,94 @@
+"""GUI tests for the PropulsionBuilderWidget, ImportPartDialog, and VehicleFileForm integration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from spectra_flight.app.vehicle_form import VehicleFileForm
+from spectra_flight.engine.vehicle_file import load_vehicle_file
+
+
+def test_propulsion_builder_populates_preview_and_roundtrips_yaml(qtbot, tmp_path: Path):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.edits["mass_kg"].setText("3.0")
+    form.edits["propulsion.rotor_count"].setText("4")
+    form.builder.set_components(
+        {
+            "motor": "tmotor_mn3508_kv580",
+            "esc": "holybro_tekko32_f4_45a",
+            "propeller": "apc_15x5.5_mr",
+            "battery_cells": 6,
+        },
+        None,
+    )
+    assert form.is_valid()
+    sol = form.builder.solution()
+    assert sol is not None
+    assert sol.total_max_thrust_n is not None and sol.total_max_thrust_n > 30.0
+    assert "N" in form.builder.preview_label.text()
+    # Blank explicit fields show catalog-derived placeholder preview
+    assert "0.381" in form.edits["propulsion.prop_diameter_m"].placeholderText()
+    assert form.edits["propulsion.torque_to_thrust_m"].placeholderText() != "not given"
+
+    out = tmp_path / "quad.yaml"
+    assert form._write(out)
+    loaded = load_vehicle_file(out)
+    assert loaded.components is not None
+    assert loaded.components.motor == "tmotor_mn3508_kv580"
+    assert loaded.prop_diameter_m is not None
+
+    form2 = VehicleFileForm(out)
+    qtbot.addWidget(form2)
+    assert form2.document()["propulsion"]["components"]["motor"] == "tmotor_mn3508_kv580"
+    assert form2.note.text() == ""
+
+
+def test_freeze_then_manual_edit_clears_derived_source(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.edits["propulsion.rotor_count"].setText("4")
+    form.builder.set_components(
+        {
+            "motor": "tmotor_mn3508_kv580",
+            "propeller": "apc_15x5.5_mr",
+            "battery_cells": 6,
+        },
+        None,
+    )
+    form.freeze_derived_values()
+    doc_frozen = form.document()
+    assert "components" not in doc_frozen["propulsion"]
+    assert doc_frozen["propulsion"]["derived_sources"]["torque_to_thrust_m"] == "catalog_derived"
+    assert doc_frozen["propulsion"]["derived_sources"]["thrust_curve"] == "catalog_derived"
+    assert len(doc_frozen["propulsion"]["thrust_curve"]) >= 5
+    assert form.is_valid()
+
+    # Hand-editing torque_to_thrust_m must clear its derived_sources entry
+    edit = form.edits["propulsion.torque_to_thrust_m"]
+    edit.setText("0.0175")
+    edit.textEdited.emit("0.0175")
+    doc_edited = form.document()
+    assert "torque_to_thrust_m" not in doc_edited["propulsion"].get("derived_sources", {})
+    # Unedited frozen fields keep their derived provenance
+    assert doc_edited["propulsion"]["derived_sources"]["thrust_curve"] == "catalog_derived"
+
+
+def test_pusher_section_visibility_and_roundtrip(qtbot, tmp_path: Path):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    assert not form.builder.pusher_box.isVisibleTo(form)
+    idx = form.type_combo.findData("vtol")
+    form.type_combo.setCurrentIndex(idx)
+    assert form.builder.pusher_box.isVisibleTo(form)
+    form.builder.set_components(
+        {"motor": "tmotor_mn3508_kv580", "propeller": "tmotor_p15x5_cf", "battery_cells": 6},
+        {"motor": "tmotor_at2820_kv1050", "propeller": "apc_11x7_e", "count": 1},
+    )
+    assert form.is_valid()
+    out = tmp_path / "vtol.yaml"
+    assert form._write(out)
+    form2 = VehicleFileForm(out)
+    qtbot.addWidget(form2)
+    assert form2.document()["propulsion"]["pusher"]["motor"] == "tmotor_at2820_kv1050"
+    assert form2.note.text() == ""
