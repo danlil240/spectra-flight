@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .importers import (
+    dump_catalog_entries,
+    import_apc_dat,
+    import_thrust_stand_csv,
+    save_user_entry,
+)
 from .loader import Catalog, clear_catalog_cache, load_catalog, user_catalog_dir
 from .schema import (
     CATALOG_FORMAT,
@@ -51,8 +57,12 @@ __all__ = [
     "PropulsionSpec",
     "SolvedPoint",
     "clear_catalog_cache",
+    "dump_catalog_entries",
+    "import_apc_dat",
+    "import_thrust_stand_csv",
     "load_catalog",
     "parse_catalog_file",
+    "save_user_entry",
     "solve_propulsion",
     "user_catalog_dir",
 ]
