@@ -94,7 +94,7 @@ class DocksMixin:
         self.tools_toolbar.addAction(self.timeline_dock.toggleViewAction())
         self.tools_toolbar.addAction(self.signal_browser_dock.toggleViewAction())
         self.tools_toolbar.addSeparator()
-        self.tools_toolbar.addAction(self.help_docs_action)
+        self.tools_toolbar.addAction(self.quick_guide_action)
 
     def _wire_docks(self) -> None:
         self.timeline.time_selected.connect(self._centre_on)

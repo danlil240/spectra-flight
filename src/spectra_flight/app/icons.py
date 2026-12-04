@@ -181,6 +181,23 @@ def _draw_help(p: QPainter, s: float) -> None:
     p.drawPoint(QPointF(s * 0.50, s * 0.71))
 
 
+def _draw_vehicle(p: QPainter, s: float) -> None:
+    # Clean 4-rotor X-frame quadcopter silhouette
+    p.drawLine(QPointF(s * 0.27, s * 0.27), QPointF(s * 0.73, s * 0.73))
+    p.drawLine(QPointF(s * 0.73, s * 0.27), QPointF(s * 0.27, s * 0.73))
+    p.drawRoundedRect(QRectF(s * 0.39, s * 0.39, s * 0.22, s * 0.22), 2.0, 2.0)
+    r = s * 0.14
+    for cx, cy in ((0.24, 0.24), (0.76, 0.24), (0.24, 0.76), (0.76, 0.76)):
+        p.drawEllipse(QPointF(s * cx, s * cy), r, r)
+
+
+def _draw_catalog(p: QPainter, s: float) -> None:
+    # 2x2 rounded hardware catalog grid
+    for x in (0.16, 0.54):
+        for y in (0.16, 0.54):
+            p.drawRoundedRect(QRectF(s * x, s * y, s * 0.30, s * 0.30), 2.0, 2.0)
+
+
 _DRAWERS: dict[str, Callable[[QPainter, float], None]] = {
     "open": _draw_open,
     "refresh": _draw_refresh,
@@ -196,6 +213,8 @@ _DRAWERS: dict[str, Callable[[QPainter, float], None]] = {
     "search": _draw_search,
     "upload": _draw_upload_drop,
     "help": _draw_help,
+    "vehicle": _draw_vehicle,
+    "catalog": _draw_catalog,
 }
 
 
