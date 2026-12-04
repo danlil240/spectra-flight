@@ -31,8 +31,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from spectra_flight.app import theme
+from spectra_flight.app import icons, theme
+from spectra_flight.app.catalog_browser import (
+    CatalogBrowserDialog,
+    format_combo_choice,
+    format_entry_choice,
+    resolve_combo_power,
+)
 from spectra_flight.engine.catalog import (
+    BenchComboSpec,
     Catalog,
     CatalogError,
     PropulsionSolution,
@@ -66,13 +73,82 @@ def _populate_combo(combo: QComboBox, entries, placeholder: str = "(not selected
     combo.clear()
     combo.addItem(placeholder, None)
     for entry in entries:
-        combo.addItem(f"{entry.label}  [{entry.id}]", entry.id)
+        combo.addItem(format_entry_choice(entry), entry.id)
     if prev is not None:
         idx = combo.findData(prev)
         combo.setCurrentIndex(max(idx, 0))
     else:
         combo.setCurrentIndex(0)
     combo.blockSignals(False)
+
+
+def _populate_combo_picker(combo: QComboBox, catalog: Catalog) -> None:
+    prev = combo.currentData()
+    placeholder = "(pick a bench-tested combo or browse...)"
+    combo.blockSignals(True)
+    combo.clear()
+    combo.addItem(placeholder, None)
+    for entry in catalog.list(category="bench_combo"):
+        if isinstance(entry, BenchComboSpec):
+            combo.addItem(format_combo_choice(catalog, entry), entry.id)
+    if prev is not None:
+        idx = combo.findData(prev)
+        combo.setCurrentIndex(max(idx, 0))
+    else:
+        combo.setCurrentIndex(0)
+    combo.blockSignals(False)
+
+
+def _tier_pill_style(tier: str | None) -> tuple[str, str]:
+    if tier == "catalog_bench":
+        return (
+            "Bench Table",
+            f"background-color: {theme.STATUS_PASS_BG}; color: {theme.STATUS_PASS_TEXT}; "
+            f"border: 1px solid {theme.STATUS_PASS_BORDER}; border-radius: 9px; "
+            "padding: 1px 8px; font-size: 11px; font-weight: 700;",
+        )
+    if tier == "catalog_derived":
+        return (
+            "Physics Solver",
+            f"background-color: {theme.ACCENT_SOFT}; color: {theme.ACCENT_HOVER}; "
+            f"border: 1px solid {theme.ACCENT_BORDER}; border-radius: 9px; "
+            "padding: 1px 8px; font-size: 11px; font-weight: 700;",
+        )
+    if tier == "partial":
+        return (
+            "Partial Specs",
+            f"background-color: {theme.STATUS_WARN_BG}; color: {theme.STATUS_WARN_TEXT}; "
+            f"border: 1px solid {theme.STATUS_WARN_BORDER}; border-radius: 9px; "
+            "padding: 1px 8px; font-size: 11px; font-weight: 700;",
+        )
+    return (
+        "No Hardware",
+        f"background-color: {theme.BG_ELEVATED}; color: {theme.TEXT_MUTED}; "
+        f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 9px; "
+        "padding: 1px 8px; font-size: 11px; font-weight: 600;",
+    )
+
+
+def _metric_tile(title: str, accent: str) -> tuple[QFrame, QLabel]:
+    tile = QFrame()
+    tile.setStyleSheet(
+        f"QFrame {{ background-color: {theme.BG_SURFACE}; "
+        f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; }}"
+    )
+    lay = QVBoxLayout(tile)
+    lay.setContentsMargins(8, 5, 8, 5)
+    lay.setSpacing(1)
+    lbl = QLabel(title.upper())
+    lbl.setStyleSheet(
+        f"color: {theme.TEXT_MUTED}; font-size: 9px; font-weight: 600; "
+        "letter-spacing: 0.5px; border: none;"
+    )
+    val = QLabel("—")
+    val.setFont(theme.mono_font(10))
+    val.setStyleSheet(f"color: {accent}; font-size: 12px; font-weight: 700; border: none;")
+    lay.addWidget(lbl)
+    lay.addWidget(val)
+    return tile, val
 
 
 def _combo_id(combo: QComboBox) -> str | None:
@@ -264,12 +340,51 @@ class PropulsionBuilderWidget(QWidget):
         root.setSpacing(6)
 
         header = QLabel(
-            "Standard hardware catalog (optional): select motor, ESC, propeller & battery to "
-            "derive diameter, thrust curve, and torque-per-thrust automatically."
+            "Standard hardware catalog (optional): pick a bench-tested combo or browse by KV, "
+            "cell count, diameter, and amp rating to derive thrust curve & yaw κ automatically."
         )
         header.setWordWrap(True)
         header.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 11px;")
         root.addWidget(header)
+
+        # Quick-pick bench-tested combos + Catalog Browser button
+        quick_frame = QFrame()
+        quick_frame.setStyleSheet(
+            f"QFrame {{ background-color: {theme.BG_SURFACE_ALT}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; }}"
+        )
+        q_row = QHBoxLayout(quick_frame)
+        q_row.setContentsMargins(8, 6, 8, 6)
+        q_row.setSpacing(8)
+        q_lbl = QLabel("Bench combo:")
+        q_lbl.setStyleSheet(
+            f"color: {theme.CYAN}; font-size: 11px; font-weight: 600; border: none;"
+        )
+        q_row.addWidget(q_lbl)
+        self.combo_picker = QComboBox()
+        self.combo_picker.setEditable(True)
+        self.combo_picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo_picker.setMinimumWidth(220)
+        _populate_combo_picker(self.combo_picker, self._catalog)
+        picker_comp = QCompleter(self.combo_picker.model(), self.combo_picker)
+        picker_comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        picker_comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        picker_comp.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.combo_picker.setCompleter(picker_comp)
+        self.combo_picker.activated.connect(self._on_combo_picked)
+        q_row.addWidget(self.combo_picker, 1)
+
+        self.browse_btn = QPushButton("Browse Catalog...")
+        self.browse_btn.setIcon(icons.icon("catalog", theme.TEXT_SECONDARY, 14))
+        self.browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.browse_btn.setToolTip(
+            "Open searchable, sortable propulsion hardware table with compatibility filters"
+        )
+        self.browse_btn.clicked.connect(
+            lambda: self.open_catalog_browser("bench_combo", target="main")
+        )
+        q_row.addWidget(self.browse_btn)
+        root.addWidget(quick_frame)
 
         pick_form = QFormLayout()
         pick_form.setContentsMargins(0, 0, 0, 0)
@@ -283,10 +398,10 @@ class PropulsionBuilderWidget(QWidget):
         self.voltage_edit = QLineEdit()
         self.voltage_edit.setPlaceholderText("auto from battery / cells")
 
-        pick_form.addRow("Motor", self.motor_combo)
-        pick_form.addRow("ESC", self.esc_combo)
-        pick_form.addRow("Propeller", self.prop_combo)
-        pick_form.addRow("Battery", self.batt_combo)
+        pick_form.addRow("Motor", self._with_browse(self.motor_combo, "motor", "main"))
+        pick_form.addRow("ESC", self._with_browse(self.esc_combo, "esc", "main"))
+        pick_form.addRow("Propeller", self._with_browse(self.prop_combo, "propeller", "main"))
+        pick_form.addRow("Battery", self._with_browse(self.batt_combo, "battery", "main"))
 
         power_row = QHBoxLayout()
         power_row.addWidget(QLabel("Cells [S]:"))
@@ -304,24 +419,33 @@ class PropulsionBuilderWidget(QWidget):
         )
         p_layout = QVBoxLayout(self.pusher_box)
         p_layout.setContentsMargins(8, 6, 8, 6)
+        p_hdr = QHBoxLayout()
         p_title = QLabel("Pusher propulsion (fixed-wing / VTOL cruise)")
         p_title.setStyleSheet(f"color: {theme.CYAN}; font-weight: 600; border: none;")
-        p_layout.addWidget(p_title)
+        p_hdr.addWidget(p_title)
+        p_hdr.addStretch(1)
+        p_browse = QPushButton("Browse Pusher...")
+        p_browse.setCursor(Qt.CursorShape.PointingHandCursor)
+        p_browse.clicked.connect(lambda: self.open_catalog_browser("bench_combo", target="pusher"))
+        p_hdr.addWidget(p_browse)
+        p_layout.addLayout(p_hdr)
         p_form = QFormLayout()
         self.pusher_motor = _searchable_combo(self._catalog.list(category="motor"))
         self.pusher_esc = _searchable_combo(self._catalog.list(category="esc"))
         self.pusher_prop = _searchable_combo(self._catalog.list(category="propeller"))
         self.pusher_count = QLineEdit()
         self.pusher_count.setPlaceholderText("1")
-        p_form.addRow("Pusher motor", self.pusher_motor)
-        p_form.addRow("Pusher ESC", self.pusher_esc)
-        p_form.addRow("Pusher propeller", self.pusher_prop)
+        p_form.addRow("Pusher motor", self._with_browse(self.pusher_motor, "motor", "pusher"))
+        p_form.addRow("Pusher ESC", self._with_browse(self.pusher_esc, "esc", "pusher"))
+        p_form.addRow(
+            "Pusher propeller", self._with_browse(self.pusher_prop, "propeller", "pusher")
+        )
         p_form.addRow("Pusher count", self.pusher_count)
         p_layout.addLayout(p_form)
         self.pusher_box.setVisible(False)
         root.addWidget(self.pusher_box)
 
-        # Live preview card
+        # Live preview card with solver tier badge, 4 KPI tiles, detail summary, and warnings
         self.preview_card = QFrame()
         self.preview_card.setStyleSheet(
             f"QFrame {{ background: {theme.BG_SURFACE_ALT}; "
@@ -329,11 +453,41 @@ class PropulsionBuilderWidget(QWidget):
         )
         card_layout = QVBoxLayout(self.preview_card)
         card_layout.setContentsMargins(10, 8, 10, 8)
-        card_layout.setSpacing(4)
+        card_layout.setSpacing(6)
+
+        tier_row = QHBoxLayout()
+        tier_row.setSpacing(8)
+        self.tier_badge = QLabel()
+        badge_text, badge_css = _tier_pill_style(None)
+        self.tier_badge.setText(badge_text)
+        self.tier_badge.setStyleSheet(badge_css)
+        tier_row.addWidget(self.tier_badge)
+        self.voltage_badge = QLabel("")
+        self.voltage_badge.setStyleSheet(
+            f"color: {theme.TEXT_SECONDARY}; font-size: 11px; border: none;"
+        )
+        tier_row.addWidget(self.voltage_badge)
+        tier_row.addStretch(1)
+        card_layout.addLayout(tier_row)
+
+        self._kpi_widget = QWidget()
+        self._kpi_widget.setStyleSheet("background: transparent; border: none;")
+        kpi_row = QHBoxLayout(self._kpi_widget)
+        kpi_row.setContentsMargins(0, 0, 0, 0)
+        kpi_row.setSpacing(6)
+        t1, self.kpi_thrust = _metric_tile("Max Thrust", theme.TEXT_PRIMARY)
+        t2, self.kpi_twr = _metric_tile("TWR / Hover", theme.CYAN)
+        t3, self.kpi_current = _metric_tile("Peak Current", "#a78bfa")
+        t4, self.kpi_mass = _metric_tile("Hardware Mass", theme.STATUS_PASS_TEXT)
+        for tile in (t1, t2, t3, t4):
+            kpi_row.addWidget(tile, 1)
+        self._kpi_widget.setVisible(False)
+        card_layout.addWidget(self._kpi_widget)
+
         self.preview_label = QLabel("No catalog components selected.")
         self.preview_label.setWordWrap(True)
         self.preview_label.setStyleSheet(
-            f"color: {theme.TEXT_PRIMARY}; font-size: 12px; border: none;"
+            f"color: {theme.TEXT_SECONDARY}; font-size: 11px; border: none;"
         )
         self.warning_label = QLabel()
         self.warning_label.setWordWrap(True)
@@ -378,6 +532,131 @@ class PropulsionBuilderWidget(QWidget):
         for edit in (self.cells_edit, self.voltage_edit, self.pusher_count):
             edit.textChanged.connect(self._on_changed)
 
+    def _with_browse(self, combo: QComboBox, category: str, target: str) -> QWidget:
+        wrap = QWidget()
+        row = QHBoxLayout(wrap)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        row.addWidget(combo, 1)
+        btn = QPushButton("...")
+        btn.setFixedWidth(30)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setToolTip(f"Browse {category}s in searchable spec table")
+        btn.clicked.connect(
+            lambda _c=False, cat=category, tgt=target: self.open_catalog_browser(cat, target=tgt)
+        )
+        row.addWidget(btn)
+        return wrap
+
+    def _on_combo_picked(self, index: int) -> None:
+        if self._suppress:
+            return
+        combo_id = self.combo_picker.itemData(index)
+        if combo_id:
+            self.apply_bench_combo(str(combo_id), target="main")
+
+    def apply_bench_combo(self, combo_id: str, *, target: str = "main") -> bool:
+        """Apply a published bench_combo to main or pusher propulsion fields."""
+        combo = self._catalog.get(combo_id, category="bench_combo")
+        if not isinstance(combo, BenchComboSpec):
+            return False
+        self._suppress = True
+        try:
+            if target == "pusher":
+                _select_id(self.pusher_motor, combo.motor_id)
+                _select_id(self.pusher_prop, combo.propeller_id)
+                if combo.esc_id is not None:
+                    _select_id(self.pusher_esc, combo.esc_id)
+                self.pusher_box.setVisible(True)
+                has_pack = bool(
+                    _combo_id(self.batt_combo)
+                    or self.cells_edit.text().strip()
+                    or self.voltage_edit.text().strip()
+                )
+                if not has_pack:
+                    power = resolve_combo_power(self._catalog, combo, None)
+                    self.cells_edit.setText(
+                        "" if power["battery_cells"] is None else str(power["battery_cells"])
+                    )
+                    self.voltage_edit.setText(
+                        "" if power["voltage_v"] is None else f"{power['voltage_v']:g}"
+                    )
+            else:
+                _select_id(self.motor_combo, combo.motor_id)
+                _select_id(self.prop_combo, combo.propeller_id)
+                if combo.esc_id is not None:
+                    _select_id(self.esc_combo, combo.esc_id)
+                power = resolve_combo_power(self._catalog, combo, _combo_id(self.batt_combo))
+                if not power["keep_battery"]:
+                    _select_id(self.batt_combo, None)
+                    self.cells_edit.setText(
+                        "" if power["battery_cells"] is None else str(power["battery_cells"])
+                    )
+                    self.voltage_edit.setText(
+                        "" if power["voltage_v"] is None else f"{power['voltage_v']:g}"
+                    )
+        finally:
+            self._suppress = False
+        self._recompute()
+        self.changed.emit()
+        return True
+
+    def open_catalog_browser(
+        self, category: str = "bench_combo", *, target: str = "main"
+    ) -> None:
+        """Open the searchable, sortable CatalogBrowserDialog and apply any accepted pick."""
+        comp = self.components_dict()
+        pusher = self.pusher_dict()
+        src = pusher if target == "pusher" else comp
+        cells = comp.get("battery_cells")
+        volt = comp.get("voltage_v")
+
+        def _do_import_and_reload() -> Catalog:
+            dlg_imp = ImportPartDialog(self._catalog, self)
+            if dlg_imp.exec() == QDialog.DialogCode.Accepted:
+                self.reload_catalog()
+            return self._catalog
+
+        dlg = CatalogBrowserDialog(
+            self._catalog,
+            initial_category=category,
+            target=target,
+            vehicle_type=self._vehicle_type,
+            current_motor=src.get("motor"),
+            current_esc=src.get("esc"),
+            current_prop=src.get("propeller"),
+            current_battery=comp.get("battery"),
+            current_cells=cells if isinstance(cells, int) else None,
+            current_voltage_v=volt if isinstance(volt, float) else None,
+            on_import=_do_import_and_reload,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected_entry is None:
+            return
+        cat = dlg.selected_category
+        entry = dlg.selected_entry
+        if cat == "bench_combo":
+            self.apply_bench_combo(entry.id, target=target)
+            return
+        target_map = (
+            {
+                "motor": self.pusher_motor,
+                "esc": self.pusher_esc,
+                "propeller": self.pusher_prop,
+            }
+            if target == "pusher"
+            else {
+                "motor": self.motor_combo,
+                "esc": self.esc_combo,
+                "propeller": self.prop_combo,
+                "battery": self.batt_combo,
+            }
+        )
+        combo = target_map.get(cat or "")
+        if combo is not None:
+            _select_id(combo, entry.id)
+            self._on_changed()
+
     def reload_catalog(self, extra_paths: list[Path] | None = None) -> None:
         if extra_paths is not None:
             self._extra_catalogs = list(extra_paths)
@@ -385,6 +664,7 @@ class PropulsionBuilderWidget(QWidget):
             self._catalog = load_catalog(self._extra_catalogs)
         except CatalogError:
             self._catalog = load_catalog()
+        _populate_combo_picker(self.combo_picker, self._catalog)
         _populate_combo(self.motor_combo, self._catalog.list(category="motor"))
         _populate_combo(self.esc_combo, self._catalog.list(category="esc"))
         _populate_combo(self.prop_combo, self._catalog.list(category="propeller"))
@@ -519,12 +799,63 @@ class PropulsionBuilderWidget(QWidget):
             bits.append(f"Propulsion + pack: {sol.propulsion_mass_kg:.2f} kg")
         return "  ·  ".join(bits)
 
+    def _update_preview_kpis(self, sol: PropulsionSolution | None) -> None:
+        tier = sol.tier if sol is not None else None
+        badge_text, badge_css = _tier_pill_style(tier)
+        self.tier_badge.setText(badge_text)
+        self.tier_badge.setStyleSheet(badge_css)
+        if sol is None:
+            self.voltage_badge.setText("")
+            self._kpi_widget.setVisible(False)
+            return
+        v_bits = []
+        if sol.voltage_v is not None:
+            v_bits.append(f"{sol.voltage_v:.1f} V")
+        if sol.voltage_source:
+            v_bits.append(sol.voltage_source)
+        self.voltage_badge.setText(" · ".join(v_bits))
+
+        if sol.total_max_thrust_n is not None and sol.max_thrust_per_rotor_n is not None:
+            self.kpi_thrust.setText(
+                f"{sol.total_max_thrust_n:.1f} N ({sol.max_thrust_per_rotor_n:.1f}/r)"
+            )
+        else:
+            self.kpi_thrust.setText("—")
+
+        if sol.twr is not None:
+            ht = "—" if sol.hover_throttle is None else f"{sol.hover_throttle:.2f}"
+            self.kpi_twr.setText(f"{sol.twr:.2f} · u≈{ht}")
+        else:
+            self.kpi_twr.setText("Enter mass" if self._mass_kg is None else "—")
+
+        if sol.max_current_per_motor_a is not None:
+            self.kpi_current.setText(f"{sol.max_current_per_motor_a:.1f} A/m")
+        else:
+            self.kpi_current.setText("—")
+
+        if sol.propulsion_mass_kg is not None:
+            self.kpi_mass.setText(f"{sol.propulsion_mass_kg:.2f} kg")
+        else:
+            self.kpi_mass.setText("—")
+        self._kpi_widget.setVisible(True)
+
+    def _sync_combo_picker(self, combo_id: str | None) -> None:
+        self.combo_picker.blockSignals(True)
+        if combo_id:
+            idx = self.combo_picker.findData(combo_id)
+            self.combo_picker.setCurrentIndex(max(idx, 0))
+        else:
+            self.combo_picker.setCurrentIndex(0)
+        self.combo_picker.blockSignals(False)
+
     def _recompute(self) -> None:
         comp = self.components_dict()
         pusher = self.pusher_dict()
         if not comp and not pusher:
             self._solution = None
             self._pusher_solution = None
+            self._update_preview_kpis(None)
+            self._sync_combo_picker(None)
             self.preview_label.setText("No catalog components selected.")
             self.warning_label.setVisible(False)
             self.freeze_btn.setEnabled(False)
@@ -588,6 +919,8 @@ class PropulsionBuilderWidget(QWidget):
                 lines.append(self._format_solution_summary(psol, prefix="Pusher — "))
                 warnings.extend(f"[Pusher] {w}" for w in psol.warnings)
 
+        self._update_preview_kpis(self._solution or self._pusher_solution)
+        self._sync_combo_picker(self._solution.combo_id if self._solution is not None else None)
         self.preview_label.setText(
             "<br>".join(lines) if lines else "No catalog components selected."
         )

@@ -110,3 +110,53 @@ def test_pusher_section_visibility_and_roundtrip(qtbot, tmp_path: Path):
     qtbot.addWidget(form2)
     assert form2.document()["propulsion"]["pusher"]["motor"] == "tmotor_at2820_kv1050"
     assert form2.note.text() == ""
+
+
+def test_bench_combo_quick_pick_populates_fields_and_hits_tier1(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.edits["mass_kg"].setText("1.6")
+    form.edits["propulsion.rotor_count"].setText("4")
+
+    assert form.builder.apply_bench_combo("combo_holybro_2216_kv920_1045_4s")
+    comp = form.builder.components_dict()
+    assert comp["motor"] == "holybro_2216_kv920"
+    assert comp["propeller"] == "holybro_1045"
+    assert comp["esc"] == "holybro_blheli_s_20a"
+    assert comp["battery_cells"] == 4
+    sol = form.builder.solution()
+    assert sol is not None and sol.tier == "catalog_bench"
+    assert "Bench" in form.builder.tier_badge.text()
+    assert "N" in form.builder.kpi_thrust.text()
+
+
+def test_bench_combo_47v_12s_sets_exact_voltage_and_clears_mismatched_battery(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    batt_4s = next(b for b in form.builder._catalog.list(category="battery") if b.cells_s == 4)
+    form.builder.set_components({"battery": batt_4s.id}, None)
+
+    assert form.builder.apply_bench_combo("combo_tmotor_u8_ii_kv100_g28x9.2_12s")
+    comp = form.builder.components_dict()
+    assert "battery" not in comp
+    assert "battery_cells" not in comp
+    assert comp["voltage_v"] == 47.0
+    sol = form.builder.solution()
+    assert sol is not None and sol.tier == "catalog_bench"
+    assert not any("13S" in w for w in sol.warnings)
+
+
+def test_pusher_combo_apply_does_not_overwrite_main_lift_rotors(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.type_combo.setCurrentIndex(form.type_combo.findData("vtol"))
+    form.builder.set_components(
+        {"motor": "tmotor_mn3508_kv580", "propeller": "tmotor_p15x5_cf", "battery_cells": 6},
+        None,
+    )
+
+    assert form.builder.apply_bench_combo("combo_tmotor_at2820_1050_apc_11x7_4s", target="pusher")
+    assert form.builder.components_dict()["motor"] == "tmotor_mn3508_kv580"
+    assert form.builder.components_dict()["battery_cells"] == 6
+    assert form.builder.pusher_dict()["motor"] == "tmotor_at2820_kv1050"
+    assert form.builder.pusher_dict()["propeller"] == "apc_11x7_e"
