@@ -56,28 +56,77 @@ class _Field:
     label: str
     unit: str
     hint: str
+    placeholder: str = "not given"
 
 
 _FIELDS = (
-    _Field("vehicle", "Vehicle name", "", "Names the vehicle; a check file can name it too."),
-    _Field("mass_kg", "Take-off mass", "kg", "With the battery. Gives drag area and force."),
-    _Field("reference_area_m2.front", "Front area", "m²", "Seen from ahead; gives Cd along x."),
-    _Field("reference_area_m2.side", "Side area", "m²", "Seen from the side; gives Cd along y."),
-    _Field("reference_area_m2.top", "Top area", "m²", "Seen from above; for vertical drag."),
-    _Field("propulsion.rotor_count", "Rotors", "", "A whole number."),
+    _Field(
+        "vehicle",
+        "Vehicle name",
+        "",
+        "Names the vehicle; a check file can name it too.",
+        "e.g. quad_x500",
+    ),
+    _Field(
+        "mass_kg",
+        "Take-off mass",
+        "kg",
+        "With the battery. Gives drag area and force.",
+        "e.g. 2.1",
+    ),
+    _Field(
+        "reference_area_m2.front",
+        "Front area",
+        "m²",
+        "Seen from ahead; gives Cd along x.",
+        "e.g. 0.045",
+    ),
+    _Field(
+        "reference_area_m2.side",
+        "Side area",
+        "m²",
+        "Seen from the side; gives Cd along y.",
+        "e.g. 0.05",
+    ),
+    _Field(
+        "reference_area_m2.top",
+        "Top area",
+        "m²",
+        "Seen from above; for vertical drag.",
+        "e.g. 0.11",
+    ),
+    _Field("propulsion.rotor_count", "Rotors", "", "A whole number.", "e.g. 4"),
     _Field(
         "propulsion.prop_diameter_m", "Propeller diameter", "m",
         "Keeps drag samples above two diameters, out of ground effect.",
     ),
-    _Field("wing.area_m2", "Wing area", "m²", "Fixed-wing and VTOL only."),
-    _Field("wing.span_m", "Wing span", "m", "Fixed-wing and VTOL only."),
+    _Field("wing.area_m2", "Wing area", "m²", "Fixed-wing and VTOL only.", "e.g. 0.42"),
+    _Field("wing.span_m", "Wing span", "m", "Fixed-wing and VTOL only.", "e.g. 1.8"),
     _Field(
         "propulsion.torque_to_thrust_m", "Torque per thrust", "m",
         "Rotor torque divided by its thrust; gives the yaw model.",
     ),
-    _Field("inertia_kg_m2.xx", "Inertia xx", "kg·m²", "About the forward axis, at the CoM."),
-    _Field("inertia_kg_m2.yy", "Inertia yy", "kg·m²", "About the right axis, at the CoM."),
-    _Field("inertia_kg_m2.zz", "Inertia zz", "kg·m²", "About the down axis, at the CoM."),
+    _Field(
+        "inertia_kg_m2.xx",
+        "Inertia xx",
+        "kg·m²",
+        "About the forward axis, at the CoM.",
+        "e.g. 0.021",
+    ),
+    _Field(
+        "inertia_kg_m2.yy",
+        "Inertia yy",
+        "kg·m²",
+        "About the right axis, at the CoM.",
+        "e.g. 0.022",
+    ),
+    _Field(
+        "inertia_kg_m2.zz",
+        "Inertia zz",
+        "kg·m²",
+        "About the down axis, at the CoM.",
+        "e.g. 0.040",
+    ),
 )
 _ORDER = (
     "vehicle",
@@ -181,12 +230,21 @@ class VehicleFileForm(QDialog):
         self.resize(700, 760)
 
         outer = QVBoxLayout(self)
+        intro_box = QFrame()
+        intro_box.setStyleSheet(
+            f"QFrame {{ background-color: {theme.BG_SURFACE_ALT}; "
+            f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 6px; }}"
+        )
+        intro_lay = QVBoxLayout(intro_box)
+        intro_lay.setContentsMargins(10, 8, 10, 8)
         intro = QLabel(
-            "Physical data the log does not hold. Every field is optional: leave one empty "
-            "and the results that need it say so."
+            "Physical data the PX4 log does not hold. Every field is optional — fill only what "
+            "your analysis needs; blank fields are skipped gracefully and noted in results."
         )
         intro.setWordWrap(True)
-        outer.addWidget(intro)
+        intro.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 12px; border: none;")
+        intro_lay.addWidget(intro)
+        outer.addWidget(intro_box)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -198,7 +256,14 @@ class VehicleFileForm(QDialog):
         outer.addWidget(scroll, 1)
 
         general = QGroupBox("Vehicle")
-        form = QFormLayout(general)
+        gen_lay = QVBoxLayout(general)
+        gen_lay.addWidget(
+            self._section_hint(
+                "Identifies the airframe and sets take-off mass (with battery) for drag force, "
+                "hover TWR, and model scaling."
+            )
+        )
+        form = QFormLayout()
         self._add_fields(form, "vehicle")
         self.type_combo = QComboBox()
         self.type_combo.addItem("(not given)", None)
@@ -208,22 +273,17 @@ class VehicleFileForm(QDialog):
         self.type_combo.currentIndexChanged.connect(self._changed)
         form.addRow("Type", self.type_combo)
         self._add_fields(form, "mass_kg")
+        gen_lay.addLayout(form)
         layout.addWidget(general)
-
-        areas = QGroupBox("Reference areas")
-        form = QFormLayout(areas)
-        self._add_fields(
-            form, "reference_area_m2.front", "reference_area_m2.side", "reference_area_m2.top"
-        )
-        layout.addWidget(areas)
-
-        inertia = QGroupBox("Inertia")
-        form = QFormLayout(inertia)
-        self._add_fields(form, "inertia_kg_m2.xx", "inertia_kg_m2.yy", "inertia_kg_m2.zz")
-        layout.addWidget(inertia)
 
         propulsion = QGroupBox("Propulsion")
         prop_layout = QVBoxLayout(propulsion)
+        prop_layout.addWidget(
+            self._section_hint(
+                "Pick COTS hardware below to auto-derive diameter, thrust curve, and yaw "
+                "torque-per-thrust (κ), or enter bench measurements manually."
+            )
+        )
         self.builder = PropulsionBuilderWidget()
         self.builder.changed.connect(self._changed)
         self.builder.freeze_requested.connect(self.freeze_derived_values)
@@ -270,14 +330,56 @@ class VehicleFileForm(QDialog):
         rotor_buttons.addWidget(self.remove_rotor)
         rotor_buttons.addStretch(1)
         positions_box = QVBoxLayout()
+        positions_box.addWidget(
+            self._section_hint(
+                "PX4 FRD body frame from CoM (CA_ROTORn order): +x forward, +y right."
+            )
+        )
         positions_box.addWidget(self.positions)
         positions_box.addLayout(rotor_buttons)
         form.addRow("Rotor positions", positions_box)
         layout.addWidget(propulsion)
 
+        areas = QGroupBox("Reference areas")
+        areas_lay = QVBoxLayout(areas)
+        areas_lay.addWidget(
+            self._section_hint(
+                "Projected body cross-sections used to convert drag force into drag "
+                "coefficients (Cd)."
+            )
+        )
+        form = QFormLayout()
+        self._add_fields(
+            form, "reference_area_m2.front", "reference_area_m2.side", "reference_area_m2.top"
+        )
+        areas_lay.addLayout(form)
+        layout.addWidget(areas)
+
+        inertia = QGroupBox("Inertia")
+        inertia_lay = QVBoxLayout(inertia)
+        inertia_lay.addWidget(
+            self._section_hint(
+                "Principal moments of inertia at the CoM — required for physical rate-loop "
+                "model identification and simulator export."
+            )
+        )
+        form = QFormLayout()
+        self._add_fields(form, "inertia_kg_m2.xx", "inertia_kg_m2.yy", "inertia_kg_m2.zz")
+        inertia_lay.addLayout(form)
+        layout.addWidget(inertia)
+
         wing = QGroupBox("Wing")
-        form = QFormLayout(wing)
+        wing_lay = QVBoxLayout(wing)
+        wing_lay.addWidget(
+            self._section_hint(
+                "Fixed-wing and VTOL aerodynamic reference geometry for lift/drag and cruise "
+                "analysis."
+            )
+        )
+        form = QFormLayout()
         self._add_fields(form, "wing.area_m2", "wing.span_m")
+        wing_lay.addLayout(form)
+        self.wing_box = wing
         layout.addWidget(wing)
 
         # Manual edits on frozen fields clear their catalog provenance so user values win
@@ -316,6 +418,13 @@ class VehicleFileForm(QDialog):
             self._show_title()
             self._changed()
 
+    @staticmethod
+    def _section_hint(text: str) -> QLabel:
+        lbl = QLabel(text)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 11px;")
+        return lbl
+
     def _add_fields(self, form: QFormLayout, *keys: str) -> None:
         for key in keys:
             self._add_edit(form, next(f for f in _FIELDS if f.key == key))
@@ -324,7 +433,7 @@ class VehicleFileForm(QDialog):
         edit = QLineEdit()
         edit.setObjectName(spec.key)
         edit.setToolTip(spec.hint)
-        edit.setPlaceholderText("not given")
+        edit.setPlaceholderText(spec.placeholder)
         edit.textChanged.connect(self._changed)
         self.edits[spec.key] = edit
         label = f"{spec.label} [{spec.unit}]" if spec.unit else spec.label
@@ -500,6 +609,10 @@ class VehicleFileForm(QDialog):
 
     def _changed(self, *_args) -> None:
         self._sync_builder_context()
+        has_wing_val = bool(
+            self.edits["wing.area_m2"].text().strip() or self.edits["wing.span_m"].text().strip()
+        )
+        self.wing_box.setVisible(self.type_combo.currentData() != "multicopter" or has_wing_val)
         problems = self.problems()
         for key, edit in self.edits.items():
             edit.setStyleSheet(_BAD if key in problems else "")

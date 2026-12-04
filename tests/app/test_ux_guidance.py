@@ -12,6 +12,7 @@ from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.main_window import MainWindow
 from spectra_flight.app.signal_browser import SignalBrowser
 from spectra_flight.app.timeline import TimelineWidget
+from spectra_flight.app.vehicle_form import VehicleFileForm
 from spectra_flight.app.welcome_view import WelcomeView
 from spectra_flight.app.window_help import DOCS_BASE_URL, QuickGuideDialog
 from tests.app.test_modern_ui import _sample_results
@@ -134,3 +135,32 @@ def test_toolbar_has_vehicle_action_and_header_chips_have_menus_and_tooltips(
 
     mdl_menu = win._build_model_chip_menu()
     assert len([a for a in mdl_menu.actions() if not a.isSeparator()]) == 3
+
+
+def test_vehicle_form_smart_wing_visibility_and_guidance_labels(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.show()
+
+    # Untyped form keeps Wing visible
+    assert form.wing_box.isVisibleTo(form)
+
+    # Selecting multicopter with empty wing fields hides Wing
+    form.type_combo.setCurrentIndex(form.type_combo.findData("multicopter"))
+    assert not form.wing_box.isVisibleTo(form)
+
+    # Selecting fixed_wing or vtol shows Wing
+    form.type_combo.setCurrentIndex(form.type_combo.findData("fixed_wing"))
+    assert form.wing_box.isVisibleTo(form)
+    form.type_combo.setCurrentIndex(form.type_combo.findData("vtol"))
+    assert form.wing_box.isVisibleTo(form)
+
+    # Multicopter with non-empty wing value keeps Wing visible so user can see/clear it
+    form.edits["wing.span_m"].setText("1.8")
+    form.type_combo.setCurrentIndex(form.type_combo.findData("multicopter"))
+    assert form.wing_box.isVisibleTo(form)
+
+    # Guidance text and FRD rotor hint are present
+    all_text = " ".join(lbl.text() for lbl in form.findChildren(QLabel))
+    assert "CA_ROTOR" in all_text
+    assert "drag" in all_text.lower()
