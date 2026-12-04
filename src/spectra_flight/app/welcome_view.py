@@ -65,22 +65,24 @@ class WelcomeView(QWidget):
     log_selected = QtSignal(str)
     diff_requested = QtSignal()
     identify_requested = QtSignal()
+    vehicle_requested = QtSignal()
+    guide_requested = QtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._drag_active = False
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(32, 28, 32, 28)
+        outer.setContentsMargins(32, 24, 32, 24)
         outer.addStretch(1)
 
         # Centered hero container
         container = QWidget()
-        container.setMaximumWidth(660)
+        container.setMaximumWidth(740)
         container.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         col = QVBoxLayout(container)
         col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(18)
+        col.setSpacing(16)
 
         # ── Brand header ─────────────────────────────────────────────────
         brand_row = QHBoxLayout()
@@ -178,10 +180,73 @@ class WelcomeView(QWidget):
         self.identify_button.clicked.connect(self.identify_requested)
         btn_row.addWidget(self.identify_button)
 
+        self.vehicle_button = QPushButton("  Vehicle & Propulsion")
+        self.vehicle_button.setIcon(icons.icon("vehicle", theme.TEXT_SECONDARY, 16))
+        self.vehicle_button.setIconSize(QSize(16, 16))
+        self.vehicle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.vehicle_button.setMinimumHeight(38)
+        self.vehicle_button.setToolTip(
+            "Configure airframe mass, COTS propulsion hardware, and geometry"
+        )
+        self.vehicle_button.clicked.connect(self.vehicle_requested)
+        btn_row.addWidget(self.vehicle_button)
+
         btn_row.addStretch(1)
         drop_lay.addSpacing(4)
         drop_lay.addLayout(btn_row)
         col.addWidget(self._drop_card)
+
+        # ── Compact 3-step workflow strip ────────────────────────────────
+        steps_row = QHBoxLayout()
+        steps_row.setSpacing(10)
+        for num, heading, desc in (
+            (
+                "1",
+                "Open Log",
+                "Drop a PX4 .ulg or press Ctrl+O for instant health, tuning & crash checks.",
+            ),
+            (
+                "2",
+                "Inspect & Zoom",
+                "Click findings to jump to windows; drag the timeline or double-click signals.",
+            ),
+            (
+                "3",
+                "Add Vehicle Data",
+                "Pick mass & COTS propulsion once to unlock drag, hover TWR, yaw κ & model export.",
+            ),
+        ):
+            step_card = QFrame()
+            step_card.setStyleSheet(
+                f"QFrame {{ background-color: {theme.BG_SURFACE}; "
+                f"border: 1px solid {theme.BORDER_SUBTLE}; border-radius: 10px; }}"
+            )
+            s_lay = QVBoxLayout(step_card)
+            s_lay.setContentsMargins(12, 10, 12, 10)
+            s_lay.setSpacing(4)
+            s_hdr = QHBoxLayout()
+            s_hdr.setSpacing(6)
+            num_pill = QLabel(num)
+            num_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            num_pill.setFixedSize(18, 18)
+            num_pill.setStyleSheet(
+                f"background-color: {theme.ACCENT_SOFT}; color: {theme.ACCENT_HOVER}; "
+                f"border: 1px solid {theme.ACCENT_BORDER}; border-radius: 9px; "
+                "font-size: 10px; font-weight: 700;"
+            )
+            s_hdr.addWidget(num_pill)
+            h_lbl = QLabel(heading)
+            h_lbl.setStyleSheet(
+                f"color: {theme.TEXT_PRIMARY}; font-size: 12px; font-weight: 600; border: none;"
+            )
+            s_hdr.addWidget(h_lbl, 1)
+            s_lay.addLayout(s_hdr)
+            d_lbl = QLabel(desc)
+            d_lbl.setWordWrap(True)
+            d_lbl.setStyleSheet(f"color: {theme.TEXT_SECONDARY}; font-size: 11px; border: none;")
+            s_lay.addWidget(d_lbl)
+            steps_row.addWidget(step_card, 1)
+        col.addLayout(steps_row)
 
         # ── Recent flights card ──────────────────────────────────────────
         self._recent_card = QFrame()
@@ -230,6 +295,18 @@ class WelcomeView(QWidget):
                 "padding: 3px 10px; font-size: 11px;"
             )
             pills.addWidget(badge)
+        self.guide_button = QPushButton("Quick Guide & Shortcuts")
+        self.guide_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.guide_button.setToolTip("Open offline workflow & keyboard shortcuts guide (F1)")
+        self.guide_button.setStyleSheet(
+            f"QPushButton {{ background-color: {theme.BG_ELEVATED}; color: {theme.CYAN}; "
+            f"border: 1px solid {theme.BORDER_DEFAULT}; border-radius: 10px; "
+            "padding: 3px 11px; font-size: 11px; font-weight: 600; }"
+            f"QPushButton:hover {{ background-color: {theme.BG_HOVER}; "
+            f"border-color: {theme.ACCENT_BORDER}; color: {theme.TEXT_PRIMARY}; }}"
+        )
+        self.guide_button.clicked.connect(self.guide_requested)
+        pills.addWidget(self.guide_button)
         pills.addStretch(1)
         col.addLayout(pills)
 

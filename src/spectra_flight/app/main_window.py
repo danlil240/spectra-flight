@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QProgressBar,
     QSplitter,
     QStackedWidget,
@@ -146,15 +147,17 @@ class MainWindow(
         self._wire_docks()
 
         self.findings_panel.finding_selected.connect(self.show_finding)
-        self.flight_header.checks_clicked.connect(self._choose_checks)
-        self.flight_header.vehicle_clicked.connect(self._choose_vehicle)
-        self.flight_header.model_clicked.connect(self._choose_model)
+        self.flight_header.checks_clicked.connect(self._show_checks_menu)
+        self.flight_header.vehicle_clicked.connect(self._show_vehicle_menu)
+        self.flight_header.model_clicked.connect(self._show_model_menu)
         self.finding_banner.fit_whole_flight.connect(self.plot_view.fit_all)
         self.finding_banner.zoom_to_finding.connect(self._zoom_to_active_finding)
         self.welcome_view.open_requested.connect(self._choose_log)
         self.welcome_view.log_selected.connect(self.open_log)
         self.welcome_view.diff_requested.connect(self.open_diff_dialog)
         self.welcome_view.identify_requested.connect(self.open_identify_model_dialog)
+        self.welcome_view.vehicle_requested.connect(self.edit_vehicle_file)
+        self.welcome_view.guide_requested.connect(self.open_quick_guide_dialog)
 
         self.setAcceptDrops(True)
         self.setWindowTitle("spectra-flight")
@@ -202,6 +205,55 @@ class MainWindow(
         self.whole_flight_action.setShortcut(QKeySequence("Ctrl+Home"))
         self.whole_flight_action.triggered.connect(self.plot_view.fit_all)
         view_menu.addAction(self.whole_flight_action)
+
+    # ── Header chip quick-action menus ───────────────────────────────────
+
+    def _build_checks_chip_menu(self) -> QMenu:
+        menu = QMenu(self)
+        choose = menu.addAction("Choose checks file...")
+        choose.triggered.connect(self._choose_checks)
+        reset = menu.addAction("Use built-in defaults")
+        reset.setEnabled(self._checks_path is not None)
+        reset.triggered.connect(lambda: self.set_checks_file(None))
+        return menu
+
+    def _build_vehicle_chip_menu(self) -> QMenu:
+        menu = QMenu(self)
+        edit = menu.addAction("Edit / Create vehicle & propulsion...")
+        edit.triggered.connect(self.edit_vehicle_file)
+        choose = menu.addAction("Choose vehicle file...")
+        choose.triggered.connect(self._choose_vehicle)
+        mass = menu.addAction("Set take-off mass for this log...")
+        mass.setEnabled(self._log_path is not None)
+        mass.triggered.connect(self._choose_log_mass)
+        menu.addSeparator()
+        clear = menu.addAction("Clear vehicle file")
+        clear.setEnabled(self._vehicle_path is not None)
+        clear.triggered.connect(lambda: self.set_vehicle_file(None))
+        return menu
+
+    def _build_model_chip_menu(self) -> QMenu:
+        menu = QMenu(self)
+        choose = menu.addAction("Choose model file...")
+        choose.triggered.connect(self._choose_model)
+        identify = menu.addAction("Identify vehicle model...")
+        identify.triggered.connect(self.open_identify_model_dialog)
+        clear = menu.addAction("Clear model file")
+        clear.setEnabled(self._model_path is not None)
+        clear.triggered.connect(lambda: self.set_model_file(None))
+        return menu
+
+    def _popup_under_chip(self, chip: QWidget, menu: QMenu) -> None:
+        menu.popup(chip.mapToGlobal(chip.rect().bottomLeft()))
+
+    def _show_checks_menu(self) -> None:
+        self._popup_under_chip(self.flight_header._checks_chip, self._build_checks_chip_menu())
+
+    def _show_vehicle_menu(self) -> None:
+        self._popup_under_chip(self.flight_header._vehicle_chip, self._build_vehicle_chip_menu())
+
+    def _show_model_menu(self) -> None:
+        self._popup_under_chip(self.flight_header._model_chip, self._build_model_chip_menu())
 
     # ── Opening a log ────────────────────────────────────────────────────
 

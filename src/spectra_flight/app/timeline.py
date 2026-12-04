@@ -494,11 +494,24 @@ class TimelineWidget(QWidget):
             self._filter_group.addButton(btn)
             bar_row.addWidget(btn)
 
+        self._empty_hint = QLabel(
+            "Flight modes, armed/in-air spans, and PX4 status messages appear here once a log "
+            "is loaded. Click to centre plots; click-and-drag to zoom a time span."
+        )
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint.setWordWrap(True)
+        self._empty_hint.setStyleSheet(
+            f"background-color: {theme.BG_SURFACE}; color: {theme.TEXT_MUTED}; "
+            f"border: 1px dashed {theme.BORDER_SUBTLE}; border-radius: 6px; "
+            "padding: 8px 12px; font-size: 11px;"
+        )
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 4)
         layout.setSpacing(3)
         layout.addWidget(self.strip)
         layout.addWidget(bar)
+        layout.addWidget(self._empty_hint)
         layout.addWidget(self.table, 1)
 
         self.strip.time_selected.connect(self.time_selected)
@@ -507,6 +520,7 @@ class TimelineWidget(QWidget):
         self.table.activated.connect(self._row_chosen)
 
     def set_results(self, results: Results | None) -> None:
+        self._empty_hint.setVisible(results is None)
         self.strip.set_results(results)
         self.model.set_events([] if results is None else results.events)
         self.table.resizeColumnToContents(1)  # "message (warning) x184" must not be cut off

@@ -105,6 +105,18 @@ class SignalBrowser(QWidget):
         self.tree.setUniformRowHeights(True)
         self.tree.setIndentation(16)
 
+        self._empty_hint = QLabel(
+            "Logged ULog topics load lazily here. Filter by topic or field name, then "
+            "double-click or press Enter to overlay a signal on the active plot."
+        )
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint.setWordWrap(True)
+        self._empty_hint.setStyleSheet(
+            f"background-color: {theme.BG_SURFACE}; color: {theme.TEXT_MUTED}; "
+            f"border: 1px dashed {theme.BORDER_SUBTLE}; border-radius: 8px; "
+            "padding: 12px 10px; font-size: 11px;"
+        )
+
         hint = QLabel("Double-click or press Enter to overlay on plot")
         hint.setStyleSheet(f"color: {theme.TEXT_MUTED}; font-size: 11px; padding: 2px 4px;")
 
@@ -112,6 +124,7 @@ class SignalBrowser(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
         layout.addWidget(self.filter_edit)
+        layout.addWidget(self._empty_hint)
         layout.addWidget(self.tree, 1)
         layout.addWidget(hint)
 
@@ -127,6 +140,7 @@ class SignalBrowser(QWidget):
         self._log = log
         if log is None:
             return
+        self._empty_hint.hide()
         for topic, multi_id in sorted(log.logged_topics):
             label = topic if multi_id == 0 else f"{topic}#{multi_id}"
             item = QStandardItem(label)
@@ -142,6 +156,7 @@ class SignalBrowser(QWidget):
         self._model.removeRows(0, self._model.rowCount())
         self._topic_items.clear()
         self._log = None
+        self._empty_hint.show()
 
     def visible_topics(self) -> list[str]:
         """The topic labels the filter currently lets through, in display order."""

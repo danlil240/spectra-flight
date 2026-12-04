@@ -134,14 +134,26 @@ class FlightHeaderBar(QFrame):
         meta_row.addWidget(self.meta_label)
 
         self._checks_chip = self._config_chip("Checks: default")
+        self._checks_chip.setToolTip(
+            "Active regression check thresholds (default built-in or custom YAML). "
+            "Click for options."
+        )
         self._checks_chip.clicked.connect(self.checks_clicked)
         meta_row.addWidget(self._checks_chip)
 
         self._vehicle_chip = self._config_chip("Vehicle: none")
+        self._vehicle_chip.setToolTip(
+            "Vehicle physical parameters & COTS propulsion (unlocks drag, hover TWR, yaw κ, "
+            "and model ID). Click to edit, choose, or clear."
+        )
         self._vehicle_chip.clicked.connect(self.vehicle_clicked)
         meta_row.addWidget(self._vehicle_chip)
 
         self._model_chip = self._config_chip("Model: none")
+        self._model_chip.setToolTip(
+            "Identified physical vehicle model used for validation & simulator export. "
+            "Click for options."
+        )
         self._model_chip.clicked.connect(self.model_clicked)
         meta_row.addWidget(self._model_chip)
 

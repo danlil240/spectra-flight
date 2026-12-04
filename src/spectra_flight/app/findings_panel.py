@@ -239,11 +239,25 @@ class FindingsPanel(QWidget):
         self.tree.setItemDelegateForColumn(1, _LevelBadgeDelegate(self.tree))
         self.tree.selectionModel().currentChanged.connect(self._on_current_changed)
 
+        self._empty_hint = QLabel(
+            "No flight loaded.\n\n"
+            "Open a PX4 .ulg log (Ctrl+O) to run automated health, tuning, crash, and "
+            "aerodynamic checks. Select any finding to plot and highlight its time window."
+        )
+        self._empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_hint.setWordWrap(True)
+        self._empty_hint.setStyleSheet(
+            f"background-color: {theme.BG_SURFACE}; color: {theme.TEXT_MUTED}; "
+            f"border: 1px dashed {theme.BORDER_SUBTLE}; border-radius: 8px; "
+            "padding: 14px 12px; font-size: 12px;"
+        )
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(6)
         layout.addWidget(self._summary_scroll)
         layout.addWidget(self._filter_bar)
+        layout.addWidget(self._empty_hint)
         layout.addWidget(self.tree, 1)
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
@@ -256,6 +270,7 @@ class FindingsPanel(QWidget):
 
     def set_results(self, results: Results) -> None:
         self.clear()
+        self._empty_hint.hide()
         self._fill_summary(results)
         for job in JOBS:
             found = [f for f in results.findings if f.job == job]
@@ -332,6 +347,7 @@ class FindingsPanel(QWidget):
             self._summary_form.removeRow(0)
         self._summary_scroll.hide()
         self._filter_bar.hide()
+        self._empty_hint.show()
         self._active_level = None
         self._level_buttons[None].setChecked(True)
         self.filter_edit.blockSignals(True)

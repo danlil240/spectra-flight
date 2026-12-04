@@ -14,6 +14,7 @@ from PySide6.QtCore import QSettings
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QDialog, QFileDialog, QMenu
 
+from spectra_flight.app import icons, theme
 from spectra_flight.app.vehicle_form import LogMassDialog, VehicleFileForm
 from spectra_flight.engine.results import Results
 from spectra_flight.engine.vehicle_file import VehicleFileError, load_vehicle_file
@@ -49,7 +50,15 @@ class VehicleMixin:
         self.vehicle_action = QAction("&Vehicle file...", self)
         self.vehicle_action.triggered.connect(self._choose_vehicle)
         file_menu.addAction(self.vehicle_action)
-        self.edit_vehicle_action = QAction("&Edit vehicle file...", self)
+        self.edit_vehicle_action = QAction(
+            icons.icon("vehicle", theme.TEXT_SECONDARY, 16),
+            "&Edit vehicle file...",
+            self,
+        )
+        self.edit_vehicle_action.setIconText("Vehicle")
+        self.edit_vehicle_action.setToolTip(
+            "Create or edit vehicle parameters & COTS propulsion hardware"
+        )
         self.edit_vehicle_action.triggered.connect(self.edit_vehicle_file)
         file_menu.addAction(self.edit_vehicle_action)
         self.no_vehicle_action = QAction("&No vehicle file", self)

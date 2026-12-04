@@ -4,11 +4,18 @@ from __future__ import annotations
 
 from PySide6.QtCore import qInstallMessageHandler
 from PySide6.QtGui import QKeySequence
+from PySide6.QtWidgets import QLabel
 
 from spectra_flight.app import icons, plot_panel, theme
 from spectra_flight.app import window_help as help_module
+from spectra_flight.app.findings_panel import FindingsPanel
 from spectra_flight.app.main_window import MainWindow
+from spectra_flight.app.signal_browser import SignalBrowser
+from spectra_flight.app.timeline import TimelineWidget
+from spectra_flight.app.welcome_view import WelcomeView
 from spectra_flight.app.window_help import DOCS_BASE_URL, QuickGuideDialog
+from tests.app.test_modern_ui import _sample_results
+from tests.synth import quad_hover_log
 
 
 def test_new_vector_icons_render(qtbot):
@@ -57,3 +64,73 @@ def test_help_f1_and_toolbar_open_offline_quick_guide(qtbot, tmp_path, monkeypat
     assert isinstance(dlg, QuickGuideDialog)
     assert dlg.isVisible()
     dlg.close()
+
+
+def test_welcome_view_workflow_strip_and_vehicle_guide_signals(qtbot):
+    welcome = WelcomeView()
+    qtbot.addWidget(welcome)
+    welcome.show()
+    seen: list[str] = []
+    welcome.vehicle_requested.connect(lambda: seen.append("vehicle"))
+    welcome.guide_requested.connect(lambda: seen.append("guide"))
+    welcome.vehicle_button.click()
+    welcome.guide_button.click()
+    assert seen == ["vehicle", "guide"]
+    all_text = " ".join(lbl.text() for lbl in welcome.findChildren(QLabel))
+    assert "Open Log" in all_text and "Inspect" in all_text and "Vehicle" in all_text
+
+
+def test_empty_state_hints_toggle_cleanly_on_load_and_clear(qtbot):
+    res = _sample_results()
+    log = quad_hover_log(duration_s=120.0)
+
+    panel = FindingsPanel()
+    qtbot.addWidget(panel)
+    panel.show()
+    assert panel._empty_hint.isVisible()
+    panel.set_results(res)
+    assert not panel._empty_hint.isVisible()
+    panel.clear()
+    assert panel._empty_hint.isVisible()
+
+    tl = TimelineWidget()
+    qtbot.addWidget(tl)
+    tl.show()
+    assert tl._empty_hint.isVisible()
+    tl.set_results(res)
+    assert not tl._empty_hint.isVisible()
+    tl.clear()
+    assert tl._empty_hint.isVisible()
+
+    browser = SignalBrowser(lambda refs, cb: cb())
+    qtbot.addWidget(browser)
+    browser.show()
+    assert browser._empty_hint.isVisible()
+    browser.set_log(log)
+    assert not browser._empty_hint.isVisible()
+    browser.set_log(None)
+    assert browser._empty_hint.isVisible()
+
+
+def test_toolbar_has_vehicle_action_and_header_chips_have_menus_and_tooltips(
+    qtbot, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(plot_panel, "load_spectra", lambda: object())
+    win = MainWindow(cache_root=tmp_path / "cache")
+    qtbot.addWidget(win)
+    assert win.edit_vehicle_action in win.tools_toolbar.actions()
+    assert win.flight_header._vehicle_chip.toolTip()
+    assert win.flight_header._checks_chip.toolTip()
+    assert win.flight_header._model_chip.toolTip()
+
+    veh_menu = win._build_vehicle_chip_menu()
+    veh_labels = [a.text() for a in veh_menu.actions() if not a.isSeparator()]
+    assert any("Edit" in t for t in veh_labels)
+    assert any("Choose" in t for t in veh_labels)
+    assert any("Clear" in t for t in veh_labels)
+
+    chk_menu = win._build_checks_chip_menu()
+    assert len([a for a in chk_menu.actions() if not a.isSeparator()]) == 2
+
+    mdl_menu = win._build_model_chip_menu()
+    assert len([a for a in mdl_menu.actions() if not a.isSeparator()]) == 3

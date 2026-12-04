@@ -41,12 +41,18 @@ class ToolsMixin:
         )
         self.diff_action.setIconText("Compare")
         self.diff_action.setShortcut(QKeySequence("Ctrl+D"))
+        self.diff_action.setToolTip(
+            "Compare two flights: checks, metrics & changed PX4 params (Ctrl+D)"
+        )
         self.diff_action.triggered.connect(self.open_diff_dialog)
 
         self.identify_model_action = QAction(
             icons.icon("model", theme.TEXT_SECONDARY, 16), "&Identify vehicle model...", self
         )
         self.identify_model_action.setIconText("Identify Model")
+        self.identify_model_action.setToolTip(
+            "Fit physical vehicle dynamics model from one or more PX4 logs"
+        )
         self.identify_model_action.triggered.connect(self.open_identify_model_dialog)
 
         self.validate_model_action = QAction("&Validate model...", self)
@@ -56,6 +62,7 @@ class ToolsMixin:
             icons.icon("export", theme.TEXT_SECONDARY, 16), "&Export model to simulator...", self
         )
         self.export_model_action.setIconText("Export Model")
+        self.export_model_action.setToolTip("Export identified model to Gazebo, PX4 SIH, or MATLAB")
         self.export_model_action.triggered.connect(self.open_export_model_dialog)
 
         self.replay_plan_action = QAction(
@@ -79,10 +86,13 @@ class ToolsMixin:
         tools_menu.insertSeparator(anchor)
 
         # Keep the main toolbar concise with the highest-frequency GUI actions.
+        self.open_action.setToolTip("Open a PX4 .ulg flight log (Ctrl+O)")
+        self.export_html_action.setToolTip("Export self-contained HTML flight report (Ctrl+E)")
         toolbar.insertAction(anchor, self.open_action)
         toolbar.insertAction(anchor, self.export_html_action)
         toolbar.insertAction(anchor, self.diff_action)
         toolbar.insertSeparator(anchor)
+        toolbar.insertAction(anchor, self.edit_vehicle_action)
         toolbar.insertAction(anchor, self.identify_model_action)
         toolbar.insertAction(anchor, self.export_model_action)
         toolbar.insertSeparator(anchor)
