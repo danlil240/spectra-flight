@@ -160,3 +160,28 @@ def test_pusher_combo_apply_does_not_overwrite_main_lift_rotors(qtbot):
     assert form.builder.components_dict()["battery_cells"] == 6
     assert form.builder.pusher_dict()["motor"] == "tmotor_at2820_kv1050"
     assert form.builder.pusher_dict()["propeller"] == "apc_11x7_e"
+
+
+def test_fixed_wing_pusher_combo_shows_pusher_kpis_not_partial_specs(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.type_combo.setCurrentIndex(form.type_combo.findData("fixed_wing"))
+
+    assert form.builder.apply_bench_combo("combo_tmotor_at2820_1050_apc_11x7_4s", target="pusher")
+    assert "Bench" in form.builder.tier_badge.text()
+    assert "N" in form.builder.kpi_thrust.text()
+    assert "Partial specs" not in form.builder.preview_label.text()
+    assert "Pusher" in form.builder.preview_label.text()
+
+
+def test_combo_picker_uses_clean_placeholder_and_resyncs_on_index_zero(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    assert form.builder.combo_picker.itemText(0) == ""
+    assert form.builder.combo_picker.lineEdit().placeholderText() != ""
+
+    assert form.builder.apply_bench_combo("combo_holybro_2216_kv920_1045_4s")
+    assert form.builder.combo_picker.currentData() == "combo_holybro_2216_kv920_1045_4s"
+    # Activating index 0 must not leave combo_picker desynced from active bench combo
+    form.builder._on_combo_picked(0)
+    assert form.builder.combo_picker.currentData() == "combo_holybro_2216_kv920_1045_4s"

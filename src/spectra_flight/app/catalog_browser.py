@@ -170,6 +170,27 @@ def _is_overload_warning(text: str) -> bool:
     return "full-throttle" in low and "exceeds" in low
 
 
+def _cells_or_voltage_in_range(
+    cells_min: int | None,
+    cells_max: int | None,
+    cells: int | None,
+    voltage_v: float | None,
+) -> bool | None:
+    if cells_min is None and cells_max is None:
+        return None
+    if cells is not None:
+        lo = cells_min if cells_min is not None else 1
+        hi = cells_max if cells_max is not None else 99
+        return lo <= cells <= hi
+    if voltage_v is not None:
+        if cells_min is not None and voltage_v < cells_min * 3.0:
+            return False
+        if cells_max is not None and voltage_v > cells_max * 4.35:
+            return False
+        return True
+    return None
+
+
 def evaluate_compatibility(
     catalog: Catalog,
     entry: CatalogEntry,
@@ -182,26 +203,38 @@ def evaluate_compatibility(
     solver_cache: dict[tuple, tuple[bool, str]],
 ) -> tuple[bool, str]:
     """Evaluate compatibility of `entry` against the current selection context."""
+    ref_v = (
+        voltage_v
+        if voltage_v is not None
+        else (cells * LIPO_NOMINAL_CELL_V if cells is not None else None)
+    )
+
     if isinstance(entry, MotorSpec):
-        if prop_id and catalog.find_combos(entry.id, prop_id):
-            if cells is None or (
-                (entry.cells_min is None or cells >= entry.cells_min)
-                and (entry.cells_max is None or cells <= entry.cells_max)
+        in_range = _cells_or_voltage_in_range(entry.cells_min, entry.cells_max, cells, voltage_v)
+        if in_range is False:
+            return (False, "⚠ Range")
+        if prop_id:
+            combos = catalog.find_combos(entry.id, prop_id)
+            if combos and (
+                ref_v is None
+                or any(
+                    c.voltage_v > 0 and abs(ref_v - c.voltage_v) / c.voltage_v <= _BENCH_VOLTAGE_TOL
+                    for c in combos
+                )
             ):
                 return (True, "★ Bench")
-        if cells is not None and (entry.cells_min is not None or entry.cells_max is not None):
-            lo = entry.cells_min if entry.cells_min is not None else 1
-            hi = entry.cells_max if entry.cells_max is not None else 99
-            if lo <= cells <= hi:
-                return (True, f"✓ Fits {cells}S")
-            return (False, "⚠ Range")
+        if in_range is True:
+            tag = f"{cells}S" if cells is not None else f"{voltage_v:g}V"
+            return (True, f"✓ Fits {tag}")
         return (True, "")
 
     if isinstance(entry, EscSpec):
-        if cells is not None:
-            if entry.cells_min <= cells <= entry.cells_max:
-                return (True, f"✓ Fits {cells}S")
+        in_range = _cells_or_voltage_in_range(entry.cells_min, entry.cells_max, cells, voltage_v)
+        if in_range is False:
             return (False, "⚠ Range")
+        if in_range is True:
+            tag = f"{cells}S" if cells is not None else f"{voltage_v:g}V"
+            return (True, f"✓ Fits {tag}")
         return (True, "")
 
     if isinstance(entry, BatterySpec):
@@ -231,8 +264,6 @@ def evaluate_compatibility(
     if isinstance(entry, PropellerSpec):
         if not motor_id or catalog.get(motor_id, category="motor") is None:
             return (True, "")
-        if catalog.find_combos(motor_id, entry.id):
-            return (True, "★ Bench")
         valid_esc = esc_id if (esc_id and catalog.get(esc_id, category="esc") is not None) else None
         key = (motor_id, valid_esc, entry.id, cells, voltage_v)
         cached = solver_cache.get(key)
@@ -252,19 +283,20 @@ def evaluate_compatibility(
         except (CatalogError, ValueError):
             res = (True, "")
         else:
-            if any(_is_overload_warning(w) for w in sol.warnings):
+            if sol.tier == "catalog_bench":
+                res = (True, "★ Bench")
+            elif any(_is_overload_warning(w) for w in sol.warnings):
                 res = (False, "⚠ Limit")
-            elif sol.tier in ("catalog_bench", "catalog_derived"):
+            elif sol.tier == "catalog_derived":
                 res = (True, "✓ OK")
+            elif ref_v is None and catalog.find_combos(motor_id, entry.id):
+                res = (True, "★ Bench")
             else:
                 res = (True, "")
         solver_cache[key] = res
         return res
 
     if isinstance(entry, BenchComboSpec):
-        ref_v = voltage_v if voltage_v is not None else (
-            cells * LIPO_NOMINAL_CELL_V if cells is not None else None
-        )
         if ref_v is not None and entry.voltage_v > 0:
             rel = abs(ref_v - entry.voltage_v) / entry.voltage_v
             if rel <= _BENCH_VOLTAGE_TOL:
@@ -574,6 +606,7 @@ class CatalogBrowserDialog(QDialog):
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         table.setAlternatingRowColors(True)
+        table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
         table.setSortingEnabled(True)
         table.horizontalHeader().setStretchLastSection(True)
         return table
@@ -610,6 +643,8 @@ class CatalogBrowserDialog(QDialog):
 
         for idx, cat_key in enumerate(self._categories):
             table = self.tables[cat_key]
+            prev_sort_col = table.horizontalHeader().sortIndicatorSection()
+            prev_sort_order = table.horizontalHeader().sortIndicatorOrder()
             table.setSortingEnabled(False)
             table.setRowCount(0)
 
@@ -633,7 +668,12 @@ class CatalogBrowserDialog(QDialog):
                 )
                 if compat_only and not ok:
                     continue
-                if isinstance(entry, MotorSpec) and not badge and entry.id in bench_motors:
+                if (
+                    isinstance(entry, MotorSpec)
+                    and not badge
+                    and not self._current_prop
+                    and entry.id in bench_motors
+                ):
                     badge = "★ Bench"
                 prio = 0 if badge.startswith("★") else (1 if ok else 2)
                 rows.append((prio, entry, badge))
@@ -650,7 +690,10 @@ class CatalogBrowserDialog(QDialog):
                     table.setItem(r, col, item)
 
             table.resizeColumnsToContents()
+            table.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
             table.setSortingEnabled(True)
+            if prev_sort_col >= 0:
+                table.sortItems(prev_sort_col, prev_sort_order)
             base_title = dict(_TAB_META)[cat_key]
             self.tabs.setTabText(idx, f"{base_title} ({len(rows)})")
         self._update_details()

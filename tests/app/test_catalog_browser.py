@@ -138,3 +138,104 @@ def test_catalog_browser_search_filter_sort_pusher_and_zero_qss_warnings(qtbot):
     finally:
         qInstallMessageHandler(prev)
     assert warnings == []
+
+
+def test_propeller_tab_pins_bench_match_to_row_zero(qtbot):
+    cat = load_catalog()
+    for motor_id, expected_prop_id in (
+        ("kde_2315xf_885", "apc_10x4.5_mr"),
+        ("holybro_2216_kv920", "holybro_1045"),
+    ):
+        dlg = CatalogBrowserDialog(
+            cat,
+            initial_category="propeller",
+            current_motor=motor_id,
+            current_cells=4,
+        )
+        qtbot.addWidget(dlg)
+        prop_table = dlg.tables["propeller"]
+        assert prop_table.rowCount() > 1
+        assert prop_table.item(0, 0).text() == cat.require(expected_prop_id).label
+        assert "Bench" in prop_table.item(0, 6).text()
+
+
+def test_bench_badges_respect_selected_prop_and_active_voltage(qtbot):
+    cat = load_catalog()
+    # Selecting holybro_1045 must not badge unrelated bench motors (e.g. tmotor_mn3508_kv580)
+    dlg = CatalogBrowserDialog(
+        cat,
+        initial_category="motor",
+        current_prop="holybro_1045",
+    )
+    qtbot.addWidget(dlg)
+    motor_table = dlg.tables["motor"]
+    badges = {
+        motor_table.item(r, 0).text(): motor_table.item(r, 6).text()
+        for r in range(motor_table.rowCount())
+    }
+    assert "Bench" in badges[cat.require("holybro_2216_kv920").label]
+    assert "Bench" not in badges[cat.require("tmotor_mn3508_kv580").label]
+
+    # 4S bench prop must NOT show ★ Bench when active voltage is 47.0V (overload)
+    ok, badge = evaluate_compatibility(
+        cat,
+        cat.require("tmotor_p13x4.4_cf"),
+        cells=None,
+        voltage_v=47.0,
+        motor_id="tmotor_mn3508_kv580",
+        esc_id=None,
+        prop_id=None,
+        solver_cache={},
+    )
+    assert ok is False and "Bench" not in badge
+
+
+def test_non_nominal_voltage_filters_incompatible_motors_and_escs():
+    cat = load_catalog()
+    ok_4s_m, badge_4s_m = evaluate_compatibility(
+        cat,
+        cat.require("holybro_2216_kv920"),
+        cells=None,
+        voltage_v=47.0,
+        motor_id=None,
+        esc_id=None,
+        prop_id=None,
+        solver_cache={},
+    )
+    assert ok_4s_m is False and "Range" in badge_4s_m
+
+    ok_12s_m, _ = evaluate_compatibility(
+        cat,
+        cat.require("tmotor_u8_ii_kv100"),
+        cells=None,
+        voltage_v=47.0,
+        motor_id=None,
+        esc_id=None,
+        prop_id=None,
+        solver_cache={},
+    )
+    assert ok_12s_m is True
+
+    ok_4s_e, badge_4s_e = evaluate_compatibility(
+        cat,
+        cat.require("holybro_blheli_s_20a"),
+        cells=None,
+        voltage_v=47.0,
+        motor_id=None,
+        esc_id=None,
+        prop_id=None,
+        solver_cache={},
+    )
+    assert ok_4s_e is False and "Range" in badge_4s_e
+
+    ok_12s_e, _ = evaluate_compatibility(
+        cat,
+        cat.require("tmotor_flame_60a_hv"),
+        cells=None,
+        voltage_v=47.0,
+        motor_id=None,
+        esc_id=None,
+        prop_id=None,
+        solver_cache={},
+    )
+    assert ok_12s_e is True

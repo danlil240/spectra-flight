@@ -84,10 +84,9 @@ def _populate_combo(combo: QComboBox, entries, placeholder: str = "(not selected
 
 def _populate_combo_picker(combo: QComboBox, catalog: Catalog) -> None:
     prev = combo.currentData()
-    placeholder = "(pick a bench-tested combo or browse...)"
     combo.blockSignals(True)
     combo.clear()
-    combo.addItem(placeholder, None)
+    combo.addItem("", None)
     for entry in catalog.list(category="bench_combo"):
         if isinstance(entry, BenchComboSpec):
             combo.addItem(format_combo_choice(catalog, entry), entry.id)
@@ -365,6 +364,9 @@ class PropulsionBuilderWidget(QWidget):
         self.combo_picker.setEditable(True)
         self.combo_picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_picker.setMinimumWidth(220)
+        self.combo_picker.lineEdit().setPlaceholderText(
+            "Pick a bench-tested combo or type to filter..."
+        )
         _populate_combo_picker(self.combo_picker, self._catalog)
         picker_comp = QCompleter(self.combo_picker.model(), self.combo_picker)
         picker_comp.setFilterMode(Qt.MatchFlag.MatchContains)
@@ -554,6 +556,8 @@ class PropulsionBuilderWidget(QWidget):
         combo_id = self.combo_picker.itemData(index)
         if combo_id:
             self.apply_bench_combo(str(combo_id), target="main")
+        else:
+            self._sync_combo_picker(self._solution.combo_id if self._solution is not None else None)
 
     def apply_bench_combo(self, combo_id: str, *, target: str = "main") -> bool:
         """Apply a published bench_combo to main or pusher propulsion fields."""
@@ -865,7 +869,8 @@ class PropulsionBuilderWidget(QWidget):
         warnings: list[str] = []
 
         self._solution = None
-        if comp:
+        has_main_hw = any(k in comp for k in ("motor", "esc", "propeller"))
+        if comp and (has_main_hw or not pusher):
             cells = comp.get("battery_cells")
             volt = comp.get("voltage_v")
             try:
