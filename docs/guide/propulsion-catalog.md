@@ -9,14 +9,32 @@ instead of hand-typing propeller diameters, thrust curves, and torque-to-thrust 
 
 ## Using the catalog in the desktop app (`spectra-flight-app`)
 
-1. Open **File → Edit vehicle file...**.
-2. In the **Propulsion** group, pick your **Motor**, **ESC**, **Propeller**, and **Battery**
-   (or pack cell count `S` / nominal voltage) from the searchable dropdowns.
+1. Open the Vehicle form from the Welcome screen (**Vehicle & Propulsion**), the main toolbar
+   (**Vehicle**), the flight header **`Vehicle:`** chip menu (**Edit / Create vehicle &
+   propulsion...**), or **File → Edit vehicle file...**.
+2. In the **Propulsion** section (right below **Vehicle**):
+   - **One-click bench combos:** Pick any published manufacturer bench setup from the **Bench
+     combo** bar (searchable by brand, model, voltage, or thrust) to auto-populate motor,
+     propeller, ESC (when specified), and pack power—keeping an existing compatible battery within
+     ±15%, or setting nominal cells / exact bench voltage (e.g. `47.0 V` for 12S full-charge bench
+     data) without false cell-range warnings.
+   - **Searchable, sortable Catalog Browser:** Click **Browse Catalog...** (or any row's **`...`**
+     button) to open the tabbed **Propulsion Hardware Catalog** dialog (**Bench Combos**,
+     **Motors**, **ESCs**, **Propellers**, **Batteries**) with multi-token search, role filter
+     chips (`All`, `Multicopter`, `Fixed-Wing`, `VTOL`, `FPV`, `Heavy Lift`), numeric column
+     sorting, and **Compatible with current selection** (filters motors/ESCs/batteries by active
+     cells or voltage bounds, runs physics-solver overload checks on propellers, and pins
+     `★ Bench` matches to the top).
+   - **Spec-rich inline dropdowns:** Every component dropdown displays key specs inline (KV, cell
+     range, max amps, diameter×pitch, capacity, mass) and supports substring typing while ignoring
+     accidental mouse-wheel scroll picking as you scroll the form.
 3. For fixed-wing and VTOL aircraft (`Type = fixed-wing` or `vtol`), a **Pusher propulsion**
-   sub-panel appears automatically.
-4. Watch the live preview card for source tier (**Bench table** vs **Physics solver**),
-   full-throttle thrust, TWR, estimated hover throttle, derived `torque_to_thrust_m` ($\kappa$),
-   full-throttle current draw, propulsion + pack mass subtotal, and compatibility warnings
+   sub-panel appears automatically with its own **Browse Pusher...** / **`...`** buttons (hiding
+   the shared **Batteries** tab and applying picks exclusively to pusher fields without touching
+   main lift rotors).
+4. Watch the live preview card for the solver-tier pill (**Bench Table**, **Physics Solver**, or
+   **Partial Specs**), 4 KPI tiles (**Max Thrust**, **TWR / Hover**, **Peak Current**, **Hardware
+   Mass**), full summary with derived `torque_to_thrust_m` ($\kappa$), and compatibility warnings
    (over-current, out-of-range cell count, transonic tip speed, low TWR).
 5. Save your `vehicle.yaml` declaratively, or click **Freeze derived values** to copy the derived
    numbers into explicit fields and remove catalog ID references (retaining honest provenance in

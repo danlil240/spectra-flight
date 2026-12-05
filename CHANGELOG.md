@@ -10,10 +10,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Fixed a startup crash on PySide6 6.10.2 when adding the Timeline and Signals toggles
   to the View menu. The main window now keeps the original menu alive.
-- Prevented accidental changes when scrolling over vehicle and propulsion selectors.
+- Disabled mouse-wheel scroll picking (`NoWheelComboBox`) on propulsion catalog and vehicle form
+  dropdowns so scrolling the Vehicle form never accidentally changes selected hardware or type.
 
 ### Added
-- Added a searchable propulsion catalog and an offline Quick Guide in the desktop app.
+- **Engineer-first desktop UX & offline guidance (`spectra-flight-app`):**
+  - Offline 3-tab **Quick Guide & Shortcuts** dialog (`Workflow`, `Shortcuts & Controls`,
+    `Vehicle & Propulsion`, plus online docs link), bound to `F1` and the toolbar **Help** button.
+  - Welcome screen 3-step workflow strip, **Vehicle & Propulsion** quick action, and **Quick Guide
+    & Shortcuts** footer button.
+  - Contextual empty-state hints in **Findings**, **Timeline**, and **Signals** panels before a
+    flight log is loaded.
+  - Main toolbar **Vehicle** action, descriptive tooltips across toolbar & header config chips,
+    and quick-action popup menus when clicking the `Checks:`, `Vehicle:`, or `Model:` chips.
+  - Guided **Vehicle File Form** with intro strip, per-section unlock hints, **Propulsion**
+    promoted under **Vehicle**, realistic placeholders, PX4 FRD `CA_ROTORn` coordinate reminder,
+    and smart **Wing** visibility (hidden for multicopters unless populated).
+- **Spec-driven Propulsion Hardware Catalog Picker (`catalog_browser.py`, `propulsion_builder.py`):**
+  - One-click **Bench combo** quick picker with smart power-pack handling (keeps compatible
+    batteries within ±15%, sets nominal cells or exact bench voltage such as `47.0 V` without
+    spurious out-of-range warnings).
+  - Tabbed, searchable, numeric-sortable **Propulsion Hardware Catalog** browser dialog
+    (**Bench Combos**, **Motors**, **ESCs**, **Propellers**, **Batteries**) with role filter chips,
+    cell/voltage-bound and solver-backed compatibility filtering, `★ Bench` pinning, datasheet
+    inspector, and pusher-isolated browsing (**Browse Pusher...**).
+  - Spec-rich searchable inline dropdowns and scannable live preview card with solver-tier pill
+    (**Bench Table** / **Physics Solver** / **Partial Specs**) and 4 KPI tiles (**Max Thrust**,
+    **TWR / Hover**, **Peak Current**, **Hardware Mass**).
 
 ## [0.2.1] - 2026-12-01
 

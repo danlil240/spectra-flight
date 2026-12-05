@@ -25,11 +25,13 @@ headlessly via `spectra-flight` for automated regression gates.
   - **Flight timeline & signal browser docks:** modes, VTOL phases, events, and deduplicated log
     messages linked to the plot time range, plus on-demand raw signal overlays and one-click
     hand-off to `spectra-px4`.
-  - **Built-in dialogs for every workflow:** HTML report export (**File → Export HTML report**),
-    two-log flight comparison (**Tools → Compare two flights**), vehicle data form editor
-    (**File → Edit vehicle file**), physical model identification, multi-log validation,
-    simulator export (**Tools → Identify / Validate / Export model**), and closed-loop replay
-    planning & comparison (**Tools → Replay plan / Compare replay**).
+  - **Built-in guidance & dialogs for every workflow:** 3-step welcome workflow cues, empty-state
+    pane hints, offline **Quick Guide & Shortcuts** (`F1`), clickable header config chips
+    (`Checks`, `Vehicle`, `Model`), HTML report export (**File → Export HTML report**), two-log
+    flight comparison (**Tools → Compare two flights**), guided Vehicle & Propulsion editor
+    (toolbar **Vehicle** / **File → Edit vehicle file**), physical model identification, multi-log
+    validation, simulator export (**Tools → Identify / Validate / Export model**), and closed-loop
+    replay planning & comparison (**Tools → Replay plan / Compare replay**).
 - **Flight summary & health** *(all PX4 vehicles)*: duration, distance, max speed/altitude/
   tilt, airspeed & stall margin, battery use across packs, vibration, accelerometer clipping,
   estimator resets, GPS quality, RC/data-link losses, dropouts, and changed parameters.
@@ -48,7 +50,8 @@ headlessly via `spectra-flight` for automated regression gates.
   best-range speeds), axial vertical drag, and fixed-wing glide ratio & parabolic drag polar.
 - **Offline propulsion hardware catalog (`spectra-flight catalog` & Vehicle Form)**: curated
   offline library of standard COTS motors, ESCs, propellers, batteries, and official static bench
-  tables, with a two-tier physics propulsion solver, compatibility checks, honest provenance into
+  tables, with one-click bench combos, a searchable/sortable **Catalog Browser** with compatibility
+  filtering, a two-tier physics propulsion solver with live KPI preview, honest provenance into
   `model.yaml` & exports, and offline APC `.dat` / RCbenchmark-Tyto CSV importers.
 - **Physical vehicle model, validation & export**: identifies multicopter, fixed-wing, and
   unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights; exports to
@@ -85,9 +88,11 @@ Inside the app:
 - **Inspect findings & plots:** select any finding on the left to zoom the Spectra plots to its
   evidence window; use the **Timeline** and **Signals** docks to explore modes, VTOL phases,
   events, and raw topics.
-- **Configure vehicle, checks & model scoring:** use **File → Checks file...**, **File → Edit
-  vehicle file...**, **File → Mass for this log...**, and **File → Model file...** (remembered
-  across sessions and cached per configuration).
+- **Configure vehicle, checks & model scoring:** click the toolbar **Vehicle** button, the
+  header **`Checks:`** / **`Vehicle:`** / **`Model:`** chips, or use **File → Checks file...**,
+  **File → Edit vehicle file...**, **File → Mass for this log...**, and **File → Model file...**
+  (remembered across sessions and cached per configuration). Press `F1` anytime for the offline
+  **Quick Guide & Shortcuts** reference.
 - **Export an offline HTML report:** **File → Export HTML report...** (`Ctrl+E`).
 - **Compare two flights:** **Tools → Compare two flights...** (`Ctrl+D`) to inspect check
   regressions, measure deltas, and changed PX4 parameters, with one-click HTML/JSON export.
@@ -124,7 +129,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Documentation
 
-- **[Interactive Feature Guide (GitHub Pages)](https://danlil240.github.io/spectra-flight/)** — modern searchable walkthrough of every desktop app panel, analysis job, dialog, keyboard shortcut, and CLI command (also reachable from **Help → Documentation** / `F1` inside `spectra-flight-app`)
+- **[Interactive Feature Guide (GitHub Pages)](https://danlil240.github.io/spectra-flight/)** — modern searchable walkthrough of every desktop app panel, analysis job, dialog, keyboard shortcut, and CLI command (also reachable from **Help → Documentation (GitHub Pages)**; press `F1` for the offline **Quick Guide & Shortcuts** dialog)
 - [Getting started & desktop app guide](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/getting-started.md) — install, `SDLOG_PROFILE`, desktop app walkthrough, and headless CLI reference
 - [Check files & CI gates](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/checks-and-ci.md) — YAML format, `when` filters, `min_duration_s`, desktop check selection, and CI gate examples
 - [Crash investigation](https://github.com/danlil240/spectra-flight/blob/main/docs/guide/crash-investigation.md) — onset backtracking, pre-incident timeline, suspects (including fixed-wing stall/pitot), and model counterfactuals

@@ -839,7 +839,7 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html</code></pre></div>
           <div class="wm-toolbar active" data-zone="toolbar">
             <span style="font-weight:700;color:#fff;">spectra-flight</span>
             <span class="wm-cta">Open Log</span>
-            <span>HTML Report</span><span>Compare</span><span>Identify Model</span><span>Export Model</span><span>spectra-px4</span>
+            <span>HTML Report</span><span>Compare</span><span>Vehicle</span><span>Identify Model</span><span>Export Model</span><span>spectra-px4</span>
             <span style="margin-left:auto;">Whole flight · Timeline · Signals · Help</span>
           </div>
           <div class="wm-header wm-zone" data-zone="header">
@@ -890,14 +890,14 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html</code></pre></div>
             </div>
           </div>
           <div class="wm-detail" id="wmDetail">
-            <strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and Help.
+            <strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, <em>Vehicle</em> setup, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and offline <em>Help</em> (<kbd>F1</kbd> Quick Guide).
           </div>
         </div>
 
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">Welcome Screen &amp; Recent Flights <span class="pill pill-accent">Startup</span></div>
-            <p>Drop any <code>.ulg</code> file anywhere on the window (the drop zone lights up on drag-over), launch <strong>Compare Flights</strong> or <strong>Identify Model</strong> directly, or reopen any of your last 6 flights from the remembered <strong>Recent Flights</strong> card.</p>
+            <div class="card-title">Welcome Screen, Workflow Cues &amp; Recent Flights <span class="pill pill-accent">Startup</span></div>
+            <p>Drop any <code>.ulg</code> file anywhere on the window (the drop zone lights up on drag-over), follow the 3-step workflow strip, jump straight into <strong>Compare Flights</strong>, <strong>Identify Model</strong>, <strong>Vehicle &amp; Propulsion</strong>, or the offline <strong>Quick Guide &amp; Shortcuts</strong>, or reopen any of your last 6 flights. Empty Findings, Timeline, and Signals panes also display concise guidance hints until a log loads.</p>
           </div>
           <div class="card">
             <div class="card-title">Background Worker &amp; Smart Cache <span class="pill pill-pass">Fast</span></div>
@@ -1123,7 +1123,7 @@ checks:
         <div class="grid-2">
           <div class="card">
             <div class="card-title">1. Vehicle Data Form &amp; Propulsion Hardware Catalog</div>
-            <p><strong>File → Edit vehicle file...</strong> opens a live-validated form with an offline <strong>Propulsion Hardware Catalog</strong> (standard COTS motors, ESCs, propellers, batteries, and official bench tables) that derives diameter, thrust curves, and <code>torque_to_thrust_m</code> with honest provenance—plus offline APC <code>.dat</code> and RCbenchmark/Tyto CSV importers. Use <strong>File → Mass for this log...</strong> to override take-off mass for a single flight.</p>
+            <p>Click toolbar <strong>Vehicle</strong>, the header <code>Vehicle:</code> chip menu, or <strong>File → Edit vehicle file...</strong> to open a guided, live-validated form with section unlock hints, smart Wing visibility, and an offline <strong>Propulsion Hardware Catalog</strong>. Pick a published <strong>Bench combo</strong> in one click or open the tabbed, searchable/sortable <strong>Catalog Browser</strong> (with role chips, cell/voltage &amp; physics-solver compatibility filters, <code>★ Bench</code> pinning, and pusher-isolated browsing) to preview live KPI tiles (Max Thrust, TWR/Hover, Peak Current, Mass) and derive diameter, thrust curves, and <code>torque_to_thrust_m</code> with honest provenance—plus offline APC <code>.dat</code> and RCbenchmark/Tyto CSV importers.</p>
           </div>
           <div class="card">
             <div class="card-title">2. Identify Vehicle Model</div>
@@ -1168,7 +1168,7 @@ checks:
               <tr><td><kbd>Ctrl+E</kbd></td><td>File → Export HTML report...</td><td>Render standalone offline HTML5 report with vector SVG plots</td></tr>
               <tr><td><kbd>Ctrl+D</kbd></td><td>Tools → Compare two flights...</td><td>Open two-log diff dialog (checks, measures, findings, params)</td></tr>
               <tr><td><kbd>Ctrl+Home</kbd></td><td>View → Whole flight</td><td>Zoom all linked time-axis Spectra plots back to full flight span</td></tr>
-              <tr><td><kbd>F1</kbd></td><td>Help → Documentation</td><td>Open this interactive GitHub Pages feature guide</td></tr>
+              <tr><td><kbd>F1</kbd></td><td>Help → Quick Guide &amp; Shortcuts</td><td>Open offline 3-tab PX4 workflow, shortcuts &amp; vehicle setup guide (with link to online docs)</td></tr>
               <tr><td><kbd>Enter</kbd></td><td>Signals dock</td><td>Overlay the selected raw ULog field onto the active plot</td></tr>
               <tr><td><kbd>Ctrl+Q</kbd></td><td>File → Quit</td><td>Close the desktop application cleanly</td></tr>
             </tbody>
@@ -1192,6 +1192,7 @@ checks:
               <tr><td><code>spectra-flight export MODEL --to sih|gazebo|matlab --out DIR</code></td><td>Export an identified model with provenance manifest to target simulator</td></tr>
               <tr><td><code>spectra-flight replay-plan LOG --target sih|gazebo --out DIR</code></td><td>Extract closed-loop setpoint replay plan (<code>plan.json</code> &amp; <code>controller.params</code>)</td></tr>
               <tr><td><code>spectra-flight compare REAL.ulg SIM.ulg --plan plan.json</code></td><td>Compare real flight response against its closed-loop simulated replay</td></tr>
+              <tr><td><code>spectra-flight catalog list|search|show|solve|import-apc|import-csv</code></td><td>Browse, search, solve, and extend the offline propulsion hardware catalog</td></tr>
             </tbody>
           </table>
         </div>
@@ -1213,8 +1214,8 @@ checks:
   <script>
     // ── Interactive Workspace Blueprint ──────────────────────────────────
     const ZONE_TEXT = {
-      toolbar: "<strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and Help.",
-      header: "<strong>Flight Header &amp; KPI Strip:</strong> Shows filename, overall verdict pill (Failures / Warnings / All Checks Passed), vehicle &amp; firmware metadata, clickable active config chips (<code>Checks</code>, <code>Vehicle</code>, <code>Model</code>), and 4 live KPI cards (Flight Time, Distance, Max Speed, Max Altitude / Min Battery).",
+      toolbar: "<strong>Top Toolbar:</strong> One-click primary <em>Open Log</em> button, HTML Report export, Two-Log Diff, <em>Vehicle</em> setup, Model Identify &amp; Export, <code>spectra-px4</code> hand-off, right-aligned Whole Flight zoom, dock toggles, and offline <em>Help</em> (<kbd>F1</kbd> Quick Guide).",
+      header: "<strong>Flight Header &amp; KPI Strip:</strong> Shows filename, overall verdict pill (Failures / Warnings / All Checks Passed), vehicle &amp; firmware metadata, clickable active config chips with quick-action popup menus (<code>Checks</code>, <code>Vehicle</code>, <code>Model</code>), and 4 live KPI cards (Flight Time, Distance, Max Speed, Max Altitude / Min Battery).",
       findings: "<strong>Mission Summary &amp; Findings Panel:</strong> Scrollable Mission Summary card above a live-searchable findings tree with clickable severity filter chips (All / Fail / Warn / Info / Pass), rounded pill status badges, and right-aligned monospace values &amp; limits.",
       plots: "<strong>Finding Context Banner &amp; GPU Spectra Plots:</strong> Displays the active finding's severity badge, measured value vs. limit, full detail explanation, quick <em>Finding Window</em> / <em>Whole Flight</em> zoom controls, and linked hardware-accelerated Spectra plots in seamless <code>night</code> mode.",
       signals: "<strong>Raw Signal Browser:</strong> Searchable tree of every ULog topic and multi-instance ID. Expanding a topic loads its numeric fields lazily on a background thread; double-click or press Enter to overlay any signal onto the active plot.",

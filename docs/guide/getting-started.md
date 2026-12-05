@@ -60,16 +60,25 @@ large high-rate logs.
 
 ### Main workspace
 
+- **Welcome canvas (startup):** drag-and-drop `.ulg` zone, quick action buttons (**Open Flight
+  Log**, **Compare Flights**, **Identify Model**, **Vehicle & Propulsion**), a concise 3-step
+  workflow strip, remembered **Recent Flights**, and a **Quick Guide & Shortcuts** button.
+- **Flight header bar (top):** filename, verdict pill, live telemetry KPI cards, and clickable
+  configuration chips (**`Checks:`**, **`Vehicle:`**, **`Model:`**) with hover tooltips and
+  quick-action popup menus (edit/create, choose file, set per-log mass, or clear).
 - **Findings panel (left):** grouped by analysis job (`Summary`, `Tuning`, `Crash`, `Commands`,
-  `Drag`, `Model`, `Validation`), with failures first and crash findings in investigation order.
-  Clicking any finding jumps every Spectra plot to its evidence signals and time window.
-- **Plot area (center):** embedded hardware-accelerated Spectra plots with linked time axes,
-  smooth zooming on high-rate logs, highlighted finding windows, and step-response, spectrum,
-  and airspeed-polar views. Press `Ctrl+Home` (**View → Whole flight**) to zoom back out.
+  `Drag`, `Model`, `Validation`), with failures first, live text search, severity filter chips, and
+  an empty-state hint before a log loads. Clicking any finding jumps every Spectra plot to its
+  evidence signals and time window.
+- **Plot area (center):** embedded hardware-accelerated Spectra plots with a finding detail banner,
+  linked time axes, smooth zooming on high-rate logs, highlighted finding windows, and
+  step-response, spectrum, and airspeed-polar views. Press `Ctrl+Home` (**View → Whole flight**) to
+  zoom back out.
 - **Timeline dock (bottom):** flight modes, VTOL hover/transition/cruise phases, events, and
-  deduplicated log messages; clicking or selecting a span moves all plots.
+  deduplicated log messages; clicking centres plots and dragging zooms a time span (shows a
+  guidance hint when empty).
 - **Signals dock (right):** searchable raw ULog signal browser that loads topics lazily on a
-  background thread to overlay any raw field onto the active plot.
+  background thread; double-click or press `Enter` to overlay any raw field onto the active plot.
 
 ### File menu
 
@@ -81,8 +90,11 @@ large high-rate logs.
 - **Checks file...** / **Use default checks** — choose a custom YAML checks file (remembered
   across sessions; results cached per check file).
 - **Vehicle file...** / **Edit vehicle file...** / **No vehicle file** — open or edit your
-  vehicle's physical data YAML in a guided form with live validation (warns before overwriting
-  comments in a hand-written file).
+  vehicle's physical data YAML in a guided form with section unlock hints, realistic examples,
+  smart Wing visibility, a searchable/sortable **Propulsion Hardware Catalog** browser & bench
+  combo quick-picker, and live validation (warns before overwriting comments in a hand-written
+  file). Also one click away from the toolbar **Vehicle** button, Welcome screen, or header
+  **`Vehicle:`** chip.
 - **Mass for this log...** — per-log take-off mass override, remembered per log path.
 - **Model file...** / **No model file** — score every opened log against an identified vehicle
   model, showing the `Validation` job's findings, measured-vs-predicted plots, and crash
@@ -107,6 +119,15 @@ large high-rate logs.
   replay log using `plan.json`.
 - **Open in spectra-px4** — hand the open `.ulg` log off to `spectra-px4` for free-form signal
   exploration.
+- **Vehicle (toolbar)** — jump straight to the Vehicle & Propulsion form editor.
+
+### Help menu
+
+- **Quick Guide & Shortcuts (`F1`, toolbar Help)** — offline 3-tab reference covering the PX4
+  analysis workflow, keyboard/mouse controls, and which vehicle YAML fields unlock each analysis
+  (with a button to open the full online documentation).
+- **Documentation (GitHub Pages)** / **Feature Guides** — jump directly to the searchable online
+  feature guide and individual topic sections.
 
 Results are cached per user (keyed by log file name, size, modification time, check file,
 vehicle file, mass override, model file, and engine version), making reopening a log instant.
