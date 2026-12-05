@@ -14,6 +14,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt
 from PySide6.QtCore import Signal as QtSignal
+from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import (
     QComboBox,
     QCompleter,
@@ -52,8 +53,19 @@ from spectra_flight.engine.catalog import (
 )
 
 
+class NoWheelComboBox(QComboBox):
+    """QComboBox that ignores wheel events so scrolling a form never changes selections."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
+        event.ignore()
+
+
 def _searchable_combo(entries, placeholder: str = "(not selected)") -> QComboBox:
-    combo = QComboBox()
+    combo = NoWheelComboBox()
     combo.setEditable(True)
     combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
     combo.setMinimumWidth(240)
@@ -211,7 +223,7 @@ class ImportPartDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
-        self.kind_combo = QComboBox()
+        self.kind_combo = NoWheelComboBox()
         self.kind_combo.addItem("APC Propeller (.dat)", "apc")
         self.kind_combo.addItem("Thrust-Stand Bench CSV (RCbenchmark / Tyto)", "csv")
         self.kind_combo.currentIndexChanged.connect(self._update_mode)
@@ -360,7 +372,7 @@ class PropulsionBuilderWidget(QWidget):
             f"color: {theme.CYAN}; font-size: 11px; font-weight: 600; border: none;"
         )
         q_row.addWidget(q_lbl)
-        self.combo_picker = QComboBox()
+        self.combo_picker = NoWheelComboBox()
         self.combo_picker.setEditable(True)
         self.combo_picker.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.combo_picker.setMinimumWidth(220)

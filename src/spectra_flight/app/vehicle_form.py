@@ -19,7 +19,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtWidgets import (
     QCheckBox,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
@@ -41,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 from spectra_flight.app import theme
-from spectra_flight.app.propulsion_builder import PropulsionBuilderWidget
+from spectra_flight.app.propulsion_builder import NoWheelComboBox, PropulsionBuilderWidget
 from spectra_flight.engine.catalog import PropulsionSolution
 from spectra_flight.engine.vehicle import VEHICLE_CLASSES
 from spectra_flight.engine.vehicle_file import VehicleFileError, parse_vehicle_file
@@ -265,7 +264,7 @@ class VehicleFileForm(QDialog):
         )
         form = QFormLayout()
         self._add_fields(form, "vehicle")
-        self.type_combo = QComboBox()
+        self.type_combo = NoWheelComboBox()
         self.type_combo.addItem("(not given)", None)
         for kind in VEHICLE_CLASSES:
             if kind != "unknown":

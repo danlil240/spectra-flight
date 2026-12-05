@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import QPoint, QPointF, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtWidgets import QApplication
+
 from spectra_flight.app.vehicle_form import VehicleFileForm
 from spectra_flight.engine.vehicle_file import load_vehicle_file
 
@@ -185,3 +189,36 @@ def test_combo_picker_uses_clean_placeholder_and_resyncs_on_index_zero(qtbot):
     # Activating index 0 must not leave combo_picker desynced from active bench combo
     form.builder._on_combo_picked(0)
     assert form.builder.combo_picker.currentData() == "combo_holybro_2216_kv920_1045_4s"
+
+
+def test_wheel_event_does_not_scroll_pick_catalog_combos(qtbot):
+    form = VehicleFileForm()
+    qtbot.addWidget(form)
+    form.show()
+
+    for combo in (
+        form.type_combo,
+        form.builder.combo_picker,
+        form.builder.motor_combo,
+        form.builder.esc_combo,
+        form.builder.prop_combo,
+        form.builder.batt_combo,
+        form.builder.pusher_motor,
+        form.builder.pusher_esc,
+        form.builder.pusher_prop,
+    ):
+        before = combo.currentIndex()
+        combo.setFocus()
+        ev = QWheelEvent(
+            QPointF(10.0, 10.0),
+            QPointF(10.0, 10.0),
+            QPoint(0, 0),
+            QPoint(0, -120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(combo, ev)
+        assert combo.currentIndex() == before
+        assert not ev.isAccepted()
