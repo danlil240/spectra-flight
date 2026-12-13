@@ -7,7 +7,9 @@ import dataclasses
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from spectra_flight import cli
@@ -47,6 +49,16 @@ def _assert_matlab_balanced(code: str) -> None:
     openers = len(re.findall(r"\b(?:function|if|for|while|switch|try)\b", stripped))
     closers = len(re.findall(r"\bend\b", stripped))
     assert openers == closers, f"unbalanced MATLAB blocks: {openers} openers vs {closers} end"
+
+
+def _eval_statement(code: str, target: str, **names):
+    """Evaluate the generated MATLAB statement `target = ...;` with numpy values for its names."""
+    joined = re.sub(r"\.\.\.[^\n]*\n", " ", code)
+    found = re.search(rf"^{target} = (.*);$", joined, re.MULTILINE)
+    assert found, f"no statement assigns {target}"
+    expr = found.group(1).replace("(:)", "").replace(".*", "*")
+    expr = re.sub(r"\[([^\]]*)\]", lambda m: f"array([{m[1].replace(';', ',')}])", expr)
+    return eval(expr, {"__builtins__": {}, "array": np.array}, names)
 
 
 def _fw_model() -> ModelFile:
@@ -228,6 +240,17 @@ def test_fixed_wing_matlab_export(tmp_path: Path):
     assert "%#codegen" in dyn_m
     assert "(%d states, %d inputs)\\n', mdl, 13, 4" in sim_m
 
+    # The fit's coefficients are positive for damping, so the moment must oppose the rate:
+    # omega_dot = -qbar * damping_per_pa / V * omega at zero alpha and zero surfaces.
+    omega_dot = _eval_statement(
+        dyn_m, "alpha_dot_aero",
+        p=SimpleNamespace(aero=SimpleNamespace(
+            ctrl_eff=np.ones(3), damping_per_pa=np.array([0.04, 0.05, 0.02]), pitch_alpha=-0.08)),
+        qbar=200.0, V_safe=20.0, alpha=0.0, da=0.0, de=0.0, dr=0.0,
+        omega=np.array([0.5, -0.4, 0.3]),
+    )
+    assert omega_dot == pytest.approx([-0.2, 0.2, -0.06])
+
 
 @pytest.mark.parametrize("vtol_type", ("standard", "tiltrotor", "tailsitter"))
 def test_vtol_matlab_export_all_subtypes(monkeypatch, tmp_path: Path, vtol_type: str):
@@ -263,6 +286,16 @@ def test_vtol_matlab_export_all_subtypes(monkeypatch, tmp_path: Path, vtol_type:
     _assert_matlab_balanced(params_m)
     _assert_matlab_balanced(dyn_m)
     _assert_matlab_balanced(sim_m)
+
+    # Cruise rate damping opposes the rate (same sign convention as the fixed-wing export).
+    tau = _eval_statement(
+        dyn_m, "tau_cruise_fw",
+        p=SimpleNamespace(cruise=SimpleNamespace(aero=SimpleNamespace(
+            ctrl_eff=np.ones(3), damping_per_pa=np.array([0.04, 0.05, 0.02]), pitch_alpha=-0.08))),
+        I_fw_diag=np.array([0.1, 0.2, 0.5]), qbar=200.0, V_safe=20.0, alpha=0.0,
+        da=0.0, de=0.0, dr=0.0, omega_fw=np.array([0.5, -0.4, 0.3]),
+    )
+    assert tau == pytest.approx([-0.02, 0.04, -0.03])
 
     assert f"p.vtol_type = '{vtol_type}';" in params_m
     if vtol_type == "tailsitter":
