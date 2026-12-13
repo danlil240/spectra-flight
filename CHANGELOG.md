@@ -5,6 +5,16 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-13
+
+### Fixed
+- Fixed a startup crash on PySide6 6.10.2 when adding the Timeline and Signals toggles
+  to the View menu. The main window now keeps the original menu alive.
+- Prevented accidental changes when scrolling over vehicle and propulsion selectors.
+
+### Added
+- Added a searchable propulsion catalog and an offline Quick Guide in the desktop app.
+
 ## [0.2.1] - 2026-12-01
 
 Modern obsidian dark desktop UI overhaul, usability/layout upgrades, Help menu, and interactive

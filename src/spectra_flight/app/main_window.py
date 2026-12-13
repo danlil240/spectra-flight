@@ -197,14 +197,14 @@ class MainWindow(
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
 
-        view_menu = self.menuBar().addMenu("&View")
+        self.view_menu = self.menuBar().addMenu("&View")
         self.whole_flight_action = QAction(
             icons.icon("fit", theme.TEXT_SECONDARY, 16), "&Whole flight", self
         )
         # Ctrl+Home, not plain Home: Home must keep moving to the first row in the findings tree.
         self.whole_flight_action.setShortcut(QKeySequence("Ctrl+Home"))
         self.whole_flight_action.triggered.connect(self.plot_view.fit_all)
-        view_menu.addAction(self.whole_flight_action)
+        self.view_menu.addAction(self.whole_flight_action)
 
     # ── Header chip quick-action menus ───────────────────────────────────
 

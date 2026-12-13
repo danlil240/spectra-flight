@@ -68,14 +68,13 @@ class DocksMixin:
         self.tools_toolbar.addAction(self.px4_action)
         self.addToolBar(self.tools_toolbar)
 
-        view_menu = next(a.menu() for a in self.menuBar().actions() if a.text() == "&View")
-        view_menu.addSeparator()
+        self.view_menu.addSeparator()
         timeline_toggle = self.timeline_dock.toggleViewAction()
         timeline_toggle.setIcon(icons.icon("timeline", theme.TEXT_SECONDARY, 16))
         signals_toggle = self.signal_browser_dock.toggleViewAction()
         signals_toggle.setIcon(icons.icon("signals", theme.TEXT_SECONDARY, 16))
-        view_menu.addAction(timeline_toggle)
-        view_menu.addAction(signals_toggle)
+        self.view_menu.addAction(timeline_toggle)
+        self.view_menu.addAction(signals_toggle)
         self._update_px4_action()
 
     def _style_toolbar(self) -> None:

@@ -54,6 +54,24 @@ def test_quick_guide_dialog_tabs_docs_button_and_zero_qss_warnings(qtbot, monkey
     assert warnings == []
 
 
+def test_view_menu_keeps_dock_toggles_after_startup(qtbot, tmp_path, monkeypatch):
+    monkeypatch.setattr(plot_panel, "load_spectra", lambda: object())
+    win = MainWindow(cache_root=tmp_path / "cache")
+    qtbot.addWidget(win)
+    win.show()
+
+    assert win.view_menu.menuAction() in win.menuBar().actions()
+    actions = win.view_menu.actions()
+    assert win.whole_flight_action in actions
+    for dock in (win.timeline_dock, win.signal_browser_dock):
+        toggle = dock.toggleViewAction()
+        assert toggle in actions
+        toggle.trigger()
+        assert not dock.isVisible()
+        toggle.trigger()
+        assert dock.isVisible()
+
+
 def test_help_f1_and_toolbar_open_offline_quick_guide(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(plot_panel, "load_spectra", lambda: object())
     win = MainWindow(cache_root=tmp_path / "cache")
