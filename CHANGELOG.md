@@ -5,7 +5,7 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.3] - 2026-12-13
 
 ### Fixed
 - **MATLAB/Simulink export, fixed-wing and VTOL cruise:** the identified rate damping was added
@@ -45,10 +45,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Spec-rich searchable inline dropdowns and scannable live preview card with solver-tier pill
     (**Bench Table** / **Physics Solver** / **Partial Specs**) and 4 KPI tiles (**Max Thrust**,
     **TWR / Hover**, **Peak Current**, **Hardware Mass**).
-
-### Fixed
-- Disabled mouse-wheel scroll picking (`NoWheelComboBox`) on propulsion catalog and vehicle form
-  dropdowns so scrolling the Vehicle form never accidentally changes selected hardware or type.
 
 ## [0.2.1] - 2026-12-01
 
