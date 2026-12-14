@@ -24,9 +24,11 @@ REGIMES = ("aggressive", "climb_descent", "forward", "hover", "other")
 AXES = ("roll", "pitch", "yaw", "thrust", "drag")  # channels x, y, yaw, z, and Task 5's
 
 VALIDATION_FORMAT, VALIDATION_VERSION = "spectra-flight-validation", 1
+VALIDATION_MODES = ("conditional", "strict")
 SCOPES = ("holdout", "new_flight", "in_sample")
 _GRADES = ("A", "B", "C", "none")
 _LOG_KEYS = ("log", "sha256", "scope", "scope_note", "scored_s", "axes", "regimes")
+_LOG_OPTIONAL_KEYS = ("mode", "wind_source", "wind_ne", "nuisance", "horizons")
 
 
 class ValidationError(ValueError):
@@ -57,6 +59,7 @@ class Report:
     axes: dict[str, AxisScore]  # pooled over the logs' windows
     regimes: dict[str, dict[str, AxisScore]]
     scope: str  # "holdout" when every pooled log is holdout or new_flight, else "in_sample"
+    mode: str = "conditional"  # "conditional" | "strict"
 
 
 def validation_path(model_path: Path) -> Path:
@@ -82,6 +85,15 @@ def _scores_dict(axes: Mapping[str, AxisScore], regimes: Mapping[str, Mapping[st
                         for r, v in regimes.items()}}
 
 
+def _log_dict(entry: Mapping) -> dict:
+    out = {**{key: entry[key] for key in _LOG_KEYS[:5]},
+           **_scores_dict(entry["axes"], entry["regimes"])}
+    for key in _LOG_OPTIONAL_KEYS:
+        if key in entry:
+            out[key] = entry[key]
+    return out
+
+
 def write_validation(report: Report, path: Path) -> None:
     """Write the report as JSON in the fixed key order, atomically. Raises OSError when the
     file cannot be written."""
@@ -89,10 +101,9 @@ def write_validation(report: Report, path: Path) -> None:
     data = {"format": VALIDATION_FORMAT, "version": VALIDATION_VERSION,
             "model_sha256": report.model_sha256, "created": report.created,
             "engine_version": report.engine_version, "scope": report.scope,
+            "mode": report.mode,
             **_scores_dict(report.axes, report.regimes),
-            "logs": [{**{key: entry[key] for key in _LOG_KEYS[:5]},
-                      **_scores_dict(entry["axes"], entry["regimes"])}
-                     for entry in report.logs]}
+            "logs": [_log_dict(entry) for entry in report.logs]}
     write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
                       + "\n")
 
@@ -185,14 +196,24 @@ def read_validation(path: Path) -> Report:
         if not isinstance(entry, dict):
             raise read.fail(where, "not an object")
         own_axes, own_regimes = read.scores(entry, where)
-        logs.append({"log": read.get(entry, "log", where, (str,)),
-                     "sha256": read.get(entry, "sha256", where, (str,)),
-                     "scope": read.choice(entry, "scope", where, SCOPES),
-                     "scope_note": read.get(entry, "scope_note", where, (str,)),
-                     "scored_s": float(read.get(entry, "scored_s", where, (int, float))),
-                     "axes": own_axes, "regimes": own_regimes})
+        log_item = {"log": read.get(entry, "log", where, (str,)),
+                    "sha256": read.get(entry, "sha256", where, (str,)),
+                    "scope": read.choice(entry, "scope", where, SCOPES),
+                    "scope_note": read.get(entry, "scope_note", where, (str,)),
+                    "scored_s": float(read.get(entry, "scored_s", where, (int, float))),
+                    "axes": own_axes, "regimes": own_regimes}
+        for opt in _LOG_OPTIONAL_KEYS:
+            if opt in entry:
+                if opt == "mode":
+                    log_item[opt] = read.choice(entry, opt, where, VALIDATION_MODES)
+                else:
+                    log_item[opt] = entry[opt]
+        logs.append(log_item)
+    mode = (read.choice(data, "mode", "", VALIDATION_MODES)
+            if "mode" in data else "conditional")
     return Report(model_sha256=read.get(data, "model_sha256", "", (str,)),
                   created=read.get(data, "created", "", (str,)),
                   engine_version=read.get(data, "engine_version", "", (str,)),
                   logs=logs, axes=axes, regimes=regimes,
-                  scope=read.choice(data, "scope", "", ("holdout", "in_sample")))
+                  scope=read.choice(data, "scope", "", ("holdout", "in_sample")),
+                  mode=mode)

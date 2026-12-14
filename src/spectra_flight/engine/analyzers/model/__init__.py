@@ -42,6 +42,7 @@ import math
 import numpy as np
 
 from ... import topic_map
+from ...air_velocity import resolve_wind
 from ...results import Finding, PlotPanel, PlotSpec
 from ...rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from ...signals import Signal
@@ -87,6 +88,9 @@ CANONICALS = tuple(dict.fromkeys((
     "battery.voltage",
     "hover_thrust",
     "hover_thrust.valid",
+    "wind.north",
+    "wind.east",
+    "air.true_airspeed",
 )))
 
 UNITS = {
@@ -644,7 +648,10 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
             geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
     except GeometryError as error:
         raise NotApplicable(str(error)) from error
-    samples = model_samples(ctx)
+    wind_est = resolve_wind(ctx, allow_drag_fit=True)
+    samples = model_samples(ctx, wind_est.wind_ne)
+    if wind_est.wind_series is not None and wind_est.wind_t is not None:
+        samples = model_samples(ctx, wind_est.at(samples.t))
     fast = ctx.fit == "fast"
     fit_samples, fitted_s, total_s = limited(samples, None if fast else math.inf)
     try:
@@ -667,6 +674,8 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     rates_plot = "model.rates" if any(p.id == "model.rates" for p in out.plots) else None
 
     detail, value = _thrust(ctx, fit, grades, n_rotors, exc, fitted_s, total_s, out)
+    if wind_est.wind_ne is not None:
+        detail = f"{detail} Air velocity uses {wind_est.source} wind."
     out.findings.append(Finding(
         "model.thrust", "model", "info", "Thrust", detail, value, "m/s²", None, None, window,
         refs.get("z", []), "model.thrust" if "z" in refs else None,

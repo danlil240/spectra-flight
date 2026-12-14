@@ -378,6 +378,19 @@ def _build_parser() -> argparse.ArgumentParser:
     check.add_argument("--out", type=Path, help="the validation file to write (JSON; default: "
                        "MODEL.validation.json beside the model)")
     check.add_argument(
+        "--mode",
+        choices=("conditional", "strict"),
+        default="conditional",
+        help="validation mode: conditional (default, allows missing trims/V_ref/drag wind to be "
+             "estimated on the scored flight and reports them) or strict (frozen model parameters, "
+             "no refitting on scored data)",
+    )
+    check.add_argument(
+        "--wind",
+        metavar="NORTH,EAST",
+        help="independent horizontal wind (m/s NED, e.g. '3.0,-1.5') for air-relative velocity",
+    )
+    check.add_argument(
         "--quiet", action="store_true",
         help="print only the validation file's path (no progress on stderr)",
     )
@@ -734,7 +747,8 @@ def format_validation(report: ValidationReport, path: Path) -> list[str]:
         if report.axes["drag"].in_sample:  # the drag job fits whole logs
             said += "; the drag: in-sample, see its note"
     lines = [f"Validation: {path}", f"Model: sha256 {report.model_sha256}",
-             f"Scope: {report.scope} ({count}; {said})", ""]
+             f"Scope: {report.scope} ({count}; {said})",
+             f"Mode: {report.mode}", ""]
     rows = [("axis", "regime", "windows", "error", "level 1", "grade", "note")]
     for axis in VALIDATION_AXES:
         regimes = [("all", report.axes[axis])]
@@ -780,6 +794,18 @@ def _validate(args: argparse.Namespace) -> int:
         _write(f"spectra-flight: error: --out {out} is one of the logs ({clash}); the "
                "validation file would overwrite it", sys.stderr)
         return EXIT_USAGE
+    wind_ne: tuple[float, float] | None = None
+    if getattr(args, "wind", None) is not None:
+        parts = [p.strip() for p in str(args.wind).split(",")]
+        if len(parts) != 2:
+            _write("spectra-flight: error: --wind must be NORTH,EAST (m/s NED)", sys.stderr)
+            return EXIT_USAGE
+        try:
+            wind_ne = (float(parts[0]), float(parts[1]))
+        except ValueError:
+            _write(f"spectra-flight: error: invalid --wind {args.wind!r}", sys.stderr)
+            return EXIT_USAGE
+    mode = getattr(args, "mode", "conditional")
     try:
         vehicle_data = (
             None
@@ -787,7 +813,8 @@ def _validate(args: argparse.Namespace) -> int:
             else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
         )
         model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
-        report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress)
+        report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress,
+                               mode=mode, wind_ne=wind_ne)
         out.parent.mkdir(parents=True, exist_ok=True)
         write_validation(report, out)
     except (OSError, VehicleFileError, ModelFileError, ValidationError) as exc:
