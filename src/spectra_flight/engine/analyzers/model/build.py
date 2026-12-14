@@ -442,14 +442,23 @@ def disagreements(path: Path, joint: ModelFit, joint_grades: dict[str, Coefficie
                   alone: ModelFit, alone_grades: dict[str, CoefficientGrade]) -> list[str]:
     """A warning for each shared coefficient graded A, B or C in both fits whose interval from
     this log alone does not overlap the joint one. An axis's damping is compared only when both
-    fits have its speed stability or neither: fitted without it, it holds a part of it."""
+    fits have its speed stability, graded, or neither has any: beside a part of it, or none, the
+    damping holds the rest."""
+    def whole(fit: ModelFit, speed: str) -> bool | None:
+        """True: graded; False: none of it in the fit; None: a part."""
+        if speed not in fit.held:
+            return True
+        return None if fit.values[speed] else False
+
     warnings = []
     for key in _compared(joint, alone):
         if key in joint.held or key in alone.held:
             continue
         speed = key.replace("damp_", "speed_")
-        if speed != key and (speed in joint.held) != (speed in alone.held):
-            continue
+        if speed != key:
+            both = whole(joint, speed), whole(alone, speed)
+            if None in both or both[0] != both[1]:
+                continue
         if joint_grades[key].grade not in _GRADED or alone_grades[key].grade not in _GRADED:
             continue
         lo, hi = joint.intervals[key]

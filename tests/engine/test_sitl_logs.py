@@ -728,7 +728,7 @@ def test_sih_has_no_speed_stability(truth_swaps, run):
     s, geometry, *_ = truth_swaps(run)
     fit = fit_model([(s, geometry)])
     for key in ("speed_x", "speed_y"):
-        assert "not distinguishable from 0" in fit.held[key], fit.held
+        assert key in fit.held and fit.values[key] == 0.0, (fit.values[key], fit.held)
 
 
 # R-16 (the record): instrumental variables on the logged rate setpoints, on the logged rates

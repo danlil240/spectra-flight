@@ -304,7 +304,8 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   the setpoints and the instruments' first-stage F (Cragg–Donald, on the band's effective
   samples, `2·FIT_BAND_HZ` per second fitted) is at least 100 (an order above the usual
   critical values, as that count is approximate; on the public logs F 23 and 43 gave fits worse
-  than the mean); otherwise it is least squares and its effectiveness and damping (and the
+  than the mean), with the body velocity taken out and without: the weaker counts, as the fit may
+  keep any share of the speed stability; otherwise it is least squares and its effectiveness and damping (and the
   shared delay and lag) carry the note "closed-loop bias possible: no setpoints to use as
   instruments" (or the weak-instrument reason with its F), and grade no better than C. A
   negative damping is not physical and grades none, and so do the effectiveness and damping
@@ -316,10 +317,13 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   integral, which the gyro noise hardly reaches), so it is partialled out of every other signal
   and the two-column solves stay as they were. It is held at 0, with the reason, when the
   velocity varies by under 0.1 m/s RMS, for a VTOL (its wing and tail give moments with the speed
-  too), and when it would grade none: its interval holds 0 or is wider than grade C allows, or
-  its channel's R² is below 0. The last case fits everything without it: the rate and the speed are correlated in doublets (0.8 on the
-  synthetic flight), and a damping fitted beside a moment that is then dropped is wrong. Its sign
-  is not held to a rule, as rotors may sit below the centre of mass.
+  too), and when its channel's R² is below 0. Otherwise the fit keeps the share `1 − 1/z²` of it, z
+  the moment over its uncertainty (the resamples' spread and `0.02 / v`, v the speed's RMS), its
+  own or both axes' together. The rate and the speed are correlated in doublets (0.8 on the
+  synthetic flight), so the axis's other coefficients go that far with it, and in each resample.
+  With no share the fit is the one without the term. A moment past grade C's limit keeps its value
+  and grades none, unless the damping could be graded only without it: then it is left out. Its
+  sign is not held to a rule, as rotors may sit below the centre of mass.
 
 ### Grade
 

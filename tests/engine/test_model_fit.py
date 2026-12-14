@@ -4,6 +4,7 @@ loop feeds its gyro noise back into the motor commands (model_flight_log's gyro_
 which biases least squares, so the rotational axes are fitted by instrumental variables."""
 
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -396,6 +397,24 @@ def test_weak_instruments_fall_back_to_least_squares(default_flight, monkeypatch
     assert "shared with an axis fitted without instruments" in weak.notes["lag_total"]
 
 
+def test_instruments_must_be_strong_without_the_velocity_too(default_flight, monkeypatch):
+    """The velocity taken out can lift the instruments past the limit, on an axis whose moment is
+    then dropped: the solver must not depend on that. The weaker of the two counts."""
+    limit = fit_module.IV_MIN_F
+    strength = {True: 1.3 * limit, False: 0.5 * limit}  # the octorotor's pitch: 131 and 50
+
+    def first_stage(self, x, speed=None):
+        speed = self.speed if speed is None else speed
+        return {ch: strength[bool(s)] for ch, s in zip(("x", "y", "yaw"), speed, strict=True)}
+
+    monkeypatch.setattr(fit_module._Problem, "first_stage", first_stage)
+    p = fit_module._Problem([default_flight])
+    assert p.speed[:2] == (True, True)
+    setup = fit_module._set_up(p, 0.0)
+    assert p.iv[:2] == (False, False)
+    assert setup.first_stage["y"] == pytest.approx(0.5 * limit)
+
+
 def test_a_setpoint_that_never_moves_is_no_instrument(default_flight):
     samples, geometry = default_flight
     still = dataclasses.replace(samples, w_sp=np.zeros_like(samples.w_sp))
@@ -442,17 +461,18 @@ def test_a_moment_the_flight_does_not_show_is_left_out_of_the_fit(default_flight
     with it (half of a 150 s flight: 0.94 and -0.19 for 0.8 and 0). The fit is then the one
     without the term, not the one with it less a coefficient."""
     samples, geometry = default_flight
+    fit = default_fit
     without = fit_model([(dataclasses.replace(samples, v_xy=None), geometry)])
     for key in SPEED:
-        assert default_fit.values[key] == 0.0
-        assert "not distinguishable from 0" in default_fit.held[key]
+        assert fit.values[key] == 0.0
+        assert "not distinguishable from 0" in fit.held[key]
     for key in set(KEYS) - set(SPEED):
-        assert default_fit.values[key] == without.values[key], key
-        assert default_fit.intervals[key] == without.intervals[key], key
+        assert fit.values[key] == without.values[key], key
+        assert fit.intervals[key] == without.intervals[key], key
 
 
 def test_a_fitted_moment_is_never_graded_none(moment_flight):
-    """What the fit keeps the model file keeps: the fit drops at grade C's limit."""
+    """A moment past grade C's limit is held at what is kept of it, not graded none and lost."""
     from spectra_flight.engine.analyzers.model import grade
     assert fit_module.SPEED_MAX_HALF_WIDTH == grade._GRADES[-1][1]
     fit = fit_model([moment_flight])
@@ -465,15 +485,175 @@ def test_a_fitted_moment_is_never_graded_none(moment_flight):
         assert grades[f"damp_{axis}"].grade in ("A", "B", "C"), grades[f"damp_{axis}"]
 
 
-def test_a_moment_in_a_fit_that_explains_nothing_is_left_out(moment_flight):
-    """The public octorotor 34d336ff: a narrow interval on a channel worse than its mean. It
-    grades none, so the fit must not keep it."""
-    p = fit_module._Problem([moment_flight])
+def evidence_of(flights, weights=200):
+    p = fit_module._Problem(flights)
+    x = fit_module._without_speed(p, flights[0][0].thr_mdl_fac)
+    return p, x, fit_module._Evidence(p, x, fit_module._resample_weights(
+        p, weights, np.random.default_rng(0)))
+
+
+def test_a_moment_in_a_fit_that_explains_nothing_is_left_out(moment_flight, monkeypatch):
+    """The public octorotor 34d336ff: a narrow interval on a channel worse than its mean."""
+    _, _, evidence = evidence_of([moment_flight])
+    assert evidence.unexplained == {} and np.all(evidence.share > 0.95)
+    real = fit_module._Problem.solve
+
+    def worse(self, x, a=None):
+        sol = real(self, x, a)
+        return {**sol, "ssr_y": 2.29 * sol["sst_y"]}
+
+    monkeypatch.setattr(fit_module._Problem, "solve", worse)
+    _, _, evidence = evidence_of([moment_flight])
+    assert set(evidence.unexplained) == {"speed_y"} and "R²" in evidence.unexplained["speed_y"]
+    assert evidence.share[1] == 0.0 < evidence.share[0]
+
+
+def test_a_kept_part_below_grade_c_stands_whatever_the_grade():
+    """Graded none and not held, its value would be lost beside a damping fitted with it."""
+    evidence = type("E", (), {"absent": dict.fromkeys(SPEED, "absent"),
+                              "share": np.array([0.9, 0.0])})
+    values, good = {"speed_x": -1.0, "speed_y": 0.0}, {"speed_x": (-1.2, -0.8),
+                                                       "speed_y": (0.0, 0.4)}
+    weak = fit_module._weak_speed
+    assert weak(values, good, {"x": 0.9, "y": 0.9}, evidence) == {"speed_y": "absent"}
+    assert "90%" in weak(values, good, {"x": -0.1, "y": 0.9}, evidence)["speed_x"]
+    wide = good | {"speed_x": (-1.9, 0.1)}
+    assert "90%" in weak(values, wide, {"x": 0.9, "y": 0.9}, evidence)["speed_x"]
+
+
+def test_no_share_at_the_second_optimum_is_the_fit_without_the_term(moment_flight, monkeypatch):
+    """The first look kept some, the optimum with the terms keeps none."""
+    real, seen = fit_module._Evidence, []
+
+    class Fading(real):
+        def __init__(self, *args):
+            super().__init__(*args)
+            seen.append(1)
+            if len(seen) > 1:
+                self.share, self.shares = 0.0 * self.share, 0.0 * self.shares
+
+    monkeypatch.setattr(fit_module, "_Evidence", Fading)
+    samples, geometry = moment_flight
     fit = fit_model([moment_flight])
-    assert fit_module._undetermined_speed(p, fit) == {}
-    bad = dataclasses.replace(fit, r2={**fit.r2, "y": -1.29})
-    (key, why), = fit_module._undetermined_speed(p, bad).items()
-    assert key == "speed_y" and "R²" in why
+    without = fit_model([(dataclasses.replace(samples, v_xy=None), geometry)])
+    assert set(SPEED) <= set(fit.held) and len(seen) == 2
+    for key in set(KEYS) - set(SPEED):
+        assert fit.values[key] == without.values[key], key
+        assert fit.intervals[key] == without.intervals[key], key
+
+
+def test_an_ungraded_moment_does_not_cost_the_damping_its_grade():
+    """A minute's flight that hardly shows a moment: a part of it kept widens the damping's
+    interval past grade C, and the model would have no damping at all."""
+    from spectra_flight.engine.analyzers.model import grade
+
+    fit = fit_model([flight(seed=6, duration_s=60.0)])
+    assert fit.values["speed_x"] == 0.0 and "left out of the fit" in fit.held["speed_x"]
+    damping = grade.grade_fit(fit)["damp_x"]
+    assert damping.grade == "C" and "cannot tell from it" in damping.reason
+    assert fit.values["damp_x"] == pytest.approx(0.8, abs=0.1)
+
+
+def test_holding_a_moment_can_be_taken_back(default_flight):
+    """The fit tries without one axis's moment, and goes back when that does not help."""
+    p = fit_module._Problem([default_flight])
+    before = p.speed, p.speed_held
+    p.hold_speed({"speed_x": "tried"})
+    assert p.speed[0] is False and "speed_x" in p.speed_held
+    p.speed, p.speed_held = before
+    assert p.speed[0] and p.speed_held == {}
+
+
+def test_a_kept_part_reaches_the_file_the_export_and_the_prediction(tmp_path):
+    """Dropped on the way, it would leave the damping without the moment it was fitted beside."""
+    from spectra_flight.engine.analyzers import model
+    from spectra_flight.engine.analyzers.model import build, grade
+    from spectra_flight.engine.export.physical import physical
+    from spectra_flight.engine.model_file import read_model_file, write_model_file
+    from tests.engine.test_export_physical import _model
+
+    for seed in range(2, 12):
+        samples, geometry = flight(seed=seed, duration_s=90.0, speed_moment=(-0.25, 0.25))
+        fit = fit_model([(samples, geometry)])
+        parts = [k for k in SPEED if k in fit.held and fit.values[k]]
+        if parts:
+            break
+    key = parts[0]
+    grades = grade.grade_fit(fit)
+    block = model.coefficient_block(
+        None, fit, grades, model.identified_inertia(fit, grades, None, geometry, None),
+        model.measured_inertia(None))
+    written = build._from_block(key, block[key], fit)
+    assert written.value == fit.values[key] and written.grade == "none"
+    assert "kept" in written.note
+    write_model_file(_model(**{key: written}), tmp_path / "m.yaml")
+    read = read_model_file(tmp_path / "m.yaml")
+    assert read.coefficients[key].value == pytest.approx(fit.values[key])
+    phys, _, _ = physical(read)
+    axis = SPEED.index(key)
+    assert phys.speed_moment[axis] == pytest.approx(fit.values[key] * phys.inertia[axis])
+
+
+def test_the_share_kept_has_no_step():
+    """1 - 1/z^2: nothing up to one spread, 3/4 at two, nearly all at five."""
+    kept = fit_module._kept(np.array([0.0, 0.5, 1.0, -2.0, 5.0, math.nan]), 1.0)
+    assert kept == pytest.approx([0.0, 0.0, 0.0, 0.75, 0.96, 0.0])
+
+
+def test_a_slow_flight_is_not_trusted_with_a_small_moment():
+    """What the model leaves out of the motion looks like a moment of that over the speed flown.
+    SIH and Gazebo flown at 0.2 to 0.35 m/s gave 0.03 to 0.05 where the truth is 0, clear of 0 on
+    the resamples, and the flights it was then used on move ten times as fast."""
+    p, x, _ = evidence_of([flight(seed=3)])
+    trace, floor = p.solve(x), p.speed_floor()
+    assert floor == pytest.approx([0.02 / 0.21] * 2, rel=0.1)
+    assert 0.02 < abs(trace["speed_x"]) < floor[0]
+    assert not evidence_of([flight(seed=3)])[2].share.any()
+    fast = fit_module._Problem([(dataclasses.replace(s, v_xy=10.0 * s.v_xy), g)
+                                for s, g in [flight(seed=3)]])
+    assert fast.speed_floor() == pytest.approx(np.array(floor) / 10.0)
+
+
+def test_a_weak_moment_is_kept_in_part_and_the_damping_owns_the_doubt():
+    """A moment of 0.25 on a 90 s flight."""
+    from spectra_flight.engine.analyzers.model import grade
+
+    moment, inside, weak = (-0.25, 0.25), 0, 0
+    for seed in range(2, 8):
+        fit = fit_model([flight(seed=seed, duration_s=90.0, speed_moment=moment)])
+        grades = grade.grade_fit(fit)
+        for axis in "xy":
+            key = f"speed_{axis}"
+            lo, hi = fit.intervals[f"damp_{axis}"]
+            inside += lo <= 0.8 <= hi
+            if key in fit.held and fit.values[key]:
+                weak += 1
+                assert grades[key].grade == "none" and "kept" in grades[key].reason
+    assert inside >= 7 and weak, (inside, weak)  # of 12
+
+
+def test_two_weak_moments_that_agree_count_together(moment_flight):
+    """One rotor drag at one height: over the effectiveness, equal and opposite. A pair with the
+    same sign keeps what each has on its own."""
+    def shares(moment):
+        return evidence_of([flight(duration_s=90.0, speed_moment=moment)])[2].share
+
+    strong, alone = shares((-2.5, 0.0)), shares((0.0, 0.0))
+    assert strong[0] > 0.95 and strong[1] >= alone[1]
+    assert np.all(shares((-2.5, -2.5)) > 0.95)
+
+
+def test_the_part_of_a_moment_is_the_same_part_of_everything(moment_flight):
+    """Half the moment: half way between the fits without and with it, trims and all, and the
+    residual is that of those coefficients."""
+    p, x, _ = evidence_of([moment_flight])
+    var = [fit_module._combine(t, x[2]) for t in p.totals(x)]
+    none, half, full = (p.shared(var, p.fixed_total, (s, s)) for s in (0.0, 0.5, 1.0))
+    for key in ("eff_x", "damp_x", "speed_x", "eff_y", "damp_y", "speed_y"):
+        assert half[key] == pytest.approx((none[key] + full[key]) / 2), key
+    assert none["speed_x"] == 0.0
+    assert half["trim_0"][0] == pytest.approx((none["trim_0"][0] + full["trim_0"][0]) / 2)
+    assert p.residual(x, full, 0) == pytest.approx(float(full["ssr_x"]), rel=1e-6)
 
 
 def test_an_interval_holds_its_own_value(default_flight, monkeypatch):
@@ -492,13 +672,15 @@ def test_an_interval_holds_its_own_value(default_flight, monkeypatch):
     assert lo == fit.values["tau_d"] < hi
 
 
-def test_an_absent_moment_costs_no_second_fit(default_flight, monkeypatch):
-    """It is screened out at the optimum without it: one bootstrap, the fit's dearest part."""
+def test_an_absent_moment_costs_no_second_search(default_flight, moment_flight, monkeypatch):
+    """It is screened out at the optimum without it."""
     calls = []
-    real = fit_module._bootstrap
-    monkeypatch.setattr(fit_module, "_bootstrap", lambda *a, **k: calls.append(1) or real(*a, **k))
-    fit = fit_model([default_flight])
-    assert set(SPEED) <= set(fit.held) and len(calls) == 1
+    real = fit_module._outer_fit
+    monkeypatch.setattr(fit_module, "_outer_fit", lambda *a, **k: calls.append(1) or real(*a, **k))
+    fit_model([default_flight])
+    assert len(calls) == 1
+    fit_model([moment_flight])
+    assert len(calls) == 3
 
 
 def test_a_hover_holds_the_speed_moment_at_zero():

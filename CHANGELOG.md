@@ -14,11 +14,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for a log that starts with its motors already running.
 - **Speed stability in the multicopter model:** roll and pitch now include the moment of the air
   flowing across the rotors (`speed_x`, `speed_y`). Without it, a strong moment turns the fitted
-  rate damping negative. It needs a flight that moves at several m/s: when the logs do not
-  determine it, it is left out with the reason, and the fit is the same as before. The
+  rate damping negative. It needs a flight that moves at several m/s: the fit keeps as much of it
+  as the logs support, and when they do not show it the fit is the same as before. The
   MATLAB/Simulink export includes it. SIH and Gazebo have no place for it, and their manifests
   list it as dropped. The multicopter model job takes longer, up to
-  twice as long on a short log.
+  three times as long on a short log.
 
 ### Changed
 - **Model files are now version 3**, with the two new coefficients. Versions 1 and 2 still read,

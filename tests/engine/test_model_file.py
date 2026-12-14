@@ -246,6 +246,23 @@ def test_a_damping_fitted_without_the_moment_is_not_compared_to_one_with_it():
     assert "on damp_y" in only
 
 
+def test_dampings_fitted_beside_parts_of_the_moment_are_not_compared():
+    """Both fits hold the speed stability, one at 0 and one at the part it kept."""
+    def fit(damping, speed_x):
+        return types.SimpleNamespace(
+            held={"speed_x": "weak"}, lag_split=False,
+            values=dict.fromkeys(KEYS, math.nan) | {"damp_x": damping, "speed_x": speed_x},
+            intervals=dict.fromkeys(KEYS, (math.nan, math.nan)) | {
+                "damp_x": (damping - 0.1, damping + 0.1)})
+    grades = dict.fromkeys(KEYS, grade.CoefficientGrade("B", None))
+
+    def warned(joint, alone):
+        return build.disagreements(Path("a.ulg"), fit(0.8, joint), grades, fit(0.2, alone), grades)
+
+    assert warned(-0.7, 0.0) == [] == warned(-0.7, -0.2)
+    assert len(warned(0.0, 0.0)) == 1
+
+
 def test_version_3_round_trip(tmp_path):
     model = _flight_model()
     path = tmp_path / "model.yaml"

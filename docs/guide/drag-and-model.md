@@ -166,10 +166,12 @@ Every coefficient carries a 90 % block-bootstrap interval, a grade (`A`, `B`, `C
 from interval width and channel R²), and a source. Negative damping or negative body-z drag is
 unphysical and grades `none`; negative effectiveness triggers a rotor-geometry warning.
 
-In doublets the rate and the speed move together, so a speed stability the flight does not
-determine would pull the damping with it. When its interval holds 0 or is too wide for grade C,
-or the axis's fit explains none of the motion (R² below 0), the engine sets it to 0 and fits
-everything without it. The note then says so.
+In doublets the rate and the speed move together, so a speed stability and the damping beside it
+are uncertain together. The engine keeps the share of it that the flight supports, and less from a
+slow flight. The note gives the share when it is too uncertain to grade: the value then has grade
+`none`, and stays in the model because the damping was fitted beside it. It is 0, and the fit is
+made without it, when the flight does not show it, when the axis's fit explains none of the motion
+(R² below 0), or when the damping could be graded only without it.
 
 ### Closed-loop bias and instrumental variables
 

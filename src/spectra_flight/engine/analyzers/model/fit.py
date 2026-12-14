@@ -71,8 +71,10 @@ after the per-flight means), which leaves the two regressors, the instruments an
 F of an axis without it, and gives the same coefficients as solving for all at once. It is fitted
 on roll and pitch only when it varies by SPEED_MIN_M_S within the flights, else held at 0. In
 doublets the rate and the speed move together, so a moment the flights do not determine pulls the
-damping with it: one that would grade none (its interval holds 0 or is too wide for grade C, or
-its channel's R^2 is below 0) is held at 0 as well, and everything is fitted without it.
+damping with it: the fit keeps the share of it that the resamples support, and less at a low
+speed (_Evidence, SPEED_UNMODELLED), and the coefficients beside it are that far between the fit
+without it and with it. With no share of either the fit is the one without the term; a channel
+with R^2 below 0 keeps none, nor does one whose damping could be graded only without it.
 
 `a` is fitted only when the summed command spans A_MIN_SPAN per rotor (1st to 99th
 percentile), else held at THR_MDL_FAC; `c` only when the voltage spans V_MIN_SPAN of V_ref
@@ -126,13 +128,26 @@ IV_MIN_F = 100.0
 # m/s: the body velocity's RMS about each flight's mean needed to fit the speed stability (the
 # synthetic hover 0.01, its doublets 0.2, the public logs that show the moment 0.24 to 1.2)
 SPEED_MIN_M_S = 0.1
-# the interval's half-width, as a share of the value, over which a speed stability is left out:
-# grade C's limit (grade._GRADES), so that one the fit keeps is one the model file keeps
+# rad/s^2: what the model leaves out of the motion, in step with the speed. It looks like a moment
+# of this over the speed's RMS, whatever the resamples say: on 34 simulated runs without a moment
+# the fit found up to 0.063 rad/s^2 per m/s below 0.6 m/s and 0.017 above 1.9 m/s (the record)
+SPEED_UNMODELLED = 0.02
+# the interval's half-width, as a share of the value, over which a speed stability is not graded
+# (the share of it that the fit keeps then stands with a note) and a damping is taken as lost to
+# one: grade C's limit (grade._GRADES)
 SPEED_MAX_HALF_WIDTH = 0.5
 _ABSENT = ("not distinguishable from 0 ({value:.2g} rad/s^2 per m/s, interval {lo:.2g} to "
            "{hi:.2g}): held at 0 and left out of the fit")
+_SMALL = ("too small to trust from {rms:.2f} m/s (RMS) of speed ({value:.2g} rad/s^2 per m/s, "
+          "interval {lo:.2g} to {hi:.2g}; {floor:.2g} can come from what the model leaves out): "
+          "held at 0 and left out of the fit; fly sideways and forward and back at several m/s")
 _UNEXPLAINED = ("fitted with R² {r2:.2f}, which explains none of the motion ({value:.2g} rad/s^2 "
                 "per m/s, interval {lo:.2g} to {hi:.2g}): held at 0 and left out of the fit")
+_COSTLY = ("left out of the fit and held at 0: with the {value:.2g} rad/s^2 per m/s that it would "
+           "keep, the damping is anywhere from {lo:.2g} to {hi:.2g} 1/s; fly sideways and forward "
+           "and back at several m/s")
+_ALONE = ("fitted without the speed stability, which these flights cannot tell from it: with it, "
+          "{lo:.2g} to {hi:.2g} 1/s")
 NO_SETPOINTS = "closed-loop bias possible: no setpoints to use as instruments"
 # an outer parameter at the same bound in the fit and in every resample
 AT_BOUND = ("at its bound ({bound:g}) in the fit and in every resample: the flights put it at or "
@@ -674,7 +689,7 @@ class _Problem:
 
     def hold_speed(self, why: dict[str, str]) -> None:
         """Hold these speed stabilities at 0 from here on, with the reasons."""
-        self.speed_held.update(why)
+        self.speed_held = {**self.speed_held, **why}
         self.speed = tuple(
             self.rotational and key not in self.speed_held for key in SPEED) + (False,)
 
@@ -686,14 +701,24 @@ class _Problem:
                 "not determined, held at 0: fitted for multicopters only, as a VTOL's wing and "
                 "tail give moments with the speed that are not the rotors'"))
         out = {}
-        n = sum(f.n for f in dynamic)
-        for i, (key, across) in enumerate(zip(SPEED, ("sideways", "forward"), strict=True)):
-            rms = math.sqrt(sum(f.n * float(np.var(f.v[i])) for f in dynamic) / max(n, 1))
+        for key, across, rms in zip(SPEED, ("sideways", "forward"), self.speed_rms(),
+                                    strict=True):
             if rms < SPEED_MIN_M_S:
                 out[key] = (f"not determined, held at 0: the {across} speed varies by only "
                             f"{rms:.2f} m/s (RMS), {SPEED_MIN_M_S:g} needed; fly {across} and "
                             "back at several m/s")
         return out
+
+    def speed_rms(self) -> list[float]:
+        """m/s, for roll and pitch: the RMS of the speed across about each flight's mean."""
+        dynamic = [f for f in self.flights if f.dynamic]
+        n = max(sum(f.n for f in dynamic), 1)
+        return [math.sqrt(sum(f.n * float(np.var(f.v[i])) for f in dynamic) / n)
+                for i in range(len(SPEED))]
+
+    def speed_floor(self) -> list[float]:
+        """The speed stability that what the model leaves out can pass for (SPEED_UNMODELLED)."""
+        return [SPEED_UNMODELLED / max(rms, 1e-9) for rms in self.speed_rms()]
 
     def parts(self, x) -> list[np.ndarray]:
         """Per flight, (B, _NPART) block sums at the outer point x (its a is not used)."""
@@ -719,6 +744,33 @@ class _Problem:
     def inner(self, var: list[np.ndarray], fix: list[np.ndarray]) -> dict:
         return _solve(var, fix, self.rot, self.iv, self.k_iv, self.speed)
 
+    def shared(self, var: list[np.ndarray], fix: list[np.ndarray], share=None) -> dict:
+        """The inner solve with `share[axis]` of roll's and pitch's speed stability kept (a
+        number, or one per resample): the coefficients that far between those without the terms
+        and with them. The residual sums, which the outer search minimises, stay those with the
+        terms whole. None: whole."""
+        sol = self.inner(var, fix)
+        if share is None or not any(self.speed):
+            return sol
+        without = _solve(var, fix, self.rot, self.iv, self.k_iv)
+        for axis in range(len(SPEED)):
+            if self.speed[axis]:
+                s, name = share[axis], "xyz"[axis]
+                for key in (f"eff_{name}", f"damp_{name}", f"speed_{name}"):
+                    sol[key] = without[key] + s * (sol[key] - without[key])
+                sol[f"trim_{axis}"] = [b + s * (w - b) for w, b in zip(
+                    sol[f"trim_{axis}"], without[f"trim_{axis}"], strict=True)]
+        return sol
+
+    def residual(self, x, sol: dict, axis: int) -> float:
+        """The residual sum of squares at x of roll's or pitch's coefficients in `sol`."""
+        var = [_combine(t, x[_A]) for t in self.totals(x)]
+        m = _axis_sums(var, self.fixed_total, [i for i, r in enumerate(self.rot) if r], axis)
+        e, d, v = (float(sol[f"{k}_{'xyz'[axis]}"]) for k in ("eff", "damp", "speed"))
+        return float(m["yy"] - 2.0 * (e * m["ry"] - d * m["wy"] + v * m["vy"])
+                     + e * e * m["rr"] + d * d * m["ww"] + v * v * m["vv"]
+                     + 2.0 * (e * v * m["rv"] - e * d * m["rw"] - d * v * m["wv"]))
+
     def weighted(self, x, weights: np.ndarray) -> tuple[list[np.ndarray], list[np.ndarray]]:
         """Per flight, the parts' and the fixed sums of (r, n_blocks) block-weighted
         resamples at x."""
@@ -737,7 +789,7 @@ class _Problem:
                 total = total + (sol[f"q_{ch}"] / ssr if f"q_{ch}" in sol else np.log(ssr))
         return np.asarray(total)
 
-    def first_stage(self, x) -> dict[str, float]:
+    def first_stage(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
         """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
         statistic (the smallest squared canonical correlation between the two regressors and
         the k instruments, per-flight means out and the body velocity where it is fitted, as
@@ -745,6 +797,7 @@ class _Problem:
         2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
         if not (self.instrumented and self.k_iv):
             return {}
+        speed = self.speed if speed is None else speed
         var = [_combine(t, x[_A]) for t in self.totals(x)]
         flights = [i for i, r in enumerate(self.rot) if r]
         seconds = sum(f.n * float(np.median(np.diff(f.t))) for f in self.flights
@@ -753,9 +806,9 @@ class _Problem:
         k = self.k_iv
         out = {}
         for axis, ch in enumerate(CHANNELS[1:]):
-            zz, zx, _ = _iv_sums(var, self.fixed_total, flights, axis, k, self.speed[axis])
+            zz, zx, _ = _iv_sums(var, self.fixed_total, flights, axis, k, speed[axis])
             m = _axis_sums(var, self.fixed_total, flights, axis)
-            m = _without_velocity(m) if self.speed[axis] else m
+            m = _without_velocity(m) if speed[axis] else m
             sxx = np.array([[m["rr"], m["rw"]], [m["rw"], m["ww"]]])
             try:  # (a setpoint that never moves leaves Z'Z singular: no strength at all)
                 xx = zx.T @ np.linalg.solve(zz, zx)  # X'P_Z X
@@ -928,14 +981,15 @@ def _quadratic_minimum(coef: np.ndarray, d: int, lo: np.ndarray, hi: np.ndarray
 
 
 def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.ndarray,
-               keys: list[str]) -> tuple[dict[str, np.ndarray], dict[str, tuple[bool, bool]]]:
+               keys: list[str], share: np.ndarray | None = None
+               ) -> tuple[dict[str, np.ndarray], dict[str, tuple[bool, bool]]]:
     """(count,) draws of the free outer parameters and the linear coefficients `keys`, one
     per resample; and the outer parameters whose resample optima the search's reach cut short
     (more than _AT_REACH of them on the low side, on the high side)."""
     d = len(free)
     if d == 0:
         parts, fixed = p.weighted(x_star, weights)
-        sol = p.inner([_combine(q, x_star[_A]) for q in parts], fixed)
+        sol = p.shared([_combine(q, x_star[_A]) for q in parts], fixed, share)
         return {k: np.asarray(sol[k]) for k in keys}, {}
     step = np.array([_STEP0[_OUTER[i]] for i in free])
     lower = np.array([BOUNDS[_OUTER[i]][0] for i in free])
@@ -958,7 +1012,7 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
             if key not in sums:
                 sums[key] = p.weighted(x, weights)
             parts, fixed = sums[key]
-            sols.append(p.inner([_combine(q, x[_A]) for q in parts], fixed))
+            sols.append(p.shared([_combine(q, x[_A]) for q in parts], fixed, share))
         costs = np.stack([p.cost(sol) for sol in sols], axis=1)  # (count, m)
         pinv = np.linalg.pinv(_basis(s))  # (q, m)
         # within the bounds and one step beyond the stencil, in steps from the center
@@ -1021,66 +1075,155 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
         raise ValueError("no flights to fit")
     p = _Problem(flights, fit_rate_hz)
     thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
-    known = []  # optima of the fit with other speed stabilities, without any first
-    if bootstrap > 0:
-        absent, without = _absent_speed(p, thr_mdl_fac, bootstrap, seed)
-        p.hold_speed(absent)
-        known += [] if without is None else [without]
-    while True:  # at most once more per axis
-        fit = _fit_once(p, thr_mdl_fac, bootstrap, seed, fit_rate_hz, known)
-        undetermined = _undetermined_speed(p, fit) if bootstrap > 0 else {}
-        if not undetermined:
-            return fit
-        p.hold_speed(undetermined)
-        known.append(np.array([fit.values[k] for k in _OUTER]))
+    run = (thr_mdl_fac, bootstrap, seed, fit_rate_hz)
+    if bootstrap <= 0 or not any(p.speed):
+        return _fit_at(p, *run, None, None)
+    weights = _resample_weights(p, bootstrap, np.random.default_rng(seed))
+    bare = _without_speed(p, thr_mdl_fac)
+    fit = _fit_shares(p, *run, weights, bare)
+    for i, key in enumerate(SPEED):
+        if key not in fit.held or fit.values[key] == 0.0 or _damping_stands(fit, i):
+            continue
+        damping, before = f"damp_{'xyz'[i]}", (p.speed, p.speed_held)
+        lo, hi = fit.intervals[damping]
+        p.hold_speed({key: _COSTLY.format(value=fit.values[key], lo=lo, hi=hi)})
+        other = _fit_shares(p, *run, weights, bare)
+        if _damping_stands(other, i):
+            fit = other
+            fit.notes[damping] = "; ".join(filter(None, (fit.notes.get(damping), _ALONE.format(
+                lo=lo, hi=hi))))
+        else:
+            p.speed, p.speed_held = before
+    return fit
 
 
-def _absent_speed(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int
-                  ) -> tuple[dict[str, str], np.ndarray | None]:
-    """The speed stabilities whose interval holds 0, or whose channel explains none of the
-    motion, already at the optimum of the fit without them -> why; and that optimum. That fit
-    is the one wanted when all are absent, as on most vehicles, and its block sums are kept, so
-    this spares a second bootstrap."""
-    wanted = p.speed
-    if not any(wanted):
-        return {}, None
-    p.speed = (False, False, False)
+def _damping_stands(fit: ModelFit, axis: int) -> bool:
+    """The axis's damping would be graded: positive, and narrow enough for grade C."""
+    key = f"damp_{'xyz'[axis]}"
+    lo, hi = fit.intervals[key]
+    return lo > 0.0 and (hi - lo) / 2.0 <= SPEED_MAX_HALF_WIDTH * fit.values[key]
+
+
+def _fit_shares(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate_hz: float,
+                weights: np.ndarray, bare: np.ndarray) -> ModelFit:
+    """fit_model with the share of the speed stabilities of `p.speed` that the flights support
+    (_Evidence); `bare` is the outer optimum without any. Holds in `p` the ones left out."""
+    known, evidence = [bare], None
+    while any(p.speed):
+        # at the optimum without the terms first: it is the one wanted when none shows, as on
+        # most vehicles
+        evidence = _Evidence(p, known[-1], weights)
+        p.hold_speed(evidence.unexplained)
+        if not evidence.share.any():
+            p.hold_speed(evidence.absent)
+        elif len(known) > 1 and not evidence.unexplained:
+            break
+        if any(p.speed):
+            setup = _set_up(p, thr_mdl_fac)
+            known.append(_outer_fit(p, setup.x0, setup.free, known))
+    if not any(p.speed):
+        evidence = None
+    return _fit_at(p, thr_mdl_fac, bootstrap, seed, fit_rate_hz, evidence,
+                   bare if evidence is None else known[-1])
+
+
+def _without_speed(p: _Problem, thr_mdl_fac: float) -> np.ndarray:
+    """The outer optimum of the fit without any speed stability. Leaves `p.iv` as the axes are
+    solved with those of `p.speed`."""
+    wanted, p.speed = p.speed, (False, False, False)
     setup = _set_up(p, thr_mdl_fac)
     x = _outer_fit(p, setup.x0, setup.free)
     p.speed = wanted
-    _set_up(p, thr_mdl_fac)  # how the axes are solved with them
-    parts, fixed = p.weighted(x, _resample_weights(p, bootstrap, np.random.default_rng(seed)))
-    draws, best = p.inner([_combine(q, x[_A]) for q in parts], fixed), p.solve(x)
-    out = {}
-    for axis, key in enumerate(SPEED):
-        column = np.asarray(draws[key])
-        column = column[np.isfinite(column)]
-        if wanted[axis] and len(column):
-            lo, hi = np.percentile(column, INTERVAL_PERCENTILES)
-            ch = CHANNELS[1 + axis]
+    _set_up(p, thr_mdl_fac)
+    return x
+
+
+class _Evidence:
+    """What the flights say of the speed stabilities at the outer point x, and the share of each
+    that the fit keeps.
+
+    In doublets the rate and the speed move together, so a moment and the damping beside it are
+    uncertain together: kept whole, a moment that is not there costs the damping's precision, and
+    left out, one that is there biases it. The share kept is 1 - 1 / z^2 (0 below z = 1), z the
+    moment over its uncertainty: the positive-part James-Stein weight, which has no threshold for
+    a moment to fall over. The uncertainty is the spread over the resamples and, as those all
+    share what the model leaves out, `speed_floor`, which does not average out over the axes
+    either. z is the moment's own or both axes' together, whichever is larger. Both moments come
+    from one rotor drag at one height, so over the effectiveness (T_max / I) they are equal and
+    opposite, and two weak ones that agree are stronger evidence than either. They are not held
+    to it: other drag may act on one axis more.
+
+    Each resample takes its own share, so the damping's interval holds the doubt about the moment.
+    """
+
+    def __init__(self, p: _Problem, x: np.ndarray, weights: np.ndarray):
+        parts, fixed = p.weighted(x, weights)
+        draws, best = p.inner([_combine(q, x[_A]) for q in parts], fixed), p.solve(x)
+        axes = [i for i in range(len(SPEED)) if p.speed[i]]
+        moment = np.zeros((len(SPEED), len(weights) + 1))  # the fit's, then the resamples'
+        ratio = np.zeros_like(moment)
+        self.absent: dict[str, str] = {}
+        self.unexplained: dict[str, str] = {}
+        for i in axes:
+            key, eff, ch = SPEED[i], f"eff_{'xyz'[i]}", CHANNELS[1 + i]
+            moment[i] = np.concatenate([[float(best[key])], np.broadcast_to(
+                np.asarray(draws[key]), len(weights))])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio[i] = (-1.0, 1.0)[i] * moment[i] / np.concatenate([
+                    [float(best[eff])], np.broadcast_to(np.asarray(draws[eff]), len(weights))])
+            drawn = moment[i, 1:][np.isfinite(moment[i, 1:])]
+            lo, hi = (np.percentile(drawn, INTERVAL_PERCENTILES) if len(drawn)
+                      else (math.nan, math.nan))
+            shown = {"value": moment[i, 0], "lo": lo, "hi": hi}
+            self.absent[key] = (_ABSENT.format(**shown) if not lo * hi > 0.0 else _SMALL.format(
+                **shown, rms=p.speed_rms()[i], floor=p.speed_floor()[i]))
             r2 = 1.0 - float(best[f"ssr_{ch}"]) / max(float(best[f"sst_{ch}"]), 1e-300)
-            if lo <= 0.0 <= hi:
-                out[key] = _ABSENT.format(value=float(best[key]), lo=lo, hi=hi)
-            elif r2 < 0.0:
-                out[key] = _UNEXPLAINED.format(r2=r2, value=float(best[key]), lo=lo, hi=hi)
-    return out, x
+            if not r2 >= 0.0 or not math.isfinite(lo):
+                self.unexplained[key] = _UNEXPLAINED.format(r2=r2, **shown)
+        axes = [i for i in axes if SPEED[i] not in self.unexplained]
+        share, floor = np.zeros_like(moment), p.speed_floor()
+        for i in axes:
+            share[i] = _kept(moment[i], math.hypot(_spread(moment[i]), floor[i]))
+        if len(axes) == len(SPEED):
+            floor = floor / np.abs([float(best[f"eff_{a}"]) for a in "xy"])
+            w = 1.0 / (np.array([_spread(r) for r in ratio]) ** 2 + floor ** 2)
+            if np.all(np.isfinite(w)):
+                w /= w.sum()
+                share = np.maximum(share, _kept(w @ ratio, math.hypot(_spread(w @ ratio),
+                                                                      float(w @ floor))))
+        self.share, self.shares = share[:, 0], share[:, 1:]  # (shares: one per row of weights)
+        self.weights = weights
 
 
-def _undetermined_speed(p: _Problem, fit: ModelFit) -> dict[str, str]:
-    """The fitted speed stabilities that would grade none -> why."""
+def _spread(values: np.ndarray) -> float:
+    """The standard deviation over the resamples (after the fit's own value, the first)."""
+    drawn = values[1:][np.isfinite(values[1:])]
+    return float(drawn.std()) if len(drawn) else math.nan
+
+
+def _kept(value: np.ndarray, spread: float) -> np.ndarray:
+    """1 - (spread / value)^2, at least 0 (and 0 where not finite)."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.nan_to_num(np.maximum(1.0 - (spread / value) ** 2, 0.0), nan=0.0)
+
+
+def _weak_speed(values: dict[str, float], intervals: dict[str, tuple[float, float]],
+                r2: dict[str, float], evidence: _Evidence) -> dict[str, str]:
+    """The speed stabilities that would grade none -> why: the value then stands, ungraded, as
+    the damping was fitted beside it."""
     out = {}
-    for axis, key in enumerate(SPEED):
-        if not p.speed[axis]:
+    for i, why in ((i, evidence.absent.get(key)) for i, key in enumerate(SPEED)):
+        if why is None:
             continue
-        value, (lo, hi) = fit.values[key], fit.intervals[key]
-        shown = f"{value:.2g} rad/s^2 per m/s, interval {lo:.2g} to {hi:.2g}"
-        r2 = fit.r2[CHANNELS[1 + axis]]
-        if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 <= hi:
-            out[key] = _ABSENT.format(value=value, lo=lo, hi=hi)
-        elif r2 < 0.0:
-            out[key] = _UNEXPLAINED.format(r2=r2, value=value, lo=lo, hi=hi)
-        elif (hi - lo) / 2.0 > SPEED_MAX_HALF_WIDTH * abs(value):
-            out[key] = f"too uncertain ({shown}): held at 0 and left out of the fit"
+        value, (lo, hi) = values[SPEED[i]], intervals[SPEED[i]]
+        if evidence.share[i] == 0.0:
+            out[SPEED[i]] = why
+        elif (lo <= 0.0 <= hi or (hi - lo) / 2.0 > SPEED_MAX_HALF_WIDTH * abs(value)
+              or not r2[CHANNELS[1 + i]] >= 0.0):
+            out[SPEED[i]] = (f"not determined well enough to grade (interval {lo:.2g} to {hi:.2g} "
+                             f"rad/s^2 per m/s): {evidence.share[i]:.0%} of the fitted value is "
+                             "kept, as the damping was fitted beside it; fly sideways and forward "
+                             "and back at several m/s")
     return out
 
 
@@ -1139,7 +1282,11 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
     bias_notes: dict[str, str] = {}
     if p.rotational:
         nominal = _clip(np.array([_GRID["tau_d"][1], _GRID["tau_m"][1], thr_mdl_fac, 0.0]))
+        # strong without the body velocity too: the fit may keep any share of its term
         first_stage = p.first_stage(nominal)
+        if any(p.speed):
+            plain = p.first_stage(nominal, (False, False, False))
+            first_stage = {ch: min(f, plain[ch]) for ch, f in first_stage.items()}
         iv = []
         for axis, ch in enumerate(CHANNELS[1:]):
             name = "xyz"[axis]
@@ -1168,16 +1315,18 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
     return _Setup(x0, free, held, method, first_stage, bias_notes)
 
 
-def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
-              fit_rate_hz: float, known: Sequence[np.ndarray]) -> ModelFit:
-    """fit_model with the speed stabilities of `p.speed`, searched from `known` too."""
+def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate_hz: float,
+            evidence: _Evidence | None, x_star: np.ndarray | None) -> ModelFit:
+    """fit_model with the shares of `evidence` (None: the speed stabilities of `p.speed` whole)
+    at the outer optimum x_star (None: searched)."""
     setup = _set_up(p, thr_mdl_fac)
     free, held, bias_notes = setup.free, setup.held, setup.bias_notes
     method, first_stage = setup.method, setup.first_stage
 
-    # the first known is the optimum without the terms: the one wanted when none is left
-    x_star = known[0] if known and not any(p.speed) else _outer_fit(p, setup.x0, free, known)
-    sol = p.solve(x_star)
+    if x_star is None:
+        x_star = _outer_fit(p, setup.x0, free)
+    sol = p.shared([_combine(t, x_star[_A]) for t in p.totals(x_star)], p.fixed_total,
+                   None if evidence is None else evidence.share)
     linear = ["thrust_per_kg", "mu_z", *((*ROTATIONAL, *SPEED) if p.rotational else ())]
     values = dict.fromkeys(KEYS, math.nan)
     values.update(zip(_OUTER, (float(v) for v in x_star), strict=True))
@@ -1189,8 +1338,10 @@ def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
     intervals = {k: (v, v) for k, v in values.items()}
     notes: dict[str, str] = {}
     if bootstrap > 0:
-        weights = _resample_weights(p, bootstrap, np.random.default_rng(seed))
-        draws, cut = _bootstrap(p, x_star, free, weights, linear)
+        weights = (_resample_weights(p, bootstrap, np.random.default_rng(seed))
+                   if evidence is None else evidence.weights)  # the ones its shares are of
+        draws, cut = _bootstrap(p, x_star, free, weights, linear,
+                                None if evidence is None else evidence.shares)
         if p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
         for key, column in draws.items():
@@ -1216,8 +1367,6 @@ def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
         for key in linear if cut else ():
             notes[key] = (f"the bootstrap search's edge cut short {', '.join(sorted(cut))}; "
                           "this interval may be too narrow")
-    for key, why in bias_notes.items():
-        notes[key] = f"{notes[key]}; {why}" if key in notes else why
     at_bound = _at_bound(values, intervals, free, p.rotational) if bootstrap > 0 else {}
     # without resamples there is no evidence for the split
     split = bootstrap > 0 and p.rotational and all(
@@ -1227,8 +1376,15 @@ def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
     rms = dict.fromkeys(CHANNELS, math.nan)
     for ch in p.channels:
         ssr, sst, n = (float(sol[f"{q}_{ch}"]) for q in ("ssr", "sst", "n"))
+        if evidence is not None and ch in ("x", "y") and p.speed["xy".index(ch)]:
+            ssr = p.residual(x_star, sol, "xy".index(ch))
         r2[ch] = 1.0 - ssr / sst if sst > 0.0 else math.nan
         rms[ch] = math.sqrt(max(ssr, 0.0) / n)
+    if evidence is not None:
+        held.update(_weak_speed(values, intervals, r2, evidence))
+    for key, why in bias_notes.items():
+        if key not in held:
+            notes[key] = f"{notes[key]}; {why}" if key in notes else why
 
     trims, k = [], 0
     for f in p.flights:

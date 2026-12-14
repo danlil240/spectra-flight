@@ -30,7 +30,8 @@ Each coefficient is one flow mapping. Its `interval` is left out when it has non
 `note` when it is empty. Its `source` says where the value comes from (SOURCES); a
 `not_determined` one has `value: null` and a note saying why. `grade` is A, B or C for an
 identified value, `none` for one the logs did not determine (also a value held at the
-autopilot's or a default), and `n/a` for a value given rather than fitted (measured, the
+autopilot's or a default, and the part of a `speed_x` or `speed_y` the damping was fitted beside,
+as source `default`), and `n/a` for a value given rather than fitted (measured, the
 vehicle file's, --mass-kg).
 
 The version 3 contract, which `read_model_file` holds a file to and `write_model_file` holds a
