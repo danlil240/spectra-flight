@@ -441,10 +441,14 @@ def _fmt(value: float) -> str:
 def disagreements(path: Path, joint: ModelFit, joint_grades: dict[str, CoefficientGrade],
                   alone: ModelFit, alone_grades: dict[str, CoefficientGrade]) -> list[str]:
     """A warning for each shared coefficient graded A, B or C in both fits whose interval from
-    this log alone does not overlap the joint one."""
+    this log alone does not overlap the joint one. An axis's damping is compared only when both
+    fits have its speed stability or neither: fitted without it, it holds a part of it."""
     warnings = []
     for key in _compared(joint, alone):
         if key in joint.held or key in alone.held:
+            continue
+        speed = key.replace("damp_", "speed_")
+        if speed != key and (speed in joint.held) != (speed in alone.held):
             continue
         if joint_grades[key].grade not in _GRADED or alone_grades[key].grade not in _GRADED:
             continue

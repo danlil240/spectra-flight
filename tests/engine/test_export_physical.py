@@ -79,6 +79,17 @@ def test_sih_truth_to_physical():
     assert next(e for e in exported if e.name == "mass").grade == "n/a"
 
 
+def test_the_speed_moment_is_the_coefficient_times_the_inertia():
+    phys, exported, _ = physical(_model(speed_x=_ident(-2.6, grade="B"), speed_y=_ident(2.0)))
+    assert phys.speed_moment == pytest.approx((-2.6 * 0.025, 2.0 * 0.025), rel=1e-5)
+    by_name = {e.name: e for e in exported}
+    assert by_name["speed_moment_x"].grade == "B"
+    assert by_name["speed_moment_x"].source == "speed_x, inertia_xx"
+    phys, exported, _ = physical(_model())  # not determined: none
+    assert phys.speed_moment == (0.0, 0.0)
+    assert not [e for e in exported if e.name.startswith("speed_moment")]
+
+
 def test_ratios_survive_a_nominal_mass():
     model = _model(mass=None, torque_to_thrust=None)
     phys, _, notes = physical(model)

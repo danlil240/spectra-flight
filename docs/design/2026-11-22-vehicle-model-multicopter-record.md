@@ -540,6 +540,63 @@ estimate; above). On real logs whose setpoints are weak the rotational parts rem
 squares, noted and at C at best: the fix there is a flight with stick doublets (or Offboard
 rate doublets), which makes the setpoints strong.
 
+## Speed stability (2026-12-14)
+
+Roll and pitch gained the moment of the air flowing across the rotors: `speed_x · v_y` and
+`speed_y · v_x`, in rad/s² per m/s of body air velocity. The reason was four public logs
+(Eschmann 2024, 53 to 75 s of flight each) whose damping came out negative on both axes.
+
+**On synthetic flights it works, instruments included.** True damping 0.8 1/s, moment (−2.6,
+2.3). Without the term the fit gives −0.77 and −0.59 with instruments, −0.86 and −0.68 without.
+With it, over 40 noise seeds, the mean damping and moment are within 0.15 of one seed's spread
+of the truth, and the 90 % intervals hold the truth in 37 and 38 (damping) and 38 and 38
+(moment) of the 40. On flights without a moment it was kept in none of 40, and the fit is then
+the one without the term, to the last digit.
+
+**Why it is dropped and the fit repeated.** In doublets the rate and the speed are correlated
+(0.8 on the synthetic flight). Half of a 150 s flight without a moment gave damping 0.94 and
+moment −0.19 (−0.40 to −0.06). The moment graded none and was not written, and the damping
+fitted beside it was: roll's held-out score fell to C, where A or B is tested. So a moment whose interval holds 0
+or is wider than grade C allows is held at 0 and everything is fitted again.
+
+**On the four logs it helps where the flight moves enough.** Their logs have no rate setpoints,
+so these are least squares fits, and the instruments path is checked on synthetic flights only.
+Each log alone, then all four, 8 Hz band, without the propeller diameter, roll / pitch:
+
+| Log | Damping without, 1/s | Damping with, 1/s | Moment, rad/s² per m/s | Delay + lag without | with |
+|---|---|---|---|---|---|
+| 64 | −1.66 / −1.03 | +0.28 / +0.46 | −3.66 / +2.36 | 29 + 12 ms | 17 + 34 ms |
+| 65 | −1.57 / −1.06 | −1.51 / −0.11 | dropped (−2.4, −4.2 to 0.35) / +2.53 | 24 + 14 ms | 24 + 15 ms |
+| 63 | −1.83 / −0.92 | −0.29 / −0.80 | −2.27 / dropped (3.2, 3.0 to 6.6) | 57 + 0 ms | 59 + 1 ms |
+| 66 | +1.17 / −1.43 | the same | dropped (0.08, −1.1 to 1.3) / dropped (−0.96, −1.6 to −0.14) | 82 + 0 ms | the same |
+| all four | −1.45 / −1.15 | −0.61 / −1.04 | −1.87 / dropped (1.1, 0.37 to 1.9) | 38 + 0 ms | 40 + 0 ms |
+
+Log 64 is the one flown hardest. Its damping is positive, but its intervals are wide (−0.5 to
+1.2 and −4.4 to 2.4), so it still grades none. R² rises from 0.83 to 0.90 and 0.69 to 0.84.
+
+**Held out, it changes little.** With log 65 held out the 1 s window error falls in roll from
+0.543 to 0.504 and stays at 0.58 in pitch. With log 64 held out both moments are dropped and the
+model is the one without the term. Grade C needs 0.3.
+
+Open:
+
+- **The drop rule removes moments that are clear of 0** but wider than grade C: pitch of log 63
+  and of the joint fit above. The damping then goes back to its biased value. Dropping only when
+  the interval holds 0 would keep those, and would also keep more false ones.
+- **A moment too small to be kept still biases the damping, and the grade does not show it.** At
+  a moment of 0.1 (20 seeds, 100 Hz) it was dropped in 13 roll and 7 pitch fits. Their damping
+  averaged 0.71 for a true 0.8, the interval never held the truth, and most graded A. That is
+  how every such fit was before the term. From 0.2 up it was kept in all 20.
+- **The fit takes 1.7 times as long** when the moment is dropped, as it runs twice: 4.2 s against
+  2.4 s for the synthetic flight at `analyze`'s 100 Hz on the i9-12900K.
+- **`analyze`'s damping is 2 to 3 % low at 100 Hz** and its interval held the truth in 14 of 24
+  cases (20 of 24 at the model file's 250 Hz). The same before and after the term; not looked
+  into.
+- **It is a step.** The four logs' pitch moment is kept at 0.90 (C) with the propeller diameter
+  in the vehicle file and dropped at 1.1 without it.
+- **Not explained:** the missing lag in the joint fit. The quiet logs 63 and 66 ask for 57 to
+  82 ms of pure delay and pull the shared time constants.
+
 ## Other rulings (Task 8)
 
 - **R-9, the thrust grades C on SIH.** (Superseded in part by R-16: the changed run's `analyze`

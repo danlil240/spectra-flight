@@ -73,6 +73,8 @@ before designing.
   - **Control effectiveness:** roll and pitch `T_max/I_xx`, `T_max/I_yy` per metre of arm,
     and yaw `T_max·κ/I_zz`, κ being the rotor torque-to-thrust ratio in metres.
   - **Damping:** rotational damping per axis, `D_1/I` in 1/s.
+  - **Speed stability** (2026-12-14): roll and pitch acceleration per m/s of body y and body x
+    air velocity, in rad/s² per m/s ("Model and fit" below).
   - **Body z drag:** linear, in 1/s, needed for an unbiased thrust (above).
 - **With mass** (the vehicle file or `--mass-kg`): `T_max` in newtons, and roll and pitch
   inertia when the rotor positions are trusted. **With a measured κ or yaw inertia** in the
@@ -307,6 +309,17 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   instruments" (or the weak-instrument reason with its F), and grade no better than C. A
   negative damping is not physical and grades none, and so do the effectiveness and damping
   of a rotational channel with R² below 0 (instruments can do worse than the mean).
+- **Speed stability** (2026-12-14; the record's "Speed stability"). Roll's angular acceleration
+  gains `speed_x · v_y` and pitch's `speed_y · v_x`, `v` the body air velocity through the rates'
+  filters. Left out, a moment of the size the public Eschmann logs show turns the fitted damping
+  negative, with instruments too. The velocity is its own instrument (it is the motion's
+  integral, which the gyro noise hardly reaches), so it is partialled out of every other signal
+  and the two-column solves stay as they were. It is held at 0, with the reason, when the
+  velocity varies by under 0.1 m/s RMS, for a VTOL (its wing and tail give moments with the speed
+  too), and when its interval holds 0 or is wider than grade C allows. The last case fits
+  everything again without it: the rate and the speed are correlated in doublets (0.8 on the
+  synthetic flight), and a damping fitted beside a moment that is then dropped is wrong. Its sign
+  is not held to a rule, as rotors may sit below the centre of mass.
 
 ### Grade
 
@@ -423,6 +436,9 @@ not_modelled: [rotor inertia, asymmetric motor response, inflow, ground effect, 
   The command prints its progress on stderr unless `--quiet`, refuses an `--out` that is one of
   its logs (exit 2), and a drag job that fails leaves the drag not determined with the error
   rather than ending the command.
+- 2026-12-14: **version 3** adds `speed_x` and `speed_y` to a multicopter's and a VTOL's
+  coefficients. Versions 1 and 2 still read, with the two as `not_determined` and a note that the
+  file does not hold them.
 - The file is the single source of truth the exporters will read; it is written in a fixed
   key order and reads back into the same structure (`read_model_file`), with its own
   `ModelFileError` naming the key, like the vehicle file.

@@ -276,6 +276,10 @@ def test_what_gazebo_cannot_hold_is_said():
     assert "bcoef_x" in dropped["speed-squared drag"] and "bcoef_y" in dropped[
         "speed-squared drag"]
     assert "mu_z 0.7" in dropped["body-z drag"]
+    assert "none" in dropped["speed stability"]
+    moving = export(_model(speed_x=_ident(-2.6), speed_y=_ident(2.3)), ExportOptions())
+    assert "speed_x -2.6" in _dropped(moving)["speed stability"]
+    assert "speed_y 2.3" in _dropped(moving)["speed stability"]
     assert "0.02 s" in dropped["spin-up and spin-down"]
     assert "tau_d" in dropped["transport delay"]
     assert "c 0.5" in dropped["voltage effect"]

@@ -1064,7 +1064,8 @@ def drag_flight_log(**overrides) -> FlightLog:
 #     tau_m dub/dt = u(t - tau_d) - ub,   f = (1 - a) ub + a ub^2,   g = f (V / V_ref)^c
 # and thrust T_max g along body -z. In the air:
 #     f_z  = -(T_max/m) sum g - mu_z w_z            (w_z: body z ground velocity, no wind)
-#     wdot = (T_max/I_xx sum -y g, T_max/I_yy sum x g, T_max kappa/I_zz sum s g) - d w + b
+#     wdot = (T_max/I_xx sum -y g, T_max/I_yy sum x g, T_max kappa/I_zz sum s g) - d w
+#            + (l v_y, m v_x, 0) + b                (l, m: speed_moment, 0 by default)
 # with s the spin. Nothing else: no gyroscopic term, no body x/y force, no other torque.
 
 MODEL_SIM_HZ = 1000.0
@@ -1095,6 +1096,9 @@ MODEL_KNOBS: dict[str, object] = {
     "damping": (0.8, 0.8, 0.5),  # 1/s, d per axis (D / I)
     "mu_z": 0.6,  # 1/s, body z drag
     "trim": (0.3, -0.2, 0.1),  # rad/s^2, b per axis
+    # (roll per body y velocity, pitch per body x velocity), rad/s^2 per m/s: the moment of the
+    # air flowing across the rotors (speed stability: negative in roll, positive in pitch)
+    "speed_moment": (0.0, 0.0),
     "positions": ((0.2, 0.2), (-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2)),  # m, body x y, CA order
     "spins": (1, 1, -1, -1),  # the sign of CA_ROTORn_KM
     "rate_hz": 250.0,  # vehicle_angular_velocity, vehicle_acceleration, vehicle_attitude
@@ -1366,6 +1370,7 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
     # --- simulation -------------------------------------------------------------------------
     nd = int(round(float(o["tau_d"]) * MODEL_SIM_HZ))
     lag = math.exp(-sim_dt / tau_m) if tau_m > 0.0 else 0.0
+    l_v, m_u = (float(v) for v in o["speed_moment"])
     c_lin, c_sq = 1.0 - a, a
     tm_over_m = t_max / mass
     k_x, k_y, k_z = t_max / ixx, t_max / iyy, t_max * kappa / izz
@@ -1536,8 +1541,12 @@ def _model_flight(o: dict, replay: _Replay | None = None) -> FlightLog:
                 k_rate_sample += 1
             continue
         on_ground = False
-        wdx = k_x * s_roll - d_x * wx + b_x
-        wdy = k_y * s_pitch - d_y * wy + b_y
+        v_fwd = ((1.0 - 2.0 * (qy * qy + qz * qz)) * vx + 2.0 * (qx * qy + qw * qz) * vy
+                 + 2.0 * (qx * qz - qw * qy) * vz)  # body x and y velocity
+        v_side = (2.0 * (qx * qy - qw * qz) * vx + (1.0 - 2.0 * (qx * qx + qz * qz)) * vy
+                  + 2.0 * (qy * qz + qw * qx) * vz)
+        wdx = k_x * s_roll - d_x * wx + b_x + l_v * v_side
+        wdy = k_y * s_pitch - d_y * wy + b_y + m_u * v_fwd
         wdz = k_z * s_yaw - d_z * wz + b_z
         if need[j]:
             rec_i.append(j)

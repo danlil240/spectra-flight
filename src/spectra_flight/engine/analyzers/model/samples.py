@@ -1,5 +1,5 @@
 """The vehicle model's samples: motor commands, body rates, angular acceleration, body z
-specific force and air velocity on the angular-velocity topic's own time base.
+specific force and the body air velocity on the angular-velocity topic's own time base.
 
 The motor command is the ESC command: PX4 (1.14 on) logs in actuator_motors the linear thrust
 demand u and applies THR_MDL_FAC after it (mixer_module, FunctionMotors::updateValues), sending
@@ -68,6 +68,9 @@ class ModelSamples:
     thr_mdl_fac: float  # THR_MDL_FAC, the autopilot's thrust curve factor
     hover_thrust: float | None  # median of the valid estimates within the kept stretches
     w_sp: np.ndarray | None = None  # (n, 3) rad/s, the rate setpoints held; None: not logged
+    # (n, 2) m/s, body x and y air velocity, as w_z; None for a VTOL, whose wing and tail give
+    # moments with the speed that are not the rotors'
+    v_xy: np.ndarray | None = None
 
 
 def holdout_spans(
@@ -97,7 +100,7 @@ def _pick(s: ModelSamples, keep: np.ndarray) -> ModelSamples:
     new = np.concatenate([[True], (np.diff(index) > 1) | (np.diff(s.stretch[index]) != 0)])[
         : len(index)]
     pick = {name: None if getattr(s, name) is None else getattr(s, name)[keep]
-            for name in ("t", "u", "w", "wdot", "f_z", "w_z", "voltage", "w_sp")}
+            for name in ("t", "u", "w", "wdot", "f_z", "w_z", "voltage", "w_sp", "v_xy")}
     return dataclasses.replace(s, **pick, stretch=(np.cumsum(new) - 1).astype(np.int64))
 
 
@@ -277,13 +280,13 @@ def model_samples(
                           | (span_kept[1:] != span_kept[:-1])])
     stretch = np.cumsum(new) - 1
 
-    # --- body z air velocity -------------------------------------------------------------
+    # --- body air velocity ---------------------------------------------------------------
     v = np.stack([np.interp(t, vel[0], vel[1][:, i]) for i in range(3)], axis=1)
     if wind_ne is not None:
         v[:, 0] -= wind_ne[0]
         v[:, 1] -= wind_ne[1]
     r_bn = _dcm(_quaternion_at(att[0], att[1], t))
-    w_z = np.einsum("ni,ni->n", r_bn[:, :, 2], v)  # body z component of R_bn^T v
+    v_body = np.einsum("nji,nj->ni", r_bn, v)  # R_bn^T v
 
     volt = sig(ctx, "battery.voltage")
     voltage = None
@@ -315,7 +318,7 @@ def model_samples(
         w=values[keep, :3],
         wdot=values[keep, 3:],
         f_z=f_z[keep],
-        w_z=w_z,
+        w_z=v_body[:, 2],
         voltage=voltage,
         stretch=stretch.astype(np.int64),
         rate_hz=_rate_hz(t_av),
@@ -327,4 +330,5 @@ def model_samples(
         thr_mdl_fac=thr_mdl_fac,
         hover_thrust=hover,
         w_sp=w_sp,
+        v_xy=None if ctx.vehicle.vtol_type is not None else v_body[:, :2],
     )

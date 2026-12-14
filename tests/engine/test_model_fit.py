@@ -14,6 +14,7 @@ from spectra_flight.engine.analyzers.model import fit as fit_module
 from spectra_flight.engine.analyzers.model.fit import (
     BOOTSTRAP,
     FIT_RATE_HZ,
+    KEYS,
     ModelFit,
     effective_command,
     fit_model,
@@ -27,6 +28,8 @@ from tests.synth import MODEL_KNOBS, model_flight_log
 
 ROTATIONAL = ("eff_x", "eff_y", "eff_z", "damp_x", "damp_y", "damp_z")
 LAGS = ("tau_d", "tau_m", "lag_total")
+SPEED = ("speed_x", "speed_y")
+MOMENT = (-2.6, 2.3)  # rad/s^2 per m/s: about what the public Eschmann logs show
 X8_POSITIONS = tuple(p for p in MODEL_KNOBS["positions"] for _ in range(2))
 X8_SPINS = tuple(s for p in MODEL_KNOBS["spins"] for s in (p, -p))
 
@@ -45,7 +48,7 @@ def truth(**knobs) -> dict[str, float]:
         "tau_d": k["tau_d"], "tau_m": k["tau_m"], "lag_total": k["tau_d"] + k["tau_m"],
         "eff_x": t_max / ixx, "eff_y": t_max / iyy, "eff_z": t_max * k["kappa"] / izz,
         "damp_x": k["damping"][0], "damp_y": k["damping"][1], "damp_z": k["damping"][2],
-        "mu_z": k["mu_z"],
+        "speed_x": k["speed_moment"][0], "speed_y": k["speed_moment"][1], "mu_z": k["mu_z"],
     }
 
 
@@ -60,6 +63,8 @@ def assert_close(fit: ModelFit, true: dict[str, float], keys) -> None:
     for key in keys:
         if key in LAGS:
             assert fit.values[key] == pytest.approx(true[key], abs=0.005), key
+        elif key in SPEED:  # (the default flight has none)
+            assert fit.values[key] == pytest.approx(true[key], abs=0.2), key
         else:
             assert fit.values[key] == pytest.approx(true[key], rel=TOLERANCE.get(key, 0.05)), key
 
@@ -117,13 +122,14 @@ def test_effective_command_on_an_uneven_time_base_matches_the_even_one():
 def test_coefficients_come_back_inside_their_intervals(default_fit):
     true = truth()
     assert set(default_fit.values) == set(true)
-    assert default_fit.held == {}
+    assert set(default_fit.held) == set(SPEED)  # it has no such moment: left out of the fit
     assert_close(default_fit, true, true)
     # The intervals are 90 % ones (5th to 95th percentile) and 13 of them cannot all hold the
     # truth for one noise draw: seed 1's specific-force noise moves mu_z 2.2 sigma (rank 5 of
     # 200 seeds), and thrust_per_kg and a with it, just outside theirs; the other ten hold it.
     # Every key is within 4 bootstrap standard errors (an unbiased fit, honest intervals).
-    for key, value in true.items():
+    for key in set(true) - set(SPEED):
+        value = true[key]
         lo, hi = default_fit.intervals[key]
         assert lo < default_fit.values[key] < hi, key
         assert standard_errors_off(default_fit, key, value) < 4.0, (key, (lo, hi))
@@ -333,11 +339,14 @@ def test_fed_back_gyro_noise_biases_least_squares_and_instruments_remove_it(
     assert_close(fit_model([quiet], bootstrap=0), true, ROTATIONAL)
 
 
-def test_the_instrumental_solve_is_two_stage_least_squares(default_flight):
+@pytest.mark.parametrize("moment", (False, True))
+def test_the_instrumental_solve_is_two_stage_least_squares(default_flight, moment):
     """The per-block sums give what two-stage least squares on the filtered signals gives: the
     regressors (torque, rate) projected on the instruments, the trim as the flight's mean."""
     p = fit_module._Problem([default_flight])
     p.iv = (True, True, True)
+    assert p.speed == (True, True, False)  # the default flight's doublets move it enough
+    p.speed = (moment, moment, False)
     x = np.array([0.012, 0.04, 0.3, 1.0])
     sol = p.solve(x)
     f = p.flights[0]
@@ -346,12 +355,18 @@ def test_the_instrumental_solve_is_two_stage_least_squares(default_flight):
     for i, axis in enumerate("xyz"):
         z = f.z[i].T - f.z[i].T.mean(axis=0)
         regressors = np.stack([reg[i + 1], f.w[i]], axis=1)
+        if axis != "z" and moment:  # the velocity is a regressor and its own instrument
+            regressors = np.column_stack([regressors, f.v[i]])
+            z = np.column_stack([z, f.v[i] - f.v[i].mean()])
         regressors = regressors - regressors.mean(axis=0)
         y = f.wdot[i] - f.wdot[i].mean()
         fitted = z @ np.linalg.lstsq(z, regressors, rcond=None)[0]
         beta = np.linalg.lstsq(fitted, y, rcond=None)[0]
         assert float(sol[f"eff_{axis}"]) == pytest.approx(beta[0], rel=1e-6), axis
         assert float(sol[f"damp_{axis}"]) == pytest.approx(-beta[1], rel=1e-6), axis
+        if axis != "z":
+            expected = beta[2] if moment else 0.0
+            assert float(sol[f"speed_{axis}"]) == pytest.approx(expected, rel=1e-6), axis
         residual = y - regressors @ beta
         projected = z @ np.linalg.lstsq(z, residual, rcond=None)[0]
         ch = ("x", "y", "yaw")[i]
@@ -388,6 +403,101 @@ def test_a_setpoint_that_never_moves_is_no_instrument(default_flight):
     assert fit.first_stage_f == {"x": 0.0, "y": 0.0, "yaw": 0.0}
     assert all("first-stage F 0.0" in why for why in fit.method.values())
     assert np.isfinite([fit.values[k] for k in ROTATIONAL]).all()
+
+
+# --- speed stability: the moment of the air flowing across the rotors -------------------------
+
+
+@pytest.fixture(scope="module")
+def moment_flight():
+    return flight(speed_moment=MOMENT)
+
+
+def test_the_speed_moment_comes_back_and_leaves_the_damping_right(moment_flight):
+    """Left out of the model, a moment this size turns the fitted damping negative, rate setpoints
+    as instruments or not: +0.8 1/s came out as -0.77 and -0.59."""
+    fit = fit_model([moment_flight], bootstrap=0)
+    true = truth(speed_moment=MOMENT)
+    assert all(fit.method[ch] == "instruments" for ch in ("x", "y", "yaw"))
+    assert not set(SPEED) & set(fit.held)
+    assert_close(fit, true, (*ROTATIONAL[:3], *LAGS))
+    for axis in "xy":
+        assert fit.values[f"damp_{axis}"] == pytest.approx(0.8, rel=0.15), axis
+        assert fit.values[f"speed_{axis}"] == pytest.approx(true[f"speed_{axis}"], rel=0.1), axis
+
+
+def test_the_speed_moment_without_setpoints(moment_flight):
+    """Least squares: the closed loop's bias stays (its damping 12 to 15 % low without the
+    moment), the sign and the size do not go."""
+    samples, geometry = moment_flight
+    fit = fit_model([(dataclasses.replace(samples, w_sp=None), geometry)], bootstrap=0)
+    for axis, moment in zip("xy", MOMENT, strict=True):
+        assert 0.5 < fit.values[f"damp_{axis}"] < 1.0, axis
+        assert fit.values[f"speed_{axis}"] == pytest.approx(moment, rel=0.2), axis
+        assert fit_module.NO_SETPOINTS in fit.notes[f"speed_{axis}"], axis
+
+
+def test_a_moment_the_flight_does_not_show_is_left_out_of_the_fit(default_flight, default_fit):
+    """The doublets' rate and speed move together, so an undetermined moment pulls the damping
+    with it (half of a 150 s flight: 0.94 and -0.19 for 0.8 and 0). The fit is then the one
+    without the term, not the one with it less a coefficient."""
+    samples, geometry = default_flight
+    without = fit_model([(dataclasses.replace(samples, v_xy=None), geometry)])
+    for key in SPEED:
+        assert default_fit.values[key] == 0.0
+        assert "not distinguishable from 0" in default_fit.held[key]
+    for key in set(KEYS) - set(SPEED):
+        assert default_fit.values[key] == without.values[key], key
+        assert default_fit.intervals[key] == without.intervals[key], key
+
+
+def test_a_fitted_moment_is_never_graded_none(moment_flight):
+    """What the fit keeps the model file keeps: the fit drops at grade C's limit."""
+    from spectra_flight.engine.analyzers.model import grade
+    assert fit_module.SPEED_MAX_HALF_WIDTH == grade._GRADES[-1][1]
+    fit = fit_model([moment_flight])
+    grades = grade.grade_fit(fit)
+    for axis, moment in zip("xy", MOMENT, strict=True):
+        key = f"speed_{axis}"
+        assert key not in fit.held and grades[key].grade in ("A", "B"), grades[key]
+        lo, hi = fit.intervals[key]
+        assert lo <= moment <= hi, (key, fit.intervals[key])
+        assert grades[f"damp_{axis}"].grade in ("A", "B", "C"), grades[f"damp_{axis}"]
+
+
+def test_a_hover_holds_the_speed_moment_at_zero():
+    """Too little speed to tell it by: the fit is then the one without the term."""
+    samples, geometry = flight(doublets=False, duration_s=120.0)
+    fit = fit_model([(samples, geometry)], bootstrap=0)
+    for axis in "xy":
+        assert fit.values[f"speed_{axis}"] == 0.0
+        assert "held at 0" in fit.held[f"speed_{axis}"]
+        assert "m/s" in fit.held[f"speed_{axis}"]
+
+
+def test_samples_without_the_velocity_hold_the_speed_moment(default_flight):
+    samples, geometry = default_flight
+    fit = fit_model([(dataclasses.replace(samples, v_xy=None), geometry)], bootstrap=0)
+    assert fit.values["speed_x"] == fit.values["speed_y"] == 0.0
+    assert set(SPEED) <= set(fit.held)
+    assert_close(fit, truth(), ROTATIONAL)
+
+
+def test_predict_adds_the_speed_moment(moment_flight):
+    samples, geometry = moment_flight
+    true = truth(speed_moment=MOMENT)
+    whole = predict(samples, geometry, true)
+    for gone in ({k: v for k, v in true.items() if k not in SPEED},
+                 {**true, "speed_x": float("nan"), "speed_y": float("nan")}):
+        without = predict(samples, geometry, gone)  # a missing one is 0: the axis stays
+        assert set(without.predicted) == set(whole.predicted)
+        for i, channel in enumerate(("x", "y")):
+            error = [np.std(p.measured[channel] - p.predicted[channel]) for p in (whole, without)]
+            assert error[0] < 0.8 * error[1], channel
+            added = whole.drive[i] - without.drive[i]
+            body = samples.v_xy[:, 1 - i]  # roll by the body y velocity, pitch by the body x
+            assert np.std(added) == pytest.approx(abs(MOMENT[i]) * np.std(body), rel=0.05)
+        assert np.array_equal(whole.predicted["yaw"], without.predicted["yaw"])
 
 
 # --- one flight's prediction ---------------------------------------------------------------

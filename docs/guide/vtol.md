@@ -127,7 +127,7 @@ On VTOL logs, `crash_investigation`:
 
 ## Physical model identification, hold-out validation & simulator export
 
-`spectra-flight` supports full unified VTOL modeling (`version: 2`, `type: vtol`) across
+`spectra-flight` supports full unified VTOL modeling (`version: 3`, `type: vtol`) across
 **standard (quadplane)**, **tiltrotor**, and **tailsitter** airframes:
 
 ```bash

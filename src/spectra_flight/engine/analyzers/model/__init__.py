@@ -92,7 +92,8 @@ CANONICALS = tuple(dict.fromkeys((
 UNITS = {
     "thrust_per_kg": "m/s^2", "a": "", "c": "", "tau_d": "s", "tau_m": "s", "lag_total": "s",
     "eff_x": "rad/s^2/m", "eff_y": "rad/s^2/m", "eff_z": "rad/s^2",
-    "damp_x": "1/s", "damp_y": "1/s", "damp_z": "1/s", "mu_z": "1/s",
+    "damp_x": "1/s", "damp_y": "1/s", "damp_z": "1/s",
+    "speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)", "mu_z": "1/s",
     "thrust_max": "N", "inertia_xx": "kg m^2", "inertia_yy": "kg m^2", "inertia_zz": "kg m^2",
 }
 _ORDER = ("A", "B", "C", "none")
@@ -221,6 +222,7 @@ def limited(s: ModelSamples, max_s: float | None = None
         s, t=s.t[idx], u=s.u[idx], w=s.w[idx], wdot=s.wdot[idx], f_z=s.f_z[idx],
         w_z=s.w_z[idx], voltage=None if s.voltage is None else s.voltage[idx],
         w_sp=None if s.w_sp is None else s.w_sp[idx],
+        v_xy=None if s.v_xy is None else s.v_xy[idx],
         stretch=(np.cumsum(new) - 1).astype(np.int64),
     )
     return kept, len(idx) / rate, total
@@ -404,6 +406,12 @@ def _rotational(name: str, axis: str, ii: str, channel: str, fit: ModelFit,
         value = fit.values[eff]
         out.measures[f"model.{name}_effectiveness"] = value
     parts.append(_coefficient(fit, grades, f"damp_{axis}", "damping", " 1/s"))
+    if axis != "z":
+        across = {"x": "sideways", "y": "forward"}[axis]
+        parts.append(_coefficient(fit, grades, f"speed_{axis}", "speed stability",
+                                  f" rad/s² per m/s of {across} speed"))
+        if f"speed_{axis}" not in fit.held and _ok(grades[f"speed_{axis}"]):
+            out.measures[f"model.{name}_speed_stability"] = fit.values[f"speed_{axis}"]
     parts.append(_r2(fit, channel, f"{name} angular acceleration"))
     parts.append(_geometry_text(geometry, axis))
     if fit.method.get(channel) == "instruments":

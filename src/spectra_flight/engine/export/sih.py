@@ -17,7 +17,7 @@ from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
 from .fw_physical import RHO_SEA_LEVEL, fw_physical
-from .physical import Physical, physical, worst_grade
+from .physical import Physical, physical, speed_stability_dropped, worst_grade
 from .vtol_physical import vtol_physical
 
 SIH_DT_S = 0.004  # SIH's step: its lag is a per-step Euler update
@@ -161,6 +161,7 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
         f"SIH has only drag linear in the velocity: {', '.join(bcoefs)} kg/m^2 not written"
         if bcoefs else "SIH has only drag linear in the velocity; the model determines none "
         "squared")))
+    dropped.append(speed_stability_dropped(model, "SIH has no moment from the air velocity"))
     c = det("c")
     dropped.insert(2, Note("voltage effect", (
         "thrust is exported at the reference voltage; SIH has no battery voltage effect"

@@ -3,13 +3,13 @@ one or more logs, as YAML.
 
 Its own format with its own version (docs/design/2026-11-22-vehicle-model-multicopter.md and
 docs/design/2026-11-28-fixed-wing-model-export.md); the single source of truth the exporters read.
-Version 1 supports `type: multicopter`; version 2 supports both `multicopter` (`COEFFICIENTS`)
+Version 1 supports `type: multicopter`; version 2 on support both `multicopter` (`COEFFICIENTS`)
 and `fixed_wing` (`FW_COEFFICIENTS`, wing `geometry`, and `FW_EXCITATION_PARTS`). Written in a
 fixed key order:
 
 ```yaml
 format: spectra-flight-model
-version: 2
+version: 3
 vehicle: quad_x500
 type: multicopter
 engine_version: 0.1.0.dev0
@@ -33,12 +33,14 @@ identified value, `none` for one the logs did not determine (also a value held a
 autopilot's or a default), and `n/a` for a value given rather than fitted (measured, the
 vehicle file's, --mass-kg).
 
-The version 2 contract, which `read_model_file` holds a file to and `write_model_file` holds a
-model to (anything else is a ModelFileError naming the key). The reader also takes version 1,
-which is the same without the flights' `thr_mdl_fac`, `holdout_s` and `fitted` (read as None,
-[] and True; a version 1 file that has them is an error). The writer always writes version 2.
+The version 3 contract, which `read_model_file` holds a file to and `write_model_file` holds a
+model to (anything else is a ModelFileError naming the key). The reader also takes version 2,
+which is the same without the multicopter's speed stability (SINCE_VERSION_3: read as
+not_determined; a version 2 file that has it is an error), and version 1, which is version 2
+without the flights' `thr_mdl_fac`, `holdout_s` and `fitted` (read as None, [] and True; a
+version 1 file that has them is an error). The writer always writes version 3.
 
-- `format` spectra-flight-model; `version` the integer 2 or 1 (not 2.0); `type` multicopter;
+- `format` spectra-flight-model; `version` the integer 3, 2 or 1 (not 3.0); `type` multicopter;
   `vehicle`, `engine_version` and `created` text; no other top-level key (`excitation` is
   optional).
 - `flights`: at least one mapping; `log` non-empty text (POSIX separators as written) and
@@ -90,8 +92,8 @@ from typing import Any
 import yaml
 
 MODEL_FORMAT = "spectra-flight-model"
-MODEL_VERSION = 2  # what the writer writes
-MODEL_VERSIONS = (1, 2)  # what the reader takes
+MODEL_VERSION = 3  # what the writer writes
+MODEL_VERSIONS = (1, 2, 3)  # what the reader takes
 
 MODEL_TYPE = "multicopter"
 MODEL_TYPES = ("multicopter", "fixed_wing", "vtol")
@@ -117,10 +119,12 @@ GRADES_BY_SOURCE = {
 # thrust in newtons, the mass, the inertia, the torque per thrust and the drag job's
 COEFFICIENTS = (
     "thrust_per_kg", "thrust_max", "a", "c", "tau_d", "tau_m", "lag_total", "eff_x", "eff_y",
-    "eff_z", "damp_x", "damp_y", "damp_z", "mu_z", "mass", "inertia_xx", "inertia_yy",
-    "inertia_zz", "torque_to_thrust", "bcoef_x", "bcoef_y", "mcoef",
+    "eff_z", "damp_x", "damp_y", "damp_z", "speed_x", "speed_y", "mu_z", "mass", "inertia_xx",
+    "inertia_yy", "inertia_zz", "torque_to_thrust", "bcoef_x", "bcoef_y", "mcoef",
 )
-# Every coefficient of a fixed-wing model file (version 2): glide/drag polar, lift curve,
+# The coefficients an older file does not have (a multicopter's and a VTOL's) -> their unit
+SINCE_VERSION_3 = {"speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)"}
+# Every coefficient of a fixed-wing model file (version 2 on): glide/drag polar, lift curve,
 # dynamic-pressure-scaled rotational dynamics, dimensionless aero derivatives, mass & inertia
 FW_COEFFICIENTS = (
     "ld_max", "v_bg", "v_ms", "cd0", "induced_k", "oswald_e",
@@ -131,7 +135,7 @@ FW_COEFFICIENTS = (
     "cl_da", "cl_p", "cm_de", "cm_q", "cm_alpha", "cn_dr", "cn_r",
     "mass", "inertia_xx", "inertia_yy", "inertia_zz",
 )
-# Every coefficient of a VTOL model file (version 2): shared rigid-body (hover FRD frame),
+# Every coefficient of a VTOL model file (version 2 on): shared rigid-body (hover FRD frame),
 # hover multicopter propulsion/dynamics/drag, and cruise fixed-wing aerodynamics/control
 VTOL_COEFFICIENTS = (
     *COEFFICIENTS,
@@ -585,6 +589,13 @@ def _parse(data: Any, where: str) -> ModelFile:
         else FW_COEFFICIENTS if model_type == "fixed_wing"
         else COEFFICIENTS
     )
+    older = {}
+    if version < 3:
+        older = {name: Coefficient(None, unit, "none", "not_determined", None,
+                                   f"not determined: a model file of version {version} does not "
+                                   "hold it; fit the logs again")
+                 for name, unit in SINCE_VERSION_3.items() if name in expected_coeffs}
+        expected_coeffs = tuple(name for name in expected_coeffs if name not in older)
     names = [str(name) for name in coefficients]
     for name in expected_coeffs:
         if name not in names:
@@ -617,8 +628,8 @@ def _parse(data: Any, where: str) -> ModelFile:
         created=_text(data["created"], where, "created"),
         flights=flights,
         geometry=geometry,
-        coefficients={str(name): _coefficient(str(name), raw, where)
-                      for name, raw in coefficients.items()},
+        coefficients={**{str(name): _coefficient(str(name), raw, where)
+                         for name, raw in coefficients.items()}, **older},
         not_modelled=list(not_modelled),
         excitation={str(k): _number(v) for k, v in excitation.items()},
     )
