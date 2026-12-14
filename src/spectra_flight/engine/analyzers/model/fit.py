@@ -139,11 +139,16 @@ INTERVAL_PERCENTILES = (5.0, 95.0)
 MATCH_DERIVATIVE_FILTER = True  # False: the prediction skips the IMU_DGYRO_CUTOFF filter
 INSTRUMENTS = True  # False: ordinary least squares on every axis, closed-loop bias and all
 IV_DELAYS_S = (0.1, 0.15, 0.2)  # s, the rate setpoint's delays the instruments are taken at
-# an axis's first-stage F (Cragg-Donald on the band's effective samples) below this falls back
-# to least squares: an order above the usual weak-instrument critical values (10 to 20 for two
-# regressors and six instruments), as the effective sample count is approximate; on the public
-# logs F 23 and 43 gave fits worse than none (R^2 below 0), 561 a sound one
-IV_MIN_F = 100.0
+# Instrument strength gate (two endogenous regressors, six rate-setpoint instruments):
+# - IV_MIN_F = 20 exceeds the Stock-Yogo 5% maximal relative-bias critical value (~15.7), so
+#   well-excited short flights (45-60 s, F ~ 45-95, rho^2 ~ 0.4-0.5) use IV instead of biased OLS.
+# - IV_MIN_RHO2 = 0.10 prevents long gentle flights (e.g. 15 min with rho^2 ~ 0.02-0.035) from
+#   crossing IV_MIN_F purely through a large effective sample count n_eff.
+IV_MIN_F = 20.0
+IV_MIN_RHO2 = 0.10
+# Short flights with fewer than this many bootstrap blocks apply a finite-block Student-t / DOF
+# calibration factor to percentile intervals so 90% coverage stays calibrated at 45-60 s.
+_FINITE_BLOCK_THRESHOLD = 40
 # m/s: the body velocity's RMS about each flight's mean needed to fit the speed stability (the
 # synthetic hover 0.01, its doublets 0.2, the public logs that show the moment 0.24 to 1.2)
 SPEED_MIN_M_S = 0.1
@@ -970,18 +975,16 @@ class _Problem:
                 total = total + (sol[f"q_{ch}"] / ssr if f"q_{ch}" in sol else np.log(ssr))
         return np.asarray(total)
 
-    def first_stage(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
-        """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
-        statistic (the smallest squared canonical correlation between the two regressors and
-        the k instruments, per-flight means out and the body velocity where it is fitted, as
-        an F) on the effective sample count
-        2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
+    def _canonical_stats(self, x, speed: Sequence[bool] | None = None
+                         ) -> dict[str, tuple[float, float]]:
+        """Per instrumented rotational channel, (smallest squared canonical correlation rho^2,
+        effective sample count n_eff)."""
         if not (self.instrumented and self.k_iv):
             return {}
         speed = self.speed if speed is None else speed
         var = [_combine(t, x[_A]) for t in self.totals(x)]
         k = self.k_iv
-        out = {}
+        out: dict[str, tuple[float, float]] = {}
         for axis, ch in enumerate(CHANNELS[1:]):
             if not self.instrumented_axes[axis]:
                 continue
@@ -1000,8 +1003,24 @@ class _Problem:
             except np.linalg.LinAlgError:
                 rho2 = 0.0
             rho2 = min(max(rho2, 0.0), 1.0 - 1e-12) if math.isfinite(rho2) else 0.0
-            out[ch] = (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+            out[ch] = (rho2, n_eff)
         return out
+
+    def first_stage(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
+        """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
+        statistic (the smallest squared canonical correlation between the two regressors and
+        the k instruments, per-flight means out and the body velocity where it is fitted, as
+        an F) on the effective sample count
+        2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
+        k = self.k_iv
+        return {
+            ch: (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+            for ch, (rho2, n_eff) in self._canonical_stats(x, speed).items()
+        }
+
+    def first_stage_rho2(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
+        """Per rotational channel, the smallest squared canonical correlation rho^2 in [0, 1)."""
+        return {ch: rho2 for ch, (rho2, _) in self._canonical_stats(x, speed).items()}
 
     def best_a(self, x) -> float:
         """The thrust curve a minimising the cost at x's (tau_d, tau_m, c)."""
@@ -1470,9 +1489,12 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
         nominal = _clip(np.array([_GRID["tau_d"][1], _GRID["tau_m"][1], thr_mdl_fac, 0.0]))
         # strong without the body velocity too: the fit may keep any share of its term
         first_stage = p.first_stage(nominal)
+        first_rho2 = p.first_stage_rho2(nominal)
         if any(p.speed):
             plain = p.first_stage(nominal, (False, False, False))
             first_stage = {ch: min(f, plain[ch]) for ch, f in first_stage.items()}
+            plain_rho2 = p.first_stage_rho2(nominal, (False, False, False))
+            first_rho2 = {ch: min(r, plain_rho2[ch]) for ch, r in first_rho2.items()}
         iv = []
         for axis, ch in enumerate(CHANNELS[1:]):
             name = "xyz"[axis]
@@ -1483,6 +1505,9 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
             elif first_stage[ch] < IV_MIN_F:
                 why = (f"closed-loop bias possible: the rate setpoints are weak instruments on "
                        f"this axis (first-stage F {first_stage[ch]:.1f}, {IV_MIN_F:g} needed)")
+            elif first_rho2.get(ch, 1.0) < IV_MIN_RHO2:
+                why = (f"closed-loop bias possible: the rate setpoints are weakly correlated with "
+                       f"this axis (canonical R² {first_rho2[ch]:.3f}, {IV_MIN_RHO2:g} needed)")
             else:
                 why = None
             iv.append(INSTRUMENTS and why is None)
@@ -1713,7 +1738,19 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                 lo, hi = np.percentile(column, INTERVAL_PERCENTILES)
                 # the resamples' optima are a quadratic's, which a kink in the cost puts
                 # beside the fitted value: the interval holds that too
-                intervals[key] = (min(float(lo), values[key]), max(float(hi), values[key]))
+                lo_v, hi_v = min(float(lo), values[key]), max(float(hi), values[key])
+                # Short flights with few bootstrap blocks systematically under-cover due to
+                # finite-block DOF; apply Student-t / DOF calibration while preserving bounds.
+                if p.n_blocks < _FINITE_BLOCK_THRESHOLD and hi_v > lo_v:
+                    df = max(p.n_blocks - 3, 2)
+                    scale = min(1.25, math.sqrt(p.n_blocks / df) * (1.0 + 0.926 / df))
+                    v0 = values[key]
+                    lo_v = v0 - scale * (v0 - lo_v)
+                    hi_v = v0 + scale * (hi_v - v0)
+                    if key in BOUNDS:
+                        lo_v = max(lo_v, BOUNDS[key][0])
+                        hi_v = min(hi_v, BOUNDS[key][1])
+                intervals[key] = (lo_v, hi_v)
             else:
                 intervals[key] = (math.nan, math.nan)
         for key, (low, high) in cut.items():  # widened to the bound, not left cut short

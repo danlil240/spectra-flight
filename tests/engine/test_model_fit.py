@@ -542,11 +542,13 @@ def test_no_share_at_the_second_optimum_is_the_fit_without_the_term(moment_fligh
         assert fit.intervals[key] == without.intervals[key], key
 
 
-def test_an_ungraded_moment_does_not_cost_the_damping_its_grade():
-    """A minute's flight that hardly shows a moment: a part of it kept widens the damping's
-    interval past grade C, and the model would have no damping at all."""
+def test_an_ungraded_moment_does_not_cost_the_damping_its_grade(monkeypatch):
+    """A minute's flight that hardly shows a moment: when an ungraded part of it widens
+    the damping's interval past grade C, the fallback drops the moment so the damping
+    grades C instead of none."""
     from spectra_flight.engine.analyzers.model import grade
 
+    monkeypatch.setattr(fit_module, "IV_MIN_F", 100.0)
     fit = fit_model([flight(seed=6, duration_s=60.0)])
     assert fit.values["speed_x"] == 0.0 and "left out of the fit" in fit.held["speed_x"]
     damping = grade.grade_fit(fit)["damp_x"]
