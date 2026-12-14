@@ -21,6 +21,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   three times as long on a short log.
 
 ### Changed
+- **`analyze` now fits the multicopter model on the whole flight at the full rate**, as
+  `spectra-flight model` does, instead of on at most 240 s at 100 Hz. Damping and yaw are more
+  accurate. A long flight takes longer, up to about a minute. `--fit fast`, or **File → Fast model
+  fit** in the app, gives the old quick fit.
 - **Model files are now version 3**, with the two new coefficients. Versions 1 and 2 still read,
   validate and export as before. Earlier releases cannot read version 3 files.
 

@@ -350,6 +350,27 @@ def test_a_worker_with_a_check_file_caches_apart_from_one_without(qtbot, tmp_pat
     assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is None
 
 
+def test_the_fast_fit_has_its_own_results_and_reaches_the_cli(tmp_path):
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    plain = cache_dir_for(log, tmp_path / "c")
+    assert cache_dir_for(log, tmp_path / "c", fast_fit=True).name == plain.name + "-fast"
+    args = AnalysisWorker(tmp_path / "c", fast_fit=True)._command(log, tmp_path / "out")[1]
+    assert args[args.index("--fit") + 1] == "fast"
+    assert "--fit" not in AnalysisWorker(tmp_path / "c")._command(log, tmp_path / "out")[1]
+
+
+def test_a_fast_result_is_stored_apart_from_the_accurate_one(qtbot, tmp_path):
+    log = tmp_path / "a.ulg"
+    log.write_bytes(b"1234")
+    w = AnalysisWorker(tmp_path / "c", command=fake("emit({'done': str(write())})"),
+                       fast_fit=True)
+    with qtbot.waitSignal(w.finished, timeout=10000):
+        w.start(log)
+    assert cached_results(cache_dir_for(log, tmp_path / "c", fast_fit=True), "a") is not None
+    assert cached_results(cache_dir_for(log, tmp_path / "c"), "a") is None
+
+
 def test_cache_dir_changes_with_the_vehicle_file_and_the_mass(tmp_path):
     log = tmp_path / "a.ulg"
     log.write_bytes(b"1234")

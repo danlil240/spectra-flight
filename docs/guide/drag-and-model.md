@@ -140,7 +140,7 @@ open a log. To fit a full-rate, multi-log model file (with block or whole-log ho
 Headless CLI equivalent:
 
 ```bash
-spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG]
+spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG] [--fit accurate|fast]
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] [--mass-kg KG]
                      [--holdout-every N] [--holdout-log LOG ...] [--quiet]
 ```
@@ -195,9 +195,12 @@ at grade C.
 
 ### `analyze` vs `spectra-flight model`
 
-- **`analyze` (job `model`):** fits up to 240 s of the most active 20 s windows at 100 Hz to
-  stay fast, cross-checks the model's hover command against PX4's `hover_thrust_estimate`
+- **`analyze` (job `model`):** fits one log, all of it at the full rate (up to about a minute on a
+  long flight), cross-checks the model's hover command against PX4's `hover_thrust_estimate`
   (warns over 10 % apart), and proposes `THR_MDL_FAC` and `MPC_THR_HOVER` at grade A or B.
+  - **`--fit fast`** (app: **File → Fast model fit**) takes a few seconds instead: it fits at 100 Hz,
+    and on at most the 240 s with the most motor activity. It is less accurate, above all in damping
+    and yaw. The thrust finding says when it was used.
 - **`spectra-flight model`:** fits one or more logs jointly (shared dynamics, per-flight trims)
   at full rate with no time limit, writes a version 3 YAML model file
   (`format: spectra-flight-model`, `version: 3`; versions 1 and 2 still read, without a speed

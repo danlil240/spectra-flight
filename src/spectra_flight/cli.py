@@ -22,6 +22,7 @@ from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
 from spectra_flight.engine.analyzers import crash as crash_module
 from spectra_flight.engine.analyzers import tuning as tuning_module
+from spectra_flight.engine.analyzers.base import FITS
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
 from spectra_flight.engine.catalog import (
@@ -294,6 +295,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="model file (YAML, from `spectra-flight model`) to score this log against: the "
         "validation job",
+    )
+    run.add_argument(
+        "--fit",
+        choices=FITS,
+        default=FITS[0],
+        help="how the multicopter model is fitted: accurate (default: the whole flight at the "
+        "full rate, up to about a minute on a long flight) or fast (a few seconds, coarser)",
     )
     run.add_argument(
         "--html",
@@ -615,7 +623,7 @@ def _analyze(args: argparse.Namespace) -> int:
             out_dir.mkdir(parents=True, exist_ok=True)
         json_path = analyze(
             args.log, out_dir, analyzers=ALL, progress=progress, checks=checks,
-            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
+            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256, fit=args.fit,
         )
         results = read_results(json_path)
         html_path = write_html_report(json_path, log_path=args.log) if args.html else None

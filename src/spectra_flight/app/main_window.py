@@ -51,6 +51,7 @@ from spectra_flight.engine.results import (
 from spectra_flight.engine.signals import FlightLog, Signal, parse_ref
 
 _CHECKS_KEY = "checks_file"  # QSettings: the chosen check file, "" for the built-in checks
+_FAST_FIT_KEY = "fast_model_fit"  # QSettings: the quicker, coarser model fit
 _HINT = "Open a PX4 log with File > Open (Ctrl+O), or drop a .ulg file here."
 
 
@@ -191,6 +192,11 @@ class MainWindow(
         file_menu.addSeparator()
         self._build_vehicle_menu(file_menu)
         self._build_model_menu(file_menu)
+        self.fast_fit_action = QAction("&Fast model fit (less accurate)", self)
+        self.fast_fit_action.setCheckable(True)
+        self.fast_fit_action.setChecked(QSettings().value(_FAST_FIT_KEY, False, bool))
+        self.fast_fit_action.toggled.connect(self._set_fast_fit)
+        file_menu.addAction(self.fast_fit_action)
         file_menu.addSeparator()
         quit_action = QAction("&Quit", self)
         quit_action.setShortcut(QKeySequence.StandardKey.Quit)
@@ -286,6 +292,13 @@ class MainWindow(
         if self._log_path is not None:
             self.open_log(self._log_path)
 
+    def _set_fast_fit(self, fast: bool) -> None:
+        """Fit the vehicle model quickly or accurately from now on, remember it, and analyse the
+        open log that way. Each has its own cached results, so going back is quick."""
+        QSettings().setValue(_FAST_FIT_KEY, fast)
+        if self._log_path is not None:
+            self.open_log(self._log_path)
+
     def reanalyse(self) -> None:
         """Analyse the open log again, ignoring its cached results."""
         if self._log_path is not None:
@@ -314,6 +327,7 @@ class MainWindow(
             vehicle=self._vehicle_path,
             mass_kg=self.log_mass(path),
             model=self._model_path,
+            fast_fit=self.fast_fit_action.isChecked(),
         )
         self._worker = worker
         worker.progress.connect(self._on_progress)

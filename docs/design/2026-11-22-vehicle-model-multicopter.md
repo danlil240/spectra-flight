@@ -491,7 +491,8 @@ The public logs are a smoke test: no truth, but the analyzer must run on all sev
 existing 2 s budget per log or say why it cannot (2026-11-22, final review: the budget
 for the model analyzer is 5 s per log, as built and tested; to stay in it `analyze` fits at
 most 240 s of the flight, the 20 s windows with the most motor activity, at a 100 Hz floor of
-the fit's rate, while the model command fits every sample at the fit's defaults), and the hover cross-check is the one real
+the fit's rate, while the model command fits every sample at the fit's defaults; since
+2026-12-14 that is only `--fit fast`, and `analyze` fits as the model command does), and the hover cross-check is the one real
 measure of honesty there.
 
 ## Build order

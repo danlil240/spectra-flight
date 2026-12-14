@@ -28,9 +28,10 @@ One analyzer, vehicle_model, for multicopters (docs/design/2026-11-22-vehicle-mo
 Not a multicopter, no actuator_motors, tilted rotors, a rotor count the vehicle file does not
 match, or samples the fit cannot use: not applicable, with the reason.
 
-`analyze` runs every analyzer on a log in seconds, so the fit here runs at ANALYZE_FIT_RATE_HZ
-and on at most ANALYZE_MAX_FIT_S of the flight: the windows with the most motor activity (the
-commands choose, never the response). The model findings say so when they do.
+The fit uses every usable sample at the full rate, as `spectra-flight model` does (under a minute
+on the slowest public log). With `analyze --fit fast` it runs at FAST_FIT_RATE_HZ and on at most
+FAST_MAX_FIT_S of the flight: the windows with the most motor activity (the commands choose,
+never the response). The thrust finding says so then.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ from ...rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from ...signals import Signal
 from ...vehicle_file import VehicleData
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
-from .fit import BOOTSTRAP, KEYS, ModelFit, fit_model
+from .fit import FIT_RATE_HZ, KEYS, ModelFit, fit_model
 from .grade import (
     LAG_SPLIT_REASON,
     NEGATIVE_EFFECTIVENESS,
@@ -60,12 +61,11 @@ from .grade import (
 )
 from .samples import MAX_ROTORS, ModelSamples, model_samples
 
-# The fit's settings inside `analyze` (the public logs' time budget: the fit's cost is its
-# outer search, about linear in the samples fitted; the number of resamples barely counts).
-ANALYZE_FIT_RATE_HZ = 100.0  # the floor of the fit's rate (fit.FIT_RATE_HZ is 250)
-ANALYZE_BOOTSTRAP = BOOTSTRAP
-ANALYZE_MAX_FIT_S = 240.0  # s of samples fitted at most
-ANALYZE_WINDOW_S = 20.0  # s, the windows a longer flight is chosen from
+# The fast fit's settings (the fit's cost is its outer search, about linear in the samples
+# fitted; the number of resamples barely counts). The record has what it costs in accuracy.
+FAST_FIT_RATE_HZ = 100.0  # the floor of the fit's rate (fit.FIT_RATE_HZ is 250)
+FAST_MAX_FIT_S = 240.0  # s of samples fitted at most
+FAST_WINDOW_S = 20.0  # s, the windows a longer flight is chosen from
 
 HOVER_WARN_PCT = 10.0  # PX4's hover estimate further from the model's hover demand warns
 INERTIA_WARN_PCT = 20.0  # an identified inertia further from the measured one warns
@@ -184,19 +184,19 @@ def _sentences(parts: list[str]) -> str:
     return " ".join(p[0].upper() + p[1:] + ("" if p.endswith(".") else ".") for p in parts if p)
 
 
-# --- the samples within the time budget --------------------------------------------------------
+# --- the fast fit's samples -------------------------------------------------------------------
 
 
 def limited(s: ModelSamples, max_s: float | None = None
             ) -> tuple[ModelSamples, float, float]:
-    """The samples to fit within `analyze`'s time budget, the seconds they hold and the seconds
+    """The samples the fast fit uses, the seconds they hold and the seconds
     of all the samples. All of them when they hold at most `max_s`; otherwise the
-    ANALYZE_WINDOW_S windows (cut within each stretch; a stretch's remnant shorter than a
+    FAST_WINDOW_S windows (cut within each stretch; a stretch's remnant shorter than a
     window joins the window before it) with the most motor activity, the summed variance of
     the commands, as many as fit in `max_s`, in time order (at least one). The selection is
     on the input (the commands), not the response. A window apart from the one before it in
-    the stretch starts a new stretch. `max_s` None: ANALYZE_MAX_FIT_S."""
-    max_s = ANALYZE_MAX_FIT_S if max_s is None else max_s
+    the stretch starts a new stretch. `max_s` None: FAST_MAX_FIT_S."""
+    max_s = FAST_MAX_FIT_S if max_s is None else max_s
     rate = s.rate_hz if s.rate_hz > 0.0 else 1.0
     total = len(s.t) / rate
     if total <= max_s:
@@ -204,8 +204,8 @@ def limited(s: ModelSamples, max_s: float | None = None
     starts = np.concatenate([[0], np.flatnonzero(np.diff(s.stretch)) + 1])
     ends = np.append(starts[1:], len(s.t)) - 1
     since = s.t - s.t[starts][s.stretch]
-    whole = np.floor((s.t[ends] - s.t[starts]) / ANALYZE_WINDOW_S).astype(np.int64)
-    local = np.floor(since / ANALYZE_WINDOW_S).astype(np.int64)
+    whole = np.floor((s.t[ends] - s.t[starts]) / FAST_WINDOW_S).astype(np.int64)
+    local = np.floor(since / FAST_WINDOW_S).astype(np.int64)
     local = np.minimum(local, np.maximum(whole[s.stretch] - 1, 0))  # the remnant joins
     key = s.stretch.astype(np.int64) * (int(local.max()) + 1) + local
     _, window, counts = np.unique(key, return_inverse=True, return_counts=True)
@@ -309,9 +309,11 @@ def _thrust(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, CoefficientGr
     if math.isfinite(exc["thrust"]):
         parts.append(f"the summed command spanned {exc['thrust']:.2f} of its range per rotor "
                      "(1st to 99th percentile)")
-    if fitted_s < total_s:
-        parts.append(f"fitted on the {fitted_s:.0f} s with the most motor activity of the "
-                     f"{total_s:.0f} s usable, to keep the analysis quick")
+    if ctx.fit == "fast":
+        most = (f", on the {fitted_s:.0f} s with the most motor activity of the {total_s:.0f} s "
+                "usable" if fitted_s < total_s else "")
+        parts.append(f"a fast fit: at {FAST_FIT_RATE_HZ:.0f} Hz or the next rate up{most}; the "
+                     "accurate one uses all of it at the full rate")
     return _sentences(parts), value
 
 
@@ -643,10 +645,11 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
     except GeometryError as error:
         raise NotApplicable(str(error)) from error
     samples = model_samples(ctx)
-    fit_samples, fitted_s, total_s = limited(samples)
+    fast = ctx.fit == "fast"
+    fit_samples, fitted_s, total_s = limited(samples, None if fast else math.inf)
     try:
-        fit = fit_model([(fit_samples, geometry)], bootstrap=ANALYZE_BOOTSTRAP,
-                        fit_rate_hz=ANALYZE_FIT_RATE_HZ)
+        fit = fit_model([(fit_samples, geometry)],
+                        fit_rate_hz=FAST_FIT_RATE_HZ if fast else FIT_RATE_HZ)
     except ValueError as error:
         raise NotApplicable(f"the model could not be fitted: {error}") from error
     grades = grade_fit(fit)

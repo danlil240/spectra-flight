@@ -41,11 +41,12 @@ def cli_command(
     vehicle: Path | None = None,
     mass_kg: float | None = None,
     model: Path | None = None,
+    fast_fit: bool = False,
 ) -> tuple[str, list[str]]:
     """The real analysis command: the spectra-flight CLI in this interpreter, with the check
     file when one is given (the built-in checks otherwise), the vehicle data file, the
     take-off mass for this log and the model file to score the log against when they are
-    given."""
+    given; `fast_fit`: the quicker, coarser model fit."""
     args = ["-m", "spectra_flight.cli", "analyze", str(log_path)]
     if checks is not None:
         args += ["--checks", str(checks)]
@@ -55,6 +56,8 @@ def cli_command(
         args += ["--mass-kg", repr(float(mass_kg))]  # repr: the exact float, no rounding
     if model is not None:
         args += ["--model", str(model)]
+    if fast_fit:
+        args += ["--fit", "fast"]
     return sys.executable, [*args, "--out", str(out_dir), "--progress-json"]
 
 
@@ -108,12 +111,14 @@ def cache_dir_for(
     vehicle: Path | None = None,
     mass_kg: float | None = None,
     model: Path | None = None,
+    fast_fit: bool = False,
 ) -> Path:
-    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>][-c…][-v…][-m…][-d…]/`.
+    """`<cache>/results/<stem>-<size>-<mtime_ns>[-<engine fingerprint>]` and then
+    `[-c…][-v…][-m…][-d…][-fast]/`.
 
     Changes when the log file changes, (development versions only) when the engine does,
     with the check file, the vehicle data file and the model file (each by path and
-    content), and with the take-off mass given for this log.
+    content), with the take-off mass given for this log and with the fast model fit.
     """
     stat = log_path.stat()
     name = f"{log_path.stem}-{stat.st_size}-{stat.st_mtime_ns}"
@@ -128,6 +133,8 @@ def cache_dir_for(
         name += f"-m{hashlib.sha256(repr(float(mass_kg)).encode()).hexdigest()[:8]}"
     if model is not None:
         name += f"-d{_file_digest(model, 'model')}"
+    if fast_fit:
+        name += "-fast"
     return Path(cache_root) / "results" / name
 
 
@@ -168,19 +175,22 @@ class AnalysisWorker(QObject):
         vehicle: Path | None = None,
         mass_kg: float | None = None,
         model: Path | None = None,
+        fast_fit: bool = False,
     ) -> None:
         """`command(log, out_dir)` gives (program, arguments); default runs the real CLI,
         with `checks` as its check file (None: the built-in checks), `vehicle` as its vehicle
         data file, `mass_kg` as the take-off mass for this log (None: not given) and `model`
-        as the model file to score the log against (None: none)."""
+        as the model file to score the log against (None: none); `fast_fit` the quicker,
+        coarser model fit."""
         super().__init__(parent)
         self._checks = Path(checks) if checks is not None else None
         self._vehicle = Path(vehicle) if vehicle is not None else None
         self._mass_kg = mass_kg
         self._model = Path(model) if model is not None else None
+        self._fast_fit = fast_fit
         self._command = command or (
             lambda log, out: cli_command(
-                log, out, self._checks, self._vehicle, self._mass_kg, self._model
+                log, out, self._checks, self._vehicle, self._mass_kg, self._model, self._fast_fit
             )
         )
         self._directory: Path | None = None
@@ -203,7 +213,8 @@ class AnalysisWorker(QObject):
         self._out = self._err = b""
         try:
             directory = cache_dir_for(
-                log_path, self._cache_root, self._checks, self._vehicle, self._mass_kg, self._model
+                log_path, self._cache_root, self._checks, self._vehicle, self._mass_kg,
+                self._model, self._fast_fit,
             )
         except OSError as exc:
             self._fail(f"cannot read the log file {log_path}: {exc}")

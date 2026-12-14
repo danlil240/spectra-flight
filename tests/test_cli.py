@@ -72,6 +72,20 @@ def test_quiet_prints_only_the_path(log_file, tmp_path, capsys):
     assert lines == [str(tmp_path / "flight.results.json")]
 
 
+@pytest.mark.parametrize(("given", "fit"), [([], "accurate"), (["--fit", "accurate"], "accurate"),
+                                            (["--fit", "fast"], "fast")])
+def test_the_fit_choice_reaches_the_analyzers(log_file, monkeypatch, capsys, given, fit):
+    seen = []
+
+    def run(ctx):
+        seen.append(ctx.fit)
+        return AnalyzerOutput()
+
+    monkeypatch.setattr(cli, "ALL", [Analyzer("stub", "summary", ("*",), (), run)])
+    assert cli.main(["analyze", str(log_file), *given]) == 0
+    assert seen == [fit]
+
+
 def test_a_failing_finding_exits_1(log_file, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ALL", [_stub("fail", "Stub failed")])
     assert cli.main(["analyze", str(log_file)]) == 1
