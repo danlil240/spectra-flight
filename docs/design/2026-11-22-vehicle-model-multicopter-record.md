@@ -560,11 +560,13 @@ fitted beside it was: roll's held-out score fell to C, where A or B is tested. S
 would grade none (its interval holds 0 or is wider than grade C allows, or its channel's R² is
 below 0) is held at 0 and everything is fitted without it.
 
-**On simulated PX4 flights it is right.** These have strong instruments and a known truth. On
+**On simulated PX4 flights it is close to the truth.** These have strong instruments and a known truth. On
 Gazebo's x500 the rotors' drag (0.248 N per m/s at hover) acts 58 mm above the centre of mass,
 which makes 0.604 rad/s² per m/s, negative in roll and positive in pitch. `gz-model-step` gives
 −0.647 (−0.685 to −0.607) and 0.574 (0.535 to 0.602), and its damping goes from −0.65 and −0.90
-to 0.03 and −0.32 1/s where the vehicle has none. SIH has no such moment, and both its model runs
+to 0.03 and −0.32 1/s where the vehicle has none. So the moment is within 7 %, though the truth
+lies just outside both intervals. `gz-stock-1`, with no doublets, is further off: −0.548 and
+0.712, with damping of −2.6 and −1.7. SIH has no such moment, and both its model runs
 leave it out.
 
 **On the four logs it helps where the flight moves enough.** Their logs have no rate setpoints,
@@ -595,9 +597,10 @@ Open:
   a moment of 0.1 (20 seeds, 100 Hz) it was dropped in 13 roll and 7 pitch fits. Their damping
   averaged 0.71 for a true 0.8, the interval never held the truth, and most graded A. That is
   how every such fit was before the term. From 0.2 up it was kept in all 20.
-- **The model analyzer takes longer:** on the i9-12900K the slowest public log (`34d336ff`) goes
-  from 2.9 to about 4 s of its 5 s budget, `model-changed` from 2.5 to 4.0 and `gz-model-2` from
-  1.7 to 2.6. The first version fitted everything twice and took 5.5 s on `34d336ff`. The moments
+- **The fit takes longer.** On the i9-12900K `analyze`'s model job goes from 3.0 to 4.3 s on the
+  slowest public log (`34d336ff`; the budget is 5 s), from 2.6 to 4.1 on `model-changed`, 1.7 to
+  2.7 on `gz-model-2` and 0.34 to 0.65 on `fe53b4ce`. The `model` command goes from 27 to 36 s,
+  6.4 to 6.6, 10 to 15 and 1.1 to 1.5. The first version fitted everything twice and took 5.5 s on `34d336ff`. The moments
   are now screened at the optimum of the fit without them, and the next search starts from there.
   It starts with the full simplex: a fifth of it stayed at kinks of the cost (log 66 held out:
   33 + 10 ms, where 16 + 30 ms fits clearly better). Against a search from the grid, 28 of 32 fits
@@ -607,6 +610,10 @@ Open:
   it (−0.76 and −0.61).
 - **On `34d336ff` `analyze` publishes moments from a fit that explains 3 to 5 % of the motion**
   (R²). Grade C has no R² condition, for these as for every other coefficient.
+- **The term can change how an axis is solved.** On all of `34d336ff` it raises the strength of
+  pitch's instruments (first-stage F) from 50 to 131, past the 100 that switches from least
+  squares to instruments, and those gave R² −1.29. That is the case the R² rule leaves out.
+  Whether F over 100 is the right switch with the term in was not looked into.
 - **`analyze`'s damping is 2 to 3 % low at 100 Hz** and its interval held the truth in 14 of 24
   cases (20 of 24 at the model file's 250 Hz). The same before and after the term; not looked
   into.
