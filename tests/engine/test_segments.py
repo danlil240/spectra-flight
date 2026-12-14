@@ -11,7 +11,7 @@ from spectra_flight.engine.segments import (
     FlightSegments,
     segment_flight,
 )
-from tests.synth import EVENTS, quad_hover_log
+from tests.synth import EVENTS, model_events, model_flight_log, quad_hover_log
 
 TOL = 0.1  # one sample period of the 10 Hz status topics
 
@@ -197,6 +197,114 @@ def test_short_failure_blip_is_ignored():
 
 def test_required_topics_come_from_the_topic_map():
     assert {"vehicle_status", "vehicle_land_detected"} <= segments.REQUIRED_TOPICS
+
+
+# --- no arming and no land detector in the log: the flight from height and motor commands -------
+
+STATE_TOPICS = (("vehicle_status", 0), ("vehicle_land_detected", 0))
+
+
+@pytest.fixture(scope="module")
+def stateless():
+    """A 60 s flight whose log has neither vehicle_status nor vehicle_land_detected."""
+    return _without(model_flight_log(duration_s=60.0), *STATE_TOPICS)
+
+
+def _cut(log, t0, t1):
+    """The log's samples in [t0, t1), its clock restarted at t0."""
+    topics = {}
+    for key, data in log.topics.items():
+        keep = (data["timestamp"] >= t0) & (data["timestamp"] < t1)
+        topics[key] = {k: v[keep] - (t0 if k == "timestamp" else 0) for k, v in data.items()}
+    return dataclasses.replace(log, topics=topics, duration_s=t1 - t0)
+
+
+def test_flight_without_state_topics_is_inferred(stateless):
+    seg, ev = segment_flight(stateless), model_events(60.0)
+    assert len(seg.in_air) == 1
+    assert seg.in_air[0].t0 == pytest.approx(ev["takeoff"], abs=1.5)
+    assert seg.in_air[0].t1 == pytest.approx(ev["land"], abs=1.5)
+    assert seg.takeoff_t == seg.in_air[0].t0 and seg.landing_t == seg.in_air[0].t1
+    assert seg.inferred
+    assert seg.armed == [] and seg.modes == []  # not known, and not made up
+    assert type(seg.takeoff_t) is float
+
+
+def test_inferred_flight_is_measured_from_the_start_height(stateless):
+    """The local origin is not the takeoff point: the public logs that need this start at z of
+    +3 to +10 m."""
+    z = stateless.topics[("vehicle_local_position", 0)]["z"]
+    moved = segment_flight(_edit(stateless, "vehicle_local_position", z=z + 9.4))
+    assert moved.in_air == segment_flight(stateless).in_air
+
+
+def test_an_inferred_flight_that_outlasts_the_log_is_not_abnormal(stateless):
+    """Without the land detector, a log that stops while flying is only a log that stops."""
+    seg = segment_flight(_cut(stateless, 0.0, 30.0))
+    assert seg.in_air[0].t1 == pytest.approx(30.0, abs=0.1)
+    assert seg.landing_t is None
+    assert seg.abnormal_end is None
+
+
+def test_nothing_is_inferred_from_a_log_that_starts_in_the_air(stateless):
+    """Its first height is not the ground's."""
+    seg = segment_flight(_cut(stateless, 20.0, 60.0))
+    assert seg.in_air == [] and not seg.inferred
+
+
+def test_a_vehicle_carried_with_its_motors_off_does_not_fly(stateless):
+    motors = stateless.topics[("actuator_motors", 0)]
+    off = {k: np.where(np.isfinite(v), 0.0, v) for k, v in motors.items() if k != "timestamp"}
+    assert segment_flight(_edit(stateless, "actuator_motors", **off)).in_air == []
+
+
+def test_landing_above_the_start_height_ends_with_the_motors(stateless):
+    """A drifting height, or higher ground: the flight ends when the motors leave it."""
+    ev, p = model_events(60.0), stateless.topics[("vehicle_local_position", 0)]
+    raised = np.where(p["timestamp"] > 20.0, np.minimum(p["z"], -1.0), p["z"])
+    seg = segment_flight(_edit(stateless, "vehicle_local_position", z=raised))
+    assert seg.in_air[0].t1 == pytest.approx(ev["land"], abs=1.5)
+
+
+def test_a_drifting_height_and_a_motor_cut_do_not_split_the_flight(stateless):
+    """Hard vertical moves do both in a public log: its height estimate sinks metres below the
+    start in mid flight, and its controller cuts the motors for half a second and more."""
+    p, motors = (stateless.topics[(k, 0)] for k in ("vehicle_local_position", "actuator_motors"))
+    sunk = np.where(p["timestamp"] > 25.0, p["z"] + 15.0, p["z"])  # 3 m and more below the start
+    cut = (motors["timestamp"] > 30.0) & (motors["timestamp"] < 31.0)
+    off = {k: np.where(cut & np.isfinite(v), 0.0, v) for k, v in motors.items()
+           if k != "timestamp"}
+    log = _edit(_edit(stateless, "vehicle_local_position", z=sunk), "actuator_motors", **off)
+    seg, ev = segment_flight(log), model_events(60.0)
+    assert len(seg.in_air) == 1
+    assert seg.in_air[0].t0 == pytest.approx(ev["takeoff"], abs=1.5)
+    assert seg.in_air[0].t1 == pytest.approx(ev["land"], abs=1.5)
+
+
+def test_motors_run_up_on_the_ground_are_no_flight(stateless):
+    z = stateless.topics[("vehicle_local_position", 0)]["z"]
+    still = _edit(stateless, "vehicle_local_position", z=0.01 * z)  # 0.1 m of drift
+    assert segment_flight(still).in_air == []
+
+
+def test_pwm_outputs_are_not_read_as_motor_commands(stateless):
+    """actuator_outputs (the motors' fallback) is in microseconds."""
+    topics = dict(stateless.topics)
+    motors = topics.pop(("actuator_motors", 0))
+    topics[("actuator_outputs", 0)] = {
+        "timestamp": motors["timestamp"],
+        **{f"output[{i}]": 1000.0 + 1000.0 * motors[f"control[{i}]"] for i in range(4)}}
+    assert segment_flight(dataclasses.replace(stateless, topics=topics)).in_air == []
+
+
+def test_a_log_with_state_topics_is_never_inferred():
+    assert not segment_flight(quad_hover_log()).inferred
+    grounded = segment_flight(quad_hover_log(never_armed=True))
+    assert grounded.in_air == [] and not grounded.inferred
+
+
+def test_what_the_inference_reads_is_always_loaded():
+    assert {"vehicle_local_position", "actuator_motors"} <= segments.REQUIRED_TOPICS
 
 
 @pytest.mark.reallog

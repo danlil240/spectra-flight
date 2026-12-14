@@ -496,6 +496,14 @@ def test_log_without_position_or_battery_still_summarises():
     assert "not_checked" in out.summary
 
 
+def test_an_inferred_flight_is_said_to_be():
+    stateless = _without(quad_hover_log(), "vehicle_status", "vehicle_land_detected")
+    out = _analyze(stateless)
+    assert out.summary["flight_time"]["value"] == pytest.approx(102.0, abs=3.0)
+    assert "no arming or land detector data" in out.summary["flight_source"]["value"]
+    assert "flight_source" not in _analyze(quad_hover_log()).summary
+
+
 def test_log_without_a_flight():
     out = _analyze(quad_hover_log(never_armed=True))
     assert out.summary["flight_time"]["value"] == 0.0

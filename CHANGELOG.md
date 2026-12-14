@@ -5,6 +5,14 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Flights in logs without arming or land detector data:** the flight is now found from the
+  motor commands and the height, and the summary says so. Such logs used to
+  be reported as having no flight, and `spectra-flight model` refused them. Nothing is inferred
+  for a log that starts with its motors already running.
+
 ## [0.2.3] - 2026-12-13
 
 ### Fixed
