@@ -316,8 +316,8 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   integral, which the gyro noise hardly reaches), so it is partialled out of every other signal
   and the two-column solves stay as they were. It is held at 0, with the reason, when the
   velocity varies by under 0.1 m/s RMS, for a VTOL (its wing and tail give moments with the speed
-  too), and when its interval holds 0 or is wider than grade C allows. The last case fits
-  everything again without it: the rate and the speed are correlated in doublets (0.8 on the
+  too), and when it would grade none: its interval holds 0 or is wider than grade C allows, or
+  its channel's R² is below 0. The last case fits everything without it: the rate and the speed are correlated in doublets (0.8 on the
   synthetic flight), and a damping fitted beside a moment that is then dropped is wrong. Its sign
   is not held to a rule, as rotors may sit below the centre of mass.
 

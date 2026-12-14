@@ -168,7 +168,8 @@ unphysical and grades `none`; negative effectiveness triggers a rotor-geometry w
 
 In doublets the rate and the speed move together, so a speed stability the flight does not
 determine would pull the damping with it. When its interval holds 0 or is too wide for grade C,
-the engine sets it to 0 and fits everything again without it. The note then says so.
+or the axis's fit explains none of the motion (R² below 0), the engine sets it to 0 and fits
+everything without it. The note then says so.
 
 ### Closed-loop bias and instrumental variables
 

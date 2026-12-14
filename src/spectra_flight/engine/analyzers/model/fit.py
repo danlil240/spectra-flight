@@ -71,8 +71,8 @@ after the per-flight means), which leaves the two regressors, the instruments an
 F of an axis without it, and gives the same coefficients as solving for all at once. It is fitted
 on roll and pitch only when it varies by SPEED_MIN_M_S within the flights, else held at 0. In
 doublets the rate and the speed move together, so a moment the flights do not determine pulls the
-damping with it: one whose interval holds 0 or is too wide for grade C is held at 0 as well, and
-everything is fitted again without it.
+damping with it: one that would grade none (its interval holds 0 or is too wide for grade C, or
+its channel's R^2 is below 0) is held at 0 as well, and everything is fitted without it.
 
 `a` is fitted only when the summed command spans A_MIN_SPAN per rotor (1st to 99th
 percentile), else held at THR_MDL_FAC; `c` only when the voltage spans V_MIN_SPAN of V_ref
@@ -129,6 +129,10 @@ SPEED_MIN_M_S = 0.1
 # the interval's half-width, as a share of the value, over which a speed stability is left out:
 # grade C's limit (grade._GRADES), so that one the fit keeps is one the model file keeps
 SPEED_MAX_HALF_WIDTH = 0.5
+_ABSENT = ("not distinguishable from 0 ({value:.2g} rad/s^2 per m/s, interval {lo:.2g} to "
+           "{hi:.2g}): held at 0 and left out of the fit")
+_UNEXPLAINED = ("fitted with R² {r2:.2f}, which explains none of the motion ({value:.2g} rad/s^2 "
+                "per m/s, interval {lo:.2g} to {hi:.2g}): held at 0 and left out of the fit")
 NO_SETPOINTS = "closed-loop bias possible: no setpoints to use as instruments"
 # an outer parameter at the same bound in the fit and in every resample
 AT_BOUND = ("at its bound ({bound:g}) in the fit and in every resample: the flights put it at or "
@@ -778,9 +782,12 @@ def _clip(x: np.ndarray) -> np.ndarray:
     return np.clip(x, lo, hi)
 
 
-def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
+def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
+               near: Sequence[np.ndarray] = ()) -> np.ndarray:
     """The outer point minimising the cost over the free dimensions of x0: a profiled out
-    exactly, the others by Nelder-Mead from a coarse grid's best."""
+    exactly, the others by Nelder-Mead from a coarse grid's best, or from the best of `near`
+    (optima of nearly the same problem) when that is better. The simplex is as wide from there: the
+    cost has kinks in tau_d, and a fifth of it stayed at the one it started from."""
     fit_a = _A in free
     heavy = [i for i in free if i != _A]
 
@@ -809,6 +816,11 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
         if value < best_cost:
             best, best_cost = z, value
     steps = np.array([0.5 * (_GRID[_OUTER[i]][1] - _GRID[_OUTER[i]][0]) for i in heavy]) / scale
+    from_near = False
+    for x in near:
+        value = cost(x[heavy] / scale)
+        if value < best_cost:
+            best, best_cost, from_near = x[heavy] / scale, value, True
     simplex = np.clip(np.vstack([best, best + np.diag(steps)]), lo_z, hi_z)
     res = minimize(cost, best, method="Nelder-Mead", bounds=bounds, options={
         "initial_simplex": simplex, "xatol": _XATOL, "fatol": _FATOL,
@@ -820,7 +832,7 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int]) -> np.ndarray:
     # valley instead of climbing the total-lag wall.
     near_lo = z_opt <= lo_z + 0.05
     near_hi = z_opt >= hi_z - 0.05
-    if np.any(near_lo | near_hi):
+    if np.any(near_lo | near_hi) and not from_near:  # its first simplex was one from there
         delta = np.maximum(0.5 * steps, 0.5)
         dirs = np.where(near_hi, -delta, np.where(near_lo, delta, 0.25 * np.maximum(steps, 1.0)))
         polish_simplex = np.vstack([z_opt, z_opt + np.diag(dirs)])
@@ -1009,32 +1021,83 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
         raise ValueError("no flights to fit")
     p = _Problem(flights, fit_rate_hz)
     thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
+    known = []  # optima of the fit with other speed stabilities, without any first
+    if bootstrap > 0:
+        absent, without = _absent_speed(p, thr_mdl_fac, bootstrap, seed)
+        p.hold_speed(absent)
+        known += [] if without is None else [without]
     while True:  # at most once more per axis
-        fit = _fit_once(p, thr_mdl_fac, bootstrap, seed, fit_rate_hz)
+        fit = _fit_once(p, thr_mdl_fac, bootstrap, seed, fit_rate_hz, known)
         undetermined = _undetermined_speed(p, fit) if bootstrap > 0 else {}
         if not undetermined:
             return fit
         p.hold_speed(undetermined)
+        known.append(np.array([fit.values[k] for k in _OUTER]))
+
+
+def _absent_speed(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int
+                  ) -> tuple[dict[str, str], np.ndarray | None]:
+    """The speed stabilities whose interval holds 0, or whose channel explains none of the
+    motion, already at the optimum of the fit without them -> why; and that optimum. That fit
+    is the one wanted when all are absent, as on most vehicles, and its block sums are kept, so
+    this spares a second bootstrap."""
+    wanted = p.speed
+    if not any(wanted):
+        return {}, None
+    p.speed = (False, False, False)
+    setup = _set_up(p, thr_mdl_fac)
+    x = _outer_fit(p, setup.x0, setup.free)
+    p.speed = wanted
+    _set_up(p, thr_mdl_fac)  # how the axes are solved with them
+    parts, fixed = p.weighted(x, _resample_weights(p, bootstrap, np.random.default_rng(seed)))
+    draws, best = p.inner([_combine(q, x[_A]) for q in parts], fixed), p.solve(x)
+    out = {}
+    for axis, key in enumerate(SPEED):
+        column = np.asarray(draws[key])
+        column = column[np.isfinite(column)]
+        if wanted[axis] and len(column):
+            lo, hi = np.percentile(column, INTERVAL_PERCENTILES)
+            ch = CHANNELS[1 + axis]
+            r2 = 1.0 - float(best[f"ssr_{ch}"]) / max(float(best[f"sst_{ch}"]), 1e-300)
+            if lo <= 0.0 <= hi:
+                out[key] = _ABSENT.format(value=float(best[key]), lo=lo, hi=hi)
+            elif r2 < 0.0:
+                out[key] = _UNEXPLAINED.format(r2=r2, value=float(best[key]), lo=lo, hi=hi)
+    return out, x
 
 
 def _undetermined_speed(p: _Problem, fit: ModelFit) -> dict[str, str]:
-    """The fitted speed stabilities the flights do not determine -> why."""
+    """The fitted speed stabilities that would grade none -> why."""
     out = {}
     for axis, key in enumerate(SPEED):
         if not p.speed[axis]:
             continue
         value, (lo, hi) = fit.values[key], fit.intervals[key]
         shown = f"{value:.2g} rad/s^2 per m/s, interval {lo:.2g} to {hi:.2g}"
+        r2 = fit.r2[CHANNELS[1 + axis]]
         if not (math.isfinite(lo) and math.isfinite(hi)) or lo <= 0.0 <= hi:
-            out[key] = f"not distinguishable from 0 ({shown}): held at 0 and left out of the fit"
+            out[key] = _ABSENT.format(value=value, lo=lo, hi=hi)
+        elif r2 < 0.0:
+            out[key] = _UNEXPLAINED.format(r2=r2, value=value, lo=lo, hi=hi)
         elif (hi - lo) / 2.0 > SPEED_MAX_HALF_WIDTH * abs(value):
             out[key] = f"too uncertain ({shown}): held at 0 and left out of the fit"
     return out
 
 
-def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
-              fit_rate_hz: float) -> ModelFit:
-    """fit_model with the speed stabilities of `p.speed`."""
+@dataclass
+class _Setup:
+    """What a fit varies and how it solves each axis."""
+
+    x0: np.ndarray
+    free: list[int]
+    held: dict[str, str]
+    method: dict[str, str]
+    first_stage: dict[str, float]
+    bias_notes: dict[str, str]
+
+
+def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
+    """The set-up for the speed stabilities of `p.speed`; sets `p.iv`."""
     held: dict[str, str] = {}
     x0 = np.array([0.0, 0.0, thr_mdl_fac, 0.0])
     free: list[int] = []
@@ -1102,8 +1165,18 @@ def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
                 "instruments")
             for key in ("tau_d", "tau_m", "lag_total"):
                 bias_notes[key] = lag_why
+    return _Setup(x0, free, held, method, first_stage, bias_notes)
 
-    x_star = _outer_fit(p, x0, free)
+
+def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
+              fit_rate_hz: float, known: Sequence[np.ndarray]) -> ModelFit:
+    """fit_model with the speed stabilities of `p.speed`, searched from `known` too."""
+    setup = _set_up(p, thr_mdl_fac)
+    free, held, bias_notes = setup.free, setup.held, setup.bias_notes
+    method, first_stage = setup.method, setup.first_stage
+
+    # the first known is the optimum without the terms: the one wanted when none is left
+    x_star = known[0] if known and not any(p.speed) else _outer_fit(p, setup.x0, free, known)
     sol = p.solve(x_star)
     linear = ["thrust_per_kg", "mu_z", *((*ROTATIONAL, *SPEED) if p.rotational else ())]
     values = dict.fromkeys(KEYS, math.nan)
@@ -1124,7 +1197,9 @@ def _fit_once(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int,
             column = column[np.isfinite(column)]
             if len(column):
                 lo, hi = np.percentile(column, INTERVAL_PERCENTILES)
-                intervals[key] = (float(lo), float(hi))
+                # the resamples' optima are a quadratic's, which a kink in the cost puts
+                # beside the fitted value: the interval holds that too
+                intervals[key] = (min(float(lo), values[key]), max(float(hi), values[key]))
             else:
                 intervals[key] = (math.nan, math.nan)
         for key, (low, high) in cut.items():  # widened to the bound, not left cut short

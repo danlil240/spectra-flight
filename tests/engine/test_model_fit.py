@@ -465,6 +465,42 @@ def test_a_fitted_moment_is_never_graded_none(moment_flight):
         assert grades[f"damp_{axis}"].grade in ("A", "B", "C"), grades[f"damp_{axis}"]
 
 
+def test_a_moment_in_a_fit_that_explains_nothing_is_left_out(moment_flight):
+    """The public octorotor 34d336ff: a narrow interval on a channel worse than its mean. It
+    grades none, so the fit must not keep it."""
+    p = fit_module._Problem([moment_flight])
+    fit = fit_model([moment_flight])
+    assert fit_module._undetermined_speed(p, fit) == {}
+    bad = dataclasses.replace(fit, r2={**fit.r2, "y": -1.29})
+    (key, why), = fit_module._undetermined_speed(p, bad).items()
+    assert key == "speed_y" and "R²" in why
+
+
+def test_an_interval_holds_its_own_value(default_flight, monkeypatch):
+    """The bootstrap finds the resamples' optima on a quadratic, which a kink in the cost puts
+    to one side of the fitted value (the public octorotor's tau_d, by 7 us)."""
+    real = fit_module._bootstrap
+
+    def beside(p, x_star, *args):
+        draws, cut = real(p, x_star, *args)
+        draws["tau_d"] = x_star[0] + 7e-6 + np.abs(draws["tau_d"] - x_star[0])
+        return draws, cut
+
+    monkeypatch.setattr(fit_module, "_bootstrap", beside)
+    fit = fit_model([default_flight])
+    lo, hi = fit.intervals["tau_d"]
+    assert lo == fit.values["tau_d"] < hi
+
+
+def test_an_absent_moment_costs_no_second_fit(default_flight, monkeypatch):
+    """It is screened out at the optimum without it: one bootstrap, the fit's dearest part."""
+    calls = []
+    real = fit_module._bootstrap
+    monkeypatch.setattr(fit_module, "_bootstrap", lambda *a, **k: calls.append(1) or real(*a, **k))
+    fit = fit_model([default_flight])
+    assert set(SPEED) <= set(fit.held) and len(calls) == 1
+
+
 def test_a_hover_holds_the_speed_moment_at_zero():
     """Too little speed to tell it by: the fit is then the one without the term."""
     samples, geometry = flight(doublets=False, duration_s=120.0)

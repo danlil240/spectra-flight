@@ -556,20 +556,28 @@ the one without the term, to the last digit.
 **Why it is dropped and the fit repeated.** In doublets the rate and the speed are correlated
 (0.8 on the synthetic flight). Half of a 150 s flight without a moment gave damping 0.94 and
 moment −0.19 (−0.40 to −0.06). The moment graded none and was not written, and the damping
-fitted beside it was: roll's held-out score fell to C, where A or B is tested. So a moment whose interval holds 0
-or is wider than grade C allows is held at 0 and everything is fitted again.
+fitted beside it was: roll's held-out score fell to C, where A or B is tested. So a moment that
+would grade none (its interval holds 0 or is wider than grade C allows, or its channel's R² is
+below 0) is held at 0 and everything is fitted without it.
+
+**On simulated PX4 flights it is right.** These have strong instruments and a known truth. On
+Gazebo's x500 the rotors' drag (0.248 N per m/s at hover) acts 58 mm above the centre of mass,
+which makes 0.604 rad/s² per m/s, negative in roll and positive in pitch. `gz-model-step` gives
+−0.647 (−0.685 to −0.607) and 0.574 (0.535 to 0.602), and its damping goes from −0.65 and −0.90
+to 0.03 and −0.32 1/s where the vehicle has none. SIH has no such moment, and both its model runs
+leave it out.
 
 **On the four logs it helps where the flight moves enough.** Their logs have no rate setpoints,
-so these are least squares fits, and the instruments path is checked on synthetic flights only.
+so these are least squares fits.
 Each log alone, then all four, 8 Hz band, without the propeller diameter, roll / pitch:
 
 | Log | Damping without, 1/s | Damping with, 1/s | Moment, rad/s² per m/s | Delay + lag without | with |
 |---|---|---|---|---|---|
 | 64 | −1.66 / −1.03 | +0.28 / +0.46 | −3.66 / +2.36 | 29 + 12 ms | 17 + 34 ms |
-| 65 | −1.57 / −1.06 | −1.51 / −0.11 | dropped (−2.4, −4.2 to 0.35) / +2.53 | 24 + 14 ms | 24 + 15 ms |
-| 63 | −1.83 / −0.92 | −0.29 / −0.80 | −2.27 / dropped (3.2, 3.0 to 6.6) | 57 + 0 ms | 59 + 1 ms |
+| 65 | −1.57 / −1.06 | −1.51 / −0.11 | dropped (−2.3, −4.1 to 0.64) / +2.53 | 24 + 14 ms | 24 + 15 ms |
+| 63 | −1.83 / −0.92 | −0.31 / −0.81 | −2.26 / dropped (3.2, 3.0 to 6.3) | 57 + 0 ms | 59 + 0 ms |
 | 66 | +1.17 / −1.43 | the same | dropped (0.08, −1.1 to 1.3) / dropped (−0.96, −1.6 to −0.14) | 82 + 0 ms | the same |
-| all four | −1.45 / −1.15 | −0.61 / −1.04 | −1.87 / dropped (1.1, 0.37 to 1.9) | 38 + 0 ms | 40 + 0 ms |
+| all four | −1.45 / −1.15 | −0.76 / −1.14 | −1.79 / dropped (1.1, 0.37 to 1.9) | 38 + 0 ms | 38 + 0 ms |
 
 Log 64 is the one flown hardest. Its damping is positive, but its intervals are wide (−0.5 to
 1.2 and −4.4 to 2.4), so it still grades none. R² rises from 0.83 to 0.90 and 0.69 to 0.84.
@@ -587,8 +595,18 @@ Open:
   a moment of 0.1 (20 seeds, 100 Hz) it was dropped in 13 roll and 7 pitch fits. Their damping
   averaged 0.71 for a true 0.8, the interval never held the truth, and most graded A. That is
   how every such fit was before the term. From 0.2 up it was kept in all 20.
-- **The fit takes 1.7 times as long** when the moment is dropped, as it runs twice: 4.2 s against
-  2.4 s for the synthetic flight at `analyze`'s 100 Hz on the i9-12900K.
+- **The model analyzer takes longer:** on the i9-12900K the slowest public log (`34d336ff`) goes
+  from 2.9 to about 4 s of its 5 s budget, `model-changed` from 2.5 to 4.0 and `gz-model-2` from
+  1.7 to 2.6. The first version fitted everything twice and took 5.5 s on `34d336ff`. The moments
+  are now screened at the optimum of the fit without them, and the next search starts from there.
+  It starts with the full simplex: a fifth of it stayed at kinks of the cost (log 66 held out:
+  33 + 10 ms, where 16 + 30 ms fits clearly better). Against a search from the grid, 28 of 32 fits
+  came out the same, and the other 4 differ by under 0.001 in the cost, either way.
+- **The delay is flatter than its interval says.** On the four logs together the cost changes by
+  0.001 between 37.5 and 40.5 ms, with a minimum near either end, and roll's damping by 0.15 1/s with
+  it (−0.76 and −0.61).
+- **On `34d336ff` `analyze` publishes moments from a fit that explains 3 to 5 % of the motion**
+  (R²). Grade C has no R² condition, for these as for every other coefficient.
 - **`analyze`'s damping is 2 to 3 % low at 100 Hz** and its interval held the truth in 14 of 24
   cases (20 of 24 at the model file's 250 Hz). The same before and after the term; not looked
   into.
@@ -711,7 +729,8 @@ stretches).
 - **Validation and export** (the next milestone): hold-out replay, which would also show what
   R-8 leaves in the residual.
 - **Small things seen**: the stock run's `analyze` lag interval (39.6 to 40.6 ms) does not hold
-  its own value (39.5 ms; the interval is the resamples' sum of delay and lag); `c` at its bound
+  its own value (39.5 ms; the interval is the resamples' sum of delay and lag; since 2026-12-14
+  every interval is widened to hold its value); `c` at its bound
   0 is written with no interval (since the final review with the note "at its bound (0) in the
   fit and in every resample"); `fe53b4ce`'s negative damping graded C (now none, R-16). On
   the closed-loop synthetic flight `analyze`'s thrust per kg comes out 1.4 % high (0.2 % with
