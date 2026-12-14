@@ -199,13 +199,21 @@ def physical(model: ModelFile, mass_kg: float | None = None
         notes.append(Note("damping", f"{', '.join(no_damping)} not determined: rotational "
                           "damping taken as 0 on those axes"))
 
-    # speed stability times the inertia: 0 where it is not determined, or held at 0
+    # speed stability times the inertia: 0 where it is not determined, held at 0, or ungraded
     moment = [0.0, 0.0]
     for i, axis in enumerate("xy"):
         key = f"speed_{axis}"
         value = det(key)
         if not value:
             continue
+        if co[key].grade == "none":
+            note_text = co[key].note or ""
+            if "kept" not in note_text:
+                notes.append(Note(key, f"{key} is ungraded (grade none): omitted from physical "
+                                  "export and taken as 0"))
+                continue
+            notes.append(Note(key, f"{key} is graded none ({note_text}): exported alongside "
+                              f"damp_{axis} because it was fitted with it"))
         used.append(key)
         moment[i] = value * inertia[i]
         inertia_grade = next(e.grade for e in exported if e.name == f"inertia_{axis}{axis}")

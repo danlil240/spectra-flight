@@ -15,8 +15,11 @@ from .samples import ModelSamples
 
 G = 9.80665  # m/s^2
 
-# (grade, interval half-width relative to the value, R^2 needed); C has no R^2 condition
+# (grade, interval half-width relative to the value, R^2 needed); C requires a minimum R^2 on
+# rotational channels (GRADE_C_MIN_R2_ROTATIONAL) so channels explaining <15% of motion cannot
+# receive grade C.
 _GRADES = (("A", 0.10, 0.8), ("B", 0.25, 0.6), ("C", 0.50, -math.inf))
+GRADE_C_MIN_R2_ROTATIONAL = 0.15
 # Graded on the interval's absolute half-width instead, against their natural scale of 1: the
 # thrust curve's a (on [0, 1]) and the voltage exponent c, which can be near 0, where a width
 # relative to the value means nothing (a linear vehicle's a is 0)
@@ -103,8 +106,12 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
     # a rotational channel's instruments can leave it worse than its mean: its own coefficients
     # say nothing then (not the shared lag, which the other channels fix too; nor the thrust,
     # which has no offset, so that a hover's level, not its R^2, fixes it)
-    if math.isfinite(r2) and r2 < 0.0 and _CHANNEL.get(key) in _ROTATIONAL:
-        return _none(key, f"R² {r2:.2f}: the fit explains none of the motion")
+    if math.isfinite(r2) and _CHANNEL.get(key) in _ROTATIONAL:
+        if r2 < 0.0:
+            return _none(key, f"R² {r2:.2f}: the fit explains none of the motion")
+        if r2 < GRADE_C_MIN_R2_ROTATIONAL:
+            return _none(key, f"R² {r2:.2f}: the fit explains too little of the motion "
+                              f"(at least {GRADE_C_MIN_R2_ROTATIONAL:.0%} needed)")
     for grade, width, r2_min in _GRADES:
         if half <= width and (r2 >= r2_min if math.isfinite(r2) else grade == "C"):
             note = fit.notes.get(key)

@@ -1614,6 +1614,12 @@ def score_log(
     # thrust per kg without mu_z with mu_z as 0 (the record's R-4 and R-17)
     given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)},
              **({"mu_z": 0.0} if _no_mu_z(values) else {})}
+    if strict:
+        for axis in ("x", "y"):
+            key = f"speed_{axis}"
+            coeff = model.coefficients.get(key)
+            if coeff is not None and coeff.grade == "none" and "kept" not in (coeff.note or ""):
+                given[key] = 0.0
     # the file's trim, per axis where it is a number; the others estimated in conditional mode
     # or frozen to 0 in strict mode
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)

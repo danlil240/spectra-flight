@@ -237,6 +237,9 @@ class ModelFit:
     flight_weights: list[dict[str, float]] = field(default_factory=list)
     # structured motor-lag diagnostics (ridge separability, per-log delay comparison, etc.)
     lag_diagnostics: dict[str, object] = field(default_factory=dict)
+    # joint block-bootstrap parameter draws (each array length `bootstrap`) for correlation /
+    # observability analysis; empty when bootstrap == 0
+    bootstrap_draws: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1723,6 +1726,7 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
 
     intervals = {k: (v, v) for k, v in values.items()}
     notes: dict[str, str] = {}
+    saved_draws: dict[str, np.ndarray] = {}
     if tau_d_per_flight is not None:
         notes["tau_d"] = PER_LOG_DELAY_NOTE
     if bootstrap > 0:
@@ -1732,6 +1736,7 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                                 None if evidence is None else evidence.shares)
         if p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
+        saved_draws = {k: np.asarray(v, dtype=np.float64) for k, v in draws.items()}
         for key, column in draws.items():
             column = column[np.isfinite(column)]
             if len(column):
@@ -1825,7 +1830,7 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                     fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage,
                     at_bound=at_bound, tau_d_per_flight=tau_d_per_flight,
                     flight_weights=[dict(w) for w in p.flight_weights],
-                    lag_diagnostics=lag_diag)
+                    lag_diagnostics=lag_diag, bootstrap_draws=saved_draws)
 
 
 def _at_bound(values: dict[str, float], intervals: dict[str, tuple[float, float]],
