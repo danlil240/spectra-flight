@@ -132,6 +132,10 @@ p.mixer = [
 % Rotational damping [N*m*s/rad]
 p.damping = {_mrow(phys.damping)};
 
+% Speed stability: the moment of the air flowing across the rotors [N*m per m/s],
+% roll by the body y and pitch by the body x air velocity
+p.speed_moment = {_mrow(phys.speed_moment)};
+
 % Aerodynamic drag (PX4 EKF2 blended body drag + rotor momentum drag + vertical drag)
 p.drag = struct();
 p.drag.bcoef_x = {_mnum(bx)};         % body x ballistic coefficient [kg/m^2]
@@ -231,7 +235,8 @@ qdot = 0.5 * [-qx*wx - qy*wy - qz*wz;
                qw*wz + qx*wy - qy*wx] + 10.0 * (1.0 - (q.' * q)) * q;
 
 % Rigid-body rotational dynamics
-tau_total = tau_rot - p.damping(:) .* omega;
+tau_speed = [p.speed_moment(1) * uy; p.speed_moment(2) * ux; 0.0];
+tau_total = tau_rot + tau_speed - p.damping(:) .* omega;
 omega_dot = p.I_inv * (tau_total - cross(omega, p.I * omega));
 
 xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot];

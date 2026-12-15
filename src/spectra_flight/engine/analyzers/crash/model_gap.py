@@ -174,15 +174,15 @@ def crash_samples(
     stretch = np.cumsum(new) - 1
     f_z = np.interp(t, tf, yf)
 
-    # Body-z air velocity (fall back to 0 if attitude/velocity missing during crash)
-    w_z = np.zeros(len(t))
+    # Body air velocity (fall back to 0 if attitude/velocity missing during crash)
+    v_body = np.zeros((len(t), 3))
     att = stacked(ctx, [f"attitude.q{i}" for i in range(4)])
     vel = stacked(ctx, [f"velocity.{a}" for a in "xyz"])
     if att is not None and vel is not None:
         v = np.stack([np.interp(t, vel[0], vel[1][:, i]) for i in range(3)], axis=1)
         q = _quaternion_at(att[0], att[1], t)
         dcm = _dcm(q)
-        w_z = np.einsum("nji,nj->ni", dcm, v)[:, 2]
+        v_body = np.einsum("nji,nj->ni", dcm, v)
 
     voltage = None
     batt = sig(ctx, "battery.voltage")
@@ -194,7 +194,8 @@ def crash_samples(
     rate_hz = _rate_hz(t_av)
     motor_rate_hz = _rate_hz(tm)
     samples = ModelSamples(
-        t=t, u=u[index], w=values[index, :3], wdot=values[index, 3:6], f_z=f_z, w_z=w_z,
+        t=t, u=u[index], w=values[index, :3], wdot=values[index, 3:6], f_z=f_z,
+        w_z=v_body[:, 2], v_xy=v_body[:, :2],
         voltage=voltage, stretch=stretch, rate_hz=rate_hz, motor_rate_hz=motor_rate_hz,
         dynamic=(rate_hz >= MIN_DYNAMIC_RATE_HZ and motor_rate_hz >= MIN_DYNAMIC_RATE_HZ),
         dgyro_cutoff_hz=_cutoff(log.params, "IMU_DGYRO_CUTOFF"),

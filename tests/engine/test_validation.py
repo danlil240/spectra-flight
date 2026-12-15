@@ -64,7 +64,7 @@ def _truth(**knobs) -> dict[str, float]:
         "tau_d": k["tau_d"], "tau_m": k["tau_m"], "lag_total": k["tau_d"] + k["tau_m"],
         "eff_x": t_max / ixx, "eff_y": t_max / iyy, "eff_z": t_max * k["kappa"] / izz,
         "damp_x": k["damping"][0], "damp_y": k["damping"][1], "damp_z": k["damping"][2],
-        "mu_z": k["mu_z"],
+        "speed_x": k["speed_moment"][0], "speed_y": k["speed_moment"][1], "mu_z": k["mu_z"],
     }
 
 
@@ -303,6 +303,24 @@ def test_a_missing_damping_is_taken_as_zero(ctx, new_flight_score):
     assert score.trim[0] == pytest.approx(MODEL_KNOBS["trim"][0], abs=0.05)
     assert true.error < roll.error < 0.35, (roll, true)
     assert score.axes["pitch"] == new_flight_score.axes["pitch"]
+
+
+def test_a_model_without_the_speed_moment_scores_as_before(ctx, new_flight_score):
+    """A model file of an earlier version has none: nothing about its scores changes."""
+    older = score_log(ctx, changed(true_model(), speed_x=None, speed_y=None), OTHER_SHA)
+    assert older.axes == new_flight_score.axes
+
+
+def test_the_speed_moment_is_scored():
+    moment = {"speed_moment": (-2.6, 2.3), "duration_s": 150.0}
+    log = model_flight_log(**moment)
+    ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+    right = score_log(ctx, true_model(**moment), OTHER_SHA)
+    wrong = score_log(ctx, changed(true_model(**moment), speed_x=None, speed_y=None), OTHER_SHA)
+    for axis in ("roll", "pitch"):
+        assert right.axes[axis].grade == "A", right.axes[axis]
+        assert wrong.axes[axis].error > 2.0 * right.axes[axis].error, axis
+    assert wrong.axes["yaw"] == right.axes["yaw"]
 
 
 def test_a_missing_lag_is_taken_as_zero_and_said(ctx, new_flight_score):

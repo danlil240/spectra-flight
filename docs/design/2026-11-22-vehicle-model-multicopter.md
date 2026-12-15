@@ -73,6 +73,8 @@ before designing.
   - **Control effectiveness:** roll and pitch `T_max/I_xx`, `T_max/I_yy` per metre of arm,
     and yaw `T_max·κ/I_zz`, κ being the rotor torque-to-thrust ratio in metres.
   - **Damping:** rotational damping per axis, `D_1/I` in 1/s.
+  - **Speed stability** (2026-12-14): roll and pitch acceleration per m/s of body y and body x
+    air velocity, in rad/s² per m/s ("Model and fit" below).
   - **Body z drag:** linear, in 1/s, needed for an unbiased thrust (above).
 - **With mass** (the vehicle file or `--mass-kg`): `T_max` in newtons, and roll and pitch
   inertia when the rotor positions are trusted. **With a measured κ or yaw inertia** in the
@@ -302,11 +304,26 @@ against `−Σ KM_i·u_i` SIH's yaw gain came out −66.9 per unit of `|KM|`, so
   the setpoints and the instruments' first-stage F (Cragg–Donald, on the band's effective
   samples, `2·FIT_BAND_HZ` per second fitted) is at least 100 (an order above the usual
   critical values, as that count is approximate; on the public logs F 23 and 43 gave fits worse
-  than the mean); otherwise it is least squares and its effectiveness and damping (and the
+  than the mean), with the body velocity taken out and without: the weaker counts, as the fit may
+  keep any share of the speed stability; otherwise it is least squares and its effectiveness and damping (and the
   shared delay and lag) carry the note "closed-loop bias possible: no setpoints to use as
   instruments" (or the weak-instrument reason with its F), and grade no better than C. A
   negative damping is not physical and grades none, and so do the effectiveness and damping
   of a rotational channel with R² below 0 (instruments can do worse than the mean).
+- **Speed stability** (2026-12-14; the record's "Speed stability"). Roll's angular acceleration
+  gains `speed_x · v_y` and pitch's `speed_y · v_x`, `v` the body air velocity through the rates'
+  filters. Left out, a moment of the size the public Eschmann logs show turns the fitted damping
+  negative, with instruments too. The velocity is its own instrument (it is the motion's
+  integral, which the gyro noise hardly reaches), so it is partialled out of every other signal
+  and the two-column solves stay as they were. It is held at 0, with the reason, when the
+  velocity varies by under 0.1 m/s RMS, for a VTOL (its wing and tail give moments with the speed
+  too), and when its channel's R² is below 0. Otherwise the fit keeps the share `1 − 1/z²` of it, z
+  the moment over its uncertainty (the resamples' spread and `0.02 / v`, v the speed's RMS), its
+  own or both axes' together. The rate and the speed are correlated in doublets (0.8 on the
+  synthetic flight), so the axis's other coefficients go that far with it, and in each resample.
+  With no share the fit is the one without the term. A moment past grade C's limit keeps its value
+  and grades none, unless the damping could be graded only without it: then it is left out. Its
+  sign is not held to a rule, as rotors may sit below the centre of mass.
 
 ### Grade
 
@@ -423,6 +440,9 @@ not_modelled: [rotor inertia, asymmetric motor response, inflow, ground effect, 
   The command prints its progress on stderr unless `--quiet`, refuses an `--out` that is one of
   its logs (exit 2), and a drag job that fails leaves the drag not determined with the error
   rather than ending the command.
+- 2026-12-14: **version 3** adds `speed_x` and `speed_y` to a multicopter's and a VTOL's
+  coefficients. Versions 1 and 2 still read, with the two as `not_determined` and a note that the
+  file does not hold them.
 - The file is the single source of truth the exporters will read; it is written in a fixed
   key order and reads back into the same structure (`read_model_file`), with its own
   `ModelFileError` naming the key, like the vehicle file.

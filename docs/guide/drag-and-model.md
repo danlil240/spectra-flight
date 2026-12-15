@@ -155,12 +155,23 @@ force:
   `lag_total = tau_d + tau_m`, and split only when both 90 % intervals are narrower than 10 ms.
 - **Roll, pitch, yaw:** control effectiveness (`eff_x`, `eff_y`, `eff_z`), rate damping
   (`damp_x`, `damp_y`, `damp_z`), and per-flight trims.
+- **Speed stability:** the moment of the air flowing across the rotors, `speed_x` (roll per m/s
+  of sideways speed) and `speed_y` (pitch per m/s of forward speed), in rad/s² per m/s. With the
+  rotors above the centre of mass `speed_x` is negative and `speed_y` positive. Multicopters
+  only; a VTOL's hover model leaves it out.
 - **Physical values:** `thrust_max`, `inertia_xx`, `inertia_yy`, `inertia_zz` when `mass_kg`
   (and `torque_to_thrust_m` for `zz`) are supplied.
 
 Every coefficient carries a 90 % block-bootstrap interval, a grade (`A`, `B`, `C`, or `none`
 from interval width and channel R²), and a source. Negative damping or negative body-z drag is
 unphysical and grades `none`; negative effectiveness triggers a rotor-geometry warning.
+
+In doublets the rate and the speed move together, so a speed stability and the damping beside it
+are uncertain together. The engine keeps the share of it that the flight supports, and less from a
+slow flight. The note gives the share when it is too uncertain to grade: the value then has grade
+`none`, and stays in the model because the damping was fitted beside it. It is 0, and the fit is
+made without it, when the flight does not show it, when the axis's fit explains none of the motion
+(R² below 0), or when the damping could be graded only without it.
 
 ### Closed-loop bias and instrumental variables
 
@@ -179,6 +190,8 @@ at grade C.
 - **Excitation:** stick doublets on roll, pitch, and yaw (Stabilized, Acro, or Offboard rates)
   and hard climbs/descents (`a` requires the summed command per rotor to span ≥0.4, else it is
   held at the flown `THR_MDL_FAC`).
+- **Speed, for the speed stability:** flying sideways and forward and back at several m/s. Below
+  0.1 m/s RMS of speed variation it is not fitted.
 
 ### `analyze` vs `spectra-flight model`
 
@@ -186,14 +199,15 @@ at grade C.
   stay fast, cross-checks the model's hover command against PX4's `hover_thrust_estimate`
   (warns over 10 % apart), and proposes `THR_MDL_FAC` and `MPC_THR_HOVER` at grade A or B.
 - **`spectra-flight model`:** fits one or more logs jointly (shared dynamics, per-flight trims)
-  at full rate with no time limit, writes a version 2 YAML model file
-  (`format: spectra-flight-model`, `version: 2`), folds in drag coefficients when any log
+  at full rate with no time limit, writes a version 3 YAML model file
+  (`format: spectra-flight-model`, `version: 3`; versions 1 and 2 still read, without a speed
+  stability), folds in drag coefficients when any log
   graded A or B, and warns when single-log fits disagree with the joint fit beyond both
   intervals.
 
 ```yaml
 format: spectra-flight-model
-version: 2
+version: 3
 vehicle: sih_quadx_stock
 type: multicopter
 coefficients:
@@ -263,7 +277,8 @@ Scored data is cut into overlapping 1 s windows (0.5 s step), labelled `aggressi
 
 Regimes with fewer than 10 windows report `too few windows` (ungraded). Quiet axes (pooled
 rate change < 0.05 rad/s, or drag airspeed < 3 m/s) report `not excited` (ungraded). Missing
-damping, lag, or `mu_z` is taken as `0` and explicitly noted.
+damping, lag, or `mu_z` is taken as `0` and explicitly noted. A missing speed stability is taken
+as `0` without a note, so a model file of version 1 or 2 scores as it did before.
 
 `validate` prints a pooled axis-by-regime table and writes `MODEL.validation.json` beside the
 model (automatically picked up by `spectra-flight export`). `analyze --model` exposes the same

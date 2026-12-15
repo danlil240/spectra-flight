@@ -55,7 +55,8 @@ def test_default_flight_grades_every_coefficient_a(default_fit):
     grades = grade_fit(default_fit)
     assert set(grades) == set(KEYS)
     assert {k: g.grade for k, g in grades.items() if k not in ("tau_d", "tau_m")} == (
-        dict.fromkeys(set(KEYS) - {"tau_d", "tau_m"}, "A") | {"damp_z": "B"})
+        dict.fromkeys(set(KEYS) - {"tau_d", "tau_m"}, "A")
+        | {"damp_z": "B", "speed_x": "none", "speed_y": "none"})  # (the flight has no moment)
     assert all(isinstance(g, CoefficientGrade) for g in grades.values())
 
 
@@ -164,6 +165,17 @@ def test_negative_damping_grades_none(default_fit):
     assert g.reason.startswith("negative damping is not physical")
     zero = _with(default_fit, values={**default_fit.values, "damp_y": 0.0})
     assert "not physical" not in (grade_fit(zero)["damp_y"].reason or "")  # 0 is physical
+
+
+def test_a_speed_moment_is_graded_unless_its_interval_holds_zero(default_fit):
+    def graded(value, interval):
+        return grade_fit(_with(default_fit, held={},
+                               values={**default_fit.values, "speed_x": value},
+                               intervals={**default_fit.intervals, "speed_x": interval}))["speed_x"]
+    assert graded(-2.6, (-2.7, -2.5)).grade == "A"  # negative in roll, as a rotor on top gives
+    assert graded(2.6, (2.5, 2.7)).grade == "A"  # and either sign: the rotors may sit below
+    nothing = graded(0.02, (-0.1, 0.14))
+    assert nothing.grade == "none" and "not distinguishable from 0" in nothing.reason
 
 
 @pytest.fixture(scope="module")

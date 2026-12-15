@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ...rotors import RotorGeometry
-from .fit import KEYS, SPAN_PERCENTILES, ModelFit, excitation_signals
+from .fit import KEYS, SPAN_PERCENTILES, SPEED, ModelFit, excitation_signals
 from .samples import ModelSamples
 
 G = 9.80665  # m/s^2
@@ -48,6 +48,7 @@ WHAT_TO_FLY = {
 _CHANNEL = {
     "thrust_per_kg": "z", "a": "z", "c": "z", "mu_z": "z",
     "eff_x": "x", "damp_x": "x", "eff_y": "y", "damp_y": "y", "eff_z": "yaw", "damp_z": "yaw",
+    "speed_x": "x", "speed_y": "y",
 }
 _FLY = {
     "thrust_per_kg": "thrust_curve", "a": "thrust_curve",
@@ -91,6 +92,9 @@ def _grade_one(fit: ModelFit, key: str) -> CoefficientGrade:
                           "holds 0")
     if key == "mu_z" and value < 0.0:
         return _none(key, NEGATIVE_DRAG)
+    if key in SPEED and lo <= 0.0 <= hi:  # (no rule on its sign: the rotors may sit below)
+        return _none(key, f"not distinguishable from 0: its interval ({lo:.3g} to {hi:.3g}) "
+                          "holds 0")
     if key in ABSOLUTE:
         half = (hi - lo) / 2.0
     else:

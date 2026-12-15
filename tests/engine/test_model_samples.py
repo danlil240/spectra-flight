@@ -257,6 +257,23 @@ def test_w_z_is_the_body_z_component_of_the_air_velocity(log, samples):
     assert np.allclose(samples.w_z[level], vel_z(vel, t)[level], atol=2e-2)
 
 
+def test_v_xy_is_the_body_x_and_y_air_velocity(log, samples):
+    """With w_z it is the whole air velocity, turned into the body axes."""
+    att = log.topics[("vehicle_attitude", 0)]
+    vel = log.topics[("vehicle_local_position", 0)]
+    t = samples.t
+    q = np.stack([np.interp(t, att["timestamp"], att[f"q[{i}]"]) for i in range(4)], axis=1)
+    w, x, y, z = (q / np.linalg.norm(q, axis=1, keepdims=True)).T
+    v = np.stack([np.interp(t, vel["timestamp"], vel[f"v{a}"]) for a in "xyz"], axis=1)
+    bx = np.stack([1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)], axis=1)
+    by = np.stack([2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)], axis=1)
+    for got, wind in ((samples, (0.0, 0.0)), (model_samples(context(log), (3.0, -2.0)),
+                                              (3.0, -2.0))):
+        air = v - np.array([*wind, 0.0])
+        assert np.allclose(got.v_xy[:, 0], (bx * air).sum(axis=1), atol=1e-6)
+        assert np.allclose(got.v_xy[:, 1], (by * air).sum(axis=1), atol=1e-6)
+
+
 def vel_z(vel, t):
     return np.interp(t, vel["timestamp"], vel["vz"])
 
@@ -319,6 +336,8 @@ def test_within_and_without_partition():
         assert part.stretch[0] == 0 and (np.diff(part.stretch) >= 0).all()
         assert len(part.u) == len(part.w) == len(part.wdot) == len(part.f_z) == len(part.t)
         assert len(part.w_z) == len(part.stretch) == len(part.t)
+        assert part.v_xy.shape == (len(part.t), 2)
+        assert np.array_equal(part.v_xy, s.v_xy[[position[float(t)] for t in part.t]])
         if part.w_sp is not None:
             assert len(part.w_sp) == len(part.t)
         index = np.array([position[float(t)] for t in part.t])

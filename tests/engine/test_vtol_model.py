@@ -139,7 +139,7 @@ def test_vtol_model_file_round_trip(tmp_path):
     path = tmp_path / "vtol.model.yaml"
     write_model_file(model, path)
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    assert data["version"] == MODEL_VERSION == 2
+    assert data["version"] == MODEL_VERSION == 3
     assert data["type"] == "vtol"
     assert set(data["coefficients"]) == set(VTOL_COEFFICIENTS)
     assert read_model_file(path) == model
@@ -215,6 +215,9 @@ def test_build_model_recovers_hover_and_cruise_parameters(monkeypatch, tmp_path,
         t_max * k["torque_to_thrust"] / k["inertia_zz"], rel=0.15
     )
     assert model.coefficients["lag_total"].value == pytest.approx(k["lag_total"], abs=0.012)
+    for key in ("speed_x", "speed_y"):  # a wing gives moments with the speed too: not fitted
+        assert not model.coefficients[key].value, key
+        assert "VTOL" in model.coefficients[key].note, key
 
     # Cruise FW parameters
     assert model.coefficients["roll_ctrl_eff"].value == pytest.approx(k["roll_ctrl_eff"], rel=0.10)

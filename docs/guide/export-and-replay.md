@@ -1,6 +1,6 @@
 # Export, replay & compare (multicopter)
 
-`spectra-flight` exports a version 2 model file to PX4 simulators and MATLAB / Simulink with a
+`spectra-flight` exports a model file to PX4 simulators and MATLAB / Simulink with a
 full provenance manifest, builds setpoint replay plans from any flight log, and compares a real
 log against its closed-loop simulated replay. All three workflows are built directly into the
 desktop app under the **Tools** menu, and also run headlessly from the CLI. The engine itself
@@ -67,7 +67,8 @@ mixed with a nominal mass.
 - *Dropped:* transport delay as a delay (folded into `SIH_T_TAU`), per-axis rotational damping
   (collapsed to one `SIH_KDW`), speed-squared drag (`bcoef_*`), horizontal vs vertical drag
   difference (`mcoef` if determined, else `mu_z`), thrust curve beyond `THR_MDL_FAC`, battery
-  voltage effect, non-rectangular rotor spread.
+  voltage effect, non-rectangular rotor spread, speed stability (SIH has no moment from the air
+  velocity).
 
 **Gazebo (`--to gazebo`, gz-garden, 1 to 8 rotors):**
 - Writes `model/<name>/model.sdf`, `model/<name>/model.config`, `vehicle.params`
@@ -79,7 +80,8 @@ mixed with a nominal mass.
   inertias that violate the rigid-body triangle inequality (which Gazebo cannot load).
 - *Dropped:* rotational damping (no term in `MulticopterMotorModel`), speed-squared drag and
   body-z drag (`rotorDragCoefficient` represents `mcoef` across the rotor plane only),
-  separate spin-up/spin-down times, transport delay as a delay, voltage effect, and thrust
+  separate spin-up/spin-down times, transport delay as a delay, voltage effect, speed stability
+  (no coefficient for it in the motor model), and thrust
   curve beyond `THR_MDL_FAC` (Gazebo idle speed taken as `0`). Assumes `maxRotVelocity`
   1000 rad/s.
 
@@ -89,7 +91,8 @@ mixed with a nominal mass.
   (programmatic Simulink `.slx` reference-model builder wiring a MATLAB Function block and
   state Integrator), `simulate_<name>.m` (5 s `ode45` trim check), and `README.md`.
 - Preserves the exact thrust curve `a`, EKF2 blended body drag + momentum drag + vertical
-  drag, per-axis rotational damping, fixed-wing drag polar & rotational derivatives, and
+  drag, per-axis rotational damping, multicopter speed stability (`p.speed_moment`, on the air
+  velocity, so wind acts through it too), fixed-wing drag polar & rotational derivatives, and
   VTOL hover/cruise models (including the tailsitter 90° body-frame rotation).
 - *Dropped:* pure transport delay folded into first-order `lag_s`, battery discharge/voltage
   sag dynamics (exponent `c` is exported in `p`), fixed-wing post-stall nonlinearity and

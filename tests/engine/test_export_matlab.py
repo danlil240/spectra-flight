@@ -192,6 +192,27 @@ def test_multicopter_matlab_export_files_math_and_manifest(tmp_path: Path):
     assert "battery voltage sag" in dropped_whats
 
 
+def test_the_speed_moment_acts_against_the_motion(tmp_path: Path):
+    """Moving right (+y) rolls the vehicle left and moving forward pitches it up, by the air's
+    velocity: what the fit's signs say of rotors above the centre of mass."""
+    model = _mc_model(speed_x=_ident(-2.6), speed_y=_ident(2.0))
+    model_path = tmp_path / "quad.model.yaml"
+    write_model_file(model, model_path)
+    write_export(model, model_path, "matlab", ExportOptions(), tmp_path / "out")
+    params = (tmp_path / "out" / "v_params.m").read_text(encoding="utf-8")
+    dyn = (tmp_path / "out" / "v_dynamics.m").read_text(encoding="utf-8")
+    found = re.search(r"^p\.speed_moment = \[([^\]]*)\];", params, re.MULTILINE)
+    moment = [float(x) for x in re.split(r"[,\s]+", found[1].strip())]
+    assert moment == pytest.approx([-0.065, 0.05], rel=1e-4)
+    p = SimpleNamespace(speed_moment=lambda i: moment[i - 1], damping=np.array([0.1, 0.2, 0.3]))
+    tau_speed = _eval_statement(dyn, "tau_speed", p=p, ux=3.0, uy=4.0)
+    assert tau_speed == pytest.approx([-0.26, 0.15, 0.0], rel=1e-4)
+    total = _eval_statement(dyn, "tau_total", p=p, tau_rot=np.array([1.0, 1.0, 1.0]),
+                            tau_speed=tau_speed, omega=np.array([1.0, 1.0, 1.0]))
+    assert total == pytest.approx([0.64, 0.95, 0.7], rel=1e-4)
+    assert dyn.index("v_air = ") < dyn.index("tau_speed = ")  # the air's velocity, not the ground's
+
+
 def test_multicopter_options_mass_and_name_override(tmp_path: Path):
     model = _mc_model(mass=None, bcoef_x=None, bcoef_y=None)
     model_path = tmp_path / "m.yaml"

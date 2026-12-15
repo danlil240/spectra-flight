@@ -290,6 +290,15 @@ def test_every_measure_an_analyzer_publishes_is_in_the_catalogue(synth_results):
             assert set(f.measures) <= set(known), (name, f.id)
 
 
+def test_the_speed_stability_is_published_and_in_the_catalogue():
+    """The flights above have no such moment, so they do not publish it."""
+    from tests.synth import model_flight_log
+
+    results = analyze_log(model_flight_log(speed_moment=(-2.6, 2.3)))[0]
+    names = {"model.roll_speed_stability", "model.pitch_speed_stability"}
+    assert names <= set(results.measures) <= set(catalogue())
+
+
 def test_the_catalogue_has_one_entry_per_name_with_a_description():
     from spectra_flight.engine.analyzers.vtol import vtol_phase_measures
 

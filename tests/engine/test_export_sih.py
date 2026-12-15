@@ -205,6 +205,10 @@ def test_the_dropped_terms_name_what_the_fit_split():
     assert "tau_d" in dropped["transport delay"]
     assert "bcoef_x" in dropped["speed-squared drag"] and "bcoef_y" in dropped["speed-squared drag"]
     assert "c 0.5" in dropped["voltage effect"]
+    assert "none" in dropped["speed stability"]
+    moving = _dropped(export(_stock(speed_x=_ident(-2.6), speed_y=_ident(2.3)), ExportOptions()))
+    assert "speed_x -2.6" in moving["speed stability"]
+    assert "speed_y 2.3" in moving["speed stability"]
 
 
 def test_the_thrust_curve_is_dropped_with_its_size_when_it_matters():

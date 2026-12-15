@@ -37,6 +37,8 @@ class Physical:
     bcoef: tuple[float | None, float | None]  # kg/m^2
     a: float  # the vehicle's thrust curve shape
     flown_thr_mdl_fac: float | None  # the fitted flights' value when they agree to 0.01
+    # N m per m/s of air velocity: roll by body y, pitch by body x; 0 where not determined
+    speed_moment: tuple[float, float] = (0.0, 0.0)
 
 
 def worst_grade(grades: list[str]) -> str:
@@ -197,6 +199,20 @@ def physical(model: ModelFile, mass_kg: float | None = None
         notes.append(Note("damping", f"{', '.join(no_damping)} not determined: rotational "
                           "damping taken as 0 on those axes"))
 
+    # speed stability times the inertia: 0 where it is not determined, or held at 0
+    moment = [0.0, 0.0]
+    for i, axis in enumerate("xy"):
+        key = f"speed_{axis}"
+        value = det(key)
+        if not value:
+            continue
+        used.append(key)
+        moment[i] = value * inertia[i]
+        inertia_grade = next(e.grade for e in exported if e.name == f"inertia_{axis}{axis}")
+        exported.append(Exported(f"speed_moment_{axis}", moment[i], "N m/(m/s)",
+                                 f"{key}, inertia_{axis}{axis}",
+                                 worst_grade([co[key].grade, inertia_grade])))
+
     # drag
     drag = {name: det(name) for name in ("mcoef", "mu_z", "bcoef_x", "bcoef_y")}
     units = {"mcoef": "1/s", "mu_z": "1/s", "bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2"}
@@ -242,5 +258,14 @@ def physical(model: ModelFile, mass_kg: float | None = None
     rotors = tuple((float(r["x"]), float(r["y"]), int(r["spin"])) for r in geometry["rotors"])
     phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
                     (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
-                    (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown)
+                    (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]))
     return phys, exported, notes
+
+
+def speed_stability_dropped(model: ModelFile, what: str) -> Note:
+    """The note of a target that cannot hold the speed stability: `what` says why."""
+    co = model.coefficients
+    shown = [f"{key} {co[key].value:.3g} rad/s^2 per m/s" for key in ("speed_x", "speed_y")
+             if key in co and co[key].value]
+    return Note("speed stability", f"{what}: {', '.join(shown)} not written" if shown
+                else f"{what}; the model determines none")

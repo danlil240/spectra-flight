@@ -91,7 +91,7 @@ def test_fw_model_file_round_trip(tmp_path):
     write_model_file(model, path)
     text = path.read_text(encoding="utf-8")
     data = yaml.safe_load(text)
-    assert data["version"] == MODEL_VERSION == 2
+    assert data["version"] == MODEL_VERSION == 3
     assert data["type"] == "fixed_wing"
     assert read_model_file(path) == model
 

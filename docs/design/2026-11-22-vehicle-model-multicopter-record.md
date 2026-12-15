@@ -540,6 +540,145 @@ estimate; above). On real logs whose setpoints are weak the rotational parts rem
 squares, noted and at C at best: the fix there is a flight with stick doublets (or Offboard
 rate doublets), which makes the setpoints strong.
 
+## Speed stability (2026-12-14)
+
+Roll and pitch gained the moment of the air flowing across the rotors: `speed_x · v_y` and
+`speed_y · v_x`, in rad/s² per m/s of body air velocity. The reason was four public logs
+(Eschmann 2024, 53 to 75 s of flight each) whose damping came out negative on both axes.
+
+**On synthetic flights it works, instruments included.** True damping 0.8 1/s, moment (−2.6,
+2.3). Without the term the fit gives −0.77 and −0.59 with instruments, −0.86 and −0.68 without.
+With it, over 40 noise seeds, the mean damping and moment are within 0.3 of one seed's spread
+of the truth, and the 90 % intervals hold the truth in at least 37 of the 40. On 40
+flights without a moment none is kept, and the fit is then the one without the term, to the last
+digit. (On 60 and 75 s flights a little of one was kept on 1 and 2 of 48 axes.)
+
+**How much of it the fit keeps.** In doublets the rate and the speed are correlated (0.8 on the
+synthetic flight), so a moment and the damping beside it are uncertain together. Kept whole, a
+moment that is not there costs the damping's precision. Left out, one that is there biases it. The
+first version kept or dropped it whole, at grade C's limit. A moment of 0.2 on a 90 s flight then
+came and went with the noise, and the joint fit below kept pitch's at 0.90 and dropped it at 1.1.
+Now:
+
+- The fit keeps the share `1 − 1/z²` of the moment (0 below z = 1), z the moment over its
+  uncertainty: the positive-part James–Stein weight. The effectiveness, the damping and the trims
+  are that far between the fits without it and with it. The outer parameters are those with the
+  term whole.
+- z is the moment's own or both axes' together, whichever is larger. One rotor drag at one height
+  makes both, so over the effectiveness they are equal and opposite.
+- Each resample takes its own share, so the damping's interval holds the doubt about the moment.
+- The uncertainty is the spread over the resamples and `0.02 / v`, v the RMS of the speed flown.
+  The second part is there because the model's own errors look like a moment, and the resamples all
+  share them. On 34 simulated runs without a moment the fit found up to 0.063 rad/s² per m/s below
+  0.6 m/s and 0.017 above 1.9 m/s (median 0.0006). `0.02 / v` covers 64 of those 68 axes. The other
+  4 are on runs with changed rate gains. It is a starting value, set on the same runs it is tested on.
+- A moment too uncertain for grade C is written with its value, graded none, because the damping
+  was fitted beside it. Its source is `default`, as the format has no word for a part of a fit.
+- An ungraded moment may not cost the damping its grade. If the damping grades only without the
+  moment, that fit is taken, the damping grades C at most, and its note says why.
+
+Without the second part of the uncertainty the rule failed. SIH's stock model kept −0.034 where the
+truth is 0. It was fitted at 0.2 m/s and scored on flights at 2 to 3 m/s, where its pitch error
+doubled (0.085 to 0.162 on `stock-1`). Setting the moment alone to 0 gave the old scores back.
+
+24 seeds, both axes, true damping 0.8, about 0.2 m/s of speed:
+
+| Flight, true moment (roll, pitch) | Damping's RMS error: whole or not | By share | Intervals that hold the truth: whole or not | By share |
+|---|---|---|---|---|
+| 45 s, none | 0.263 | 0.263 | 58 % | 58 % |
+| 45 s, (−0.2, 0.2) | 0.343 | 0.343 | 8 % | 8 % |
+| 45 s, (−2.5, 2.5) | 1.263 | 0.959 | 29 % | 52 % |
+| 60 s, none | 0.193 | 0.193 | 77 % | 77 % |
+| 60 s, (−0.2, 0.2) | 0.269 | 0.266 | 2 % | 31 % |
+| 60 s, (−2.5, 2.5) | 0.598 | 0.376 | 75 % | 92 % |
+| 75 s, none | 0.095 | 0.095 | 92 % | 92 % |
+| 75 s, (−0.2, 0.2) | 0.151 | 0.133 | 27 % | 69 % |
+| 75 s, (−2.5, 2.5) | 0.233 | 0.142 | 90 % | 94 % |
+| 90 s, none | 0.027 | 0.027 | 92 % | 92 % |
+| 90 s, (−0.1, 0.1) | 0.073 | 0.066 | 23 % | 52 % |
+| 90 s, (−0.2, 0.2) | 0.096 | 0.068 | 54 % | 73 % |
+| 90 s, (−0.3, 0) | 0.077 | 0.063 | 81 % | 81 % |
+| 90 s, (−0.2, −0.2) | 0.093 | 0.078 | 58 % | 73 % |
+| 90 s, (−2.5, 2.5) | 0.052 | 0.053 | 85 % | 85 % |
+| default, none | 0.013 | 0.013 | 83 % | 83 % |
+| default, (−2.5, 2.5) | 0.022 | 0.023 | 90 % | 92 % |
+| default, (−0.1, 0.1) | 0.039 | 0.059 | 67 % | 33 % |
+
+The last row is the price. At 0.2 m/s a moment of 0.1 is within what the model's errors can make,
+so most of it is left out, although this synthetic flight has no such errors. At 2 m/s the limit is
+a tenth of that.
+
+**On simulated PX4 flights it is close to the truth.** These have strong instruments and a known truth. On
+Gazebo's x500 the rotors' drag (0.248 N per m/s at hover) acts 58 mm above the centre of mass,
+which makes 0.604 rad/s² per m/s, negative in roll and positive in pitch. `gz-model-step` gives
+−0.639 (−0.678 to −0.600) and 0.567 (0.528 to 0.595), and its damping goes from −0.65 and −0.90
+to 0.02 and −0.33 1/s where the vehicle has none. So the moment is within 7 %, though the truth
+lies just outside pitch's interval. `gz-stock-1`, with no doublets, is further off: −0.548 and
+0.712, with damping of −2.6 and −1.7. SIH has no such moment, and both its model runs
+leave it out.
+
+**On the four logs it helps where the flight moves enough.** Their logs have no rate setpoints,
+so these are least squares fits.
+Each log alone, then all four, 8 Hz band, without the propeller diameter, roll / pitch:
+
+| Log | Damping without, 1/s | Damping with, 1/s | Moment, rad/s² per m/s | Delay + lag without | with |
+|---|---|---|---|---|---|
+| 64 | −1.66 / −1.03 | +0.26 / +0.45 | −3.61 / +2.33 | 29 + 12 ms | 17 + 34 ms |
+| 65 | −1.57 / −1.06 | −0.75 / −0.07 | −2.24 (93 %, none) / +2.49 | 24 + 14 ms | 24 + 17 ms |
+| 63 | −1.83 / −0.92 | −0.51 / −1.21 | −2.15 / +2.50 (79 %, none) | 57 + 0 ms | 57 + 1 ms |
+| 66 | +1.17 / −1.43 | +1.16 / −1.59 | +0.05 (70 %, none) / −0.77 (80 %, none) | 82 + 0 ms | 82 + 0 ms |
+| all four | −1.45 / −1.15 | −0.64 / −0.66 | −1.80 / +1.07 (96 %, none) | 38 + 0 ms | 40 + 0 ms |
+
+In brackets: the share kept of a moment that is not graded.
+
+Log 64 is the one flown hardest. Its damping is positive, but its intervals are wide (−0.5 to
+1.2 and −4.4 to 2.4), so it still grades none. R² rises from 0.83 to 0.90 and 0.69 to 0.84.
+
+**Held out, it helps, and not enough.** 1 s window error, roll / pitch, each log scored with the
+model of the other three (grade C needs 0.3):
+
+| Held out | Without the propeller diameter: kept or dropped whole | By share | With it: kept or dropped whole | By share |
+|---|---|---|---|---|
+| 64 | 0.796 / 1.32 | 0.749 / 1.32 | 0.919 / 1.62 | 0.715 / 1.43 |
+| 65 | 0.538 / 0.600 | 0.536 / 0.558 | 0.656 / 0.697 | 0.659 / 0.634 |
+
+At a fixed delay and lag, every version of the term makes held-out log 66 worse than none (the
+part unexplained rises from 2.1 to 2.4 in roll and 1.1 to 1.6 in pitch). It is a quiet log that
+neither model explains.
+
+Open:
+
+- **A flight of about a minute or less gives a damping that is too low**, moment or not, and with
+  either rule: without a moment, by 0.13 of 0.8 1/s at 60 s and 0.21 at 45 s on average, and 0.03 at 75 s. Of
+  the 48 dampings 36 and 16 are still graded, with an RMS error of 0.10 and 0.08. Not looked into.
+- **A small moment on a slow flight still biases the damping, and the grade does not show it**
+  (the last row of the table above).
+- **A moment written with its value and graded none** is used by the export and by validation like
+  any other value. The export grades what comes from it none.
+- **The fit takes longer.** On the i9-12900K `analyze`'s model job goes from 3.0 to 4.4 s on the
+  slowest public log (`34d336ff`), from 2.6 to 2.6 on `model-changed`, 1.7 to 2.8 on `gz-model-2`
+  and 0.34 to 0.95 on `fe53b4ce`. The `model` command goes from 27 to 48 s, 6.4 to 6.7, 10 to 15.5
+  and 1.1 to 1.9. The 5 s budget no longer holds (Daniel, 2026-12-14: time is not an issue), and
+  the test allows 10 s. The evidence is read at the optimum of the fit without the moments, and
+  the next search starts from there with the full simplex: a fifth of it stayed at kinks of the
+  cost.
+- **The delay is flatter than its interval says.** On the four logs together the cost changes by
+  0.001 between 37.5 and 40.5 ms, with a minimum near either end, and roll's damping by 0.15 1/s with
+  it (−0.76 and −0.61).
+- **On `34d336ff` `analyze` publishes moments from a fit that explains 5 to 7 % of the motion**
+  (R²). Grade C has no R² condition, for these as for every other coefficient.
+- **The term could change how an axis is solved, and no longer does.** On all of `34d336ff` it
+  raises the strength of pitch's instruments (first-stage F) from 50 to 131, past the 100 that
+  switches from least squares to instruments, and those gave R² −0.63. The weaker of the two F now
+  counts, so pitch stays on least squares. It keeps a moment of 0.09 (C), R² goes from 0.03 to
+  0.07, and the effectiveness from 1.9 to 4.2, next to roll's 4.9. Whether 100 is the right limit
+  was not looked into.
+- **`analyze`'s damping is 2 to 3 % low at 100 Hz** and its interval held the truth in 14 of 24
+  cases (20 of 24 at the model file's 250 Hz). The same before and after the term; not looked
+  into.
+- **Not explained:** the missing lag in the joint fit. The quiet logs 63 and 66 ask for 57 to
+  82 ms of pure delay and pull the shared time constants.
+
 ## Other rulings (Task 8)
 
 - **R-9, the thrust grades C on SIH.** (Superseded in part by R-16: the changed run's `analyze`
@@ -654,7 +793,8 @@ stretches).
 - **Validation and export** (the next milestone): hold-out replay, which would also show what
   R-8 leaves in the residual.
 - **Small things seen**: the stock run's `analyze` lag interval (39.6 to 40.6 ms) does not hold
-  its own value (39.5 ms; the interval is the resamples' sum of delay and lag); `c` at its bound
+  its own value (39.5 ms; the interval is the resamples' sum of delay and lag; since 2026-12-14
+  every interval is widened to hold its value); `c` at its bound
   0 is written with no interval (since the final review with the note "at its bound (0) in the
   fit and in every resample"); `fe53b4ce`'s negative damping graded C (now none, R-16). On
   the closed-loop synthetic flight `analyze`'s thrust per kg comes out 1.4 % high (0.2 % with

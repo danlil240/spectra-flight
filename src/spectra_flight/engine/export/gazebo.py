@@ -27,7 +27,7 @@ from ..model_file import ModelFile
 from . import Export, Exported, ExportError, ExportOptions, Note
 from .curve import flown_factor, sim_thr_mdl_fac
 from .fw_physical import FWPhysical, fw_physical
-from .physical import Physical, physical, worst_grade
+from .physical import Physical, physical, speed_stability_dropped, worst_grade
 from .vtol_physical import VTOLPhysical, vtol_physical
 
 TARGET_VERSION = "PX4 v1.15.4 Gazebo (gz-garden)"
@@ -234,6 +234,8 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
     param("THR_MDL_FAC", fac, "", "a", extra=extra)
 
     _dropped(p, det, diff, fac, flown, dropped)
+    dropped.append(speed_stability_dropped(
+        model, "the motor model has no coefficient for this moment of the air velocity"))
 
     name = model_name(options, model)
     sdf = _sdf(name, p, r, j, base_mass, base_inertia, k_motor, drag)

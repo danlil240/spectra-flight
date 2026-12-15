@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
 import pytest
 
 from spectra_flight.engine.analyzers.crash.model_gap import (
+    _model_values,
     analyze_model_gap,
+    crash_samples,
     detect_model_divergence,
 )
 from spectra_flight.engine.model_file import (
@@ -17,7 +20,7 @@ from spectra_flight.engine.model_file import (
     ModelFile,
 )
 from spectra_flight.engine.pipeline import build_context
-from spectra_flight.engine.rotors import RotorGeometry
+from spectra_flight.engine.rotors import RotorGeometry, rotor_geometry
 from spectra_flight.engine.signals import FlightLog
 
 
@@ -278,6 +281,33 @@ def test_clean_flight_has_no_model_divergence():
     assert gap.checked and gap.baseline_ok
     assert gap.residual_ratio is not None and gap.residual_ratio < 2.0
     assert gap.best_rotor is None
+
+
+def test_the_speed_moment_reaches_the_crash_prediction():
+    """A moment left out would stand in the residual of every fast flight, as a fault does."""
+    from spectra_flight.engine.analyzers.model.fit import predict
+    from tests.engine.test_model_fit import MOMENT, truth
+    from tests.synth import model_flight_log
+
+    log = model_flight_log(speed_moment=MOMENT, duration_s=60.0)
+    ctx = build_context(log)
+    true = truth(speed_moment=MOMENT)
+    model = _make_model_file(rotor_geometry(log.params, None))
+    coefficients = {name: Coefficient(true[name], "", "A", "identified") if name in true else c
+                    for name, c in model.coefficients.items()}
+    ctx = build_context(log, model=dataclasses.replace(model, coefficients=coefficients))
+    span = ctx.segments.in_air[0]
+    samples, geometry = crash_samples(ctx, span.t0 + 2.0, span.t1 - 2.0)
+    values = _model_values(ctx)
+    assert (values["speed_x"], values["speed_y"]) == MOMENT
+    with_it = predict(samples, geometry, values)
+    without = predict(samples, geometry, {**values, "speed_x": 0.0, "speed_y": 0.0})
+    for i, channel in enumerate(("x", "y")):
+        kept, left = (np.var(p.measured[channel] - p.predicted[channel])
+                      for p in (with_it, without))
+        # what is left over without it is the moment itself, on top of the same noise
+        moment = np.var(MOMENT[i] * samples.v_xy[:, 1 - i])
+        assert left - kept == pytest.approx(moment, rel=0.15), channel
 
 
 def test_rotor_count_mismatch_rejected_upfront():

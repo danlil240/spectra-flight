@@ -703,7 +703,9 @@ def test_sih_ground_truth_swaps(truth_swaps, run, swap, monkeypatch):
         changes["w"] = w
     if "wdot" in swapped:
         changes.update(wdot=wdot, dgyro_cutoff_hz=None)
-    fit = fit_model([(dataclasses.replace(s, **changes), geometry)], bootstrap=0)
+    # SIH has no moment from the air velocity; the full fit finds that from its resamples
+    # (test_sih_has_no_speed_stability), which this one does without
+    fit = fit_model([(dataclasses.replace(s, v_xy=None, **changes), geometry)], bootstrap=0)
     truth = sih_truth(params)
     assert fit.values["thrust_per_kg"] == pytest.approx(truth["thrust_per_kg"], rel=0.01)
     if eff_tol is None:
@@ -716,6 +718,17 @@ def test_sih_ground_truth_swaps(truth_swaps, run, swap, monkeypatch):
         assert fit.values[key] == pytest.approx(truth[key], rel=damp_tol), key
     assert abs(fit.values["lag_total"] - truth["lag_total"]) <= lag_tol
     assert min(fit.r2[ch] for ch in ("x", "y", "yaw")) > 0.99
+
+
+@pytest.mark.parametrize("run", sorted(MODEL_RUNS))
+def test_sih_has_no_speed_stability(truth_swaps, run):
+    """The simulator's truth is 0, and the fit leaves the term out."""
+    from spectra_flight.engine.analyzers.model.fit import fit_model
+
+    s, geometry, *_ = truth_swaps(run)
+    fit = fit_model([(s, geometry)])
+    for key in ("speed_x", "speed_y"):
+        assert key in fit.held and fit.values[key] == 0.0, (fit.values[key], fit.held)
 
 
 # R-16 (the record): instrumental variables on the logged rate setpoints, on the logged rates
@@ -1279,6 +1292,25 @@ def test_gazebo_export_flies_like_the_x500(gz_replays):
     per_segment = [p["thrust_pct"] for p in c["vertical"]["per_segment"]
                    if p["thrust_pct"] is not None]
     assert len(per_segment) == 8 and max(per_segment) < 0.0, per_segment
+
+
+# The x500's speed stability: its rotors' drag at hover, 4 * 769.4 rad/s * 8.06428e-05 =
+# 0.2482 N per m/s, 58.1 mm above the centre of mass, over an inertia of 0.0239 kg m^2
+# (spike/sitl-logs/gz-x500-truth.py)
+GZ_SPEED_STABILITY = 0.604  # rad/s^2 per m/s: negative in roll, positive in pitch
+
+
+@pytest.mark.parametrize("key, sign", [("speed_x", -1.0), ("speed_y", 1.0)])
+def test_gazebo_speed_stability_is_the_rotor_drag_above_the_centre_of_mass(gz_fit, key, sign):
+    c = gz_fit("gz-model-step").coefficients[key]
+    assert c.grade in ("A", "B"), c
+    assert c.value == pytest.approx(sign * GZ_SPEED_STABILITY, rel=0.15), c
+
+
+@pytest.mark.parametrize("key", ("speed_x", "speed_y"))
+def test_gazebo_without_rotor_drag_has_no_speed_stability(gz_fit, key):
+    """gz-export-model's vehicle has none, so no moment."""
+    assert not gz_fit("gz-export-model").coefficients[key].value
 
 
 @pytest.fixture(scope="module")

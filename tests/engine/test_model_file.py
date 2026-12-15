@@ -1,4 +1,4 @@
-"""The model file (format spectra-flight-model, version 2) and build_model, which fits several
+"""The model file (format spectra-flight-model, version 3) and build_model, which fits several
 logs together into it (docs/design/2026-11-22-vehicle-model-multicopter.md, "The model file")."""
 
 from __future__ import annotations
@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import math
 import os
 import re
 import types
@@ -18,7 +19,7 @@ import yaml
 from spectra_flight.engine import model_file, pipeline
 from spectra_flight.engine.analyzers import drag
 from spectra_flight.engine.analyzers.base import AnalyzerOutput
-from spectra_flight.engine.analyzers.model import build
+from spectra_flight.engine.analyzers.model import build, grade
 from spectra_flight.engine.analyzers.model.build import NOT_MODELLED, ModelBuildError, build_model
 from spectra_flight.engine.analyzers.model.fit import KEYS, NO_SETPOINTS
 from spectra_flight.engine.analyzers.model.samples import HOLDOUT_GUARD_S, holdout_spans
@@ -99,7 +100,7 @@ def test_keys_are_written_in_the_spec_order(tmp_path):
     assert top[: len(SPEC_ORDER)] == list(SPEC_ORDER)
     data = yaml.safe_load(text)
     assert data["format"] == MODEL_FORMAT == "spectra-flight-model"
-    assert data["version"] == MODEL_VERSION == 2
+    assert data["version"] == MODEL_VERSION == 3
     assert list(data["coefficients"]["thrust_per_kg"]) == [
         "value", "interval", "unit", "grade", "source"]
     assert list(data["flights"][0]) == [
@@ -138,7 +139,7 @@ def _edited(tmp_path, edit) -> Path:
 
 @pytest.mark.parametrize("edit, key", [
     (lambda d: d.update(format="spectra-flight-results"), "format"),
-    (lambda d: d.update(version=3), "version"),
+    (lambda d: d.update(version=4), "version"),
     (lambda d: d["coefficients"]["thrust_per_kg"].pop("unit"),
      r"coefficients\.thrust_per_kg\.unit"),
     (lambda d: d["coefficients"]["a"].update(source="guessed"), r"coefficients\.a\.source"),
@@ -229,20 +230,82 @@ def _flight_model(**kw) -> ModelFile:
     return _model(flights=[flight])
 
 
-def test_version_2_round_trip(tmp_path):
+def test_a_damping_fitted_without_the_moment_is_not_compared_to_one_with_it():
+    """A single log may leave the speed stability out where the joint fit has it: its damping
+    then holds a part of the moment, which says nothing of the vehicle."""
+    def fit(damping, **held):
+        both = ("damp_x", "damp_y")
+        return types.SimpleNamespace(
+            held=held, lag_split=False, values=dict.fromkeys(KEYS, math.nan) | dict.fromkeys(
+                both, damping),
+            intervals=dict.fromkeys(KEYS, (math.nan, math.nan)) | dict.fromkeys(
+                both, (damping - 0.1, damping + 0.1)))
+    grades = dict.fromkeys(KEYS, grade.CoefficientGrade("B", None))
+    joint, alone = fit(0.8), fit(0.2, speed_x="too uncertain")
+    (only,) = build.disagreements(Path("a.ulg"), joint, grades, alone, grades)
+    assert "on damp_y" in only
+
+
+def test_dampings_fitted_beside_parts_of_the_moment_are_not_compared():
+    """Both fits hold the speed stability, one at 0 and one at the part it kept."""
+    def fit(damping, speed_x):
+        return types.SimpleNamespace(
+            held={"speed_x": "weak"}, lag_split=False,
+            values=dict.fromkeys(KEYS, math.nan) | {"damp_x": damping, "speed_x": speed_x},
+            intervals=dict.fromkeys(KEYS, (math.nan, math.nan)) | {
+                "damp_x": (damping - 0.1, damping + 0.1)})
+    grades = dict.fromkeys(KEYS, grade.CoefficientGrade("B", None))
+
+    def warned(joint, alone):
+        return build.disagreements(Path("a.ulg"), fit(0.8, joint), grades, fit(0.2, alone), grades)
+
+    assert warned(-0.7, 0.0) == [] == warned(-0.7, -0.2)
+    assert len(warned(0.0, 0.0)) == 1
+
+
+def test_version_3_round_trip(tmp_path):
     model = _flight_model()
     path = tmp_path / "model.yaml"
     write_model_file(model, path)
     text = path.read_text(encoding="utf-8")
-    assert "\nversion: 2\n" in text
+    assert "\nversion: 3\n" in text
     assert "holdout_s: [[60.0, 80.0], [140.0, 160.0]]" in text
-    assert MODEL_VERSIONS == (1, 2)
+    assert MODEL_VERSIONS == (1, 2, 3)
     assert read_model_file(path) == model
+
+
+def _without_speed(data):
+    for key in ("speed_x", "speed_y"):
+        data["coefficients"].pop(key)
+
+
+@pytest.mark.parametrize("version", (1, 2))
+def test_an_older_file_has_no_speed_moment_and_says_so(tmp_path, version):
+    def edit(data):
+        data["version"] = version
+        _without_speed(data)
+    path = (_version_1(tmp_path) if version == 1 else _edited(tmp_path, edit))
+    model = read_model_file(path)
+    assert set(model.coefficients) == set(COEFFICIENTS)
+    for key in ("speed_x", "speed_y"):
+        assert model.coefficients[key].source == "not_determined"
+        assert f"version {version}" in model.coefficients[key].note
+    again = tmp_path / "again.yaml"
+    write_model_file(model, again)  # what was read can be written
+    assert read_model_file(again) == model
+
+
+def test_version_3_needs_the_speed_moment_and_version_2_refuses_it(tmp_path):
+    with pytest.raises(ModelFileError, match=r"coefficients\.speed_x is missing"):
+        read_model_file(_edited(tmp_path, _without_speed))
+    with pytest.raises(ModelFileError, match=r"coefficients\.speed_x is not a coefficient"):
+        read_model_file(_edited(tmp_path, lambda d: d.update(version=2)))
 
 
 def _version_1(tmp_path, edit=lambda d: None) -> Path:
     def to_v1(data):
         data["version"] = 1
+        _without_speed(data)
         for key in ("thr_mdl_fac", "holdout_s", "fitted"):
             data["flights"][0].pop(key)
         edit(data)
@@ -254,7 +317,8 @@ def test_version_1_still_reads(tmp_path):
     assert model.flights[0]["thr_mdl_fac"] is None
     assert model.flights[0]["holdout_s"] == []
     assert model.flights[0]["fitted"] is True
-    assert model == _model()
+    speed = {k: model.coefficients[k] for k in ("speed_x", "speed_y")}
+    assert model == _model(coefficients=_coefficients(**speed))
 
 
 @pytest.mark.parametrize("key, value", [("holdout_s", [[60.0, 80.0]]), ("fitted", True)])

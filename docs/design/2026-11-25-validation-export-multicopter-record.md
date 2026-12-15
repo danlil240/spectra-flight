@@ -2255,7 +2255,9 @@ open on purpose.
   `analyze`'s 240 s of `gz-model-2`: a negative damping and a higher effectiveness trade against
   each other. What in the whole flight pulls them (the vertical steps' swings, the motor's two
   time constants, which one lag cannot hold) was not looked into; R-45's 15 % on roll and pitch
-  is wide because of it.
+  is wide because of it. (2026-12-14: most of it was the missing speed stability, the rotors' drag
+  above the centre of mass. With it in the fit `gz-model-step` gives 0.02 and −0.33 1/s instead of
+  −0.65 and −0.90; pitch is still negative. The model record's "Speed stability".)
 - **PX4's air density is wrong on Gazebo**: the barometer's 288.15 K is logged as degrees
   Celsius, so `vehicle_air_data.rho` is 0.628 kg/m³ and the drag fit's `mcoef`, referred to sea
   level through it, reads 1.40 times the drag (`gz-drag`: 0.1633 against 0.1169 at the flight's

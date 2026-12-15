@@ -253,6 +253,10 @@ def _summary_entries(
         "duration": _entry("Log duration", float(ctx.log.duration_s), "s"),
         "flight_time": _entry("Flight time (in air)", flight_time, "s"),
     }
+    if ctx.segments.inferred:
+        entries["flight_source"] = _entry(
+            "Flight detected from", "motor commands and height, approximate: the log has no "
+            "arming or land detector data")
     if vehicle.airframe_id is not None:
         entries["airframe_id"] = _entry("Airframe id", int(vehicle.airframe_id))
     measures = {"summary.flight_time_s": flight_time}
