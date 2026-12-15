@@ -448,10 +448,24 @@ p.wing.aspect_ratio = {_mnum(phys.aspect_ratio)}; % b^2 / S
 p.aero = struct();
 p.aero.cd0 = {_mnum(phys.cd0)};                   % zero-lift drag coefficient
 p.aero.induced_k = {_mnum(phys.induced_k)};       % induced drag factor k in C_D = C_D0 + k*C_L^2
+p.aero.cd_beta = {_mnum(phys.cd_beta)};           % sideslip drag factor [1/rad^2]
 p.aero.cl_0 = {_mnum(phys.cl_0)};                 % zero-alpha lift coefficient
 p.aero.cl_alpha = {_mnum(phys.cl_alpha)};         % lift-curve slope [1/rad]
+p.aero.cl_q = {_mnum(phys.cl_q)};                 % pitch-rate lift derivative [1/rad]
+p.aero.cl_de = {_mnum(phys.cl_de)};               % elevator lift derivative
+p.aero.cy_beta = {_mnum(phys.cy_beta)};           % side-force sideslip derivative [1/rad]
+p.aero.cy_p = {_mnum(phys.cy_p)};                 % side-force roll-rate derivative [1/rad]
+p.aero.cy_r = {_mnum(phys.cy_r)};                 % side-force yaw-rate derivative [1/rad]
+p.aero.cy_dr = {_mnum(phys.cy_dr)};               % side-force rudder derivative
+p.aero.cl_beta = {_mnum(phys.cl_beta)};           % dihedral effect C_l_beta [1/rad]
+p.aero.cl_r = {_mnum(phys.cl_r)};                 % roll due to yaw rate C_l_r [1/rad]
 p.aero.cl_da = {_mnum(phys.cl_da)};               % roll control derivative C_l_da
+p.aero.cl_dr = {_mnum(phys.cl_dr)};               % rudder-to-roll derivative C_l_dr
+p.aero.cm_0 = {_mnum(phys.cm_0)};                 % zero-alpha pitching moment C_m0
 p.aero.cm_de = {_mnum(phys.cm_de)};               % pitch control derivative C_m_de
+p.aero.cn_beta = {_mnum(phys.cn_beta)};           % directional stability C_n_beta [1/rad]
+p.aero.cn_p = {_mnum(phys.cn_p)};                 % yaw due to roll rate C_n_p [1/rad]
+p.aero.cn_da = {_mnum(phys.cn_da)};               % adverse yaw C_n_da
 p.aero.cn_dr = {_mnum(phys.cn_dr)};               % yaw control derivative C_n_dr
 p.aero.ctrl_eff = {_mrow(ctrl_eff)};  % [rad/s^2/Pa]
 p.aero.damping_per_pa = {_mrow(phys.damping_per_pa)};  % [L_p, M_q, N_r] [m/(Pa*s^2)]
@@ -509,17 +523,28 @@ thr = min(max(u(4), 0.0), 1.0);
 
 v_air = R.' * (vel_ned - wind_ned(:));
 V = sqrt(v_air.' * v_air);
+V_safe = max(V, 1.0);
 qbar = 0.5 * max(rho, 0.1) * V * V;
 alpha = atan2(v_air(3), max(v_air(1), 0.5));
+if V > 0.5
+    beta = asin(min(max(v_air(2) / V_safe, -1.0), 1.0));
+else
+    beta = 0.0;
+end
+p_hat = omega(1) * p.wing.span / (2.0 * V_safe);
+q_hat = omega(2) * p.wing.chord / (2.0 * V_safe);
+r_hat = omega(3) * p.wing.span / (2.0 * V_safe);
 
-CL = p.aero.cl_0 + p.aero.cl_alpha * alpha;
-CD = p.aero.cd0 + p.aero.induced_k * CL * CL;
+CL = p.aero.cl_0 + p.aero.cl_alpha * alpha + p.aero.cl_q * q_hat + p.aero.cl_de * de;
+CD = p.aero.cd0 + p.aero.induced_k * CL * CL + p.aero.cd_beta * beta * beta;
+CY = p.aero.cy_beta * beta + p.aero.cy_p * p_hat + p.aero.cy_r * r_hat + p.aero.cy_dr * dr;
 L = qbar * p.wing.area * CL;
 D = qbar * p.wing.area * CD;
+Y = qbar * p.wing.area * CY;
 T = p.propulsion.t_max * thr;
 
 ca = cos(alpha); sa = sin(alpha);
-F_body = [T - D*ca + L*sa; 0.0; -D*sa - L*ca];
+F_body = [T - D*ca + L*sa; Y; -D*sa - L*ca];
 accel_body = F_body / p.mass;
 vel_dot = R * accel_body + [0.0; 0.0; p.g];
 
@@ -529,12 +554,16 @@ qdot = 0.5 * [-qx*wx - qy*wy - qz*wz;
                qw*wy - qx*wz + qz*wx;
                qw*wz + qx*wy - qy*wx] + 10.0 * (1.0 - (q.' * q)) * q;
 
-V_safe = max(V, 1.0);
 I_diag = [p.I(1,1); p.I(2,2); p.I(3,3)];
 alpha_dot_aero = qbar * (p.aero.ctrl_eff(:) .* [da; de; dr] ...
     - (p.aero.damping_per_pa(:) / V_safe) .* omega ...
     + [0.0; p.aero.pitch_alpha * alpha; 0.0]);
-tau_aero = I_diag .* alpha_dot_aero;
+tau_ext = qbar * p.wing.area * [
+    p.wing.span * (p.aero.cl_beta * beta + p.aero.cl_r * r_hat + p.aero.cl_dr * dr);
+    p.wing.chord * p.aero.cm_0;
+    p.wing.span * (p.aero.cn_beta * beta + p.aero.cn_p * p_hat + p.aero.cn_da * da)
+];
+tau_aero = I_diag .* alpha_dot_aero + tau_ext;
 omega_dot = p.I_inv * (tau_aero - cross(omega, p.I * omega));
 
 xdot = [vel_ned; vel_dot; qdot; omega_dot];
@@ -679,9 +708,16 @@ p.cruise.I = diag({_mrow(c.inertia)});
 p.cruise.wing = struct('area', {_mnum(c.wing_area_m2)}, 'span', {_mnum(c.wing_span_m)}, ...
     'chord', {_mnum(c.mean_chord_m)}, 'aspect_ratio', {_mnum(c.aspect_ratio)});
 p.cruise.aero = struct( ...
-    'cd0', {_mnum(c.cd0)}, 'induced_k', {_mnum(c.induced_k)}, ...
+    'cd0', {_mnum(c.cd0)}, 'induced_k', {_mnum(c.induced_k)}, 'cd_beta', {_mnum(c.cd_beta)}, ...
     'cl_0', {_mnum(c.cl_0)}, 'cl_alpha', {_mnum(c.cl_alpha)}, ...
-    'cl_da', {_mnum(c.cl_da)}, 'cm_de', {_mnum(c.cm_de)}, 'cn_dr', {_mnum(c.cn_dr)}, ...
+    'cl_q', {_mnum(c.cl_q)}, 'cl_de', {_mnum(c.cl_de)}, ...
+    'cy_beta', {_mnum(c.cy_beta)}, 'cy_p', {_mnum(c.cy_p)}, ...
+    'cy_r', {_mnum(c.cy_r)}, 'cy_dr', {_mnum(c.cy_dr)}, ...
+    'cl_beta', {_mnum(c.cl_beta)}, 'cl_r', {_mnum(c.cl_r)}, ...
+    'cl_da', {_mnum(c.cl_da)}, 'cl_dr', {_mnum(c.cl_dr)}, ...
+    'cm_0', {_mnum(c.cm_0)}, 'cm_de', {_mnum(c.cm_de)}, ...
+    'cn_beta', {_mnum(c.cn_beta)}, 'cn_p', {_mnum(c.cn_p)}, ...
+    'cn_da', {_mnum(c.cn_da)}, 'cn_dr', {_mnum(c.cn_dr)}, ...
     'ctrl_eff', {_mrow((c.roll_ctrl_eff, c.pitch_ctrl_eff, c.yaw_ctrl_eff))}, ...
     'damping_per_pa', {_mrow(c.damping_per_pa)}, ...
     'pitch_alpha', {_mnum(pitch_alpha)});
@@ -766,21 +802,41 @@ F_drag_mc = p.mass * [ -0.5 * rho * k_eff * ux * v_norm - p.hover.drag.mcoef * r
 v_air_fw = p.rot_mc_to_fw * v_air_mc;
 omega_fw = p.rot_mc_to_fw * omega;
 V_fw = sqrt(v_air_fw.' * v_air_fw);
+V_safe = max(V_fw, 1.0);
 qbar = 0.5 * max(rho, 0.1) * V_fw * V_fw;
 alpha = atan2(v_air_fw(3), max(v_air_fw(1), 0.5));
-CL = p.cruise.aero.cl_0 + p.cruise.aero.cl_alpha * alpha;
-CD = p.cruise.aero.cd0 + p.cruise.aero.induced_k * CL * CL;
+if V_fw > 0.5
+    beta = asin(min(max(v_air_fw(2) / V_safe, -1.0), 1.0));
+else
+    beta = 0.0;
+end
+p_hat = omega_fw(1) * p.cruise.wing.span / (2.0 * V_safe);
+q_hat = omega_fw(2) * p.cruise.wing.chord / (2.0 * V_safe);
+r_hat = omega_fw(3) * p.cruise.wing.span / (2.0 * V_safe);
+CL = p.cruise.aero.cl_0 + p.cruise.aero.cl_alpha * alpha ...
+    + p.cruise.aero.cl_q * q_hat + p.cruise.aero.cl_de * de;
+CD = p.cruise.aero.cd0 + p.cruise.aero.induced_k * CL * CL + p.cruise.aero.cd_beta * beta * beta;
+CY = p.cruise.aero.cy_beta * beta + p.cruise.aero.cy_p * p_hat ...
+    + p.cruise.aero.cy_r * r_hat + p.cruise.aero.cy_dr * dr;
 L = qbar * p.cruise.wing.area * CL;
 D = qbar * p.cruise.wing.area * CD;
+Y = qbar * p.cruise.wing.area * CY;
 T_p = p.cruise.propulsion.t_max * thr_p;
 ca = cos(alpha); sa = sin(alpha);
-F_cruise_fw = [T_p - D*ca + L*sa; 0.0; -D*sa - L*ca];
+F_cruise_fw = [T_p - D*ca + L*sa; Y; -D*sa - L*ca];
 
-V_safe = max(V_fw, 1.0);
 I_fw_diag = [p.cruise.I(1,1); p.cruise.I(2,2); p.cruise.I(3,3)];
 tau_cruise_fw = I_fw_diag .* (qbar * (p.cruise.aero.ctrl_eff(:) .* [da; de; dr] ...
     - (p.cruise.aero.damping_per_pa(:) / V_safe) .* omega_fw ...
     + [0.0; p.cruise.aero.pitch_alpha * alpha; 0.0]));
+tau_cruise_ext = qbar * p.cruise.wing.area * [
+    p.cruise.wing.span * (p.cruise.aero.cl_beta * beta + p.cruise.aero.cl_r * r_hat ...
+        + p.cruise.aero.cl_dr * dr);
+    p.cruise.wing.chord * p.cruise.aero.cm_0;
+    p.cruise.wing.span * (p.cruise.aero.cn_beta * beta + p.cruise.aero.cn_p * p_hat ...
+        + p.cruise.aero.cn_da * da)
+];
+tau_cruise_fw = tau_cruise_fw + tau_cruise_ext;
 
 F_total = F_hover + (1.0 - blend) * F_drag_mc + blend * (p.rot_mc_to_fw.' * F_cruise_fw);
 tau_total = tau_hover + blend * (p.rot_mc_to_fw.' * tau_cruise_fw);

@@ -216,3 +216,115 @@ entries:
       - {throttle: 0.5, thrust_n: 10.79, current_a: 15.8, rpm: 6780}
       - {throttle: 0.75, thrust_n: 20.59, current_a: 37.5, rpm: 9360}
       - {throttle: 1.0, thrust_n: 29.42, current_a: 61.5, rpm: 11200}
+
+  - id: combo_tmotor_mn2212_kv920_apc_10x4.5_3s
+    category: bench_combo
+    motor_id: tmotor_mn2212_kv920
+    propeller_id: apc_10x4.5_mr
+    esc_id: holybro_tekko32_4in1_50a
+    voltage_v: 11.1
+    source_note: "T-Motor MN2212 KV920 + APC 10x4.5 MR 3S (11.1V) bench table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 2.12, current_a: 3.47, rpm: 3610}
+      - {throttle: 0.6, thrust_n: 4.41, current_a: 6.78, rpm: 5201}
+      - {throttle: 0.8, thrust_n: 7.27, current_a: 10.91, rpm: 6679}
+      - {throttle: 1.0, thrust_n: 10.59, current_a: 15.72, rpm: 8064}
+
+  - id: combo_cobra_c2814_16_apc_9x6_4s
+    category: bench_combo
+    motor_id: cobra_c2814_16_kv1050
+    propeller_id: apc_9x6_e
+    esc_id: hobbywing_platinum_80a_v4
+    voltage_v: 14.8
+    source_note: "Cobra C-2814/16 KV1050 + APC 9x6E 4S (14.8V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 3.62, current_a: 7.85, rpm: 5796}
+      - {throttle: 0.6, thrust_n: 7.77, current_a: 15.58, rpm: 8490}
+      - {throttle: 0.8, thrust_n: 13.18, current_a: 25.66, rpm: 11058}
+      - {throttle: 1.0, thrust_n: 19.69, current_a: 37.80, rpm: 13516}
+
+  - id: combo_cobra_c2820_12_apc_10x5_4s
+    category: bench_combo
+    motor_id: cobra_c2820_12_kv950
+    propeller_id: apc_10x5_e
+    esc_id: hobbywing_platinum_80a_v4
+    voltage_v: 14.8
+    source_note: "Cobra C-2820/12 KV950 + APC 10x5E 4S (14.8V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 4.16, current_a: 8.37, rpm: 5314}
+      - {throttle: 0.6, thrust_n: 9.01, current_a: 16.62, rpm: 7820}
+      - {throttle: 0.8, thrust_n: 15.41, current_a: 27.51, rpm: 10229}
+      - {throttle: 1.0, thrust_n: 23.20, current_a: 40.76, rpm: 12550}
+
+  - id: combo_sunnysky_x3120_apc_14x7_4s
+    category: bench_combo
+    motor_id: sunnysky_x3120_kv585
+    propeller_id: apc_14x7_e
+    esc_id: hobbywing_platinum_80a_v4
+    voltage_v: 14.8
+    source_note: "SunnySky X3120 KV585 + APC 14x7E 4S (14.8V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 6.17, current_a: 9.99, rpm: 3183}
+      - {throttle: 0.6, thrust_n: 13.09, current_a: 19.94, rpm: 4635}
+      - {throttle: 0.8, thrust_n: 21.99, current_a: 32.75, rpm: 6007}
+      - {throttle: 1.0, thrust_n: 32.57, current_a: 47.98, rpm: 7311}
+
+  - id: combo_tmotor_at4120_apc_12x6_6s
+    category: bench_combo
+    motor_id: tmotor_at4120_kv560
+    propeller_id: apc_12x6_e
+    esc_id: hobbywing_platinum_100a_v4
+    voltage_v: 22.2
+    source_note: "T-Motor AT4120 KV560 + APC 12x6E 6S (22.2V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 7.15, current_a: 11.21, rpm: 4794}
+      - {throttle: 0.6, thrust_n: 15.70, current_a: 22.45, rpm: 7101}
+      - {throttle: 0.8, thrust_n: 27.19, current_a: 37.57, rpm: 9346}
+      - {throttle: 1.0, thrust_n: 41.41, current_a: 56.27, rpm: 11534}
+
+  - id: combo_tmotor_at4130_apc_14x7_6s
+    category: bench_combo
+    motor_id: tmotor_at4130_kv450
+    propeller_id: apc_14x7_e
+    esc_id: hobbywing_platinum_100a_v4
+    voltage_v: 22.2
+    source_note: "T-Motor AT4130 KV450 + APC 14x7E 6S (22.2V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 8.90, current_a: 11.25, rpm: 3821}
+      - {throttle: 0.6, thrust_n: 19.38, current_a: 22.86, rpm: 5639}
+      - {throttle: 0.8, thrust_n: 33.34, current_a: 38.32, rpm: 7397}
+      - {throttle: 1.0, thrust_n: 50.47, current_a: 57.28, rpm: 9101}
+
+  - id: combo_sunnysky_x4110s_p15x5_6s
+    category: bench_combo
+    motor_id: sunnysky_x4110s_kv400
+    propeller_id: tmotor_p15x5_cf
+    esc_id: hobbywing_xrotor_pro_60a
+    voltage_v: 22.2
+    source_note: "SunnySky X4110S KV400 + P15x5 CF 6S (22.2V) static test table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 6.18, current_a: 5.79, rpm: 3325}
+      - {throttle: 0.6, thrust_n: 13.26, current_a: 11.72, rpm: 4869}
+      - {throttle: 0.8, thrust_n: 22.49, current_a: 19.46, rpm: 6341}
+      - {throttle: 1.0, thrust_n: 33.60, current_a: 28.79, rpm: 7751}
+
+  - id: combo_hobbywing_xrotor_x6_p16x5.4_6s
+    category: bench_combo
+    motor_id: hobbywing_xrotor_x6_5010_kv360
+    propeller_id: tmotor_p16x5.4_cf
+    esc_id: tmotor_alpha_80a_hv
+    voltage_v: 22.2
+    source_note: "Hobbywing XRotor X6-class 5010 KV360 + 16x5.4 CF 6S (22.2V) bench table"
+    points:
+      - {throttle: 0.0, thrust_n: 0.0, current_a: 0.0, rpm: 0}
+      - {throttle: 0.4, thrust_n: 6.86, current_a: 6.19, rpm: 3040}
+      - {throttle: 0.6, thrust_n: 14.89, current_a: 12.49, rpm: 4478}
+      - {throttle: 0.8, thrust_n: 25.54, current_a: 20.85, rpm: 5864}
+      - {throttle: 1.0, thrust_n: 38.54, current_a: 31.06, rpm: 7204}

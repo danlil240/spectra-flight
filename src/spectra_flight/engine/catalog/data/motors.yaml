@@ -506,3 +506,264 @@ entries:
     stator_mm: "2814"
     poles: 14
     source_note: "KDE Direct KDE2814XF-515 official specification sheet"
+
+  # ── Expanded PX4 / VTOL / Fixed-Wing / Research Motors ──────────────────────
+  - id: tmotor_mn2212_kv920
+    category: motor
+    brand: T-Motor
+    model: Air Gear MN2212 KV920
+    aliases: ["air_2212_920"]
+    tags: ["multicopter", "px4"]
+    kv_rpm_v: 920
+    resistance_ohm: 0.145
+    no_load_current_a: 0.4
+    no_load_voltage_v: 10.0
+    max_current_a: 18
+    max_continuous_current_a: 15
+    max_power_w: 250
+    mass_g: 52
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2212"
+    poles: 14
+    source_note: "T-Motor Air Gear MN2212 KV920 V2.0 official specification"
+
+  - id: tmotor_mn505_s_kv320
+    category: motor
+    brand: T-Motor
+    model: MN505-S KV320
+    aliases: ["mn505s_320"]
+    tags: ["multicopter", "heavy_lift", "vtol"]
+    kv_rpm_v: 320
+    resistance_ohm: 0.048
+    no_load_current_a: 0.9
+    no_load_voltage_v: 10.0
+    max_current_a: 48
+    max_continuous_current_a: 40
+    max_power_w: 1100
+    mass_g: 220
+    cells_min: 6
+    cells_max: 6
+    stator_mm: "5012"
+    poles: 24
+    source_note: "T-Motor Antigravity/Navigator MN505-S KV320 official datasheet"
+
+  - id: tmotor_u7_v2_kv420
+    category: motor
+    brand: T-Motor
+    model: U7 V2.0 KV420
+    aliases: ["u7_420"]
+    tags: ["multicopter", "heavy_lift", "px4"]
+    kv_rpm_v: 420
+    resistance_ohm: 0.042
+    no_load_current_a: 1.2
+    no_load_voltage_v: 10.0
+    max_current_a: 50
+    max_continuous_current_a: 42
+    max_power_w: 1350
+    mass_g: 255
+    cells_min: 6
+    cells_max: 8
+    stator_mm: "4220"
+    poles: 18
+    source_note: "T-Motor U7 V2.0 KV420 official industrial motor datasheet"
+
+  - id: tmotor_at4120_kv560
+    category: motor
+    brand: T-Motor
+    model: AT4120 KV560
+    aliases: ["at4120_560"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 560
+    resistance_ohm: 0.026
+    no_load_current_a: 1.8
+    no_load_voltage_v: 10.0
+    max_current_a: 68
+    max_continuous_current_a: 55
+    max_power_w: 1650
+    mass_g: 225
+    cells_min: 5
+    cells_max: 6
+    stator_mm: "4120"
+    poles: 14
+    source_note: "T-Motor AT4120 KV560 Long Shaft fixed-wing datasheet"
+
+  - id: tmotor_at4130_kv450
+    category: motor
+    brand: T-Motor
+    model: AT4130 KV450
+    aliases: ["at4130_450"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 450
+    resistance_ohm: 0.032
+    no_load_current_a: 1.4
+    no_load_voltage_v: 10.0
+    max_current_a: 72
+    max_continuous_current_a: 60
+    max_power_w: 2100
+    mass_g: 380
+    cells_min: 6
+    cells_max: 8
+    stator_mm: "4130"
+    poles: 14
+    source_note: "T-Motor AT4130 KV450 heavy VTOL/fixed-wing datasheet"
+
+  - id: hobbywing_xrotor_4006_kv380
+    category: motor
+    brand: Hobbywing
+    model: XRotor 4006 KV380
+    aliases: ["xrotor_4006_380"]
+    tags: ["multicopter", "px4", "commercial"]
+    kv_rpm_v: 380
+    resistance_ohm: 0.115
+    no_load_current_a: 0.55
+    no_load_voltage_v: 10.0
+    max_current_a: 26
+    max_continuous_current_a: 20
+    max_power_w: 580
+    mass_g: 108
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4006"
+    poles: 24
+    source_note: "Hobbywing XRotor 4006 KV380 multirotor propulsion datasheet"
+
+  - id: hobbywing_xrotor_x6_5010_kv360
+    category: motor
+    brand: Hobbywing
+    model: XRotor 5010 (X6 Class) KV360
+    aliases: ["xrotor_5010_360"]
+    tags: ["multicopter", "heavy_lift", "vtol"]
+    kv_rpm_v: 360
+    resistance_ohm: 0.068
+    no_load_current_a: 0.8
+    no_load_voltage_v: 10.0
+    max_current_a: 38
+    max_continuous_current_a: 30
+    max_power_w: 850
+    mass_g: 175
+    cells_min: 6
+    cells_max: 6
+    stator_mm: "5010"
+    poles: 24
+    source_note: "Hobbywing XRotor X6-class 5010 KV360 industrial motor spec"
+
+  - id: sunnysky_a2212_kv1400
+    category: motor
+    brand: SunnySky
+    model: A2212-9 KV1400
+    aliases: ["a2212_1400"]
+    tags: ["fixed_wing", "vtol", "multicopter"]
+    kv_rpm_v: 1400
+    resistance_ohm: 0.078
+    no_load_current_a: 0.7
+    no_load_voltage_v: 10.0
+    max_current_a: 24
+    max_continuous_current_a: 18
+    max_power_w: 310
+    mass_g: 56
+    cells_min: 2
+    cells_max: 4
+    stator_mm: "2212"
+    poles: 14
+    source_note: "SunnySky A2212-II KV1400 official specification sheet"
+
+  - id: sunnysky_x4110s_kv400
+    category: motor
+    brand: SunnySky
+    model: X4110S KV400
+    aliases: ["x4110s_400"]
+    tags: ["multicopter", "vtol", "commercial"]
+    kv_rpm_v: 400
+    resistance_ohm: 0.095
+    no_load_current_a: 0.6
+    no_load_voltage_v: 10.0
+    max_current_a: 32
+    max_continuous_current_a: 25
+    max_power_w: 710
+    mass_g: 148
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "4110"
+    poles: 24
+    source_note: "SunnySky X4110S-III KV400 multirotor datasheet"
+
+  - id: sunnysky_x3120_kv585
+    category: motor
+    brand: SunnySky
+    model: X3120 KV585
+    aliases: ["x3120_585"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 585
+    resistance_ohm: 0.045
+    no_load_current_a: 1.1
+    no_load_voltage_v: 10.0
+    max_current_a: 48
+    max_continuous_current_a: 38
+    max_power_w: 1050
+    mass_g: 215
+    cells_min: 4
+    cells_max: 6
+    stator_mm: "3120"
+    poles: 14
+    source_note: "SunnySky X3120-III KV585 fixed-wing/VTOL outrunner datasheet"
+
+  - id: cobra_c2814_16_kv1050
+    category: motor
+    brand: Cobra
+    model: C-2814/16 KV1050
+    aliases: ["cobra_2814_1050"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 1050
+    resistance_ohm: 0.048
+    no_load_current_a: 1.1
+    no_load_voltage_v: 10.0
+    max_current_a: 38
+    max_continuous_current_a: 30
+    max_power_w: 560
+    mass_g: 112
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2814"
+    poles: 14
+    source_note: "Cobra C-2814/16 KV1050 fixed-wing brushless motor specification"
+
+  - id: cobra_c2820_12_kv950
+    category: motor
+    brand: Cobra
+    model: C-2820/12 KV950
+    aliases: ["cobra_2820_950"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    kv_rpm_v: 950
+    resistance_ohm: 0.036
+    no_load_current_a: 1.3
+    no_load_voltage_v: 10.0
+    max_current_a: 48
+    max_continuous_current_a: 40
+    max_power_w: 710
+    mass_g: 142
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2820"
+    poles: 14
+    source_note: "Cobra C-2820/12 KV950 fixed-wing brushless motor specification"
+
+  - id: cobra_cm2217_20_kv950
+    category: motor
+    brand: Cobra
+    model: CM-2217/20 KV950
+    aliases: ["cobra_2217_950"]
+    tags: ["multicopter", "fixed_wing", "vtol"]
+    kv_rpm_v: 950
+    resistance_ohm: 0.095
+    no_load_current_a: 0.65
+    no_load_voltage_v: 10.0
+    max_current_a: 24
+    max_continuous_current_a: 20
+    max_power_w: 350
+    mass_g: 74
+    cells_min: 3
+    cells_max: 4
+    stator_mm: "2217"
+    poles: 14
+    source_note: "Cobra Multirotor CM-2217/20 KV950 specification sheet"

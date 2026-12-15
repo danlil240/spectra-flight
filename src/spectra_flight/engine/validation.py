@@ -791,8 +791,11 @@ def _same_vehicle(ctx: AnalysisContext, model: ModelFile) -> None:
                                 f"model and {int(log.spin[i]):+d} in the log")
 
 
-_FW_ROT_KEYS = ("roll_ctrl_eff", "roll_damp", "pitch_ctrl_eff", "pitch_damp", "pitch_alpha",
-                "yaw_ctrl_eff", "yaw_damp")
+_FW_ROT_KEYS = (
+    "roll_ctrl_eff", "roll_damp", "roll_beta", "roll_yaw_rate", "roll_rudder",
+    "pitch_ctrl_eff", "pitch_damp", "pitch_alpha",
+    "yaw_ctrl_eff", "yaw_damp", "yaw_beta", "yaw_roll_rate", "yaw_aileron",
+)
 _FW_AXIS_EFF = {"roll": "roll_ctrl_eff", "pitch": "pitch_ctrl_eff", "yaw": "yaw_ctrl_eff"}
 _FW_AXIS_DAMP = {"roll": "roll_damp", "pitch": "pitch_damp", "yaw": "yaw_damp"}
 _FW_NO_THRUST = "not scored: fixed-wing model has no propulsion thrust model"
@@ -927,12 +930,21 @@ def _fw_flow(ctx: AnalysisContext, s, t: np.ndarray) -> Flow:
                 speed_h=speed_h, speed_v=speed_v)
 
 
-def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
+def _score_fw_log(
+    ctx: AnalysisContext,
+    model: ModelFile,
+    log_sha256: str | None,
+    *,
+    mode: str = "conditional",
+    wind_ne: tuple[float, float] | None = None,
+) -> Score:
     """Score a fixed-wing log against a fixed-wing ModelFile."""
     from .analyzers.model import fixed_wing as fw_model
 
+    del mode
+    wind_est = resolve_wind(ctx, explicit_wind_ne=wind_ne, allow_drag_fit=False)
     try:
-        samples, no_model = fw_model.fw_model_samples(ctx), ""
+        samples, no_model = fw_model.fw_model_samples(ctx, wind_ne=wind_ne), ""
     except NotApplicable as error:
         samples, no_model = None, str(error)
 
@@ -976,7 +988,8 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
                 f"samples; rotational model not scored ({no_model}).{unmatched}")
         return Score(scope=scope, scope_note=note, scored_s=0.0, spans=use_spans,
                      trim=(None, None, None), trim_source="this flight", axes=axes,
-                     regimes=regimes, windows=windows, prediction=None, **pooling)
+                     regimes=regimes, windows=windows, prediction=None,
+                     wind_source=wind_est.source, wind_ne=wind_est.wind_ne, **pooling)
 
     scored = fw_model.within_fw(samples, spans) if spans is not None else samples
     values = {k: (None if model.coefficients[k].value is None
@@ -1087,7 +1100,8 @@ def _score_fw_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None
                        why).replace(f"; {_W_Z}", "") + unmatched
     return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans,
                  trim=tuple(trim), trim_source=trim_source, axes=axes, regimes=regimes,
-                 windows=windows, prediction=pred_compat, **pooling)
+                 windows=windows, prediction=pred_compat,
+                 wind_source=samples.wind_source, wind_ne=samples.wind_ne, **pooling)
 
 
 def _merge_display_parts(
@@ -1535,7 +1549,7 @@ def score_log(
         if kind != "fixed_wing":
             raise NotApplicable(f"not a fixed-wing (the log says {kind}); the model is for "
                                 "fixed-wing aircraft")
-        return replace(_score_fw_log(ctx, model, log_sha256), mode=mode)
+        return replace(_score_fw_log(ctx, model, log_sha256, mode=mode, wind_ne=wind_ne), mode=mode)
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
                             "multicopters")

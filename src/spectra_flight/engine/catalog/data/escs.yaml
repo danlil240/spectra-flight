@@ -304,3 +304,117 @@ entries:
     active_braking: true
     telemetry: true
     source_note: "Zubax Robotics Myxa B1 official datasheet"
+
+  - id: hobbywing_platinum_80a_v4
+    category: esc
+    brand: Hobbywing
+    model: Platinum PRO 80A V4 (3-6S)
+    aliases: ["platinum_80a_v4"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    max_current_a: 80
+    burst_current_a: 100
+    cells_min: 3
+    cells_max: 6
+    mass_g: 62.0
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.003
+    protocols: ["PWM", "OneShot125"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing Platinum PRO 80A V4 fixed-wing/VTOL ESC datasheet"
+
+  - id: hobbywing_platinum_100a_v4
+    category: esc
+    brand: Hobbywing
+    model: Platinum PRO 100A V4 (3-6S)
+    aliases: ["platinum_100a_v4"]
+    tags: ["fixed_wing", "vtol", "pusher"]
+    max_current_a: 100
+    burst_current_a: 130
+    cells_min: 3
+    cells_max: 6
+    mass_g: 80.0
+    resistance_ohm: 0.0025
+    efficiency: 0.96
+    delay_s: 0.003
+    protocols: ["PWM", "OneShot125"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing Platinum PRO 100A V4 fixed-wing/VTOL ESC datasheet"
+
+  - id: hobbywing_xrotor_pro_60a
+    category: esc
+    brand: Hobbywing
+    model: XRotor Pro 60A 4-6S
+    aliases: ["xrotor_pro_60a"]
+    tags: ["multicopter", "vtol", "commercial"]
+    max_current_a: 60
+    burst_current_a: 80
+    cells_min: 4
+    cells_max: 6
+    mass_g: 54.0
+    resistance_ohm: 0.003
+    efficiency: 0.96
+    delay_s: 0.002
+    protocols: ["PWM", "OneShot125"]
+    active_braking: true
+    telemetry: false
+    source_note: "Hobbywing XRotor Pro 60A commercial multirotor ESC datasheet"
+
+  - id: tmotor_alpha_80a_hv
+    category: esc
+    brand: T-Motor
+    model: ALPHA 80A HV (6-12S FOC)
+    aliases: ["alpha_80a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 80
+    burst_current_a: 100
+    cells_min: 6
+    cells_max: 12
+    mass_g: 92.0
+    resistance_ohm: 0.0025
+    efficiency: 0.96
+    delay_s: 0.002
+    protocols: ["PWM", "CAN"]
+    active_braking: true
+    telemetry: true
+    source_note: "T-Motor ALPHA 80A HV FOC industrial ESC official datasheet"
+
+  - id: tmotor_flame_100a_hv
+    category: esc
+    brand: T-Motor
+    model: FLAME 100A 14S V2.0
+    aliases: ["flame_100a_hv"]
+    tags: ["multicopter", "px4", "heavy_lift"]
+    max_current_a: 100
+    burst_current_a: 120
+    cells_min: 6
+    cells_max: 14
+    mass_g: 118.0
+    resistance_ohm: 0.002
+    efficiency: 0.96
+    delay_s: 0.002
+    protocols: ["PWM", "DShot600"]
+    active_braking: true
+    telemetry: true
+    source_note: "T-Motor FLAME 100A 14S V2.0 heavy-lift ESC official datasheet"
+
+  - id: holybro_tekko32_4in1_50a
+    category: esc
+    brand: Holybro
+    model: Tekko32 F4 50A 4in1 (per channel)
+    aliases: ["tekko32_50a_4in1"]
+    tags: ["multicopter", "px4", "fpv"]
+    max_current_a: 50
+    burst_current_a: 60
+    cells_min: 3
+    cells_max: 6
+    mass_g: 3.8
+    resistance_ohm: 0.0035
+    efficiency: 0.96
+    delay_s: 0.0015
+    protocols: ["DShot1200", "DShot600", "DShot300", "PWM"]
+    active_braking: true
+    telemetry: true
+    source_note: "Holybro Tekko32 F4 50A 4in1 datasheet (mass divided per motor channel)"

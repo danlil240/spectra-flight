@@ -55,6 +55,20 @@ class FWPhysical:
     airspd_min_m_s: float
     airspd_max_m_s: float
     t_max_n: float  # nominal max propeller thrust (N)
+    cl_q: float = 0.0
+    cl_de: float = 0.0
+    cd_beta: float = 0.0
+    cm_0: float = 0.0
+    cy_beta: float = 0.0
+    cy_p: float = 0.0
+    cy_r: float = 0.0
+    cy_dr: float = 0.0
+    cl_beta: float = 0.0
+    cl_r: float = 0.0
+    cl_dr: float = 0.0
+    cn_beta: float = 0.0
+    cn_p: float = 0.0
+    cn_da: float = 0.0
 
 
 def _positive(value: float) -> bool:
@@ -259,6 +273,47 @@ def fw_physical(
                       f"T_max = {t_max:.2f} N ({NOMINAL_THRUST_TO_WEIGHT:g} * weight) taken"))
     exported.append(Exported("t_max", t_max, "N", "nominal", "n/a"))
 
+    # 9. Extended 6-component aerodynamic derivatives (default to 0.0 if undetermined)
+    def _opt_dimless(key: str, unit: str) -> float:
+        v = det(key)
+        if v is not None and math.isfinite(v):
+            used.append(key)
+            exported.append(Exported(key, v, unit, key, grade_of(key)))
+            return v
+        return 0.0
+
+    def _opt_rot(dim_key: str, red_key: str, inertia_val: float, length: float,
+                 unit: str, is_rate: bool = False) -> float:
+        rv = det(red_key)
+        if rv is not None and math.isfinite(rv):
+            factor = (2.0 * inertia_val / (area * length * length) if is_rate
+                      else inertia_val / (area * length))
+            val = rv * factor
+            used.append(red_key)
+            exported.append(Exported(dim_key, val, unit, red_key, grade_of(red_key)))
+            return val
+        dv = det(dim_key)
+        if dv is not None and math.isfinite(dv):
+            used.append(dim_key)
+            exported.append(Exported(dim_key, dv, unit, dim_key, grade_of(dim_key)))
+            return dv
+        return 0.0
+
+    cl_q_val = _opt_dimless("cl_q", "1/rad")
+    cl_de_val = _opt_dimless("cl_de", "")
+    cd_beta_val = _opt_dimless("cd_beta", "1/rad^2")
+    cm_0_val = _opt_dimless("cm_0", "")
+    cy_beta_val = _opt_dimless("cy_beta", "1/rad")
+    cy_p_val = _opt_dimless("cy_p", "1/rad")
+    cy_r_val = _opt_dimless("cy_r", "1/rad")
+    cy_dr_val = _opt_dimless("cy_dr", "")
+    cl_beta_val = _opt_rot("cl_beta", "roll_beta", inertia[0], span, "1/rad")
+    cl_r_val = _opt_rot("cl_r", "roll_yaw_rate", inertia[0], span, "1/rad", is_rate=True)
+    cl_dr_val = _opt_rot("cl_dr", "roll_rudder", inertia[0], span, "")
+    cn_beta_val = _opt_rot("cn_beta", "yaw_beta", inertia[2], span, "1/rad")
+    cn_p_val = _opt_rot("cn_p", "yaw_roll_rate", inertia[2], span, "1/rad", is_rate=True)
+    cn_da_val = _opt_rot("cn_da", "yaw_aileron", inertia[2], span, "")
+
     # Flag any grade-C coefficients that went into the export
     grade_c = [k for k in dict.fromkeys(used) if k in co and co[k].grade == "C"]
     if grade_c:
@@ -276,6 +331,10 @@ def fw_physical(
             pitch_alpha=det("pitch_alpha"),
             airspd_trim_m_s=v_trim, airspd_min_m_s=v_min, airspd_max_m_s=v_max,
             t_max_n=t_max,
+            cl_q=cl_q_val, cl_de=cl_de_val, cd_beta=cd_beta_val, cm_0=cm_0_val,
+            cy_beta=cy_beta_val, cy_p=cy_p_val, cy_r=cy_r_val, cy_dr=cy_dr_val,
+            cl_beta=cl_beta_val, cl_r=cl_r_val, cl_dr=cl_dr_val,
+            cn_beta=cn_beta_val, cn_p=cn_p_val, cn_da=cn_da_val,
         ),
         exported,
         notes,

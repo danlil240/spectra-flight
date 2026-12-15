@@ -168,3 +168,103 @@ entries:
     mass_g: 5500
     internal_resistance_mohm: 16
     source_note: "Tattu Plus 44.4V 22000mAh 25C 12S LiPo datasheet"
+
+  - id: gnb_4s_1500mah_120c
+    category: battery
+    brand: GNB
+    model: 4S 1500mAh 120C LiPo
+    aliases: ["gnb_4s_1500"]
+    tags: ["fpv", "multicopter", "4s"]
+    chemistry: lipo
+    cells_s: 4
+    capacity_mah: 1500
+    c_rating: 120
+    mass_g: 174
+    internal_resistance_mohm: 11
+    source_note: "GNB Gaoneng 14.8V 1500mAh 120C 4S LiPo specification"
+
+  - id: gnb_4s_3000mah_60c
+    category: battery
+    brand: GNB
+    model: 4S 3000mAh 60C LiHV
+    aliases: ["gnb_4s_3000_lihv"]
+    tags: ["multicopter", "fixed_wing", "vtol", "4s"]
+    chemistry: lihv
+    cells_s: 4
+    capacity_mah: 3000
+    c_rating: 60
+    mass_g: 255
+    internal_resistance_mohm: 14
+    source_note: "GNB Gaoneng 15.2V 3000mAh 60C 4S LiHV specification"
+
+  - id: gnb_6s_1300mah_130c
+    category: battery
+    brand: GNB
+    model: 6S 1300mAh 130C LiPo
+    aliases: ["gnb_6s_1300"]
+    tags: ["fpv", "multicopter", "6s"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 1300
+    c_rating: 130
+    mass_g: 208
+    internal_resistance_mohm: 16
+    source_note: "GNB Gaoneng 22.2V 1300mAh 130C 6S LiPo specification"
+
+  - id: gnb_6s_4000mah_60c
+    category: battery
+    brand: GNB
+    model: 6S 4000mAh 60C LiPo
+    aliases: ["gnb_6s_4000"]
+    tags: ["multicopter", "fixed_wing", "vtol", "6s"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 4000
+    c_rating: 60
+    mass_g: 540
+    internal_resistance_mohm: 14
+    source_note: "GNB Gaoneng 22.2V 4000mAh 60C 6S LiPo specification"
+
+  - id: molicel_p45b_4s1p_4500mah
+    category: battery
+    brand: Molicel
+    model: INR21700-P45B 4S1P 4500mAh Li-ion
+    aliases: ["p45b_4s1p"]
+    tags: ["multicopter", "fixed_wing", "vtol", "long_range", "liion"]
+    chemistry: liion
+    cells_s: 4
+    capacity_mah: 4500
+    c_rating: 10
+    max_discharge_a: 45
+    mass_g: 295
+    internal_resistance_mohm: 32
+    source_note: "Molicel INR21700-P45B 4S1P 14.4V 4500mAh 45A Li-ion pack spec"
+
+  - id: samsung_50s_6s1p_5000mah
+    category: battery
+    brand: Samsung
+    model: INR21700-50S 6S1P 5000mAh Li-ion
+    aliases: ["50s_6s1p"]
+    tags: ["multicopter", "fixed_wing", "vtol", "long_range", "liion"]
+    chemistry: liion
+    cells_s: 6
+    capacity_mah: 5000
+    c_rating: 7
+    max_discharge_a: 35
+    mass_g: 440
+    internal_resistance_mohm: 60
+    source_note: "Samsung SDI INR21700-50S 6S1P 21.6V 5000mAh Li-ion endurance pack spec"
+
+  - id: tattu_6s_22000mah_25c
+    category: battery
+    brand: Tattu
+    model: 6S 22000mAh 25C LiPo
+    aliases: ["6s_22000"]
+    tags: ["multicopter", "px4", "heavy_lift", "vtol"]
+    chemistry: lipo
+    cells_s: 6
+    capacity_mah: 22000
+    c_rating: 25
+    mass_g: 2480
+    internal_resistance_mohm: 9
+    source_note: "Tattu Plus 22.2V 22000mAh 25C 6S heavy-lift LiPo datasheet"

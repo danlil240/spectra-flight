@@ -100,10 +100,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.optimize import minimize, minimize_scalar
+from scipy.optimize import minimize
 from scipy.signal import lfilter, lfilter_zi, sosfilt, sosfilt_zi
 
-from ...filters import lowpass, zero_phase
+from ...filters import lowpass, prepare_zero_phase, zero_phase, zero_phase_prepared
 from ...rotors import RotorGeometry
 from .samples import ModelSamples
 
@@ -278,80 +278,117 @@ def _pieces(stretch: np.ndarray) -> list[tuple[int, int]]:
     return [(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
 
 
-def _lag(x: np.ndarray, t: np.ndarray, tau_m: float) -> np.ndarray:
-    """ub[0] = x[0]; ub[k] = e ub[k-1] + (1 - e) x[k-1], e = exp(-(t[k] - t[k-1]) / tau_m)."""
-    y = np.empty_like(x)
-    y[0] = x[0]
-    if len(x) == 1:
-        return y
-    r = np.diff(t) / tau_m if tau_m > 0.0 else np.full(len(x) - 1, np.inf)
-    if r.min() > _NO_LAG:
-        y[1:] = x[:-1]
-        return y
-    if np.ptp(r) <= 1e-9 * r[0]:  # an even time base: one recursive filter
-        e = math.exp(-r[0])
-        b, a = [0.0, 1.0 - e], [1.0, -e]
-        zi = lfilter_zi(b, a)[:, None] * x[0][None, :]
-        y[:], _ = lfilter(b, a, x, axis=0, zi=zi)
-        return y
-    # an uneven one, in chunks from a known y[c]:
-    #   y[k] = exp(-D_k) (y[c] + sum_{c<i<=k} (1 - e_i) x[i-1] exp(D_i)),  D_k = cum[k] - cum[c]
-    # each chunk ending before exp(D) could overflow. A step beyond _NO_LAG keeps e^-40 of the
-    # state at most, below the doubles' resolution, so it counts as _NO_LAG.
-    r = np.minimum(r, _NO_LAG)
-    cum = np.concatenate([[0.0], np.cumsum(r)])
-    gain = (1.0 - np.exp(-r))[:, None] * x[:-1]  # gain[k-1] enters y[k]
-    c = 0
-    while c < len(x) - 1:
-        stop = max(int(np.searchsorted(cum, cum[c] + _LAG_LIMIT, side="right")), c + 2)
-        d = (cum[c + 1:stop] - cum[c])[:, None]
-        y[c + 1:stop] = np.exp(-d) * (y[c] + np.cumsum(gain[c:stop - 1] * np.exp(d), axis=0))
-        c = stop - 1
-    return y
+def _lag_scan_blocks(x: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Vectorized chunked / 2-level scan for first-order exponential lag.
 
-
-def _lag_asymmetric(x: np.ndarray, t: np.ndarray, tau_up: float,
-                    tau_down: float | None = None) -> np.ndarray:
-    """Exact per-step asymmetric motor lag:
-        u_bar_dot = (u - u_bar) / tau_up   when u > u_bar
-        u_bar_dot = (u - u_bar) / tau_down otherwise
-    Falls back to `_lag` bit-for-bit when `tau_down is None` or equal to `tau_up`."""
-    if tau_down is None or abs(float(tau_down) - float(tau_up)) <= 1e-9:
-        return _lag(x, t, tau_up)
-    n = len(x)
+    Uses single-chunk or few-split ``np.cumsum`` when total ``r <= 32 * _LAG_LIMIT``,
+    and fixed-block ``(K, blk, C)`` batched 2-level scan for larger ``sum(r)``.
+    """
+    n, cols = x.shape
     y = np.empty_like(x)
     y[0] = x[0]
     if n <= 1:
         return y
-    dt = np.diff(t)
-    t_up = float(tau_up)
-    t_dn = float(tau_down)
-    even = float(np.ptp(dt)) <= 1e-9 * float(dt[0])
-    if even:
-        dt0 = float(dt[0])
-        e_up0 = math.exp(-dt0 / t_up) if t_up > 0.0 and dt0 / t_up <= _NO_LAG else 0.0
-        e_dn0 = math.exp(-dt0 / t_dn) if t_dn > 0.0 and dt0 / t_dn <= _NO_LAG else 0.0
-        o_up0 = 1.0 - e_up0
-        o_dn0 = 1.0 - e_dn0
-        for col in range(x.shape[1]):
-            xs = x[:, col].tolist()
-            out = [0.0] * n
-            yk = xs[0]
-            out[0] = yk
-            for k in range(1, n):
-                xk = xs[k - 1]
-                if xk > yk:
-                    yk = e_up0 * yk + o_up0 * xk
-                else:
-                    yk = e_dn0 * yk + o_dn0 * xk
-                out[k] = yk
-            y[:, col] = out
+    r3 = r[:, None] if r.ndim == 1 else r
+    gain = (1.0 - np.exp(-r3)) * x[:-1]
+    r_row_max = r if r.ndim == 1 else np.max(r, axis=1)
+    rmax = max(float(np.max(r_row_max)), 1e-9)
+    total_r = float(np.sum(r_row_max))
+    if total_r <= _LAG_LIMIT:
+        ed = np.exp(np.cumsum(r3, axis=0))
+        y[1:] = (1.0 / ed) * (y[0] + np.cumsum(gain * ed, axis=0))
         return y
-    r_up = dt / t_up if t_up > 0.0 else np.full(n - 1, np.inf)
-    r_dn = dt / t_dn if t_dn > 0.0 else np.full(n - 1, np.inf)
+    blk = max(2, min(2048, int(_LAG_LIMIT // rmax)))
+    n_step = n - 1
+    k_full = n_step // blk
+    if total_r <= 32.0 * _LAG_LIMIT and k_full > 32:
+        cum = np.concatenate([[0.0], np.cumsum(r_row_max)])
+        targets = np.arange(_LAG_LIMIT, total_r, _LAG_LIMIT)
+        pts = np.searchsorted(cum, targets, side="right") - 1
+        bounds = [0, *(int(p) for p in pts), n_step]
+        for idx in range(len(bounds) - 1):
+            c0, c1 = bounds[idx], bounds[idx + 1]
+            if c1 <= c0:
+                continue
+            ed = np.exp(np.cumsum(r3[c0:c1], axis=0))
+            y[c0 + 1 : c1 + 1] = (1.0 / ed) * (y[c0] + np.cumsum(gain[c0:c1] * ed, axis=0))
+        return y
+    if k_full > 0:
+        m = k_full * blk
+        r_cols = 1 if r.ndim == 1 else cols
+        d = np.cumsum(r3[:m].reshape(k_full, blk, r_cols), axis=1)
+        ed = np.exp(d)
+        emd = 1.0 / ed
+        z = emd * np.cumsum(gain[:m].reshape(k_full, blk, cols) * ed, axis=1)
+        att = emd[:, -1, :]
+        z_end = z[:, -1, :]
+        y_starts = np.empty((k_full, cols), dtype=np.float64)
+        y_cur = y[0]
+        if r_cols == 1:
+            att_list = att[:, 0].tolist()
+            for idx in range(k_full):
+                y_starts[idx] = y_cur
+                y_cur = att_list[idx] * y_cur + z_end[idx]
+        else:
+            for idx in range(k_full):
+                y_starts[idx] = y_cur
+                y_cur = att[idx] * y_cur + z_end[idx]
+        y[1 : m + 1] = (z + emd * y_starts[:, None, :]).reshape(m, cols)
+    rem = k_full * blk
+    if rem < n_step:
+        ed_r = np.exp(np.cumsum(r3[rem:], axis=0))
+        y[rem + 1 :] = (1.0 / ed_r) * (y[rem] + np.cumsum(gain[rem:] * ed_r, axis=0))
+    return y
+
+
+def _lag(
+    x: np.ndarray,
+    t: np.ndarray,
+    tau_m: float,
+    *,
+    dt_pre: np.ndarray | None = None,
+    even_pre: bool | None = None,
+) -> np.ndarray:
+    """ub[0] = x[0]; ub[k] = e ub[k-1] + (1 - e) x[k-1], e = exp(-(t[k] - t[k-1]) / tau_m)."""
+    n = len(x)
+    if n <= 1:
+        return x.copy()
+    if tau_m <= 0.0:
+        y = np.empty_like(x)
+        y[0] = x[0]
+        y[1:] = x[:-1]
+        return y
+    dt = np.diff(t) if dt_pre is None else dt_pre
+    r = dt / tau_m
+    if float(r.min()) > _NO_LAG:
+        y = np.empty_like(x)
+        y[0] = x[0]
+        y[1:] = x[:-1]
+        return y
+    even = (np.ptp(r) <= 1e-9 * r[0]) if even_pre is None else even_pre
+    if even:  # an even time base: one recursive filter
+        e = math.exp(-float(r[0]))
+        b, a = [0.0, 1.0 - e], [1.0, -e]
+        zi = lfilter_zi(b, a)[:, None] * x[0][None, :]
+        y = np.empty_like(x)
+        y[:], _ = lfilter(b, a, x, axis=0, zi=zi)
+        y[0] = x[0]
+        return y
+    return _lag_scan_blocks(x, np.minimum(r, _NO_LAG))
+
+
+def _scalar_lag_asym_cols(
+    x: np.ndarray,
+    r_up: np.ndarray,
+    r_dn: np.ndarray,
+    cols: Sequence[int],
+    y: np.ndarray,
+) -> None:
+    """Exact scalar asymmetric lag fallback for short pieces or rare oscillatory columns."""
+    n = len(x)
     e_up = np.where(r_up > _NO_LAG, 0.0, np.exp(-np.minimum(r_up, _NO_LAG))).tolist()
     e_dn = np.where(r_dn > _NO_LAG, 0.0, np.exp(-np.minimum(r_dn, _NO_LAG))).tolist()
-    for col in range(x.shape[1]):
+    for col in cols:
         xs = x[:, col].tolist()
         out = [0.0] * n
         yk = xs[0]
@@ -362,7 +399,87 @@ def _lag_asymmetric(x: np.ndarray, t: np.ndarray, tau_up: float,
             yk = ek * yk + (1.0 - ek) * xk
             out[k] = yk
         y[:, col] = out
+
+
+def _lag_asymmetric(
+    x: np.ndarray,
+    t: np.ndarray,
+    tau_up: float,
+    tau_down: float | None = None,
+    *,
+    dt_pre: np.ndarray | None = None,
+    even_pre: bool | None = None,
+) -> np.ndarray:
+    """Exact per-step asymmetric motor lag:
+        u_bar_dot = (u - u_bar) / tau_up   when u > u_bar
+        u_bar_dot = (u - u_bar) / tau_down otherwise
+    Falls back to `_lag` bit-for-bit when `tau_down is None` or equal to `tau_up`."""
+    if tau_down is None or abs(float(tau_down) - float(tau_up)) <= 1e-9:
+        return _lag(x, t, tau_up, dt_pre=dt_pre, even_pre=even_pre)
+    n = len(x)
+    if n <= 1:
+        return x.copy()
+    dt = np.diff(t) if dt_pre is None else dt_pre
+    t_up = float(tau_up)
+    t_dn = float(tau_down)
+    r_up = dt / t_up if t_up > 0.0 else np.full(n - 1, _NO_LAG + 1.0)
+    r_dn = dt / t_dn if t_dn > 0.0 else np.full(n - 1, _NO_LAG + 1.0)
+    if n >= 256:
+        r_up_c = np.minimum(r_up, _NO_LAG)[:, None]
+        r_dn_c = np.minimum(r_dn, _NO_LAG)[:, None]
+        y = _lag(x, t, 0.5 * (t_up + t_dn), dt_pre=dt, even_pre=even_pre)
+        mode = x[:-1] > y[:-1]
+        for _ in range(8):
+            r_mat = np.where(mode, r_up_c, r_dn_c)
+            y = _lag_scan_blocks(x, r_mat)
+            mode_next = x[:-1] > y[:-1]
+            diff = mode_next != mode
+            if not np.any(diff):
+                return y
+            mode = mode_next
+        bad = [int(c) for c in np.flatnonzero(np.any((x[:-1] > y[:-1]) != mode, axis=0))]
+        if bad:
+            _scalar_lag_asym_cols(x, r_up, r_dn, bad, y)
+        return y
+
+    y = np.empty_like(x)
+    y[0] = x[0]
+    _scalar_lag_asym_cols(x, r_up, r_dn, range(x.shape[1]), y)
     return y
+
+
+def _interp_delayed(
+    us: np.ndarray,
+    ts: np.ndarray,
+    tau_d: float,
+    *,
+    even: bool | None = None,
+    dt0: float = 0.0,
+) -> np.ndarray:
+    """Vectorized 2D linear time-delay interpolation ``us(t - tau_d)`` across all rotors."""
+    m = len(ts)
+    if m <= 1 or tau_d <= 0.0:
+        return us
+    if even and dt0 > 0.0:
+        s = tau_d / dt0
+        step = int(math.floor(s))
+        if step + 1 >= m:
+            return np.broadcast_to(us[0], us.shape).copy()
+        frac = s - step
+        out = np.empty_like(us)
+        out[: step + 1] = us[0]
+        if frac == 0.0:
+            out[step + 1 :] = us[1 : m - step]
+        else:
+            out[step + 1 :] = frac * us[: m - step - 1] + (1.0 - frac) * us[1 : m - step]
+        return out
+    tq = ts - tau_d
+    k1 = np.minimum(np.searchsorted(ts, tq, side="right"), m - 1)
+    k0 = np.where(tq >= ts[-1], m - 1, np.maximum(k1 - 1, 0))
+    denom = ts[k1] - ts[k0]
+    w = np.where(denom > 0.0, (tq - ts[k0]) / np.where(denom > 0.0, denom, 1.0), 0.0)
+    w = np.where(tq <= ts[0], 0.0, w)[:, None]
+    return us[k0] + w * (us[k1] - us[k0])
 
 
 def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: float,
@@ -376,12 +493,7 @@ def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: 
     out = np.empty_like(u)
     for i0, i1 in _pieces(np.asarray(stretch)):
         ts, us = t[i0:i1], u[i0:i1]
-        if tau_d > 0.0:
-            x = np.empty_like(us)
-            for i in range(us.shape[1]):
-                x[:, i] = np.interp(ts - tau_d, ts, us[:, i])
-        else:
-            x = us
+        x = _interp_delayed(us, ts, tau_d) if tau_d > 0.0 else us
         out[i0:i1] = _lag_asymmetric(x, ts, tau_m, tau_m_down)
     return out
 
@@ -389,14 +501,19 @@ def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: 
 # --- filters (rows are signals, time along the last axis) ---------------------------------------
 
 
-def _causal(sos: np.ndarray | None, x: np.ndarray, pieces: list[tuple[int, int]]) -> np.ndarray:
+def _causal(
+    sos: np.ndarray | None,
+    x: np.ndarray,
+    pieces: list[tuple[int, int]],
+    zi0: np.ndarray | None = None,
+) -> np.ndarray:
     if sos is None:
         return x
     out = np.empty_like(x)
-    zi0 = sosfilt_zi(sos)
+    zi_base = sosfilt_zi(sos) if zi0 is None else zi0
     for i0, i1 in pieces:
         xs = x[:, i0:i1]
-        zi = zi0[:, None, :] * xs[:, 0][None, :, None]
+        zi = zi_base[:, None, :] * xs[:, 0][None, :, None]
         out[:, i0:i1], _ = sosfilt(sos, xs, axis=-1, zi=zi)
     return out
 
@@ -534,31 +651,110 @@ class _Flight:
         self._spread = spread
         self._log_v = np.log(self.v_ratio) if self.v_ratio is not None else None
         self._buf = np.empty((_NPART + 6 * self.k_iv, self.n))
+        self._mix_T = np.ascontiguousarray(self.mix.T)
+        self._ub_buf = np.empty_like(self.u)
+        self._ub2_buf = np.empty_like(self.u)
+        self._a_buf = np.empty((4, self.n), dtype=np.float64)
+        self._b_buf = np.empty((4, self.n), dtype=np.float64)
+        self._rows_buf = np.empty((8, self.n), dtype=np.float64)
+        self._ab_buf = np.empty((4, 2, self.n), dtype=np.float64)
+        self._band_prep = prepare_zero_phase(self.band)
+        self._dgyro_zi = None if self.dgyro is None else sosfilt_zi(self.dgyro)
+        self._accel_zi = None if self.accel is None else sosfilt_zi(self.accel)
+        max_p = max((i1 - i0 for i0, i1 in self.pieces), default=0)
+        edge = self._band_prep[1] if self._band_prep is not None else 0
+        self._zp_work = np.empty((8, max_p + 2 * edge), dtype=np.float64)
+        self._zp_out = np.empty((8, self.n), dtype=np.float64)
+        self._piece_meta = []
+        for i0, i1 in self.pieces:
+            ts = self.t[i0:i1]
+            dt_p = np.diff(ts) if (i1 - i0) > 1 else np.zeros(0, dtype=np.float64)
+            dt0_p = float(dt_p[0]) if len(dt_p) else 0.0
+            even_p = (
+                bool(float(np.ptp(dt_p)) <= 1e-9 * dt0_p)
+                if len(dt_p) and dt0_p > 0.0
+                else True
+            )
+            self._piece_meta.append((i0, i1, ts, self.u[i0:i1], dt_p, even_p, dt0_p))
+
+        # Pre-pack fixed signal blocks for cache-resident BLAS block GEMM in parts()
+        n_b = len(self.starts)
+        ends = np.append(self.starts[1:], self.n)
+        lens = ends - self.starts
+        max_blk = int(lens.max()) if n_b else 0
+        self._use_gemm = (
+            self.n >= 512 and n_b >= 2 and max_blk <= 4096 and n_b * max_blk <= 2 * self.n + 4096
+        )
+        if self._use_gemm:
+            valid_idx = np.flatnonzero(np.arange(max_blk)[None, :] < lens[:, None])
+            f_z = np.zeros((n_b, max_blk, 2), dtype=np.float64)
+            f_z.reshape(n_b * max_blk, 2)[valid_idx] = np.column_stack([self.w_z, self.f_z])
+            self._F_z_blk = f_z
+            f_rot = np.zeros((3, n_b, max_blk, 4 + self.k_iv), dtype=np.float64)
+            ones_n = np.ones(self.n, dtype=np.float64)
+            for i in range(3):
+                cols = [self.w[i], ones_n, self.wdot[i], self.v[i]]
+                if self.z is not None:
+                    cols.extend(self.z[i])
+                f_rot[i].reshape(n_b * max_blk, 4 + self.k_iv)[valid_idx] = np.column_stack(cols)
+            self._F_rot_blk = f_rot
+            self._D_blk = np.zeros((4, n_b, 2, max_blk), dtype=np.float64)
+            self._blk_slices = [
+                (int(self.starts[b_i]), int(ends[b_i]), int(lens[b_i])) for b_i in range(n_b)
+            ]
 
     def _block_sums(self, rows: np.ndarray) -> np.ndarray:
         return np.add.reduceat(rows, self.starts, axis=1).T
+
+    def _compute_rows(self, tau_d: float, tau_m: float, c: float,
+                      tau_m_down: float | None = None) -> np.ndarray:
+        """Compute effective commands and populate ``self._ub_buf`` & ``self._rows_buf``."""
+        ub = self._ub_buf
+        for i0, i1, ts, us, dt_p, even_p, dt0_p in self._piece_meta:
+            x = _interp_delayed(us, ts, tau_d, even=even_p, dt0=dt0_p) if tau_d > 0.0 else us
+            ub[i0:i1] = _lag_asymmetric(
+                x, ts, tau_m, tau_m_down, dt_pre=dt_p, even_pre=even_p
+            )
+        np.matmul(self._mix_T, ub.T, out=self._a_buf)
+        np.multiply(ub, ub, out=self._ub2_buf)
+        np.matmul(self._mix_T, self._ub2_buf.T, out=self._b_buf)
+        rows = self._rows_buf
+        rows[0] = self._a_buf[0]
+        rows[1] = self._b_buf[0]
+        rows[2:5] = self._a_buf[1:]
+        rows[5:8] = self._b_buf[1:]
+        if self.v_ratio is not None and c != 0.0:
+            rows *= np.exp(c * self._log_v)
+        return rows
 
     def commands(self, tau_d: float, tau_m: float, c: float,
                  tau_m_down: float | None = None) -> tuple[np.ndarray, np.ndarray]:
         """The effective commands ub (n, N), and the unfiltered (8, n) sums of the linear and
         the square ones times (V/V_ref)^c: A0 B0 A1 A2 A3 B1 B2 B3."""
-        ub = effective_command(self.u, self.t, self.stretch, tau_d, tau_m, tau_m_down)
-        rows = self._spread @ np.concatenate([ub, ub * ub], axis=1).T
-        if self.v_ratio is not None and c != 0.0:
-            rows *= np.exp(c * self._log_v)
-        return ub, rows
+        rows = self._compute_rows(tau_d, tau_m, c, tau_m_down)
+        return self._ub_buf.copy(), rows.copy()
 
     def filtered(self, tau_d: float, tau_m: float, c: float,
                  tau_m_down: float | None = None) -> tuple[np.ndarray, np.ndarray]:
         """(4, n) filtered sums of the linear and the square effective commands (A, B), times
         (V/V_ref)^c: rows the specific force's sum, then the roll, pitch and yaw torques."""
-        _, rows = self.commands(tau_d, tau_m, c, tau_m_down)
-        rows[:2] = _causal(self.accel, rows[:2], self.pieces)
+        rows = self._compute_rows(tau_d, tau_m, c, tau_m_down)
+        if self.accel is not None:
+            rows[:2] = _causal(self.accel, rows[:2], self.pieces, self._accel_zi)
         if self.dynamic:
-            rows[2:] = _causal(self.dgyro, rows[2:], self.pieces)
-            rows = zero_phase(self.band, rows, self.pieces)
+            if self.dgyro is not None:
+                rows[2:] = _causal(self.dgyro, rows[2:], self.pieces, self._dgyro_zi)
+            if self.band is not None:
+                rows = zero_phase_prepared(
+                    self.band, self._band_prep, rows, self.pieces,
+                    out=self._zp_out, work=self._zp_work,
+                )
         else:
-            rows[:2] = zero_phase(self.band, rows[:2], self.pieces)
+            if self.band is not None:
+                rows[:2] = zero_phase_prepared(
+                    self.band, self._band_prep, rows[:2], self.pieces,
+                    work=self._zp_work,
+                )
             rows[2:] = 0.0
         return rows[[0, 2, 3, 4]], rows[[1, 5, 6, 7]]
 
@@ -566,6 +762,45 @@ class _Flight:
               tau_m_down: float | None = None) -> np.ndarray:
         """(B, _NPART) block sums of the products that vary with (tau_d, tau_m, c)."""
         a, b = self.filtered(tau_d, tau_m, c, tau_m_down)
+        if self._use_gemm:
+            ab = self._ab_buf
+            ab[:, 0, :] = a
+            ab[:, 1, :] = b
+            d_blk = self._D_blk
+            for b_i, (s0, s1, ln) in enumerate(self._blk_slices):
+                d_blk[:, b_i, :, :ln] = ab[:, :, s0:s1]
+            dd = d_blk @ d_blk.swapaxes(-1, -2)
+            df_z = d_blk[0] @ self._F_z_blk
+            df_rot = d_blk[1:] @ self._F_rot_blk
+            n_b = len(self.starts)
+            k_iv = self.k_iv
+            out = np.empty((n_b, _NPART + 6 * k_iv), dtype=np.float64)
+            out[:, 0] = dd[0, :, 0, 0]
+            out[:, 1] = dd[0, :, 0, 1]
+            out[:, 2] = dd[0, :, 1, 1]
+            out[:, 3] = df_z[:, 0, 0]
+            out[:, 4] = df_z[:, 1, 0]
+            out[:, 5] = df_z[:, 0, 1]
+            out[:, 6] = df_z[:, 1, 1]
+            for i in range(3):
+                base = _PZ + _PR * i
+                out[:, base] = dd[i + 1, :, 0, 0]
+                out[:, base + 1] = dd[i + 1, :, 0, 1]
+                out[:, base + 2] = dd[i + 1, :, 1, 1]
+                out[:, base + 3] = df_rot[i, :, 0, 0]
+                out[:, base + 4] = df_rot[i, :, 1, 0]
+                out[:, base + 5] = df_rot[i, :, 0, 1]
+                out[:, base + 6] = df_rot[i, :, 1, 1]
+                out[:, base + 7] = df_rot[i, :, 0, 2]
+                out[:, base + 8] = df_rot[i, :, 1, 2]
+                out[:, base + 9] = df_rot[i, :, 0, 3]
+                out[:, base + 10] = df_rot[i, :, 1, 3]
+                if k_iv:
+                    kb = _NPART + 2 * k_iv * i
+                    out[:, kb : kb + k_iv] = df_rot[i, :, 0, 4:]
+                    out[:, kb + k_iv : kb + 2 * k_iv] = df_rot[i, :, 1, 4:]
+            return out
+
         buf = self._buf
         k = 0
         for x, y in ((a[0], a[0]), (a[0], b[0]), (b[0], b[0]), (a[0], self.w_z),
@@ -594,24 +829,35 @@ class _Flight:
 def _combine(parts: np.ndarray, a) -> np.ndarray:
     """The regressors' sums at thrust curve a, from the parts' sums (..., _NPART); a
     broadcasts against the leading dimensions."""
-    al, be = 1.0 - np.asarray(a), np.asarray(a)
-
-    def sq(k):
-        return al * al * parts[..., k] + 2.0 * al * be * parts[..., k + 1] + be * be * parts[
-            ..., k + 2]
-
-    def lin(k):
-        return al * parts[..., k] + be * parts[..., k + 1]
-
-    cols = [sq(0), lin(3), lin(5)]
+    a_arr = np.asarray(a, dtype=np.float64)
+    al, be = 1.0 - a_arr, a_arr
+    al2 = al * al
+    ab2 = 2.0 * al * be
+    be2 = be * be
+    kk = (parts.shape[-1] - _NPART) // 6
+    bshape = np.broadcast_shapes(parts.shape[:-1], a_arr.shape)
+    out = np.empty((*bshape, _VZ + 3 * _VR + 3 * kk), dtype=np.float64)
+    out[..., 0] = al2 * parts[..., 0] + ab2 * parts[..., 1] + be2 * parts[..., 2]
+    out[..., 1] = al * parts[..., 3] + be * parts[..., 4]
+    out[..., 2] = al * parts[..., 5] + be * parts[..., 6]
     for i in range(3):
-        k = _PZ + _PR * i
-        cols += [sq(k), lin(k + 3), lin(k + 5), lin(k + 7), lin(k + 9)]
-    kk = (parts.shape[-1] - _NPART) // 6  # the instruments per axis: ZR from ZA and ZB
-    for i in range(3 if kk else 0):
-        k = _NPART + 2 * kk * i
-        cols += [al * parts[..., k + j] + be * parts[..., k + kk + j] for j in range(kk)]
-    return np.stack(np.broadcast_arrays(*cols), axis=-1)
+        kp = _PZ + _PR * i
+        ko = _VZ + _VR * i
+        out[..., ko] = al2 * parts[..., kp] + ab2 * parts[..., kp + 1] + be2 * parts[..., kp + 2]
+        out[..., ko + 1] = al * parts[..., kp + 3] + be * parts[..., kp + 4]
+        out[..., ko + 2] = al * parts[..., kp + 5] + be * parts[..., kp + 6]
+        out[..., ko + 3] = al * parts[..., kp + 7] + be * parts[..., kp + 8]
+        out[..., ko + 4] = al * parts[..., kp + 9] + be * parts[..., kp + 10]
+    if kk:
+        kb_out = _VZ + 3 * _VR
+        al_e = al[..., None]
+        be_e = be[..., None]
+        for i in range(3):
+            kp = _NPART + 2 * kk * i
+            out[..., kb_out + kk * i : kb_out + kk * (i + 1)] = (
+                al_e * parts[..., kp : kp + kk] + be_e * parts[..., kp + kk : kp + 2 * kk]
+            )
+    return out
 
 
 def _axis_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int,
@@ -619,20 +865,37 @@ def _axis_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int],
     """One axis's products summed over the flights with the per-flight means taken out (the
     trims): of r the torque regressor, w the rate, v the body velocity and y the measured."""
     jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
-    out = dict.fromkeys(("rr", "rw", "ww", "ry", "wy", "yy", "rv", "wv", "vv", "vy"), 0.0)
+    s_rr = s_rw = s_ww = s_ry = s_wy = s_yy = s_rv = s_wv = s_vv = s_vy = 0.0
     for idx, i in enumerate(flights):
         wi = 1.0 if weights is None else float(weights[idx])
         if wi == 0.0:
             continue
-        rr, rw, r, ry, rv = (var[i][..., jv + j] for j in range(_VR))
-        ww, w, wy, y, yy, vv, v, wv, vy = (fix[i][..., jf + j] for j in range(_FR))
-        nf = fix[i][..., 4]
-        for key, total, p, q in (("rr", rr, r, r), ("rw", rw, r, w), ("ww", ww, w, w),
-                                 ("ry", ry, r, y), ("wy", wy, w, y), ("yy", yy, y, y),
-                                 ("rv", rv, r, v), ("wv", wv, w, v), ("vv", vv, v, v),
-                                 ("vy", vy, v, y)):
-            out[key] = out[key] + wi * (total - p * q / nf)
-    return out
+        vi, fi = var[i], fix[i]
+        rr, rw, r, ry, rv = (vi[..., jv], vi[..., jv + 1], vi[..., jv + 2],
+                             vi[..., jv + 3], vi[..., jv + 4])
+        ww, w, wy, y, yy, vv, v, wv, vy = (
+            fi[..., jf], fi[..., jf + 1], fi[..., jf + 2], fi[..., jf + 3],
+            fi[..., jf + 4], fi[..., jf + 5], fi[..., jf + 6], fi[..., jf + 7],
+            fi[..., jf + 8],
+        )
+        nf = fi[..., 4]
+        r_nf = r / nf
+        w_nf = w / nf
+        v_nf = v / nf
+        s_rr = s_rr + wi * (rr - r * r_nf)
+        s_rw = s_rw + wi * (rw - r * w_nf)
+        s_ww = s_ww + wi * (ww - w * w_nf)
+        s_ry = s_ry + wi * (ry - y * r_nf)
+        s_wy = s_wy + wi * (wy - y * w_nf)
+        s_yy = s_yy + wi * (yy - y * (y / nf))
+        s_rv = s_rv + wi * (rv - r * v_nf)
+        s_wv = s_wv + wi * (wv - w * v_nf)
+        s_vv = s_vv + wi * (vv - v * v_nf)
+        s_vy = s_vy + wi * (vy - y * v_nf)
+    return {
+        "rr": s_rr, "rw": s_rw, "ww": s_ww, "ry": s_ry, "wy": s_wy,
+        "yy": s_yy, "rv": s_rv, "wv": s_wv, "vv": s_vv, "vy": s_vy,
+    }
 
 
 def _without_velocity(m: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -646,7 +909,8 @@ def _without_velocity(m: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 
 def _iv_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int,
              k: int, speed: bool = False,
-             weights: Sequence[float] | None = None
+             weights: Sequence[float] | None = None,
+             m_pre: dict[str, np.ndarray] | None = None,
              ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One axis's instrument sums with the per-flight means taken out (the trims), and with
     `speed` the body velocity partialled out: Z'Z (..., k, k), Z'X (..., k, 2) for X = (torque
@@ -665,14 +929,23 @@ def _iv_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], a
         zz = zz + wi * (f[..., fb:fb + k * k].reshape(*f.shape[:-1], k, k)
                         - z[..., :, None] * z[..., None, :] / nf[..., None])
         zr = v[..., vb:vb + k] - z * r / nf
-        zx = zx + wi * np.stack(np.broadcast_arrays(zr, z_w - z * w / nf), axis=-1)
+        zw = z_w - z * w / nf
+        bshape = np.broadcast_shapes(zr.shape[:-1], zw.shape[:-1])
+        zx_i = np.empty((*bshape, k, 2), dtype=np.float64)
+        zx_i[..., 0] = zr
+        zx_i[..., 1] = zw
+        zx = zx + wi * zx_i
         zy = zy + wi * (z_y - z * y / nf)
         zv = zv + wi * (z_v - z * f[..., jf + 6][..., None] / nf)
     if speed:
-        m = _axis_sums(var, fix, flights, axis, weights)
+        m = _axis_sums(var, fix, flights, axis, weights) if m_pre is None else m_pre
         scaled = zv / m["vv"][..., None]
         zz = zz - scaled[..., :, None] * zv[..., None, :]
-        xv = np.stack(np.broadcast_arrays(m["rv"], m["wv"]), axis=-1)
+        rv, wv = m["rv"], m["wv"]
+        b_xv = np.broadcast_shapes(rv.shape, wv.shape)
+        xv = np.empty((*b_xv, 2), dtype=np.float64)
+        xv[..., 0] = rv
+        xv[..., 1] = wv
         zx = zx - scaled[..., :, None] * xv[..., None, :]
         zy = zy - scaled * m["vy"][..., None]
     return zz, zx, zy
@@ -749,7 +1022,7 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
             m = _without_velocity(whole) if speed[axis] else whole
             if iv[axis]:
                 beta, out[f"q_{ch}"] = _two_stage(
-                    *_iv_sums(var, fix, flights, axis, k, speed[axis], w_ax))
+                    *_iv_sums(var, fix, flights, axis, k, speed[axis], w_ax, m_pre=whole))
                 c0, c1 = beta[..., 0], beta[..., 1]
             else:
                 det = m["rr"] * m["ww"] - m["rw"] * m["rw"]
@@ -894,6 +1167,8 @@ class _Problem:
         self._ftotals: list[dict[tuple[float, float, float, float | None], np.ndarray]] = [
             {} for _ in self.flights
         ]
+        self._w_fix_ref: np.ndarray | None = None
+        self._w_fix_val: list[np.ndarray] | None = None
 
     def _active_flights(self, ch: str) -> list[int]:
         if ch == "z":
@@ -1048,8 +1323,10 @@ class _Problem:
         resamples at x."""
         parts = [weights[:, f.block_ids] @ p
                  for f, p in zip(self.flights, self.parts(x), strict=True)]
-        fixed = [weights[:, f.block_ids] @ f.fixed for f in self.flights]
-        return parts, fixed
+        if weights is not self._w_fix_ref or self._w_fix_val is None:
+            self._w_fix_ref = weights
+            self._w_fix_val = [weights[:, f.block_ids] @ f.fixed for f in self.flights]
+        return parts, self._w_fix_val
 
     def cost(self, sol: dict) -> np.ndarray:
         """Per fitted channel, the log residual sum of squares (least squares) or the residual's
@@ -1110,9 +1387,33 @@ class _Problem:
 
     def best_a(self, x) -> float:
         """The thrust curve a minimising the cost at x's (tau_d, tau_m, c)."""
-        res = minimize_scalar(lambda a: float(self.cost(self.solve(x, a))),
-                              bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-5})
-        return float(res.x)
+        a_opt, _ = _minimize_a_vec(lambda a_arr: self.cost(self.solve(x, a_arr)))
+        return a_opt
+
+
+def _minimize_a_vec(eval_vec) -> tuple[float, float]:
+    """Minimise 1D smooth objective over ``BOUNDS['a']`` in 2 vectorized passes + quad polish."""
+    lo, hi = BOUNDS["a"]
+    for n_pts in (11, 9):
+        grid = np.linspace(lo, hi, n_pts, dtype=np.float64)
+        vals = np.asarray(eval_vec(grid), dtype=np.float64)
+        safe = np.where(np.isfinite(vals), vals, 1e300)
+        k = int(np.argmin(safe))
+        lo = float(grid[max(0, k - 1)])
+        hi = float(grid[min(n_pts - 1, k + 1)])
+    # Quadratic interpolation on final ~0.025 bracket + 1 fine 7-pt polish (< 1e-5 exact)
+    g3 = np.array([lo, 0.5 * (lo + hi), hi], dtype=np.float64)
+    v3 = np.where(np.isfinite(vals := np.asarray(eval_vec(g3), float)), vals, 1e300)
+    best_a = float(g3[int(np.argmin(v3))])
+    best_c = float(np.min(v3))
+    denom = float(v3[0] - 2.0 * v3[1] + v3[2])
+    if denom > 1e-15:
+        dx = 0.5 * (hi - lo) * 0.5 * float(v3[0] - v3[2]) / denom
+        cand = float(np.clip(g3[1] + dx, lo, hi))
+        c_cand = float(eval_vec(np.array([cand], dtype=np.float64))[0])
+        if math.isfinite(c_cand) and c_cand < best_c:
+            best_a, best_c = cand, c_cand
+    return best_a, best_c
 
 
 # --- the outer search --------------------------------------------------------------------------
@@ -1659,12 +1960,9 @@ def _fit_per_log_delay(p: _Problem, x_star: np.ndarray, free: list[int]
     def eval_pl(z: np.ndarray) -> tuple[float, float]:
         tm, tds, _, penalty = unpack_orth(z)
         if fit_a:
-            res_a = minimize_scalar(
-                lambda a: float(p.cost(p.solve_per_flight_delay(tds, tm, a, c_val))),
-                bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-4},
+            a_use, val = _minimize_a_vec(
+                lambda a_arr: p.cost(p.solve_per_flight_delay(tds, tm, a_arr, c_val))
             )
-            a_use = float(res_a.x)
-            val = float(res_a.fun)
         else:
             a_use = a_fixed
             val = float(p.cost(p.solve_per_flight_delay(tds, tm, a_use, c_val)))
@@ -1696,11 +1994,9 @@ def _fit_per_log_delay(p: _Problem, x_star: np.ndarray, free: list[int]
     tm_pl, tds, td_active, _ = unpack_orth(best_z)
     # Re-evaluate true unpenalized cost at clipped (tm_pl, tds)
     if fit_a:
-        res_a = minimize_scalar(
-            lambda a: float(p.cost(p.solve_per_flight_delay(tds, tm_pl, a, c_val))),
-            bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-4},
+        a_pl, pl_cost = _minimize_a_vec(
+            lambda a_arr: p.cost(p.solve_per_flight_delay(tds, tm_pl, a_arr, c_val))
         )
-        pl_cost, a_pl = float(res_a.fun), float(res_a.x)
     else:
         a_pl = a_fixed
         pl_cost = float(p.cost(p.solve_per_flight_delay(tds, tm_pl, a_pl, c_val)))

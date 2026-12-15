@@ -413,3 +413,174 @@ entries:
     mass_g: 7.9
     material: polycarbonate
     source_note: "Gemfan Flash 7040-3; C_T0/C_Q0 fitted from 7-inch 1300KV 6S static bench table"
+
+  # ── Expanded APC MR / E, T-Motor Carbon Propellers ──────────────────────────
+  - id: apc_7x4.5_mr
+    category: propeller
+    brand: APC
+    model: 7x4.5 MR
+    aliases: ["apc_7045_mr"]
+    tags: ["multicopter", "apc"]
+    diameter_in: 7.0
+    pitch_in: 4.5
+    blades: 2
+    ct0: 0.125
+    cq0: 0.0085
+    coeff_source: apc_static
+    mass_g: 6.8
+    material: glass_nylon
+    max_rpm: 21000
+    source_note: "APC Propellers static performance data (PER3_7x45MR.dat)"
+
+  - id: apc_14x5.5_mr
+    category: propeller
+    brand: APC
+    model: 14x5.5 MR
+    aliases: ["apc_1455_mr"]
+    tags: ["multicopter", "commercial", "apc"]
+    diameter_in: 14.0
+    pitch_in: 5.5
+    blades: 2
+    ct0: 0.105
+    cq0: 0.0058
+    coeff_source: apc_static
+    mass_g: 27.5
+    material: glass_nylon
+    max_rpm: 10700
+    source_note: "APC Propellers static performance data (PER3_14x55MR.dat)"
+
+  - id: apc_16x5.5_mr
+    category: propeller
+    brand: APC
+    model: 16x5.5 MR
+    aliases: ["apc_1655_mr"]
+    tags: ["multicopter", "commercial", "heavy_lift", "apc"]
+    diameter_in: 16.0
+    pitch_in: 5.5
+    blades: 2
+    ct0: 0.102
+    cq0: 0.0054
+    coeff_source: apc_static
+    mass_g: 41.0
+    material: glass_nylon
+    max_rpm: 9375
+    source_note: "APC Propellers static performance data (PER3_16x55MR.dat)"
+
+  - id: apc_8x6_e
+    category: propeller
+    brand: APC
+    model: 8x6 E
+    aliases: ["apc_8060_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 8.0
+    pitch_in: 6.0
+    blades: 2
+    ct0: 0.118
+    cq0: 0.0092
+    coeff_source: apc_static
+    mass_g: 10.5
+    material: glass_nylon
+    max_rpm: 19000
+    source_note: "APC Propellers Thin Electric static data (PER3_8x6E.dat)"
+
+  - id: apc_9x6_e
+    category: propeller
+    brand: APC
+    model: 9x6 E
+    aliases: ["apc_9060_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 9.0
+    pitch_in: 6.0
+    blades: 2
+    ct0: 0.116
+    cq0: 0.0086
+    coeff_source: apc_static
+    mass_g: 13.8
+    material: glass_nylon
+    max_rpm: 16600
+    source_note: "APC Propellers Thin Electric static data (PER3_9x6E.dat)"
+
+  - id: apc_12x8_e
+    category: propeller
+    brand: APC
+    model: 12x8 E
+    aliases: ["apc_1280_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 12.0
+    pitch_in: 8.0
+    blades: 2
+    ct0: 0.114
+    cq0: 0.0082
+    coeff_source: apc_static
+    mass_g: 28.0
+    material: glass_nylon
+    max_rpm: 12500
+    source_note: "APC Propellers Thin Electric static data (PER3_12x8E.dat)"
+
+  - id: apc_14x7_e
+    category: propeller
+    brand: APC
+    model: 14x7 E
+    aliases: ["apc_1470_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 14.0
+    pitch_in: 7.0
+    blades: 2
+    ct0: 0.112
+    cq0: 0.0074
+    coeff_source: apc_static
+    mass_g: 36.5
+    material: glass_nylon
+    max_rpm: 10700
+    source_note: "APC Propellers Thin Electric static data (PER3_14x7E.dat)"
+
+  - id: apc_16x8_e
+    category: propeller
+    brand: APC
+    model: 16x8 E
+    aliases: ["apc_1680_e"]
+    tags: ["fixed_wing", "vtol", "pusher", "apc"]
+    diameter_in: 16.0
+    pitch_in: 8.0
+    blades: 2
+    ct0: 0.110
+    cq0: 0.0071
+    coeff_source: apc_static
+    mass_g: 54.0
+    material: glass_nylon
+    max_rpm: 9375
+    source_note: "APC Propellers Thin Electric static data (PER3_16x8E.dat)"
+
+  - id: tmotor_p14x4.8_cf
+    category: propeller
+    brand: T-Motor
+    model: P14x4.8 Carbon
+    aliases: ["p14x4.8"]
+    tags: ["multicopter", "commercial", "carbon"]
+    diameter_in: 14.0
+    pitch_in: 4.8
+    blades: 2
+    ct0: 0.098
+    cq0: 0.0052
+    coeff_source: datasheet
+    mass_g: 18.0
+    material: carbon
+    max_rpm: 8500
+    source_note: "T-Motor P14x4.8 gloss carbon propeller specification"
+
+  - id: tmotor_g26x8.5_cf
+    category: propeller
+    brand: T-Motor
+    model: G26x8.5 Carbon
+    aliases: ["g26x8.5"]
+    tags: ["multicopter", "heavy_lift", "carbon"]
+    diameter_in: 26.0
+    pitch_in: 8.5
+    blades: 2
+    ct0: 0.092
+    cq0: 0.0048
+    coeff_source: datasheet
+    mass_g: 78.0
+    material: carbon
+    max_rpm: 5000
+    source_note: "T-Motor G26x8.5 heavy-lift carbon propeller specification"
