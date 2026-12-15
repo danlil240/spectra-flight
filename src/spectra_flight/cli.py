@@ -73,6 +73,7 @@ from spectra_flight.engine.model_file import (
     write_model_file,
 )
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log, build_context
+from spectra_flight.engine.preflight import PreflightError, assemble_preflight_model
 from spectra_flight.engine.replay import (
     MAX_S,
     SEGMENT_S,
@@ -585,6 +586,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cat_csv.add_argument("--id", dest="entry_id", help="custom bench_combo ID slug")
     cat_csv.add_argument("--out", type=Path, help="output YAML file (default: user catalog dir)")
+
+    pre = sub.add_parser(
+        "preflight",
+        help="assemble a pre-flight vehicle model YAML from hardware specs before first flight",
+    )
+    pre.add_argument("vehicle", type=Path, help="vehicle specification YAML file")
+    pre.add_argument("--out", type=Path, required=True, help="output model YAML file")
+    pre.add_argument("--mass-kg", type=float, default=None, help="override total mass in kg")
     return parser
 
 
@@ -1338,11 +1347,32 @@ def _catalog(args: argparse.Namespace) -> int:
     return EXIT_USAGE
 
 
+def _preflight(args: argparse.Namespace) -> int:
+    try:
+        vdata = load_vehicle_file(args.vehicle)
+        asm = assemble_preflight_model(vdata, mass_kg=args.mass_kg)
+        write_model_file(asm.model, args.out)
+    except (OSError, VehicleFileError, PreflightError, ModelFileError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+    _write(
+        f"Assembled pre-flight model {asm.model.vehicle} -> {args.out} "
+        f"(TWR {asm.twr:.2f}, hover throttle {asm.hover_throttle:.2f})"
+    )
+    for w in asm.warnings:
+        _write(f"  warning: {w}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
-                "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog}
+                "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog,
+                "preflight": _preflight}
     return commands.get(args.command, _analyze)(args)
 
 
