@@ -128,12 +128,15 @@ SINCE_VERSION_3 = {"speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)"}
 # Every coefficient of a fixed-wing model file (version 2 on): glide/drag polar, lift curve,
 # dynamic-pressure-scaled rotational dynamics, dimensionless aero derivatives, mass & inertia
 FW_COEFFICIENTS = (
-    "ld_max", "v_bg", "v_ms", "cd0", "induced_k", "oswald_e",
-    "cl_0", "cl_alpha",
-    "roll_ctrl_eff", "roll_damp",
+    "ld_max", "v_bg", "v_ms", "cd0", "induced_k", "oswald_e", "cd_beta",
+    "cl_0", "cl_alpha", "cl_q", "cl_de",
+    "cy_beta", "cy_p", "cy_r", "cy_dr",
+    "roll_ctrl_eff", "roll_damp", "roll_beta", "roll_yaw_rate", "roll_rudder",
     "pitch_ctrl_eff", "pitch_damp", "pitch_alpha",
-    "yaw_ctrl_eff", "yaw_damp",
-    "cl_da", "cl_p", "cm_de", "cm_q", "cm_alpha", "cn_dr", "cn_r",
+    "yaw_ctrl_eff", "yaw_damp", "yaw_beta", "yaw_roll_rate", "yaw_aileron",
+    "cl_beta", "cl_p", "cl_r", "cl_da", "cl_dr",
+    "cm_0", "cm_alpha", "cm_q", "cm_de",
+    "cn_beta", "cn_p", "cn_r", "cn_da", "cn_dr",
     "mass", "inertia_xx", "inertia_yy", "inertia_zz",
 )
 # Every coefficient of a VTOL model file (version 2 on): shared rigid-body (hover FRD frame),

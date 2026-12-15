@@ -262,6 +262,22 @@ class FixedWingDynamics:
     ctrl_eff: np.ndarray  # (3,) rad/s^2/Pa for [da, de, dr]
     damping_per_pa: np.ndarray  # (3,) m/(Pa*s^2) positive stabilizing [Lp, Mq, Nr]
     pitch_alpha: float  # rad/s^2/(Pa*rad)
+    wing_span_m: float = 1.80
+    mean_chord_m: float | None = None
+    cl_q: float = 0.0
+    cl_de: float = 0.0
+    cd_beta: float = 0.0
+    cm_0: float = 0.0
+    cy_beta: float = 0.0
+    cy_p: float = 0.0
+    cy_r: float = 0.0
+    cy_dr: float = 0.0
+    cl_beta: float = 0.0
+    cl_r: float = 0.0
+    cl_dr: float = 0.0
+    cn_beta: float = 0.0
+    cn_p: float = 0.0
+    cn_da: float = 0.0
 
     @classmethod
     def from_fw_physical(cls, phys: FWPhysical) -> FixedWingDynamics:
@@ -279,6 +295,104 @@ class FixedWingDynamics:
             ),
             damping_per_pa=np.array(phys.damping_per_pa, dtype=np.float64),
             pitch_alpha=0.0 if phys.pitch_alpha is None else float(phys.pitch_alpha),
+            wing_span_m=float(phys.wing_span_m),
+            mean_chord_m=float(phys.mean_chord_m),
+            cl_q=float(phys.cl_q),
+            cl_de=float(phys.cl_de),
+            cd_beta=float(phys.cd_beta),
+            cm_0=float(phys.cm_0),
+            cy_beta=float(phys.cy_beta),
+            cy_p=float(phys.cy_p),
+            cy_r=float(phys.cy_r),
+            cy_dr=float(phys.cy_dr),
+            cl_beta=float(phys.cl_beta),
+            cl_r=float(phys.cl_r),
+            cl_dr=float(phys.cl_dr),
+            cn_beta=float(phys.cn_beta),
+            cn_p=float(phys.cn_p),
+            cn_da=float(phys.cn_da),
+        )
+
+    @classmethod
+    def from_coefficients(
+        cls,
+        *,
+        mass_kg: float,
+        inertia: Sequence[float] | np.ndarray,
+        wing_area_m2: float,
+        wing_span_m: float,
+        mean_chord_m: float | None = None,
+        t_max_n: float = 15.0,
+        cl_0: float = 0.2,
+        cl_alpha: float = 4.5,
+        cl_q: float = 0.0,
+        cl_de: float = 0.0,
+        cd0: float = 0.04,
+        induced_k: float = 0.06,
+        cd_beta: float = 0.0,
+        cm_0: float = 0.0,
+        cm_alpha: float = -0.5,
+        cm_q: float = -8.0,
+        cm_de: float = -0.8,
+        cy_beta: float = 0.0,
+        cy_p: float = 0.0,
+        cy_r: float = 0.0,
+        cy_dr: float = 0.0,
+        cl_beta: float = 0.0,
+        cl_p: float = -0.4,
+        cl_r: float = 0.0,
+        cl_da: float = 0.15,
+        cl_dr: float = 0.0,
+        cn_beta: float = 0.0,
+        cn_p: float = 0.0,
+        cn_r: float = -0.15,
+        cn_da: float = 0.0,
+        cn_dr: float = -0.10,
+    ) -> FixedWingDynamics:
+        """Construct FixedWingDynamics directly from dimensionless 6-component derivatives."""
+        iner = np.asarray(inertia, dtype=np.float64)
+        s = float(wing_area_m2)
+        b = float(wing_span_m)
+        c = float(mean_chord_m) if mean_chord_m is not None else s / max(b, 1e-6)
+        ctrl_eff = np.array([
+            s * b * cl_da / iner[0],
+            s * c * cm_de / iner[1],
+            s * b * cn_dr / iner[2],
+        ], dtype=np.float64)
+        damping_per_pa = np.array([
+            -s * b * b * cl_p / (2.0 * iner[0]),
+            -s * c * c * cm_q / (2.0 * iner[1]),
+            -s * b * b * cn_r / (2.0 * iner[2]),
+        ], dtype=np.float64)
+        pitch_alpha = s * c * cm_alpha / iner[1]
+        return cls(
+            mass_kg=float(mass_kg),
+            inertia=iner,
+            wing_area_m2=s,
+            cl_0=float(cl_0),
+            cl_alpha=float(cl_alpha),
+            cd0=float(cd0),
+            induced_k=float(induced_k),
+            t_max_n=float(t_max_n),
+            ctrl_eff=ctrl_eff,
+            damping_per_pa=damping_per_pa,
+            pitch_alpha=float(pitch_alpha),
+            wing_span_m=b,
+            mean_chord_m=c,
+            cl_q=float(cl_q),
+            cl_de=float(cl_de),
+            cd_beta=float(cd_beta),
+            cm_0=float(cm_0),
+            cy_beta=float(cy_beta),
+            cy_p=float(cy_p),
+            cy_r=float(cy_r),
+            cy_dr=float(cy_dr),
+            cl_beta=float(cl_beta),
+            cl_r=float(cl_r),
+            cl_dr=float(cl_dr),
+            cn_beta=float(cn_beta),
+            cn_p=float(cn_p),
+            cn_da=float(cn_da),
         )
 
     @property
@@ -303,25 +417,49 @@ class FixedWingDynamics:
         thr = float(np.clip(u[3], 0.0, 1.0))
 
         v_mag = float(np.linalg.norm(v_air))
+        v_safe = max(v_mag, 1.0)
         qbar = 0.5 * max(float(rho), 0.1) * v_mag * v_mag
         alpha = math.atan2(float(v_air[2]), max(float(v_air[0]), 0.5))
+        beta = (
+            math.asin(min(max(float(v_air[1]) / v_safe, -1.0), 1.0))
+            if v_mag > 0.5
+            else 0.0
+        )
+        b = float(self.wing_span_m)
+        c = (
+            float(self.mean_chord_m)
+            if self.mean_chord_m is not None
+            else self.wing_area_m2 / max(b, 1e-6)
+        )
+        p_hat = float(omega[0]) * b / (2.0 * v_safe)
+        q_hat = float(omega[1]) * c / (2.0 * v_safe)
+        r_hat = float(omega[2]) * b / (2.0 * v_safe)
 
-        cl = self.cl_0 + self.cl_alpha * alpha
-        cd = self.cd0 + self.induced_k * cl * cl
+        cl = self.cl_0 + self.cl_alpha * alpha + self.cl_q * q_hat + self.cl_de * de
+        cd = self.cd0 + self.induced_k * cl * cl + self.cd_beta * beta * beta
+        cy = self.cy_beta * beta + self.cy_p * p_hat + self.cy_r * r_hat + self.cy_dr * dr
         lift = qbar * self.wing_area_m2 * cl
         drag = qbar * self.wing_area_m2 * cd
+        side = qbar * self.wing_area_m2 * cy
         thrust = self.t_max_n * thr
 
         ca, sa = math.cos(alpha), math.sin(alpha)
-        f_body = np.array([thrust - drag * ca + lift * sa, 0.0, -drag * sa - lift * ca])
+        f_body = np.array([thrust - drag * ca + lift * sa, side, -drag * sa - lift * ca])
 
-        v_safe = max(v_mag, 1.0)
         alpha_dot_aero = qbar * (
             self.ctrl_eff * np.array([da, de, dr], dtype=np.float64)
             - (self.damping_per_pa / v_safe) * omega
             + np.array([0.0, self.pitch_alpha * alpha, 0.0], dtype=np.float64)
         )
-        tau_aero = self.inertia * alpha_dot_aero
+        tau_ext = qbar * self.wing_area_m2 * np.array(
+            [
+                b * (self.cl_beta * beta + self.cl_r * r_hat + self.cl_dr * dr),
+                c * self.cm_0,
+                b * (self.cn_beta * beta + self.cn_p * p_hat + self.cn_da * da),
+            ],
+            dtype=np.float64,
+        )
+        tau_aero = self.inertia * alpha_dot_aero + tau_ext
         return f_body, tau_aero
 
     def derivatives(
@@ -617,8 +755,17 @@ def check_matlab_consistency(model: ModelFile, mass_kg: float | None = None) -> 
     elif isinstance(dyn, FixedWingDynamics):
         if "- (p.aero.damping_per_pa(:) / V_safe) .* omega" not in dyn_m:
             mismatches.append("fixed-wing MATLAB dynamics missing negative damping sign")
-        got_m = _extract_scalar("p.mass")
-        if got_m is None or not math.isclose(got_m, dyn.mass_kg, rel_tol=1e-4):
-            mismatches.append(f"p.mass: matlab={got_m} vs unified={dyn.mass_kg}")
+        fw_checks = [
+            ("p.mass", dyn.mass_kg),
+            ("p.aero.cl_beta", dyn.cl_beta),
+            ("p.aero.cn_beta", dyn.cn_beta),
+            ("p.aero.cy_beta", dyn.cy_beta),
+            ("p.aero.cm_0", dyn.cm_0),
+            ("p.aero.cd_beta", dyn.cd_beta),
+        ]
+        for key, expected in fw_checks:
+            got = _extract_scalar(key)
+            if got is None or not math.isclose(got, expected, rel_tol=1e-4, abs_tol=1e-6):
+                mismatches.append(f"{key}: matlab={got} vs unified={expected}")
 
     return ConsistencyReport(ok=len(mismatches) == 0, mismatches=mismatches)

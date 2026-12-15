@@ -303,6 +303,21 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
             "static pitch stability M_alpha",
             f"pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) is hardcoded in SIH",
         ))
+    ext_active = [
+        f"{name}={val:.4g}"
+        for name, val in (
+            ("cl_q", p.cl_q), ("cl_de", p.cl_de), ("cd_beta", p.cd_beta), ("cm_0", p.cm_0),
+            ("cy_beta", p.cy_beta), ("cy_p", p.cy_p), ("cy_r", p.cy_r), ("cy_dr", p.cy_dr),
+            ("cl_beta", p.cl_beta), ("cl_r", p.cl_r), ("cl_dr", p.cl_dr),
+            ("cn_beta", p.cn_beta), ("cn_p", p.cn_p), ("cn_da", p.cn_da),
+        )
+        if abs(val) > 0.0
+    ]
+    if ext_active:
+        dropped.append(Note(
+            "extended lateral/cross derivatives",
+            f"PX4 SIH uses fixed lookup tables; not parameterized: {', '.join(ext_active)}",
+        ))
 
     name = options.name or model.vehicle
     lines = [
