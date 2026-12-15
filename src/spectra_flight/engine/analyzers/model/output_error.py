@@ -40,6 +40,7 @@ class OutputErrorConfig:
     max_segments: int = 24
     include_coupling: bool = False
     include_asymmetric_lag: bool = False
+    use_fit_priors: bool = False
     loss: str = "linear"  # "linear" | "soft_l1" | "huber"
     max_nfev: int = 80
 
@@ -80,12 +81,25 @@ def _build_segments(
     flights: Sequence[tuple[ModelSamples, RotorGeometry]],
     v_refs: Sequence[float | None],
     cfg: OutputErrorConfig,
+    flight_weights: Sequence[Mapping[str, float]] = (),
 ) -> list[_Segment]:
-    """Slice dynamic flights into top-excited multiple-shooting segments with motor preroll."""
+    """Slice dynamic flights into top-excited multiple-shooting segments with motor preroll.
+
+    When `flight_weights` is present from a multi-flight Level-1 fit, flights whose roll and
+    pitch weights are both zero are skipped so quiet/closed-loop hover logs do not pollute
+    rotational shooting segments.
+    """
     candidates: list[_Segment] = []
+    has_active_rp = any(
+        (w.get("x", 0.0) > 0.0 or w.get("y", 0.0) > 0.0) for w in flight_weights
+    )
     for fi, (s, g) in enumerate(flights):
         if not s.dynamic or len(s.t) < 20:
             continue
+        if has_active_rp and fi < len(flight_weights):
+            fw = flight_weights[fi]
+            if fw.get("x", 0.0) <= 0.0 and fw.get("y", 0.0) <= 0.0:
+                continue
         mix_rot = np.vstack([-g.y, g.x, g.spin])
         v_ref = v_refs[fi] if fi < len(v_refs) else None
         if v_ref is None and s.voltage is not None and len(s.voltage):
@@ -226,8 +240,31 @@ def refine_output_error(
     """Refine rotational and motor parameters by minimizing integrated angular-rate trajectory
     error over multiple-shooting segments, optionally regularized by physical priors."""
     cfg = config or OutputErrorConfig()
-    segments = _build_segments(flights, initial_fit.v_ref, cfg)
+    segments = _build_segments(flights, initial_fit.v_ref, cfg, initial_fit.flight_weights)
     prior_map = dict(priors or {})
+    if cfg.use_fit_priors:
+        # Automatically anchor well-identified Level-1 effectiveness & lag using bootstrap SEs
+        # so trajectory integration refines damping/speed/lag without attenuating effectiveness.
+        for k, min_rel in (
+            ("eff_x", 0.08),
+            ("eff_y", 0.08),
+            ("eff_z", 0.12),
+            ("tau_d", 0.0),
+            ("tau_m", 0.0),
+        ):
+            if k in prior_map:
+                continue
+            v = float(initial_fit.values.get(k, math.nan))
+            lo, hi = initial_fit.intervals.get(k, (math.nan, math.nan))
+            if not math.isfinite(v):
+                continue
+            se = (
+                (hi - lo) / (2.0 * 1.645)
+                if (math.isfinite(lo) and math.isfinite(hi) and hi > lo)
+                else 0.0
+            )
+            floor = 0.008 if k in ("tau_d", "tau_m") else max(min_rel * abs(v), 1e-3)
+            prior_map[k] = (v, max(se, floor))
 
     vals0 = dict(initial_fit.values)
     trims0 = [

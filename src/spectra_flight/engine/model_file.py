@@ -123,6 +123,10 @@ COEFFICIENTS = (
     "eff_z", "damp_x", "damp_y", "damp_z", "speed_x", "speed_y", "mu_z", "mass", "inertia_xx",
     "inertia_yy", "inertia_zz", "torque_to_thrust", "bcoef_x", "bcoef_y", "mcoef",
 )
+# Optional multicopter / VTOL coefficients supported in version 3 (omitted when absent)
+OPTIONAL_COEFFICIENTS = (
+    "tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
+)
 # The coefficients an older file does not have (a multicopter's and a VTOL's) -> their unit
 SINCE_VERSION_3 = {"speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)"}
 # Every coefficient of a fixed-wing model file (version 2 on): glide/drag polar, lift curve,
@@ -600,12 +604,16 @@ def _parse(data: Any, where: str) -> ModelFile:
                                    "hold it; fit the logs again")
                  for name, unit in SINCE_VERSION_3.items() if name in expected_coeffs}
         expected_coeffs = tuple(name for name in expected_coeffs if name not in older)
+    optional_coeffs = (
+        OPTIONAL_COEFFICIENTS if version >= 3 and model_type in ("multicopter", "vtol") else ()
+    )
     names = [str(name) for name in coefficients]
     for name in expected_coeffs:
         if name not in names:
             raise ModelFileError(f"{where}: coefficients.{name} is missing")
+    allowed_coeffs = (*expected_coeffs, *optional_coeffs)
     for name in names:
-        if name not in expected_coeffs:
+        if name not in allowed_coeffs:
             raise ModelFileError(f"{where}: coefficients.{name} is not a coefficient of "
                                  f"{model_type} version {version}")
     not_modelled = data["not_modelled"]
