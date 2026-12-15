@@ -1,0 +1,47 @@
+name: Regression Benchmark
+
+on:
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Comma-separated synthetic seeds"
+        required: false
+        default: "1,2,3,4,5,6,7,8"
+      bootstrap:
+        description: "Bootstrap resamples per synthetic fit"
+        required: false
+        default: "60"
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package
+        run: pip install -e .
+      - name: Run synthetic ground-truth regression benchmark
+        run: |
+          SEEDS="${{ github.event.inputs.seeds || '1,2,3,4,5,6,7,8' }}"
+          BOOT="${{ github.event.inputs.bootstrap || '60' }}"
+          python scripts/benchmark_regression.py \
+            --suites synthetic \
+            --seeds "$SEEDS" \
+            --bootstrap "$BOOT" \
+            --out benchmark-result.json \
+            --markdown benchmark-summary.md
+          cat benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-benchmark-${{ github.sha }}
+          path: |
+            benchmark-result.json
+            benchmark-summary.md

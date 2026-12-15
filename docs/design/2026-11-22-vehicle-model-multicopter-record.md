@@ -658,8 +658,7 @@ Open:
 - **The fit takes longer.** On the i9-12900K `analyze`'s model job goes from 3.0 to 4.4 s on the
   slowest public log (`34d336ff`), from 2.6 to 2.6 on `model-changed`, 1.7 to 2.8 on `gz-model-2`
   and 0.34 to 0.95 on `fe53b4ce`. The `model` command goes from 27 to 48 s, 6.4 to 6.7, 10 to 15.5
-  and 1.1 to 1.9. The 5 s budget no longer holds (Daniel, 2026-12-14: time is not an issue), and
-  the test allows 10 s. The evidence is read at the optimum of the fit without the moments, and
+  and 1.1 to 1.9. The 5 s budget no longer holds (Daniel, 2026-12-14: time is not an issue). The evidence is read at the optimum of the fit without the moments, and
   the next search starts from there with the full simplex: a fifth of it stayed at kinks of the
   cost.
 - **The delay is flatter than its interval says.** On the four logs together the cost changes by
@@ -678,6 +677,32 @@ Open:
   into.
 - **Not explained:** the missing lag in the joint fit. The quiet logs 63 and 66 ask for 57 to
   82 ms of pure delay and pull the shared time constants.
+
+## `analyze` fits the whole flight (2026-12-14)
+
+`analyze` fitted at most 240 s of a flight, the windows with the most motor activity, at 100 Hz, to
+stay in 5 s. Daniel: an analysis is run once in a while, so accuracy comes before time, and the
+user may choose. Measured against the truth, RMS error of the value and how many intervals hold it:
+
+| | 100 Hz, 240 s (now `--fit fast`) | 250 Hz, 240 s | 250 Hz, all (now the default) |
+|---|---|---|---|
+| Roll damping, 24 synthetic flights | 4.0 %, 13 | 2.9 %, 21 | 1.5 %, 22 |
+| Pitch damping, the same | 6.5 %, 12 | 4.4 %, 22 | 1.7 %, 18 |
+| Yaw effectiveness, 31 SIH runs | 15.4 %, 24 | 15.5 %, 25 | 0.8 %, 24 |
+| Yaw damping, the same | 29 %, 26 | 30 %, 27 | 2.4 %, 27 |
+| Delay plus lag, the same | 9.4 %, 6 | 7.9 %, 6 | 7.5 %, 5 |
+| Roll damping (median error) | 7.8 %, 23 | 6.9 %, 26 | 6.1 %, 25 |
+| Pitch damping (median error) | 5.6 %, 27 | 5.4 %, 21 | 4.8 %, 21 |
+
+- The rate corrects the low damping on the synthetic flights. The data corrects yaw: on long SIH
+  flights the 240 s chosen can miss the yaw manoeuvres.
+- **The cost:** pitch damping's intervals hold the truth less often on SIH (27 to 21 of 31). They get
+  narrower, and the error that all the data shares stays. The delay and lag are 5 % long there and
+  their intervals rarely hold the truth, at every setting. Not looked into.
+- **Time of the fit alone**, on the i9-12900K: 45 s on the slowest public log (`34d336ff`, 892 s usable, 8 rotors)
+  against 4.1, about linear in the seconds fitted. Under 2 s on the others.
+- The SIH runs were fitted without their vehicle files, so roll and pitch effectiveness, which scale
+  with the arm, were not compared.
 
 ## Other rulings (Task 8)
 

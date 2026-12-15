@@ -113,6 +113,25 @@ BOOTSTRAP = 200  # resamples
 A_MIN_SPAN = 0.4  # summed command span per rotor needed to fit the thrust curve's a
 V_MIN_SPAN = 0.02  # voltage span, a fraction of V_ref, needed to fit c
 LAG_SPLIT_MS = 10.0  # tau_d and tau_m are split when both intervals are narrower than this
+# Multi-flight per-channel excitation gating: exclude a flight from channel c when its single-flight
+# explained acceleration variance is below this share of the best flight's (when the best flight
+# explains the axis). A closed-loop unexcited flight can have high spurious R^2 from feedback noise
+# while having tiny explained signal power, so gating on explained power prevents feedback bias.
+EXCITATION_MIN_POWER_RATIO = 0.10
+EXCITATION_MIN_RATE_VAR_RATIO = 0.08
+EXCITATION_MIN_BEST_R2 = 0.15
+# Shared tau_m with per-log transport delay tau_d_j: adopted over shared tau_d only when the
+# objective improves past both this floor and a BIC penalty, and delays spread by at least 5 ms.
+PER_LOG_DELAY_MIN_DELTA_COST = 0.04
+PER_LOG_DELAY_MIN_SPREAD_S = 0.005
+PER_LOG_DELAY_NOTE = (
+    "transport delay varies across flights; per-flight delays were fitted with a shared motor lag"
+)
+# Constant-total-lag ridge separability check: moving 5 ms between tau_d and tau_m must raise the
+# objective by at least these amounts for lag_split to be reported as resolved.
+LAG_SPLIT_RIDGE_SHIFT_S = 0.005
+LAG_SPLIT_MIN_RIDGE_COST = 0.008
+LAG_SPLIT_MIN_RIDGE_INFO = 10.0
 SPAN_PERCENTILES = (1.0, 99.0)  # what "spans" means for the command and the voltage
 MIN_STRETCH_S = 1.0  # shorter stretches are left out (their filters would only be edges)
 FIT_RATE_HZ = 250.0  # a log k times as fast or more (1 % jitter) is fitted at 1/k of its rate
@@ -120,11 +139,16 @@ INTERVAL_PERCENTILES = (5.0, 95.0)
 MATCH_DERIVATIVE_FILTER = True  # False: the prediction skips the IMU_DGYRO_CUTOFF filter
 INSTRUMENTS = True  # False: ordinary least squares on every axis, closed-loop bias and all
 IV_DELAYS_S = (0.1, 0.15, 0.2)  # s, the rate setpoint's delays the instruments are taken at
-# an axis's first-stage F (Cragg-Donald on the band's effective samples) below this falls back
-# to least squares: an order above the usual weak-instrument critical values (10 to 20 for two
-# regressors and six instruments), as the effective sample count is approximate; on the public
-# logs F 23 and 43 gave fits worse than none (R^2 below 0), 561 a sound one
-IV_MIN_F = 100.0
+# Instrument strength gate (two endogenous regressors, six rate-setpoint instruments):
+# - IV_MIN_F = 20 exceeds the Stock-Yogo 5% maximal relative-bias critical value (~15.7), so
+#   well-excited short flights (45-60 s, F ~ 45-95, rho^2 ~ 0.4-0.5) use IV instead of biased OLS.
+# - IV_MIN_RHO2 = 0.10 prevents long gentle flights (e.g. 15 min with rho^2 ~ 0.02-0.035) from
+#   crossing IV_MIN_F purely through a large effective sample count n_eff.
+IV_MIN_F = 20.0
+IV_MIN_RHO2 = 0.10
+# Short flights with fewer than this many bootstrap blocks apply a finite-block Student-t / DOF
+# calibration factor to percentile intervals so 90% coverage stays calibrated at 45-60 s.
+_FINITE_BLOCK_THRESHOLD = 40
 # m/s: the body velocity's RMS about each flight's mean needed to fit the speed stability (the
 # synthetic hover 0.01, its doublets 0.2, the public logs that show the moment 0.24 to 1.2)
 SPEED_MIN_M_S = 0.1
@@ -206,6 +230,20 @@ class ModelFit:
     # coefficient -> AT_BOUND: pinned at a bound in the fit and every resample (no cap on the
     # grade, unlike a note: the interval is right, it is the bound that holds it)
     at_bound: dict[str, str] = field(default_factory=dict)
+    # per-flight transport delays (s) when evidence supports G_j(s) = exp(-tau_d_j s)/(tau_m s + 1)
+    # over a single shared tau_d; None when a single shared tau_d was used
+    tau_d_per_flight: list[float] | None = None
+    # per-flight, per-channel weights used in the fit (empty or all-1.0 for single-flight fits)
+    flight_weights: list[dict[str, float]] = field(default_factory=list)
+    # structured motor-lag diagnostics (ridge separability, per-log delay comparison, etc.)
+    lag_diagnostics: dict[str, object] = field(default_factory=dict)
+    # joint block-bootstrap parameter draws (each array length `bootstrap`) for correlation /
+    # observability analysis; empty when bootstrap == 0
+    bootstrap_draws: dict[str, np.ndarray] = field(default_factory=dict)
+    # optional asymmetric motor spin-up / spin-down time constants (s); None when symmetric
+    tau_m_up: float | None = None
+    tau_m_down: float | None = None
+    motor_asymmetric: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -272,11 +310,67 @@ def _lag(x: np.ndarray, t: np.ndarray, tau_m: float) -> np.ndarray:
     return y
 
 
+def _lag_asymmetric(x: np.ndarray, t: np.ndarray, tau_up: float,
+                    tau_down: float | None = None) -> np.ndarray:
+    """Exact per-step asymmetric motor lag:
+        u_bar_dot = (u - u_bar) / tau_up   when u > u_bar
+        u_bar_dot = (u - u_bar) / tau_down otherwise
+    Falls back to `_lag` bit-for-bit when `tau_down is None` or equal to `tau_up`."""
+    if tau_down is None or abs(float(tau_down) - float(tau_up)) <= 1e-9:
+        return _lag(x, t, tau_up)
+    n = len(x)
+    y = np.empty_like(x)
+    y[0] = x[0]
+    if n <= 1:
+        return y
+    dt = np.diff(t)
+    t_up = float(tau_up)
+    t_dn = float(tau_down)
+    even = float(np.ptp(dt)) <= 1e-9 * float(dt[0])
+    if even:
+        dt0 = float(dt[0])
+        e_up0 = math.exp(-dt0 / t_up) if t_up > 0.0 and dt0 / t_up <= _NO_LAG else 0.0
+        e_dn0 = math.exp(-dt0 / t_dn) if t_dn > 0.0 and dt0 / t_dn <= _NO_LAG else 0.0
+        o_up0 = 1.0 - e_up0
+        o_dn0 = 1.0 - e_dn0
+        for col in range(x.shape[1]):
+            xs = x[:, col].tolist()
+            out = [0.0] * n
+            yk = xs[0]
+            out[0] = yk
+            for k in range(1, n):
+                xk = xs[k - 1]
+                if xk > yk:
+                    yk = e_up0 * yk + o_up0 * xk
+                else:
+                    yk = e_dn0 * yk + o_dn0 * xk
+                out[k] = yk
+            y[:, col] = out
+        return y
+    r_up = dt / t_up if t_up > 0.0 else np.full(n - 1, np.inf)
+    r_dn = dt / t_dn if t_dn > 0.0 else np.full(n - 1, np.inf)
+    e_up = np.where(r_up > _NO_LAG, 0.0, np.exp(-np.minimum(r_up, _NO_LAG))).tolist()
+    e_dn = np.where(r_dn > _NO_LAG, 0.0, np.exp(-np.minimum(r_dn, _NO_LAG))).tolist()
+    for col in range(x.shape[1]):
+        xs = x[:, col].tolist()
+        out = [0.0] * n
+        yk = xs[0]
+        out[0] = yk
+        for k in range(1, n):
+            xk = xs[k - 1]
+            ek = e_up[k - 1] if xk > yk else e_dn[k - 1]
+            yk = ek * yk + (1.0 - ek) * xk
+            out[k] = yk
+        y[:, col] = out
+    return y
+
+
 def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: float,
-                      tau_m: float) -> np.ndarray:
+                      tau_m: float, tau_m_down: float | None = None) -> np.ndarray:
     """(n, N) effective commands ub: each rotor's command u delayed tau_d (linear interpolation
-    in time), then lagged tau_m (exact per step, the delayed command held over the step);
-    restarting at each stretch from its first command at rest."""
+    in time), then lagged tau_m (or asymmetric tau_m up / tau_m_down down, exact per step, the
+    delayed command held over the step); restarting at each stretch from its first command at
+    rest."""
     u = np.asarray(u, dtype=np.float64)
     t = np.asarray(t, dtype=np.float64)
     out = np.empty_like(u)
@@ -288,7 +382,7 @@ def effective_command(u: np.ndarray, t: np.ndarray, stretch: np.ndarray, tau_d: 
                 x[:, i] = np.interp(ts - tau_d, ts, us[:, i])
         else:
             x = us
-        out[i0:i1] = _lag(x, ts, tau_m)
+        out[i0:i1] = _lag_asymmetric(x, ts, tau_m, tau_m_down)
     return out
 
 
@@ -378,6 +472,12 @@ class _Flight:
         self.w = measured(np.ascontiguousarray(s.w.T), dgyro_log)
         # the body rates through the band alone, what the prediction's drive integrates to
         self.w_band = measured(np.ascontiguousarray(s.w.T)) if self.dynamic else None
+        # rigid-body Euler cross-products (qr, pr, pq) computed before linear filtering
+        w_cross_raw = np.stack(
+            [s.w[:, 1] * s.w[:, 2], s.w[:, 0] * s.w[:, 2], s.w[:, 0] * s.w[:, 1]]
+        )
+        self.w_cross = measured(w_cross_raw, dgyro_log)
+        self.w_cross_band = measured(w_cross_raw) if self.dynamic else None
         # each axis's body velocity (roll: y, pitch: x, yaw: none), filtered as the rates are
         self.has_velocity = s.v_xy is not None
         self.v = self.v_band = np.zeros((3, self.n))
@@ -438,19 +538,21 @@ class _Flight:
     def _block_sums(self, rows: np.ndarray) -> np.ndarray:
         return np.add.reduceat(rows, self.starts, axis=1).T
 
-    def commands(self, tau_d: float, tau_m: float, c: float) -> tuple[np.ndarray, np.ndarray]:
+    def commands(self, tau_d: float, tau_m: float, c: float,
+                 tau_m_down: float | None = None) -> tuple[np.ndarray, np.ndarray]:
         """The effective commands ub (n, N), and the unfiltered (8, n) sums of the linear and
         the square ones times (V/V_ref)^c: A0 B0 A1 A2 A3 B1 B2 B3."""
-        ub = effective_command(self.u, self.t, self.stretch, tau_d, tau_m)
+        ub = effective_command(self.u, self.t, self.stretch, tau_d, tau_m, tau_m_down)
         rows = self._spread @ np.concatenate([ub, ub * ub], axis=1).T
         if self.v_ratio is not None and c != 0.0:
             rows *= np.exp(c * self._log_v)
         return ub, rows
 
-    def filtered(self, tau_d: float, tau_m: float, c: float) -> tuple[np.ndarray, np.ndarray]:
+    def filtered(self, tau_d: float, tau_m: float, c: float,
+                 tau_m_down: float | None = None) -> tuple[np.ndarray, np.ndarray]:
         """(4, n) filtered sums of the linear and the square effective commands (A, B), times
         (V/V_ref)^c: rows the specific force's sum, then the roll, pitch and yaw torques."""
-        _, rows = self.commands(tau_d, tau_m, c)
+        _, rows = self.commands(tau_d, tau_m, c, tau_m_down)
         rows[:2] = _causal(self.accel, rows[:2], self.pieces)
         if self.dynamic:
             rows[2:] = _causal(self.dgyro, rows[2:], self.pieces)
@@ -460,9 +562,10 @@ class _Flight:
             rows[2:] = 0.0
         return rows[[0, 2, 3, 4]], rows[[1, 5, 6, 7]]
 
-    def parts(self, tau_d: float, tau_m: float, c: float) -> np.ndarray:
+    def parts(self, tau_d: float, tau_m: float, c: float,
+              tau_m_down: float | None = None) -> np.ndarray:
         """(B, _NPART) block sums of the products that vary with (tau_d, tau_m, c)."""
-        a, b = self.filtered(tau_d, tau_m, c)
+        a, b = self.filtered(tau_d, tau_m, c, tau_m_down)
         buf = self._buf
         k = 0
         for x, y in ((a[0], a[0]), (a[0], b[0]), (b[0], b[0]), (a[0], self.w_z),
@@ -511,13 +614,16 @@ def _combine(parts: np.ndarray, a) -> np.ndarray:
     return np.stack(np.broadcast_arrays(*cols), axis=-1)
 
 
-def _axis_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int
-               ) -> dict[str, np.ndarray]:
+def _axis_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int,
+               weights: Sequence[float] | None = None) -> dict[str, np.ndarray]:
     """One axis's products summed over the flights with the per-flight means taken out (the
     trims): of r the torque regressor, w the rate, v the body velocity and y the measured."""
     jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
     out = dict.fromkeys(("rr", "rw", "ww", "ry", "wy", "yy", "rv", "wv", "vv", "vy"), 0.0)
-    for i in flights:
+    for idx, i in enumerate(flights):
+        wi = 1.0 if weights is None else float(weights[idx])
+        if wi == 0.0:
+            continue
         rr, rw, r, ry, rv = (var[i][..., jv + j] for j in range(_VR))
         ww, w, wy, y, yy, vv, v, wv, vy = (fix[i][..., jf + j] for j in range(_FR))
         nf = fix[i][..., 4]
@@ -525,7 +631,7 @@ def _axis_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int],
                                  ("ry", ry, r, y), ("wy", wy, w, y), ("yy", yy, y, y),
                                  ("rv", rv, r, v), ("wv", wv, w, v), ("vv", vv, v, v),
                                  ("vy", vy, v, y)):
-            out[key] = out[key] + total - p * q / nf
+            out[key] = out[key] + wi * (total - p * q / nf)
     return out
 
 
@@ -539,26 +645,31 @@ def _without_velocity(m: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 
 
 def _iv_sums(var: list[np.ndarray], fix: list[np.ndarray], flights: list[int], axis: int,
-             k: int, speed: bool = False) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+             k: int, speed: bool = False,
+             weights: Sequence[float] | None = None
+             ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """One axis's instrument sums with the per-flight means taken out (the trims), and with
     `speed` the body velocity partialled out: Z'Z (..., k, k), Z'X (..., k, 2) for X = (torque
     regressor, rate), Z'y (..., k)."""
     jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
     vb, fb = _VZ + 3 * _VR + k * axis, _FZ + 3 * _FR + (k * k + 4 * k) * axis
     zz = zx = zy = zv = 0.0
-    for i in flights:
+    for idx, i in enumerate(flights):
+        wi = 1.0 if weights is None else float(weights[idx])
+        if wi == 0.0:
+            continue
         v, f = var[i], fix[i]
         nf = f[..., 4][..., None]
         r, w, y = v[..., jv + 2][..., None], f[..., jf + 1][..., None], f[..., jf + 3][..., None]
         z, z_w, z_y, z_v = (f[..., fb + k * k + j * k:fb + k * k + (j + 1) * k] for j in range(4))
-        zz = zz + (f[..., fb:fb + k * k].reshape(*f.shape[:-1], k, k)
-                   - z[..., :, None] * z[..., None, :] / nf[..., None])
+        zz = zz + wi * (f[..., fb:fb + k * k].reshape(*f.shape[:-1], k, k)
+                        - z[..., :, None] * z[..., None, :] / nf[..., None])
         zr = v[..., vb:vb + k] - z * r / nf
-        zx = zx + np.stack(np.broadcast_arrays(zr, z_w - z * w / nf), axis=-1)
-        zy = zy + z_y - z * y / nf
-        zv = zv + z_v - z * f[..., jf + 6][..., None] / nf
+        zx = zx + wi * np.stack(np.broadcast_arrays(zr, z_w - z * w / nf), axis=-1)
+        zy = zy + wi * (z_y - z * y / nf)
+        zv = zv + wi * (z_v - z * f[..., jf + 6][..., None] / nf)
     if speed:
-        m = _axis_sums(var, fix, flights, axis)
+        m = _axis_sums(var, fix, flights, axis, weights)
         scaled = zv / m["vv"][..., None]
         zz = zz - scaled[..., :, None] * zv[..., None, :]
         xv = np.stack(np.broadcast_arrays(m["rv"], m["wv"]), axis=-1)
@@ -595,7 +706,8 @@ def _two_stage(zz: np.ndarray, zx: np.ndarray, zy: np.ndarray
 
 def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
            iv: Sequence[bool] = (False, False, False), k: int = 0,
-           speed: Sequence[bool] = (False, False, False)) -> dict:
+           speed: Sequence[bool] = (False, False, False),
+           flight_weights: Sequence[Mapping[str, float]] | None = None) -> dict:
     """The inner solve from per-flight sums (leading dimensions broadcast: resamples, stencil
     points): coefficients, residual and total sums of squares, trims. Each rotational axis is
     least squares, or with iv[axis] two-stage least squares on its k instruments; then `q_ch`
@@ -603,15 +715,17 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
     minimise q_ch / ssr_ch on that channel (_Problem.cost). speed[axis]: with its body velocity
     as a further regressor (and its own instrument), else that coefficient is 0."""
     out: dict = {}
+    wz = [1.0 if flight_weights is None else float(flight_weights[i]["z"])
+          for i in range(len(var))]
     # f_z = th R0 + mz w_z, th = -thrust per kg, mz = -mu_z
-    a00 = sum(v[..., 0] for v in var)
-    a01 = sum(v[..., 1] for v in var)
-    a11 = sum(f[..., 0] for f in fix)
-    h0 = sum(v[..., 2] for v in var)
-    h1 = sum(f[..., 1] for f in fix)
-    yy = sum(f[..., 2] for f in fix)
-    n = sum(f[..., 4] for f in fix)
-    sy = sum(f[..., 3] for f in fix)
+    a00 = sum(w * v[..., 0] for w, v in zip(wz, var, strict=True))
+    a01 = sum(w * v[..., 1] for w, v in zip(wz, var, strict=True))
+    a11 = sum(w * f[..., 0] for w, f in zip(wz, fix, strict=True))
+    h0 = sum(w * v[..., 2] for w, v in zip(wz, var, strict=True))
+    h1 = sum(w * f[..., 1] for w, f in zip(wz, fix, strict=True))
+    yy = sum(w * f[..., 2] for w, f in zip(wz, fix, strict=True))
+    n = sum(w * f[..., 4] for w, f in zip(wz, fix, strict=True))
+    sy = sum(w * f[..., 3] for w, f in zip(wz, fix, strict=True))
     with np.errstate(divide="ignore", invalid="ignore"):
         det = a00 * a11 - a01 * a01
         b0 = (h0 * a11 - h1 * a01) / det
@@ -626,12 +740,16 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
     for axis, ch in enumerate(CHANNELS[1:]):
         jv, jf = _VZ + _VR * axis, _FZ + _FR * axis
         name = "xyz"[axis]
+        w_ax = ([1.0] * len(flights) if flight_weights is None
+                else [float(flight_weights[i][ch]) for i in flights])
+        if not any(w > 0.0 for w in w_ax):
+            w_ax = [1.0] * len(flights)
         with np.errstate(divide="ignore", invalid="ignore"):
-            whole = _axis_sums(var, fix, flights, axis)
+            whole = _axis_sums(var, fix, flights, axis, w_ax)
             m = _without_velocity(whole) if speed[axis] else whole
             if iv[axis]:
                 beta, out[f"q_{ch}"] = _two_stage(
-                    *_iv_sums(var, fix, flights, axis, k, speed[axis]))
+                    *_iv_sums(var, fix, flights, axis, k, speed[axis], w_ax))
                 c0, c1 = beta[..., 0], beta[..., 1]
             else:
                 det = m["rr"] * m["ww"] - m["rw"] * m["rw"]
@@ -640,9 +758,11 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
             # what is left along the velocity (0 when the term is not fitted)
             cv = ((whole["vy"] - c0 * whole["rv"] - c1 * whole["wv"]) / whole["vv"]
                   if speed[axis] else np.zeros_like(c0))
-            n_all = sum(fix[i][..., 4] for i in flights)
-            y_all = sum(fix[i][..., jf + 3] for i in flights)
-            yy_all = sum(fix[i][..., jf + 4] for i in flights)
+            n_all = sum(w * fix[i][..., 4] for w, i in zip(w_ax, flights, strict=True) if w > 0.0)
+            y_all = sum(w * fix[i][..., jf + 3] for w, i in zip(w_ax, flights, strict=True)
+                        if w > 0.0)
+            yy_all = sum(w * fix[i][..., jf + 4] for w, i in zip(w_ax, flights, strict=True)
+                         if w > 0.0)
             out[f"sst_{ch}"] = yy_all - y_all * y_all / n_all
             out[f"trim_{axis}"] = [
                 (fix[i][..., jf + 3] - c0 * var[i][..., jv + 2] - c1 * fix[i][..., jf + 1]
@@ -659,17 +779,87 @@ def _solve(var: list[np.ndarray], fix: list[np.ndarray], rot: list[bool],
 # --- all flights ---------------------------------------------------------------------------
 
 
+def _flight_channel_weights(flights: Sequence[_Flight], thr_mdl_fac: float = 0.0
+                            ) -> list[dict[str, float]]:
+    """Per-flight, per-channel continuous-time and excitation weights for multi-flight fits.
+
+    Single-flight fits return 1.0 on every channel (bit-for-bit invariant). For multi-flight fits:
+    1. Normalizes by each flight's median sample period dt_j so higher logging rates do not
+       over-weight a flight per second of data.
+    2. Gates out flights that do not meaningfully excite a channel (single-flight explained
+       acceleration variance < EXCITATION_MIN_POWER_RATIO of the best flight, when the best
+       flight has R^2 > EXCITATION_MIN_BEST_R2).
+    """
+    nf = len(flights)
+    if nf <= 1:
+        return [{ch: 1.0 for ch in CHANNELS} for _ in range(nf)]
+    dts = [float(np.median(np.diff(f.t))) if f.n > 1 else 0.004 for f in flights]
+    dt_ref = float(np.median(dts))
+    probes = ((0.01, 0.02), (0.03, 0.03), (0.06, 0.01))
+    exp_var = [{ch: 0.0 for ch in CHANNELS} for _ in range(nf)]
+    best_r2 = [{ch: 0.0 for ch in CHANNELS} for _ in range(nf)]
+    rate_var = [{ch: 0.0 for ch in CHANNELS} for _ in range(nf)]
+    for fi, f in enumerate(flights):
+        var_y = {
+            "z": float(np.var(f.f_z)),
+            "x": float(np.var(f.wdot[0])) if f.dynamic else 0.0,
+            "y": float(np.var(f.wdot[1])) if f.dynamic else 0.0,
+            "yaw": float(np.var(f.wdot[2])) if f.dynamic else 0.0,
+        }
+        if f.dynamic:
+            rate_var[fi]["x"] = float(np.var(f.w[0]))
+            rate_var[fi]["y"] = float(np.var(f.w[1]))
+            rate_var[fi]["yaw"] = float(np.var(f.w[2]))
+        fix_sum = [f.fixed.sum(axis=0)]
+        for td, tm in probes:
+            pj = f.parts(td, tm, 0.0).sum(axis=0)
+            sol = _solve([_combine(pj, thr_mdl_fac)], fix_sum, [f.dynamic],
+                         (False, False, False), 0, (False, False, False))
+            for ch in CHANNELS:
+                if ch != "z" and not f.dynamic:
+                    continue
+                ssr = max(float(sol[f"ssr_{ch}"]), 1e-12)
+                sst = max(float(sol[f"sst_{ch}"]), 1e-12)
+                r2 = max(0.0, 1.0 - ssr / sst)
+                if r2 > best_r2[fi][ch]:
+                    best_r2[fi][ch] = r2
+                    exp_var[fi][ch] = r2 * var_y[ch]
+
+    out = [{ch: 0.0 for ch in CHANNELS} for _ in range(nf)]
+    for ch in CHANNELS:
+        active_candidates = [fi for fi, f in enumerate(flights) if ch == "z" or f.dynamic]
+        if not active_candidates:
+            continue
+        max_ev = max(exp_var[fi][ch] for fi in active_candidates)
+        max_r2 = max(best_r2[fi][ch] for fi in active_candidates)
+        max_rw = max(rate_var[fi][ch] for fi in active_candidates)
+        for fi in active_candidates:
+            dt_w = dts[fi] / dt_ref
+            low_power = (max_ev > 0.0 and max_r2 > EXCITATION_MIN_BEST_R2
+                         and exp_var[fi][ch] < EXCITATION_MIN_POWER_RATIO * max_ev)
+            low_rate = (ch != "z" and max_rw > 0.0
+                        and rate_var[fi][ch] < EXCITATION_MIN_RATE_VAR_RATIO * max_rw)
+            if low_power or low_rate:
+                out[fi][ch] = 0.0
+            else:
+                out[fi][ch] = dt_w
+        nz = [out[fi][ch] for fi in active_candidates if out[fi][ch] > 0.0]
+        if nz:
+            mean_w = sum(nz) / len(nz)
+            for fi in active_candidates:
+                if out[fi][ch] > 0.0:
+                    out[fi][ch] /= mean_w
+    return out
+
+
 class _Problem:
     def __init__(self, flights: Sequence[tuple[ModelSamples, RotorGeometry]],
                  fit_rate_hz: float = FIT_RATE_HZ):
         self.flights: list[_Flight] = []
-        # instruments only when every flight that fits the rotational channels has setpoints
-        dynamic = [s for s, _ in flights if s.dynamic]
-        self.instrumented = bool(INSTRUMENTS and dynamic
-                                 and all(s.w_sp is not None for s in dynamic))
         offset = 0
         for s, g in flights:
-            f = _Flight(s, g, offset, fit_rate_hz, self.instrumented)
+            f = _Flight(s, g, offset, fit_rate_hz, bool(INSTRUMENTS and s.dynamic
+                                                        and s.w_sp is not None))
             if f.n == 0:
                 raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to fit")
             self.flights.append(f)
@@ -680,12 +870,38 @@ class _Problem:
         self.channels = ["z", *(CHANNELS[1:] if self.rotational else ())]
         self.fixed_total = [f.fixed.sum(axis=0) for f in self.flights]
         self.k_iv = max(f.k_iv for f in self.flights)
+        thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
+        self.flight_weights = _flight_channel_weights(self.flights, thr_mdl_fac)
+        # Per-axis instrument availability: every active flight on an axis must carry setpoints.
+        self.instrumented_axes = tuple(
+            bool(INSTRUMENTS and self.rotational and self.k_iv > 0
+                 and all(self.flights[i].z is not None
+                         for i in self._active_flights(ch)))
+            for ch in CHANNELS[1:]
+        )
+        self.instrumented = any(self.instrumented_axes)
         self.iv = (False, False, False)  # the axes solved by two-stage least squares
+        # Optional per-flight delay offsets relative to x[0] (None: shared tau_d)
+        self.tau_d_offsets: list[float] | None = None
+        # Optional asymmetric spin-down offset tau_m_down - tau_m_up (None: symmetric)
+        self.tau_m_down_offset: float | None = None
         # the axes whose speed stability is fitted, and why not for roll and pitch otherwise
         self.speed_held: dict[str, str] = {}
         self.hold_speed(self._speed_held())
-        self._parts: dict[tuple[float, float, float], list[np.ndarray]] = {}
-        self._totals: dict[tuple[float, float, float], list[np.ndarray]] = {}
+        self._fparts: list[dict[tuple[float, float, float, float | None], np.ndarray]] = [
+            {} for _ in self.flights
+        ]
+        self._ftotals: list[dict[tuple[float, float, float, float | None], np.ndarray]] = [
+            {} for _ in self.flights
+        ]
+
+    def _active_flights(self, ch: str) -> list[int]:
+        if ch == "z":
+            active = [i for i in range(len(self.flights)) if self.flight_weights[i]["z"] > 0.0]
+            return active or list(range(len(self.flights)))
+        dyn = [i for i, r in enumerate(self.rot) if r]
+        active = [i for i in dyn if self.flight_weights[i][ch] > 0.0]
+        return active or dyn
 
     def hold_speed(self, why: dict[str, str]) -> None:
         """Hold these speed stabilities at 0 from here on, with the reasons."""
@@ -711,29 +927,75 @@ class _Problem:
 
     def speed_rms(self) -> list[float]:
         """m/s, for roll and pitch: the RMS of the speed across about each flight's mean."""
-        dynamic = [f for f in self.flights if f.dynamic]
-        n = max(sum(f.n for f in dynamic), 1)
-        return [math.sqrt(sum(f.n * float(np.var(f.v[i])) for f in dynamic) / n)
-                for i in range(len(SPEED))]
+        out = []
+        for i, ch in enumerate(CHANNELS[1:3]):
+            active = self._active_flights(ch)
+            denom = max(sum(self.flight_weights[fi][ch] * self.flights[fi].n
+                            for fi in active), 1e-12)
+            num = sum(self.flight_weights[fi][ch] * self.flights[fi].n
+                      * float(np.var(self.flights[fi].v[i])) for fi in active)
+            out.append(math.sqrt(num / denom))
+        return out
 
     def speed_floor(self) -> list[float]:
         """The speed stability that what the model leaves out can pass for (SPEED_UNMODELLED)."""
         return [SPEED_UNMODELLED / max(rms, 1e-9) for rms in self.speed_rms()]
 
-    def parts(self, x) -> list[np.ndarray]:
-        """Per flight, (B, _NPART) block sums at the outer point x (its a is not used)."""
-        key = (float(x[0]), float(x[1]), float(x[3]))
-        hit = self._parts.get(key)
+    def _flight_parts(self, i: int, td: float, tm: float, c: float,
+                      tm_down: float | None = None) -> np.ndarray:
+        tmd = None if tm_down is None else float(tm_down)
+        key = (float(td), float(tm), float(c), tmd)
+        hit = self._fparts[i].get(key)
         if hit is None:
-            hit = self._parts[key] = [f.parts(*key) for f in self.flights]
+            hit = self._fparts[i][key] = self.flights[i].parts(*key)
         return hit
 
-    def totals(self, x) -> list[np.ndarray]:
-        key = (float(x[0]), float(x[1]), float(x[3]))
-        hit = self._totals.get(key)
+    def _flight_total(self, i: int, td: float, tm: float, c: float,
+                      tm_down: float | None = None) -> np.ndarray:
+        tmd = None if tm_down is None else float(tm_down)
+        key = (float(td), float(tm), float(c), tmd)
+        hit = self._ftotals[i].get(key)
         if hit is None:
-            hit = self._totals[key] = [p.sum(axis=0) for p in self.parts(x)]
+            hit = self._ftotals[i][key] = self._flight_parts(i, *key).sum(axis=0)
         return hit
+
+    def _tm_down(self, tm: float) -> float | None:
+        if self.tau_m_down_offset is None:
+            return None
+        lo_m, hi_m = BOUNDS["tau_m"]
+        return min(max(tm + self.tau_m_down_offset, lo_m), hi_m)
+
+    def parts(self, x) -> list[np.ndarray]:
+        """Per flight, (B, _NPART) block sums at the outer point x (its a is not used)."""
+        td, tm, c = float(x[0]), float(x[1]), float(x[3])
+        lo_d, hi_d = BOUNDS["tau_d"]
+        tmd = self._tm_down(tm)
+        return [
+            self._flight_parts(
+                i,
+                td if self.tau_d_offsets is None
+                else min(max(td + self.tau_d_offsets[i], lo_d), hi_d),
+                tm, c, tmd,
+            )
+            for i in range(len(self.flights))
+        ]
+
+    def totals(self, x) -> list[np.ndarray]:
+        td, tm, c = float(x[0]), float(x[1]), float(x[3])
+        lo_d, hi_d = BOUNDS["tau_d"]
+        tmd = self._tm_down(tm)
+        return [
+            self._flight_total(
+                i,
+                td if self.tau_d_offsets is None
+                else min(max(td + self.tau_d_offsets[i], lo_d), hi_d),
+                tm, c, tmd,
+            )
+            for i in range(len(self.flights))
+        ]
+
+    def totals_for(self, tds: Sequence[float], tm: float, c: float) -> list[np.ndarray]:
+        return [self._flight_total(i, tds[i], tm, c) for i in range(len(self.flights))]
 
     def solve(self, x, a=None) -> dict:
         """The inner solve with all samples at x (a: x's, or any array of them)."""
@@ -741,8 +1003,12 @@ class _Problem:
         var = [_combine(t, a) for t in self.totals(x)]
         return self.inner(var, self.fixed_total)
 
+    def solve_per_flight_delay(self, tds: Sequence[float], tm: float, a, c: float) -> dict:
+        var = [_combine(t, a) for t in self.totals_for(tds, tm, c)]
+        return self.inner(var, self.fixed_total)
+
     def inner(self, var: list[np.ndarray], fix: list[np.ndarray]) -> dict:
-        return _solve(var, fix, self.rot, self.iv, self.k_iv, self.speed)
+        return _solve(var, fix, self.rot, self.iv, self.k_iv, self.speed, self.flight_weights)
 
     def shared(self, var: list[np.ndarray], fix: list[np.ndarray], share=None) -> dict:
         """The inner solve with `share[axis]` of roll's and pitch's speed stability kept (a
@@ -752,7 +1018,8 @@ class _Problem:
         sol = self.inner(var, fix)
         if share is None or not any(self.speed):
             return sol
-        without = _solve(var, fix, self.rot, self.iv, self.k_iv)
+        without = _solve(var, fix, self.rot, self.iv, self.k_iv,
+                         flight_weights=self.flight_weights)
         for axis in range(len(SPEED)):
             if self.speed[axis]:
                 s, name = share[axis], "xyz"[axis]
@@ -765,7 +1032,12 @@ class _Problem:
     def residual(self, x, sol: dict, axis: int) -> float:
         """The residual sum of squares at x of roll's or pitch's coefficients in `sol`."""
         var = [_combine(t, x[_A]) for t in self.totals(x)]
-        m = _axis_sums(var, self.fixed_total, [i for i, r in enumerate(self.rot) if r], axis)
+        ch = CHANNELS[1 + axis]
+        flights = [i for i, r in enumerate(self.rot) if r]
+        w_ax = [float(self.flight_weights[i][ch]) for i in flights]
+        if not any(w > 0.0 for w in w_ax):
+            w_ax = [1.0] * len(flights)
+        m = _axis_sums(var, self.fixed_total, flights, axis, w_ax)
         e, d, v = (float(sol[f"{k}_{'xyz'[axis]}"]) for k in ("eff", "damp", "speed"))
         return float(m["yy"] - 2.0 * (e * m["ry"] - d * m["wy"] + v * m["vy"])
                      + e * e * m["rr"] + d * d * m["ww"] + v * v * m["vv"]
@@ -789,25 +1061,26 @@ class _Problem:
                 total = total + (sol[f"q_{ch}"] / ssr if f"q_{ch}" in sol else np.log(ssr))
         return np.asarray(total)
 
-    def first_stage(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
-        """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
-        statistic (the smallest squared canonical correlation between the two regressors and
-        the k instruments, per-flight means out and the body velocity where it is fitted, as
-        an F) on the effective sample count
-        2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
+    def _canonical_stats(self, x, speed: Sequence[bool] | None = None
+                         ) -> dict[str, tuple[float, float]]:
+        """Per instrumented rotational channel, (smallest squared canonical correlation rho^2,
+        effective sample count n_eff)."""
         if not (self.instrumented and self.k_iv):
             return {}
         speed = self.speed if speed is None else speed
         var = [_combine(t, x[_A]) for t in self.totals(x)]
-        flights = [i for i, r in enumerate(self.rot) if r]
-        seconds = sum(f.n * float(np.median(np.diff(f.t))) for f in self.flights
-                      if f.dynamic and f.n > 1)
-        n_eff = 2.0 * FIT_BAND_HZ * seconds
         k = self.k_iv
-        out = {}
+        out: dict[str, tuple[float, float]] = {}
         for axis, ch in enumerate(CHANNELS[1:]):
-            zz, zx, _ = _iv_sums(var, self.fixed_total, flights, axis, k, speed[axis])
-            m = _axis_sums(var, self.fixed_total, flights, axis)
+            if not self.instrumented_axes[axis]:
+                continue
+            active = self._active_flights(ch)
+            w_ax = [float(self.flight_weights[i][ch]) for i in active]
+            seconds = sum(self.flights[i].n * float(np.median(np.diff(self.flights[i].t)))
+                          for i in active if self.flights[i].n > 1)
+            n_eff = 2.0 * FIT_BAND_HZ * seconds
+            zz, zx, _ = _iv_sums(var, self.fixed_total, active, axis, k, speed[axis], w_ax)
+            m = _axis_sums(var, self.fixed_total, active, axis, w_ax)
             m = _without_velocity(m) if speed[axis] else m
             sxx = np.array([[m["rr"], m["rw"]], [m["rw"], m["ww"]]])
             try:  # (a setpoint that never moves leaves Z'Z singular: no strength at all)
@@ -816,8 +1089,24 @@ class _Problem:
             except np.linalg.LinAlgError:
                 rho2 = 0.0
             rho2 = min(max(rho2, 0.0), 1.0 - 1e-12) if math.isfinite(rho2) else 0.0
-            out[ch] = (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+            out[ch] = (rho2, n_eff)
         return out
+
+    def first_stage(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
+        """Per rotational channel, the instruments' first-stage F at x: the Cragg-Donald
+        statistic (the smallest squared canonical correlation between the two regressors and
+        the k instruments, per-flight means out and the body velocity where it is fitted, as
+        an F) on the effective sample count
+        2 FIT_BAND_HZ times the seconds fitted (the band's independent samples)."""
+        k = self.k_iv
+        return {
+            ch: (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+            for ch, (rho2, n_eff) in self._canonical_stats(x, speed).items()
+        }
+
+    def first_stage_rho2(self, x, speed: Sequence[bool] | None = None) -> dict[str, float]:
+        """Per rotational channel, the smallest squared canonical correlation rho^2 in [0, 1)."""
+        return {ch: rho2 for ch, (rho2, _) in self._canonical_stats(x, speed).items()}
 
     def best_a(self, x) -> float:
         """The thrust curve a minimising the cost at x's (tau_d, tau_m, c)."""
@@ -1254,7 +1543,9 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
                   "system-identification profile (SDLOG_PROFILE bit 4 or 3)")
         held.update(dict.fromkeys((*ROTATIONAL, *SPEED, "tau_d", "tau_m", "lag_total"), reason))
 
-    span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
+    per_flight_spans = [_span(f.command_sum / f.mix.shape[0]) for f in p.flights]
+    pooled_span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
+    span = max(pooled_span, *per_flight_spans)
     if span >= A_MIN_SPAN:
         free.append(_A)
     else:
@@ -1267,7 +1558,7 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
     if not ratios:
         held["c"] = "not determined: the log has no battery voltage"
     else:
-        v_span = _span(np.concatenate(ratios))
+        v_span = max(_span(np.concatenate(ratios)), *(_span(r) for r in ratios))
         if v_span >= V_MIN_SPAN:
             free.append(3)
         else:
@@ -1284,19 +1575,25 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
         nominal = _clip(np.array([_GRID["tau_d"][1], _GRID["tau_m"][1], thr_mdl_fac, 0.0]))
         # strong without the body velocity too: the fit may keep any share of its term
         first_stage = p.first_stage(nominal)
+        first_rho2 = p.first_stage_rho2(nominal)
         if any(p.speed):
             plain = p.first_stage(nominal, (False, False, False))
             first_stage = {ch: min(f, plain[ch]) for ch, f in first_stage.items()}
+            plain_rho2 = p.first_stage_rho2(nominal, (False, False, False))
+            first_rho2 = {ch: min(r, plain_rho2[ch]) for ch, r in first_rho2.items()}
         iv = []
         for axis, ch in enumerate(CHANNELS[1:]):
             name = "xyz"[axis]
             if not INSTRUMENTS:
                 why = None
-            elif not p.instrumented:
+            elif not p.instrumented_axes[axis]:
                 why = NO_SETPOINTS
             elif first_stage[ch] < IV_MIN_F:
                 why = (f"closed-loop bias possible: the rate setpoints are weak instruments on "
                        f"this axis (first-stage F {first_stage[ch]:.1f}, {IV_MIN_F:g} needed)")
+            elif first_rho2.get(ch, 1.0) < IV_MIN_RHO2:
+                why = (f"closed-loop bias possible: the rate setpoints are weakly correlated with "
+                       f"this axis (canonical R² {first_rho2[ch]:.3f}, {IV_MIN_RHO2:g} needed)")
             else:
                 why = None
             iv.append(INSTRUMENTS and why is None)
@@ -1307,7 +1604,7 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
                     bias_notes[f"speed_{name}"] = why
         p.iv = tuple(iv)
         if not all(p.iv) and INSTRUMENTS:
-            lag_why = NO_SETPOINTS if not p.instrumented else (
+            lag_why = NO_SETPOINTS if not any(p.instrumented_axes) else (
                 "closed-loop bias possible: the lag is shared with an axis fitted without "
                 "instruments")
             for key in ("tau_d", "tau_m", "lag_total"):
@@ -1315,21 +1612,318 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
     return _Setup(x0, free, held, method, first_stage, bias_notes)
 
 
+def _fit_per_log_delay(p: _Problem, x_star: np.ndarray, free: list[int]
+                       ) -> tuple[list[float] | None, np.ndarray, dict[str, object]]:
+    """Evaluate G_j(s) = exp(-tau_d_j s) / (tau_m s + 1) with shared tau_m and per-log tau_d_j.
+
+    Adopted over a single shared tau_d only when >=2 dynamic flights participate on rotational
+    channels, the objective drops past both PER_LOG_DELAY_MIN_DELTA_COST and a BIC penalty, and
+    the fitted delays span at least PER_LOG_DELAY_MIN_SPREAD_S.
+    """
+    diag: dict[str, object] = {
+        "per_log_delay_evaluated": False,
+        "per_log_delay_used": False,
+        "per_log_delay_delta_cost": 0.0,
+    }
+    if not (0 in free and 1 in free):
+        return None, x_star, diag
+    active = [
+        i for i, f in enumerate(p.flights)
+        if f.dynamic and any(p.flight_weights[i][ch] > 0.0 for ch in CHANNELS[1:])
+    ]
+    if len(active) < 2:
+        return None, x_star, diag
+
+    fit_a = _A in free
+    lo_d, hi_d = BOUNDS["tau_d"]
+    lo_m, hi_m = BOUNDS["tau_m"]
+    c_val = float(x_star[3])
+    a_fixed = float(x_star[_A])
+    shared_cost = float(p.cost(p.solve(x_star)))
+
+    # Parameterize orthogonally by (tau_m, L_0, ..., L_{k-1}) where L_j = tau_d_j + tau_m,
+    # so varying tau_m moves along the constant-total-lag valley instead of climbing its wall.
+    def unpack_orth(z: np.ndarray) -> tuple[float, list[float], np.ndarray, float]:
+        tm = float(np.clip(z[0], lo_m, hi_m))
+        raw_td = z[1:] - tm
+        td_active = np.clip(raw_td, lo_d, hi_d)
+        # Smooth quadratic barrier outside [lo_d, hi_d] prevents flat clipped plateaus.
+        over = np.maximum(0.0, raw_td - hi_d) + np.maximum(0.0, lo_d - raw_td)
+        penalty = float(1e4 * np.sum(over * over))
+        ref = float(np.median(td_active))
+        tds = [ref] * len(p.flights)
+        for j, fi in enumerate(active):
+            tds[fi] = float(td_active[j])
+        return tm, tds, td_active, penalty
+
+    def eval_pl(z: np.ndarray) -> tuple[float, float]:
+        tm, tds, _, penalty = unpack_orth(z)
+        if fit_a:
+            res_a = minimize_scalar(
+                lambda a: float(p.cost(p.solve_per_flight_delay(tds, tm, a, c_val))),
+                bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-4},
+            )
+            a_use = float(res_a.x)
+            val = float(res_a.fun)
+        else:
+            a_use = a_fixed
+            val = float(p.cost(p.solve_per_flight_delay(tds, tm, a_use, c_val)))
+        return (val + penalty if math.isfinite(val) else 1e300), a_use
+
+    l_init = float(x_star[0] + x_star[1])
+    dim = 1 + len(active)
+    bounds = [(lo_m, hi_m), *((lo_d, hi_d + hi_m) for _ in active)]
+    starts = [np.array([float(x_star[1]), *(l_init for _ in active)])]
+    if x_star[1] < 0.01 and l_init >= 0.015:
+        starts.append(np.array([min(0.02, 0.5 * l_init), *(l_init for _ in active)]))
+
+    best_z = starts[0]
+    best_cost = shared_cost
+    for z0 in starts:
+        step = np.full(dim, 0.008)
+        simplex = np.vstack([z0, z0 + np.diag(step)])
+        for j in range(dim):
+            simplex[:, j] = np.clip(simplex[:, j], bounds[j][0], bounds[j][1])
+        res = minimize(
+            lambda z: eval_pl(z)[0], z0, method="Nelder-Mead", bounds=bounds,
+            options={"initial_simplex": simplex, "xatol": 2e-4, "fatol": 1e-6,
+                     "maxiter": 250 * dim},
+        )
+        if float(res.fun) < best_cost:
+            best_cost = float(res.fun)
+            best_z = np.asarray(res.x, dtype=np.float64)
+
+    tm_pl, tds, td_active, _ = unpack_orth(best_z)
+    # Re-evaluate true unpenalized cost at clipped (tm_pl, tds)
+    if fit_a:
+        res_a = minimize_scalar(
+            lambda a: float(p.cost(p.solve_per_flight_delay(tds, tm_pl, a, c_val))),
+            bounds=BOUNDS["a"], method="bounded", options={"xatol": 1e-4},
+        )
+        pl_cost, a_pl = float(res_a.fun), float(res_a.x)
+    else:
+        a_pl = a_fixed
+        pl_cost = float(p.cost(p.solve_per_flight_delay(tds, tm_pl, a_pl, c_val)))
+    dt_min = min((float(np.min(np.diff(f.t))) for f in p.flights if f.n > 1), default=0.0)
+    if tm_pl > 0.0 and dt_min > 0.0 and dt_min / tm_pl > _NO_LAG:
+        tm_pl = 0.0
+    delta_cost = shared_cost - pl_cost
+    spread = float(np.max(td_active) - np.min(td_active))
+    secs = sum(p.flights[i].n * float(np.median(np.diff(p.flights[i].t)))
+               for i in active if p.flights[i].n > 1)
+    n_eff = max(2.0 * FIT_BAND_HZ * secs, 10.0)
+    k_extra = len(active) - 1
+    bic_thresh = k_extra * math.log(n_eff) / n_eff
+    adopted = (delta_cost > max(PER_LOG_DELAY_MIN_DELTA_COST, bic_thresh)
+               and spread >= PER_LOG_DELAY_MIN_SPREAD_S)
+
+    diag.update({
+        "per_log_delay_evaluated": True,
+        "per_log_delay_used": bool(adopted),
+        "per_log_delay_delta_cost": float(delta_cost),
+        "per_log_delay_bic_threshold": float(bic_thresh),
+        "per_log_delay_spread_s": float(spread),
+        "per_log_delay_candidates_s": list(tds),
+        "per_log_motor_tau_candidate_s": float(tm_pl),
+    })
+    if not adopted:
+        return None, x_star, diag
+
+    td_ref = float(np.median(td_active))
+    x_new = x_star.copy()
+    x_new[0], x_new[1], x_new[_A] = td_ref, tm_pl, a_pl
+    return tds, x_new, diag
+
+
+def _ridge_separable(p: _Problem, x_star: np.ndarray) -> tuple[bool, float, float]:
+    """Check whether moving along the constant-total-lag ridge (tau_d + tau_m = const) raises the
+    objective enough to separate transport delay from motor lag."""
+    td, tm, a, c = (float(v) for v in x_star)
+    lo_d, hi_d = BOUNDS["tau_d"]
+    lo_m, hi_m = BOUNDS["tau_m"]
+    c0 = float(p.cost(p.solve(x_star)))
+    # When per-flight delays are active, ensure no active flight hits tau_d bounds during a
+    # constant-sum ridge shift (otherwise clamping one flight changes its total lag).
+    if p.tau_d_offsets is not None:
+        active_tds = [
+            min(max(td + p.tau_d_offsets[i], lo_d), hi_d)
+            for i, f in enumerate(p.flights)
+            if f.dynamic and any(p.flight_weights[i][ch] > 0.0 for ch in CHANNELS[1:])
+        ]
+        td_min = min(active_tds) if active_tds else td
+        td_max = max(active_tds) if active_tds else td
+    else:
+        td_min = td_max = td
+    deltas: list[float] = []
+    min_step = 0.002
+    for sgn in (-1.0, 1.0):
+        max_shift = min(
+            (hi_d - td_max if sgn > 0 else td_min - lo_d),
+            (tm - lo_m if sgn > 0 else hi_m - tm),
+        )
+        shift = min(LAG_SPLIT_RIDGE_SHIFT_S, max_shift)
+        if shift < min_step:
+            continue
+        x_try = np.array([td + sgn * shift, tm - sgn * shift, a, c])
+        c_try = float(p.cost(p.solve(x_try)))
+        if math.isfinite(c_try):
+            # Scale shorter boundary-clamped shifts quadratically to the 5 ms reference shift.
+            scale = (LAG_SPLIT_RIDGE_SHIFT_S / shift) ** 2
+            deltas.append(max(0.0, (c_try - c0) * scale))
+    secs = sum(f.n * float(np.median(np.diff(f.t))) for f in p.flights if f.dynamic and f.n > 1)
+    n_eff = 2.0 * FIT_BAND_HZ * secs
+    if not deltas:
+        # Cannot shift along a constant-sum ridge without clipping a flight's tau_d or tau_m bound.
+        if p.tau_d_offsets is not None and tm <= lo_m + min_step:
+            return False, 0.0, 0.0
+        return True, math.nan, math.nan
+    dj = min(deltas)
+    info = n_eff * dj
+    resolved = dj >= LAG_SPLIT_MIN_RIDGE_COST and info >= LAG_SPLIT_MIN_RIDGE_INFO
+    return resolved, float(dj), float(info)
+
+
+ASYM_MIN_DIFF_S = 0.005  # require >= 5 ms spin-up vs spin-down difference to adopt asymmetry
+ASYM_MIN_RATIO = 1.15  # require >= 15% ratio between tau_m_up and tau_m_down
+ASYM_MIN_COST_DROP = 0.02  # dimensionless objective reduction required
+ASYM_MIN_SSR_LOG_DROP = 0.03  # >= ~3% summed residual variance reduction across channels
+
+
+def _fit_asymmetric_motor(
+    p: _Problem, x_star: np.ndarray, free: list[int]
+) -> tuple[float | None, float | None, np.ndarray]:
+    """Test whether asymmetric motor dynamics (tau_m_up != tau_m_down) improve the fit
+    significantly over symmetric tau_m.
+
+    Returns (tau_m_up, tau_m_down, updated_x_star) when evidence supports asymmetry, else
+    (None, None, x_star). When adopted, sets `p.tau_m_down_offset = tau_m_down - tau_m_up`
+    and `updated_x_star[1] = tau_m_up`.
+    """
+    p.tau_m_down_offset = None
+    if 1 not in free or not p.rotational:
+        return None, None, x_star
+
+    sol_sym = p.solve(x_star)
+    c_sym = float(p.cost(sol_sym))
+    if not math.isfinite(c_sym):
+        return None, None, x_star
+    ssr_sym = {ch: max(float(sol_sym[f"ssr_{ch}"]), 1e-300) for ch in p.channels}
+
+    lo_d, hi_d = BOUNDS["tau_d"]
+    lo_m, hi_m = BOUNDS["tau_m"]
+    td0, tm0, a0, c0 = (float(v) for v in x_star)
+    fit_td = 0 in free
+
+    def eval_asym(td_v: float, tu_v: float, tdwn_v: float) -> tuple[float, dict | None]:
+        pen = 0.0
+        td_c = min(max(td_v, lo_d), hi_d)
+        tu_c = min(max(tu_v, lo_m), hi_m)
+        tdwn_c = min(max(tdwn_v, lo_m), hi_m)
+        for v, vc in ((td_v, td_c), (tu_v, tu_c), (tdwn_v, tdwn_c)):
+            if v != vc:
+                pen += 1e4 * (v - vc) ** 2
+        prev_off = p.tau_m_down_offset
+        p.tau_m_down_offset = tdwn_c - tu_c
+        try:
+            sol = p.solve(np.array([td_c, tu_c, a0, c0]))
+            val = float(p.cost(sol))
+        finally:
+            p.tau_m_down_offset = prev_off
+        if not math.isfinite(val):
+            return 1e300, None
+        return val + pen, sol
+
+    # Fast 2-point directional probe before running Nelder-Mead: symmetric plants fail this
+    # immediately in 2 evaluations (~5 ms) instead of 200 optimizer evaluations.
+    lo_probe = max(lo_m + 0.002, 0.60 * tm0)
+    hi_probe = min(hi_m - 0.005, 1.45 * tm0 + 0.010)
+    probes = [(lo_probe, hi_probe), (hi_probe, lo_probe)]
+    probe_scores = [(eval_asym(td0, su, sd)[0], su, sd) for su, sd in probes]
+    best_probe_cost, best_su, best_sd = min(probe_scores, key=lambda item: item[0])
+    if (c_sym - best_probe_cost) < 0.004:
+        return None, None, x_star
+
+    best_cost = best_probe_cost
+    best_params = (td0, best_su, best_sd)
+    if fit_td:
+        z0 = np.array([td0 / 0.01, best_su / 0.02, best_sd / 0.02], dtype=np.float64)
+        simp = np.vstack([z0, z0 + [0.4, 0.0, 0.0], z0 + [0.0, 0.5, 0.0],
+                          z0 + [0.0, 0.0, 0.5]])
+
+        def obj(z):
+            return eval_asym(z[0] * 0.01, z[1] * 0.02, z[2] * 0.02)[0]
+
+        res = minimize(obj, z0, method="Nelder-Mead", options={
+            "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 70})
+        cand = (
+            min(max(float(res.x[0]) * 0.01, lo_d), hi_d),
+            min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
+            min(max(float(res.x[2]) * 0.02, lo_m), hi_m),
+        )
+    else:
+        z0 = np.array([best_su / 0.02, best_sd / 0.02], dtype=np.float64)
+        simp = np.vstack([z0, z0 + [0.5, 0.0], z0 + [0.0, 0.5]])
+
+        def obj(z):
+            return eval_asym(td0, z[0] * 0.02, z[1] * 0.02)[0]
+
+        res = minimize(obj, z0, method="Nelder-Mead", options={
+            "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 60})
+        cand = (
+            td0,
+            min(max(float(res.x[0]) * 0.02, lo_m), hi_m),
+            min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
+        )
+    c_val, _ = eval_asym(*cand)
+    if c_val < best_cost:
+        best_cost = c_val
+        best_params = cand
+
+    td_b, tu_b, tdwn_b = best_params
+    diff = abs(tu_b - tdwn_b)
+    ratio = max(tu_b, tdwn_b) / max(min(tu_b, tdwn_b), 1e-4)
+    if diff < ASYM_MIN_DIFF_S or ratio < ASYM_MIN_RATIO:
+        return None, None, x_star
+
+    c_asym, sol_asym = eval_asym(td_b, tu_b, tdwn_b)
+    if sol_asym is None:
+        return None, None, x_star
+    ssr_log_drop = sum(
+        math.log(ssr_sym[ch] / max(float(sol_asym[f"ssr_{ch}"]), 1e-300))
+        for ch in p.channels
+    )
+    if (c_sym - c_asym) < ASYM_MIN_COST_DROP or ssr_log_drop < ASYM_MIN_SSR_LOG_DROP:
+        return None, None, x_star
+
+    p.tau_m_down_offset = tdwn_b - tu_b
+    x_new = np.array([td_b, tu_b, a0, c0], dtype=np.float64)
+    return float(tu_b), float(tdwn_b), x_new
+
+
 def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate_hz: float,
             evidence: _Evidence | None, x_star: np.ndarray | None) -> ModelFit:
     """fit_model with the shares of `evidence` (None: the speed stabilities of `p.speed` whole)
     at the outer optimum x_star (None: searched)."""
+    p.tau_d_offsets = None
+    p.tau_m_down_offset = None
     setup = _set_up(p, thr_mdl_fac)
     free, held, bias_notes = setup.free, setup.held, setup.bias_notes
     method, first_stage = setup.method, setup.first_stage
 
     if x_star is None:
         x_star = _outer_fit(p, setup.x0, free)
+    tau_d_per_flight, x_star, lag_diag = _fit_per_log_delay(p, x_star, free)
+    if tau_d_per_flight is not None:
+        p.tau_d_offsets = [td_i - float(x_star[0]) for td_i in tau_d_per_flight]
+    tau_m_up, tau_m_down, x_star = _fit_asymmetric_motor(p, x_star, free)
+    motor_asym = tau_m_up is not None and tau_m_down is not None
     sol = p.shared([_combine(t, x_star[_A]) for t in p.totals(x_star)], p.fixed_total,
                    None if evidence is None else evidence.share)
     linear = ["thrust_per_kg", "mu_z", *((*ROTATIONAL, *SPEED) if p.rotational else ())]
     values = dict.fromkeys(KEYS, math.nan)
     values.update(zip(_OUTER, (float(v) for v in x_star), strict=True))
+    if motor_asym and tau_m_up is not None and tau_m_down is not None:
+        values["tau_m"] = 0.5 * (tau_m_up + tau_m_down)
     if not p.rotational:
         values["tau_d"] = values["tau_m"] = math.nan
     values["lag_total"] = values["tau_d"] + values["tau_m"]
@@ -1337,6 +1931,9 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
 
     intervals = {k: (v, v) for k, v in values.items()}
     notes: dict[str, str] = {}
+    saved_draws: dict[str, np.ndarray] = {}
+    if tau_d_per_flight is not None:
+        notes["tau_d"] = PER_LOG_DELAY_NOTE
     if bootstrap > 0:
         weights = (_resample_weights(p, bootstrap, np.random.default_rng(seed))
                    if evidence is None else evidence.weights)  # the ones its shares are of
@@ -1344,20 +1941,34 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                                 None if evidence is None else evidence.shares)
         if p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
+        saved_draws = {k: np.asarray(v, dtype=np.float64) for k, v in draws.items()}
         for key, column in draws.items():
             column = column[np.isfinite(column)]
             if len(column):
                 lo, hi = np.percentile(column, INTERVAL_PERCENTILES)
                 # the resamples' optima are a quadratic's, which a kink in the cost puts
                 # beside the fitted value: the interval holds that too
-                intervals[key] = (min(float(lo), values[key]), max(float(hi), values[key]))
+                lo_v, hi_v = min(float(lo), values[key]), max(float(hi), values[key])
+                # Short flights with few bootstrap blocks systematically under-cover due to
+                # finite-block DOF; apply Student-t / DOF calibration while preserving bounds.
+                if p.n_blocks < _FINITE_BLOCK_THRESHOLD and hi_v > lo_v:
+                    df = max(p.n_blocks - 3, 2)
+                    scale = min(1.25, math.sqrt(p.n_blocks / df) * (1.0 + 0.926 / df))
+                    v0 = values[key]
+                    lo_v = v0 - scale * (v0 - lo_v)
+                    hi_v = v0 + scale * (hi_v - v0)
+                    if key in BOUNDS:
+                        lo_v = max(lo_v, BOUNDS[key][0])
+                        hi_v = min(hi_v, BOUNDS[key][1])
+                intervals[key] = (lo_v, hi_v)
             else:
                 intervals[key] = (math.nan, math.nan)
         for key, (low, high) in cut.items():  # widened to the bound, not left cut short
             lo, hi = intervals[key]
             intervals[key] = (BOUNDS[key][0] if low else lo, BOUNDS[key][1] if high else hi)
-            notes[key] = (f"over {_AT_REACH:.0%} of the resamples' optima reached the bootstrap "
-                          "search's edge; the interval is widened to the parameter's bound")
+            msg = (f"over {_AT_REACH:.0%} of the resamples' optima reached the bootstrap "
+                   "search's edge; the interval is widened to the parameter's bound")
+            notes[key] = f"{notes[key]}; {msg}" if key in notes else msg
         if cut and p.rotational and {"tau_d", "tau_m"} & set(cut):
             lo_d, hi_d = intervals["tau_d"]
             lo_m, hi_m = intervals["tau_m"]
@@ -1368,9 +1979,28 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
             notes[key] = (f"the bootstrap search's edge cut short {', '.join(sorted(cut))}; "
                           "this interval may be too narrow")
     at_bound = _at_bound(values, intervals, free, p.rotational) if bootstrap > 0 else {}
-    # without resamples there is no evidence for the split
-    split = bootstrap > 0 and p.rotational and all(
+    # without resamples there is no evidence for the split; also check constant-sum ridge curvature
+    width_split = bootstrap > 0 and p.rotational and all(
         intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
+    if p.rotational:
+        ridge_ok, ridge_dj, ridge_info = _ridge_separable(p, x_star)
+        split = bool(width_split and ridge_ok)
+        lag_diag.update({
+            "ridge_delta_cost_5ms": ridge_dj,
+            "ridge_info_5ms": ridge_info,
+            "ridge_separable": bool(ridge_ok),
+            "split_resolved": split,
+            "split_reason": (
+                None if split else (
+                    "no bootstrap intervals" if bootstrap <= 0 else (
+                        "bootstrap intervals wider than split threshold" if not width_split
+                        else "flat cost ridge along constant tau_d + tau_m"
+                    )
+                )
+            ),
+        })
+    else:
+        split = False
 
     r2 = dict.fromkeys(CHANNELS, math.nan)
     rms = dict.fromkeys(CHANNELS, math.nan)
@@ -1394,12 +2024,22 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
         else:
             trims.append(np.full(3, math.nan))
 
+    curve_values = dict(values)
+    if tau_d_per_flight is not None:
+        curve_values["tau_d"] = tau_d_per_flight[0]
+    if motor_asym and tau_m_up is not None and tau_m_down is not None:
+        curve_values["tau_m_up"] = tau_m_up
+        curve_values["tau_m_down"] = tau_m_down
+
     return ModelFit(values=values, intervals=intervals, r2=r2, residual_rms=rms, held=held,
                     trims=trims, v_ref=[f.v_ref for f in p.flights], lag_split=bool(split),
-                    curves=_curves(_prediction(p.flights[0], values, trims[0], thr_mdl_fac)),
+                    curves=_curves(_prediction(p.flights[0], curve_values, trims[0], thr_mdl_fac)),
                     notes=notes,
                     fit_rate_hz=fit_rate_hz, method=method, first_stage_f=first_stage,
-                    at_bound=at_bound)
+                    at_bound=at_bound, tau_d_per_flight=tau_d_per_flight,
+                    flight_weights=[dict(w) for w in p.flight_weights],
+                    lag_diagnostics=lag_diag, bootstrap_draws=saved_draws,
+                    tau_m_up=tau_m_up, tau_m_down=tau_m_down, motor_asymmetric=motor_asym)
 
 
 def _at_bound(values: dict[str, float], intervals: dict[str, tuple[float, float]],
@@ -1468,17 +2108,21 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
     if not (math.isfinite(tau_d) and math.isfinite(tau_m)):
         lag = _value(values, "lag_total")
         tau_d, tau_m = 0.0, (lag if math.isfinite(lag) else 0.0)
+    tau_m_up, tau_m_down_v = _value(values, "tau_m_up"), _value(values, "tau_m_down")
+    tau_m_down: float | None = None
+    if math.isfinite(tau_m_up) and math.isfinite(tau_m_down_v):
+        tau_m, tau_m_down = tau_m_up, tau_m_down_v
     a, c = _value(values, "a"), _value(values, "c")
     a = a if math.isfinite(a) else thr_mdl_fac
     c = c if math.isfinite(c) else 0.0
     trim = np.zeros(3) if trim is None else np.asarray(trim, dtype=np.float64)
-    a_part, b_part = f.filtered(tau_d, tau_m, c)
+    a_part, b_part = f.filtered(tau_d, tau_m, c, tau_m_down)
     reg = (1.0 - a) * a_part + a * b_part
     measured, predicted = {}, {}
     thrust, mu_z = _value(values, "thrust_per_kg"), _value(values, "mu_z")
     if math.isfinite(thrust) and math.isfinite(mu_z):
         measured["z"], predicted["z"] = f.f_z, -thrust * reg[0] - mu_z * f.w_z
-    ub, rows = f.commands(tau_d, tau_m, c)
+    ub, rows = f.commands(tau_d, tau_m, c, tau_m_down)
     drive = rate = None
     if f.dynamic:
         torque = zero_phase(f.band, (1.0 - a) * rows[2:5] + a * rows[5:8], f.pieces)
@@ -1487,12 +2131,14 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
             eff, damp = _value(values, f"eff_{axis}"), _value(values, f"damp_{axis}")
             speed = _value(values, f"speed_{axis}")
             speed = speed if math.isfinite(speed) else 0.0
+            coup = _value(values, f"coupling_{axis}")
+            coup = coup if math.isfinite(coup) else 0.0
             if math.isfinite(eff):
-                drive[i] = eff * torque[i] + speed * f.v_band[i]
+                drive[i] = eff * torque[i] + speed * f.v_band[i] + coup * f.w_cross_band[i]
             if math.isfinite(eff) and math.isfinite(damp):
                 measured[ch] = f.wdot[i]
                 predicted[ch] = (eff * reg[i + 1] - damp * f.w[i] + speed * f.v[i]
-                                 + trim[i])
+                                 + coup * f.w_cross[i] + trim[i])
         rate = f.w_band
     return Prediction(t=f.t, stretch=f.stretch, dynamic=f.dynamic, measured=measured,
                       predicted=predicted, drive=drive, rate=rate,

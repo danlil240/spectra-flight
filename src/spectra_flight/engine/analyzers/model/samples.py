@@ -30,11 +30,12 @@ from dataclasses import dataclass
 import numpy as np
 
 from ... import topic_map
+from ...air_velocity import body_air_velocity
 from ...rotors import GeometryError, hover_rotor_geometry, rotor_geometry
 from ...signals import parse_ref
 from .._common import air, sig
 from ..base import AnalysisContext, NotApplicable
-from ..drag.samples import EDGE_TRIM_S, _dcm, _quaternion_at, min_height, stacked
+from ..drag.samples import EDGE_TRIM_S, _quaternion_at, min_height, stacked
 
 MIN_DYNAMIC_RATE_HZ = 100.0
 GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stretch
@@ -189,7 +190,7 @@ def saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
 
 
 def model_samples(
-    ctx: AnalysisContext, wind_ne: tuple[float, float] | None = None
+    ctx: AnalysisContext, wind_ne: tuple[float, float] | np.ndarray | None = None
 ) -> ModelSamples:
     """The model's samples, or NotApplicable with the reason there are none."""
     log = ctx.log
@@ -282,11 +283,7 @@ def model_samples(
 
     # --- body air velocity ---------------------------------------------------------------
     v = np.stack([np.interp(t, vel[0], vel[1][:, i]) for i in range(3)], axis=1)
-    if wind_ne is not None:
-        v[:, 0] -= wind_ne[0]
-        v[:, 1] -= wind_ne[1]
-    r_bn = _dcm(_quaternion_at(att[0], att[1], t))
-    v_body = np.einsum("nji,nj->ni", r_bn, v)  # R_bn^T v
+    v_body = body_air_velocity(v, _quaternion_at(att[0], att[1], t), wind_ne)
 
     volt = sig(ctx, "battery.voltage")
     voltage = None

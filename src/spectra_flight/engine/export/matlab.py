@@ -91,6 +91,8 @@ def _mc_params_m(name: str, phys: Physical, c_volt: float, flown_fac: float) -> 
     ky = 0.0 if phys.bcoef[1] is None else 1.0 / phys.bcoef[1]
     mcoef = 0.0 if phys.mcoef is None else phys.mcoef
     mu_z = 0.0 if phys.mu_z is None else phys.mu_z
+    lag_up = phys.lag_up_s if phys.lag_up_s is not None else phys.lag_s
+    lag_dn = phys.lag_down_s if phys.lag_down_s is not None else phys.lag_s
     u_hover = _hover_esc_command(phys.t_max_n, phys.a, phys.mass_kg, n)
 
     return f"""function p = {name}_params()
@@ -114,6 +116,8 @@ p.t_max = {_mnum(phys.t_max_n)};      % max thrust per rotor at u = 1 [N]
 p.a = {_mnum(phys.a)};                % thrust curve f(u) = (1 - a)*u + a*u^2
 p.kappa = {_mnum(phys.kappa_m)};      % rotor reaction torque per thrust [N*m/N]
 p.lag_s = {_mnum(phys.lag_s)};        % first-order motor lag time constant [s]
+p.tau_m_up = {_mnum(lag_up)};     % motor spin-up time constant [s]
+p.tau_m_down = {_mnum(lag_dn)};   % motor spin-down time constant [s]
 p.u_hover = {_mnum(u_hover)};         % equilibrium hover ESC command [0..1]
 
 p.rotors = struct();
@@ -193,15 +197,15 @@ R = [1 - 2*(qy*qy + qz*qz), 2*(qx*qy - qw*qz),     2*(qx*qz + qw*qy);
      2*(qx*qy + qw*qz),     1 - 2*(qx*qx + qz*qz), 2*(qy*qz - qw*qx);
      2*(qx*qz - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx*qx + qy*qy)];
 
-% First-order motor lag & thrust curve
+% Asymmetric first-order motor lag & thrust curve
 u_cmd = min(max(u(:), 0.0), 1.0);
 u_eff = min(max(u_mot(:), 0.0), 1.0);
-if p.lag_s > 1e-6
-    u_mot_dot = (u_cmd - u_eff) / p.lag_s;
-else
-    u_mot_dot = zeros({n_rotors}, 1);
-    u_eff = u_cmd;
-end
+tau_vec = p.tau_m_down * ones(size(u_cmd));
+tau_vec(u_cmd > u_eff) = p.tau_m_up;
+u_mot_dot = zeros({n_rotors}, 1);
+active_lag = tau_vec > 1e-6;
+u_mot_dot(active_lag) = (u_cmd(active_lag) - u_eff(active_lag)) ./ tau_vec(active_lag);
+u_eff(~active_lag) = u_cmd(~active_lag);
 
 f_r = (1.0 - p.a) * u_eff + p.a * (u_eff .^ 2);
 T_r = p.t_max * f_r;

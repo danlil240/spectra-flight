@@ -92,13 +92,14 @@ def build_context(
     model: ModelFile | None = None,
     model_sha256: str | None = None,
     log_sha256: str | None = None,
+    fit: str = "accurate",
 ) -> AnalysisContext:
     """The analyzers' context for a loaded log: the vehicle detected, the flight segmented,
     what the vehicle file (and --mass-kg) gave, and the model file to score the log against
-    with its and the log's SHA-256."""
+    with its and the log's SHA-256. `fit`: how the model job fits (base.FITS)."""
     return AnalysisContext(log, detect_vehicle(log), segment_flight(log),
                            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
-                           log_sha256=log_sha256)
+                           log_sha256=log_sha256, fit=fit)
 
 
 def _with_model(analyzers: Sequence[Analyzer], model: ModelFile | None) -> Sequence[Analyzer]:
@@ -125,16 +126,18 @@ def analyze_log(
     model: ModelFile | None = None,
     model_sha256: str | None = None,
     log_sha256: str | None = None,
+    fit: str = "accurate",
 ) -> tuple[Results, dict[str, Signal]]:
     """Run the whole engine on a loaded log; returns the results and the derived signals.
     `checks` set the findings' levels; None runs the built-in ones. `vehicle_data` is what the
     vehicle file gave, for the analyzers that need mass or areas. `model` is a model file to
     score the log against (the validation job, appended when `analyzers` is ALL), with its
     SHA-256 and the log's (None: taken from the log's file when it has one on disk; else the
-    score says the log could not be matched to the model's flights)."""
+    score says the log could not be matched to the model's flights). `fit` "fast" makes the
+    model job's fit coarser and quicker (base.FITS)."""
     if model is not None and log_sha256 is None:
         log_sha256 = _sha256_on_disk(log)
-    ctx = build_context(log, vehicle_data, model, model_sha256, log_sha256)
+    ctx = build_context(log, vehicle_data, model, model_sha256, log_sha256, fit)
     vehicle, flight = ctx.vehicle, ctx.segments
     output, not_applicable = run_analyzers(ctx, _with_model(analyzers, model), checks)
 
@@ -183,11 +186,13 @@ def analyze(
     vehicle_data: VehicleData | None = None,
     model: ModelFile | None = None,
     model_sha256: str | None = None,
+    fit: str = "accurate",
 ) -> Path:
     """Analyze a ULog file and write `<stem>.results.json` (+ derived file); returns its path.
     `checks` set the findings' levels; None runs the built-in ones; `vehicle_data` is the
     vehicle file's content; `model` a model file to score the log against (the validation job,
-    appended when `analyzers` is ALL), with its SHA-256; the log's is taken here."""
+    appended when `analyzers` is ALL), with its SHA-256; the log's is taken here. `fit` "fast"
+    makes the model job's fit coarser and quicker (base.FITS)."""
     path = Path(path)
     analyzers = _with_model(analyzers, model)
 
@@ -218,7 +223,7 @@ def analyze(
     log_sha256 = file_sha256(path) if model is not None else None
     report("segment", _LOAD_END)
     results, derived = analyze_log(log, [tracked(a) for a in analyzers], checks, vehicle_data,
-                                   model, model_sha256, log_sha256)
+                                   model, model_sha256, log_sha256, fit)
     results.log["path"] = path.as_posix()
 
     report("write", _ANALYZE_END)

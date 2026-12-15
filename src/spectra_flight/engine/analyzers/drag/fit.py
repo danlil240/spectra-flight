@@ -471,20 +471,36 @@ class HeldDrag:
     airspeed_p95: np.ndarray
 
 
-def held_drag(s: DragSamples, k: np.ndarray, mcoef: float) -> HeldDrag:
+def held_drag(
+    s: DragSamples,
+    k: np.ndarray,
+    mcoef: float,
+    *,
+    strict: bool = False,
+    wind_ne: tuple[float, float] | np.ndarray | None = None,
+) -> HeldDrag:
     """fit_drag's model and wind search with k = (1/BCOEF_x, 1/BCOEF_y) (0 for an axis without
-    drag) and MCOEF held: the wind minimises what the model leaves once the biases take its
-    mean, and the biases are that mean."""
+    drag) and MCOEF held. In conditional mode (strict=False), solves wind (unless autopilot
+    airspeed wind or explicit wind_ne is given) and body x/y accel bias on the scored samples.
+    In strict mode (strict=True), freezes accel bias to 0 and uses only independent wind
+    (explicit wind_ne, autopilot airspeed wind, or zero)."""
     k = np.asarray(k, dtype=np.float64)
     kappa = float(np.hypot(k[0], k[1]))
     phi = math.atan2(float(k[1]), float(k[0])) if kappa > 0.0 else PHI_START
     held = np.array([kappa, float(mcoef), 0.0, 0.0])
     p = _Problem(s)
-    if s.wind_fusion == "airspeed" and s.autopilot_wind is not None:
+    if wind_ne is not None:
+        wind = np.asarray(wind_ne, dtype=np.float64)
+    elif s.wind_fusion == "airspeed" and s.autopilot_wind is not None:
         wind = np.asarray(s.autopilot_wind, dtype=np.float64)
+    elif strict:
+        wind = np.zeros(2, dtype=np.float64)
     else:
         wind = _wind_search(lambda w: p.held_cost(held, w, phi))
-    bias = (s.f_xy - p.predict(held, wind, phi)).mean(axis=0)
+    if strict:
+        bias = np.zeros(2, dtype=np.float64)
+    else:
+        bias = (s.f_xy - p.predict(held, wind, phi)).mean(axis=0)
     return HeldDrag(
         wind_ne=wind.copy() if wind.ndim == 1 else wind.mean(axis=0),
         bias=bias,

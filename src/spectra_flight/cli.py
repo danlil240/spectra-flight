@@ -22,6 +22,7 @@ from spectra_flight.engine import vehicle as vehicle_module
 from spectra_flight.engine.analyzers import ALL, catalogue, required_topics
 from spectra_flight.engine.analyzers import crash as crash_module
 from spectra_flight.engine.analyzers import tuning as tuning_module
+from spectra_flight.engine.analyzers.base import FITS
 from spectra_flight.engine.analyzers.drag.grade import LETTERS as DRAG_LETTERS
 from spectra_flight.engine.analyzers.model.build import ModelBuildError, build_model, same_file
 from spectra_flight.engine.catalog import (
@@ -72,6 +73,7 @@ from spectra_flight.engine.model_file import (
     write_model_file,
 )
 from spectra_flight.engine.pipeline import InputError, analyze, analyze_log, build_context
+from spectra_flight.engine.preflight import PreflightError, assemble_preflight_model
 from spectra_flight.engine.replay import (
     MAX_S,
     SEGMENT_S,
@@ -296,6 +298,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "validation job",
     )
     run.add_argument(
+        "--fit",
+        choices=FITS,
+        default=FITS[0],
+        help="how the multicopter model is fitted: accurate (default: the whole flight at the "
+        "full rate, up to about a minute on a long flight) or fast (a few seconds, coarser)",
+    )
+    run.add_argument(
         "--html",
         action="store_true",
         help="also write a standalone offline HTML report (<stem>.html) beside the results file",
@@ -369,6 +378,19 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     check.add_argument("--out", type=Path, help="the validation file to write (JSON; default: "
                        "MODEL.validation.json beside the model)")
+    check.add_argument(
+        "--mode",
+        choices=("conditional", "strict"),
+        default="conditional",
+        help="validation mode: conditional (default, allows missing trims/V_ref/drag wind to be "
+             "estimated on the scored flight and reports them) or strict (frozen model parameters, "
+             "no refitting on scored data)",
+    )
+    check.add_argument(
+        "--wind",
+        metavar="NORTH,EAST",
+        help="independent horizontal wind (m/s NED, e.g. '3.0,-1.5') for air-relative velocity",
+    )
     check.add_argument(
         "--quiet", action="store_true",
         help="print only the validation file's path (no progress on stderr)",
@@ -564,6 +586,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     cat_csv.add_argument("--id", dest="entry_id", help="custom bench_combo ID slug")
     cat_csv.add_argument("--out", type=Path, help="output YAML file (default: user catalog dir)")
+
+    pre = sub.add_parser(
+        "preflight",
+        help="assemble a pre-flight vehicle model YAML from hardware specs before first flight",
+    )
+    pre.add_argument("vehicle", type=Path, help="vehicle specification YAML file")
+    pre.add_argument("--out", type=Path, required=True, help="output model YAML file")
+    pre.add_argument("--mass-kg", type=float, default=None, help="override total mass in kg")
     return parser
 
 
@@ -615,7 +645,7 @@ def _analyze(args: argparse.Namespace) -> int:
             out_dir.mkdir(parents=True, exist_ok=True)
         json_path = analyze(
             args.log, out_dir, analyzers=ALL, progress=progress, checks=checks,
-            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256,
+            vehicle_data=vehicle_data, model=model, model_sha256=model_sha256, fit=args.fit,
         )
         results = read_results(json_path)
         html_path = write_html_report(json_path, log_path=args.log) if args.html else None
@@ -726,7 +756,8 @@ def format_validation(report: ValidationReport, path: Path) -> list[str]:
         if report.axes["drag"].in_sample:  # the drag job fits whole logs
             said += "; the drag: in-sample, see its note"
     lines = [f"Validation: {path}", f"Model: sha256 {report.model_sha256}",
-             f"Scope: {report.scope} ({count}; {said})", ""]
+             f"Scope: {report.scope} ({count}; {said})",
+             f"Mode: {report.mode}", ""]
     rows = [("axis", "regime", "windows", "error", "level 1", "grade", "note")]
     for axis in VALIDATION_AXES:
         regimes = [("all", report.axes[axis])]
@@ -772,6 +803,18 @@ def _validate(args: argparse.Namespace) -> int:
         _write(f"spectra-flight: error: --out {out} is one of the logs ({clash}); the "
                "validation file would overwrite it", sys.stderr)
         return EXIT_USAGE
+    wind_ne: tuple[float, float] | None = None
+    if getattr(args, "wind", None) is not None:
+        parts = [p.strip() for p in str(args.wind).split(",")]
+        if len(parts) != 2:
+            _write("spectra-flight: error: --wind must be NORTH,EAST (m/s NED)", sys.stderr)
+            return EXIT_USAGE
+        try:
+            wind_ne = (float(parts[0]), float(parts[1]))
+        except ValueError:
+            _write(f"spectra-flight: error: invalid --wind {args.wind!r}", sys.stderr)
+            return EXIT_USAGE
+    mode = getattr(args, "mode", "conditional")
     try:
         vehicle_data = (
             None
@@ -779,7 +822,8 @@ def _validate(args: argparse.Namespace) -> int:
             else load_vehicle_file(args.vehicle, extra_catalogs=args.catalog)
         )
         model, model_sha256 = read_model_file(args.model), file_sha256(args.model)
-        report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress)
+        report = validate_logs(model, model_sha256, args.logs, vehicle_data, progress,
+                               mode=mode, wind_ne=wind_ne)
         out.parent.mkdir(parents=True, exist_ok=True)
         write_validation(report, out)
     except (OSError, VehicleFileError, ModelFileError, ValidationError) as exc:
@@ -1303,11 +1347,32 @@ def _catalog(args: argparse.Namespace) -> int:
     return EXIT_USAGE
 
 
+def _preflight(args: argparse.Namespace) -> int:
+    try:
+        vdata = load_vehicle_file(args.vehicle)
+        asm = assemble_preflight_model(vdata, mass_kg=args.mass_kg)
+        write_model_file(asm.model, args.out)
+    except (OSError, VehicleFileError, PreflightError, ModelFileError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+    _write(
+        f"Assembled pre-flight model {asm.model.vehicle} -> {args.out} "
+        f"(TWR {asm.twr:.2f}, hover throttle {asm.hover_throttle:.2f})"
+    )
+    for w in asm.warnings:
+        _write(f"  warning: {w}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
-                "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog}
+                "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog,
+                "preflight": _preflight}
     return commands.get(args.command, _analyze)(args)
 
 

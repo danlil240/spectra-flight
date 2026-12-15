@@ -39,6 +39,9 @@ class Physical:
     flown_thr_mdl_fac: float | None  # the fitted flights' value when they agree to 0.01
     # N m per m/s of air velocity: roll by body y, pitch by body x; 0 where not determined
     speed_moment: tuple[float, float] = (0.0, 0.0)
+    # Optional asymmetric motor spin-up / spin-down time constants (s); None when symmetric
+    lag_up_s: float | None = None
+    lag_down_s: float | None = None
 
 
 def worst_grade(grades: list[str]) -> str:
@@ -179,6 +182,12 @@ def physical(model: ModelFile, mass_kg: float | None = None
 
     lag = float(req["lag_total"].value)
     exported.append(Exported("lag", lag, "s", "lag_total", grade_of("lag_total")))
+    tau_up_v, tau_dn_v = det("tau_m_up"), det("tau_m_down")
+    lag_up = float(tau_up_v) if tau_up_v is not None and _positive(tau_up_v) else None
+    lag_down = float(tau_dn_v) if tau_dn_v is not None and _positive(tau_dn_v) else None
+    if lag_up is not None and lag_down is not None:
+        exported.append(Exported("lag_up", lag_up, "s", "tau_m_up", grade_of("tau_m_up")))
+        exported.append(Exported("lag_down", lag_down, "s", "tau_m_down", grade_of("tau_m_down")))
 
     # rotational damping d_i * I_i: 0 where d_i is not determined
     damping: list[float] = []
@@ -199,13 +208,21 @@ def physical(model: ModelFile, mass_kg: float | None = None
         notes.append(Note("damping", f"{', '.join(no_damping)} not determined: rotational "
                           "damping taken as 0 on those axes"))
 
-    # speed stability times the inertia: 0 where it is not determined, or held at 0
+    # speed stability times the inertia: 0 where it is not determined, held at 0, or ungraded
     moment = [0.0, 0.0]
     for i, axis in enumerate("xy"):
         key = f"speed_{axis}"
         value = det(key)
         if not value:
             continue
+        if co[key].grade == "none":
+            note_text = co[key].note or ""
+            if "kept" not in note_text:
+                notes.append(Note(key, f"{key} is ungraded (grade none): omitted from physical "
+                                  "export and taken as 0"))
+                continue
+            notes.append(Note(key, f"{key} is graded none ({note_text}): exported alongside "
+                              f"damp_{axis} because it was fitted with it"))
         used.append(key)
         moment[i] = value * inertia[i]
         inertia_grade = next(e.grade for e in exported if e.name == f"inertia_{axis}{axis}")
@@ -258,7 +275,8 @@ def physical(model: ModelFile, mass_kg: float | None = None
     rotors = tuple((float(r["x"]), float(r["y"]), int(r["spin"])) for r in geometry["rotors"])
     phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
                     (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
-                    (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]))
+                    (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]),
+                    lag_up, lag_down)
     return phys, exported, notes
 
 

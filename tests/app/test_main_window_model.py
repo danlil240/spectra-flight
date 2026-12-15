@@ -50,6 +50,21 @@ def _args(worker, tmp_path):
     return worker._command(tmp_path / "quad.ulg", tmp_path / "out")[1]
 
 
+def test_the_fast_fit_switch_analyses_again_and_is_remembered(window, tmp_path, started, ulg,
+                                                              qtbot):
+    assert window.fast_fit_action.isCheckable() and not window.fast_fit_action.isChecked()
+    window.open_log(ulg)
+    assert "--fit" not in _args(started[-1], tmp_path)
+    window.fast_fit_action.trigger()
+    args = _args(started[-1], tmp_path)
+    assert len(started) == 2 and args[args.index("--fit") + 1] == "fast"
+    again = MainWindow(cache_root=tmp_path / "cache")
+    qtbot.addWidget(again)
+    assert again.fast_fit_action.isChecked()
+    window.fast_fit_action.trigger()
+    assert len(started) == 3 and "--fit" not in _args(started[-1], tmp_path)
+
+
 def test_choosing_a_model_analyses_again(window, tmp_path, started, ulg):
     model = tmp_path / "m.yaml"
     window.set_model_file(model)

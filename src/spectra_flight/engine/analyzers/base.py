@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from ..vehicle_file import VehicleData
 
 
+# How the multicopter model job fits (`analyze --fit`): every usable sample at the full rate, or
+# a coarser fit of the most active part of a long flight, for a quick look.
+FITS = ("accurate", "fast")
+
+
 @dataclass
 class AnalysisContext:
     log: FlightLog
@@ -33,6 +38,11 @@ class AnalysisContext:
     model: ModelFile | None = None
     model_sha256: str | None = None
     log_sha256: str | None = None
+    fit: str = "accurate"  # one of FITS
+
+    def __post_init__(self) -> None:
+        if self.fit not in FITS:
+            raise ValueError(f"fit must be one of {', '.join(FITS)}, not {self.fit!r}")
 
 
 @dataclass

@@ -370,10 +370,9 @@ def test_plots_and_derived_signals(with_file):
     for channel in ("x", "y", "yaw", "z"):
         assert f"model.{channel}.measured" in derived
         assert f"model.{channel}.predicted" in derived
-    # the fit runs at ANALYZE_FIT_RATE_HZ or the next rate up: every 2nd sample of 250 Hz
+    # the fit runs on every sample of the log's 250 Hz
     step = np.median(np.diff(derived["model.z.measured"].t))
-    assert step == pytest.approx(2.0 / MODEL_KNOBS["rate_hz"], rel=0.01)
-    assert model.ANALYZE_FIT_RATE_HZ == 100.0
+    assert step == pytest.approx(1.0 / MODEL_KNOBS["rate_hz"], rel=0.01)
     found = by_id(results)
     assert found["model.roll"].plot == "model.rates"
     assert found["model.thrust"].plot == "model.thrust"
@@ -440,6 +439,25 @@ def test_a_coefficient_at_its_bound_says_so(default_log, monkeypatch):
     assert results.model["c"]["note"] == note and results.model["c"]["grade"] == "A"
 
 
+def test_the_fast_fit_is_coarser_shorter_and_says_so(default_log, with_file, monkeypatch):
+    monkeypatch.setattr(model, "FAST_MAX_FIT_S", 60.0)
+    results, derived = analyze_log(default_log, analyzers=[model.ANALYZER],
+                                   vehicle_data=vehicle_data(), fit="fast")
+    # at FAST_FIT_RATE_HZ or the next rate up: every 2nd sample of 250 Hz
+    step = np.median(np.diff(derived["model.z.measured"].t))
+    assert step == pytest.approx(2.0 / MODEL_KNOBS["rate_hz"], rel=0.01)
+    assert len(derived["model.z.measured"].t) < 60.0 * 125 + 1
+    detail = by_id(results)["model.thrust"].detail
+    assert "fast fit" in detail and "with the most motor activity" in detail
+    full = by_id(with_file[0])["model.thrust"].detail
+    assert "fast fit" not in full and "most motor activity" not in full
+
+
+def test_an_unknown_fit_is_refused(default_log):
+    with pytest.raises(ValueError, match="fit must be one of accurate, fast"):
+        analyze_log(default_log, analyzers=[model.ANALYZER], fit="quick")
+
+
 def test_long_flights_fit_their_most_active_part():
     from spectra_flight.engine.analyzers.model.samples import model_samples
 
@@ -447,8 +465,8 @@ def test_long_flights_fit_their_most_active_part():
     ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
     samples = model_samples(ctx)
     kept, fitted_s, total_s = model.limited(samples, max_s=60.0)
-    # at most max_s; a window is one to two ANALYZE_WINDOW_S (a stretch's remnant joins one)
-    assert 60.0 - 2 * model.ANALYZE_WINDOW_S < fitted_s <= 60.0
+    # at most max_s; a window is one to two FAST_WINDOW_S (a stretch's remnant joins one)
+    assert 60.0 - 2 * model.FAST_WINDOW_S < fitted_s <= 60.0
     assert total_s > 200.0
     assert len(kept.t) < len(samples.t)
     assert (kept.t[1:] > kept.t[:-1]).all()
@@ -459,7 +477,9 @@ def test_long_flights_fit_their_most_active_part():
 
 # --- the public logs --------------------------------------------------------------------------
 @pytest.mark.reallog
+@pytest.mark.parametrize("fit", ["fast", "accurate"])
 def test_public_logs_run_in_the_time_budget(
+    fit,
     quad_log_path, octo_log_path, fifo_clean_path, fifo_vibrating_path, fifo_unstable_path,
     fifo_octo_path, fifo_octo_quiet_path,
 ):
@@ -470,10 +490,11 @@ def test_public_logs_run_in_the_time_budget(
     for path in (quad_log_path, octo_log_path, fifo_clean_path, fifo_vibrating_path,
                  fifo_unstable_path, fifo_octo_path, fifo_octo_quiet_path):
         log = load_ulog(path, topics)
-        ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log))
+        ctx = AnalysisContext(log, detect_vehicle(log), segment_flight(log), fit=fit)
         start = time.perf_counter()
         out, not_applicable = run_analyzers(ctx, [model.ANALYZER])
-        assert time.perf_counter() - start < 10.0, path.name  # (4.4 s on a quiet i9-12900K)
+        # 4.4 and 45 s on a quiet i9-12900K; only the fast fit is there for its time
+        assert fit == "accurate" or time.perf_counter() - start < 10.0, path.name
         assert not [f for f in out.findings if f.id.startswith("engine.")], path.name
         assert out.findings or not_applicable, path.name
         for f in out.findings:

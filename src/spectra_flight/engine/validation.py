@@ -57,6 +57,7 @@ import numpy as np
 
 from spectra_flight import __version__
 
+from .air_velocity import resolve_wind
 from .analyzers._common import sig
 from .analyzers.base import AnalysisContext, NotApplicable
 from .analyzers.drag.fit import held_drag
@@ -73,6 +74,7 @@ from .validation_file import (  # noqa: F401 (re-exported: the file's I/O lives 
     REGIMES,
     SCOPES,
     VALIDATION_FORMAT,
+    VALIDATION_MODES,
     VALIDATION_VERSION,
     AxisScore,
     Report,
@@ -84,6 +86,7 @@ from .validation_file import (  # noqa: F401 (re-exported: the file's I/O lives 
 from .vehicle_file import VehicleData
 
 WINDOW_S, WINDOW_STEP_S, SETTLE_S, MIN_WINDOWS = 1.0, 0.5, 0.5, 10
+HORIZONS_S = (1.0, 2.0, 5.0, 10.0)  # multi-horizon rate prediction curves (reported, not graded)
 # The grades (docs/design/2026-11-25-validation-export-multicopter-record.md, R-11, R-12).
 # Roll, pitch, yaw: a scale by meaning, not limits fitted between measured values. The level 2
 # normalised error is about the relative error of the model's gain (synthetic: 20 % wrong
@@ -123,7 +126,12 @@ _NO_LAG = "lag taken as 0: the model has none"
 _NO_MU_Z = "body z drag taken as 0: the model has none"
 _NO_MEAN_FORCE = "not scored: no mean specific force"
 _W_Z = "w_z from the ground velocity (no wind)"
-_SOURCE = {"model file": "the model file", "this flight": "this flight"}
+_SOURCE = {
+    "model file": "the model file",
+    "this flight": "this flight",
+    "zero (strict)": "zero (strict mode)",
+    "model file (median)": "the model file (median of fitted flights)",
+}
 _BOTH = "model file and this flight"  # Score.trim_source: some trims from each
 _UNMATCHED = ("The log could not be matched to the model's flights (its SHA-256 is not known), "
               "so its score may be in-sample.")
@@ -180,6 +188,11 @@ class Score:
     # Optional per-phase (Prediction, Windows) pairs (used by VTOL so hover thrust and hover/cruise
     # rotational windows pool cleanly without cross-phase channel contamination)
     extra_parts: tuple[tuple[Prediction, Windows], ...] = ()
+    mode: str = "conditional"  # "conditional" | "strict"
+    wind_source: str = "ground_velocity"
+    wind_ne: tuple[float, float] | None = None
+    nuisance: dict[str, dict[str, object]] = field(default_factory=dict)
+    horizons: dict[str, dict[str, float | None]] = field(default_factory=dict)
 
     def score_parts(self) -> list[tuple[Prediction, Windows]]:
         if self.extra_parts:
@@ -511,9 +524,10 @@ def _thrust(samples: Sequence[tuple[Prediction, np.ndarray]], accel: float | Non
 # --- one log -------------------------------------------------------------------------------
 
 
-def _flow(ctx: AnalysisContext, s: ModelSamples, t: np.ndarray) -> Flow:
-    """Tilt from the attitude, the body rate's norm from the samples, and the ground speed, on
-    the times t."""
+def _flow(ctx: AnalysisContext, s: ModelSamples, t: np.ndarray,
+          wind_ne: tuple[float, float] | np.ndarray | None = None) -> Flow:
+    """Tilt from the attitude, the body rate's norm from the samples, and the horizontal/vertical
+    speed (air-relative when wind_ne is given, else ground speed), on the times t."""
     q = [sig(ctx, f"attitude.q{i}") for i in range(4)]
     v = [sig(ctx, f"velocity.{axis}") for axis in "xyz"]
     if any(x is None for x in q) or any(x is None for x in v):
@@ -527,9 +541,65 @@ def _flow(ctx: AnalysisContext, s: ModelSamples, t: np.ndarray) -> Flow:
     ok = np.isfinite(cos_tilt)
     tilt = np.interp(t, tq[ok], np.degrees(np.arccos(cos_tilt[ok])))
     vel = [np.interp(t, np.asarray(c.t, np.float64), np.asarray(c.y, np.float64)) for c in v]
+    vx, vy = vel[0], vel[1]
+    if wind_ne is not None:
+        w_arr = np.asarray(wind_ne, dtype=np.float64)
+        if w_arr.ndim == 1:
+            vx = vx - w_arr[0]
+            vy = vy - w_arr[1]
+        else:
+            vx = vx - w_arr[:, 0]
+            vy = vy - w_arr[:, 1]
     w = np.stack([np.interp(t, s.t, s.w[:, i]) for i in range(3)])
     return Flow(tilt_deg=tilt, rate_rad_s=np.sqrt((w * w).sum(axis=0)),
-                speed_h=np.hypot(vel[0], vel[1]), speed_v=vel[2])
+                speed_h=np.hypot(vx, vy), speed_v=vel[2])
+
+
+def _horizon_errors(p: Prediction, values: Mapping[str, float],
+                    trim: Sequence[float]) -> dict[str, dict[float, float | None]]:
+    """Normalized integrated angular-rate prediction error at HORIZONS_S (1, 2, 5, 10 s) per
+    rotational axis, for comparing model drift across horizons without changing 1 s grading."""
+    out: dict[str, dict[float, float | None]] = {}
+    if not p.dynamic or p.drive is None or p.rate is None or len(p.t) < 2:
+        return out
+    t, stretch = p.t, p.stretch
+    pieces = _pieces(stretch)
+    for i, axis in enumerate(_ROTATIONAL):
+        drive = p.drive[i]
+        if not np.all(np.isfinite(drive)):
+            continue
+        raw_d = values.get(f"damp_{_AXIS_KEY[axis]}", math.nan)
+        damp = 0.0 if not math.isfinite(raw_d) else float(raw_d)
+        tr = float(trim[i])
+        axis_map: dict[float, float | None] = {}
+        for horizon in HORIZONS_S:
+            step = max(0.5, 0.5 * horizon)
+            sq_err = 0.0
+            sq_ref = 0.0
+            n_win = 0
+            for i0, i1 in pieces:
+                ts = t[i0:i1]
+                if len(ts) < 2 or ts[-1] - ts[0] < SETTLE_S + horizon:
+                    continue
+                t_start = ts[0] + SETTLE_S
+                while t_start + horizon <= ts[-1] + 1e-9:
+                    k0 = i0 + int(np.searchsorted(ts, t_start, side="left"))
+                    k1 = i0 + int(np.searchsorted(ts, t_start + horizon, side="right"))
+                    if k1 - k0 >= 2:
+                        w_meas = p.rate[i, k0:k1]
+                        w_hat = _integrated(float(w_meas[0]), drive[k0:k1] + tr, t[k0:k1], damp)
+                        diff = w_hat - w_meas
+                        ref = w_meas - w_meas[0]
+                        sq_err += float(np.mean(diff * diff))
+                        sq_ref += float(np.mean(ref * ref))
+                        n_win += 1
+                    t_start += step
+            if n_win > 0 and sq_ref > 1e-18:
+                axis_map[horizon] = float(math.sqrt(sq_err / sq_ref))
+            else:
+                axis_map[horizon] = None
+        out[axis] = axis_map
+    return out
 
 
 def _empty(dynamic: bool) -> Prediction:
@@ -567,22 +637,20 @@ def _drag_within(s: DragSamples, spans: Sequence[tuple[float, float]]) -> DragSa
 
 def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, why: str,
                 spans: Sequence[tuple[float, float]] | None, in_sample: bool,
-                log_in_sample: bool = False, unmatched: bool = False
-                ) -> tuple[AxisScore, tuple[float, float] | None, str]:
+                log_in_sample: bool = False, unmatched: bool = False, *,
+                mode: str = "conditional",
+                wind_ne: tuple[float, float] | None = None
+                ) -> tuple[AxisScore, tuple[float, float] | None, str, dict[str, dict]]:
     """The drag over the drag samples inside `spans` (None: all of them), the model's
     coefficients `drag` (bcoef_x, bcoef_y, mcoef; None where not determined) held; and its
     sums (_drag_graded), None when it is not scored or not excited.
 
-    Excited is the drag job's rule for a body axis that was flown (limits.flown: the air speed
-    along it reached FLOWN_MS, 95th percentile), the air speed taken with the wind held_drag
-    solved. Neither axis flown: "not excited", ungraded; one: that axis alone is scored, and
-    the note says so. `in_sample`: the drag job fitted this log (`unmatched`: it may have,
-    the log could not be matched to the model's flights); a drag with no samples scored takes
-    the log's `log_in_sample` instead. Returns the score, its sums and the body axes scored
-    ("xy", "x", "y"; "" when the drag is not scored)."""
-    def none(note: str, n: int = 0) -> tuple[AxisScore, None, str]:
+    In conditional mode, solves wind (unless autopilot airspeed wind or explicit wind_ne is given)
+    and body x/y accel bias on the scored samples. In strict mode, freezes accel bias to 0 and
+    uses only independent wind. Returns (score, sums, flown_axes, drag_nuisance)."""
+    def none(note: str, n: int = 0) -> tuple[AxisScore, None, str, dict[str, dict]]:
         return AxisScore(n, None, None, None, "none", note, in_sample if n else log_in_sample
-                         ), None, ""
+                         ), None, "", {}
 
     if all(drag[key] is None for key in _DRAG_KEYS):
         return none(_NO_DRAG_MODEL)
@@ -597,13 +665,36 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
         return none("not scored: no drag samples in the scored spans")
     k = np.array([0.0 if drag[key] is None else 1.0 / float(drag[key])
                   for key in ("bcoef_x", "bcoef_y")])
-    held = held_drag(scored, k, 0.0 if drag["mcoef"] is None else float(drag["mcoef"]))
+    strict = mode == "strict"
+    held = held_drag(scored, k, 0.0 if drag["mcoef"] is None else float(drag["mcoef"]),
+                     strict=strict, wind_ne=wind_ne)
+    if wind_ne is not None:
+        w_src, w_refit = "explicit", False
+    elif scored.wind_fusion == "airspeed" and scored.autopilot_wind is not None:
+        w_src, w_refit = "autopilot_airspeed", False
+    elif strict:
+        w_src, w_refit = "zero (strict)", False
+    else:
+        w_src, w_refit = "this flight (drag)", True
+    drag_nuisance: dict[str, dict] = {
+        "drag_wind_ne": {
+            "value": [float(held.wind_ne[0]), float(held.wind_ne[1])],
+            "source": w_src,
+            "refitted_on_scored": w_refit,
+        },
+        "drag_accel_bias": {
+            "value": [float(held.bias[0]), float(held.bias[1])],
+            "source": "zero (strict)" if strict else "this flight (drag)",
+            "refitted_on_scored": not strict,
+        },
+    }
     flown = [i for i, axis in enumerate("xy") if flown_axis(held, axis)]
     speeds = held.airspeed_p95
     if not flown:
-        return none(f"not excited: the air speed reached only {float(np.max(speeds)):.1f} m/s "
-                    f"along a body axis (95th percentile; {FLOWN_MS:g} m/s needed)",
-                    len(scored.t))
+        return (AxisScore(len(scored.t), None, None, None, "none",
+                          f"not excited: the air speed reached only {float(np.max(speeds)):.1f} "
+                          f"m/s along a body axis (95th percentile; {FLOWN_MS:g} m/s needed)",
+                          in_sample), None, "", drag_nuisance)
     one = ""
     if len(flown) == 1:
         axis, other = "xy"[flown[0]], "xy"[1 - flown[0]]
@@ -613,7 +704,7 @@ def _drag_score(drag: Mapping[str, float | None], samples: DragSamples | None, w
     error = (held.predicted - held.measured)[:, flown]
     sums = (float(np.sum(error * error)), float(np.sum(about_mean * about_mean)))
     return (_drag_graded(len(scored.t), sums, drag, in_sample, one, unmatched), sums,
-            "".join("xy"[i] for i in flown))
+            "".join("xy"[i] for i in flown), drag_nuisance)
 
 
 def _drag_graded(n: int, sums: tuple[float, float], drag: Mapping[str, float | None],
@@ -1148,7 +1239,7 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
             if any(v is not None for v in h_drag.values())
             else (None, "")
         )
-        h_drag_score, h_drag_sums, h_drag_flown = _drag_score(
+        h_drag_score, h_drag_sums, h_drag_flown, _ = _drag_score(
             h_drag, h_ds, no_h_drag, spans, drag_in_sample, in_sample,
             unmatched=log_sha256 is None,
         )
@@ -1404,30 +1495,57 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
     )
 
 
-def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
+def _model_v_ref_median(model: ModelFile) -> float | None:
+    vals = [float(f["v_ref"]) for f in model.flights
+            if f.get("fitted", True) and f.get("v_ref") is not None
+            and math.isfinite(float(f["v_ref"]))]
+    return float(np.median(vals)) if vals else None
+
+
+def score_log(
+    ctx: AnalysisContext,
+    model: ModelFile,
+    log_sha256: str | None,
+    *,
+    mode: str = "conditional",
+    wind_ne: tuple[float, float] | None = None,
+) -> Score:
     """The log scored against the model: its model samples' parts and its drag, each when the
     log has what it needs. Supports multicopter, fixed-wing, and VTOL models. Raises NotApplicable
     with the reason when the vehicle class does not match the model, the model file is of another
     vehicle (_same_vehicle), or the log has neither model samples nor drag samples. A log_sha256
     of None is a log that could not be matched to the model's flights: scored as a new flight,
-    and the scope note says it may be in-sample."""
+    and the scope note says it may be in-sample.
+
+    ``mode`` is ``"conditional"`` (default, allows missing trims/V_ref/drag wind & bias to be
+    estimated on the scored flight and reports every nuisance quantity structurally) or
+    ``"strict"`` (frozen model parameters, independent wind inputs only, no refitting on scored
+    data).
+    """
+    if mode not in VALIDATION_MODES:
+        raise ValueError(f"mode must be one of {VALIDATION_MODES}, got {mode!r}")
+    strict = mode == "strict"
     kind = ctx.vehicle.vehicle_class
     if model.type == "vtol":
         if kind != "vtol":
             raise NotApplicable(f"not a VTOL (the log says {kind}); the model is for VTOL "
                                 "vehicles")
-        return _score_vtol_log(ctx, model, log_sha256)
+        return replace(_score_vtol_log(ctx, model, log_sha256), mode=mode)
     if model.type == "fixed_wing":
         if kind != "fixed_wing":
             raise NotApplicable(f"not a fixed-wing (the log says {kind}); the model is for "
                                 "fixed-wing aircraft")
-        return _score_fw_log(ctx, model, log_sha256)
+        return replace(_score_fw_log(ctx, model, log_sha256), mode=mode)
     if kind != "multicopter":
         raise NotApplicable(f"not a multicopter (the log says {kind}); the model is for "
                             "multicopters")
     _same_vehicle(ctx, model)
+    wind_est = resolve_wind(ctx, explicit_wind_ne=wind_ne, allow_drag_fit=not strict)
     try:
-        samples, no_model = model_samples(ctx), ""  # ground velocity for w_z, no wind (record R-3)
+        samples = model_samples(ctx, wind_est.wind_ne)
+        if wind_est.wind_series is not None and wind_est.wind_t is not None:
+            samples = model_samples(ctx, wind_est.at(samples.t))
+        no_model = ""
     except NotApplicable as error:
         samples, no_model = None, str(error)
     drag = {key: model.coefficients[key].value for key in _DRAG_KEYS}
@@ -1452,13 +1570,22 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     # out whole: the file's `fitted`), and, unmatched, perhaps
     drag_in_sample = log_sha256 is None or (entry is not None
                                             and bool(entry.get("fitted", True)))
-    drag_score, drag_sums, drag_flown = _drag_score(
+    drag_score, drag_sums, drag_flown, drag_nuisance = _drag_score(
         drag, drag_samples, no_drag, spans, drag_in_sample, in_sample,
-        unmatched=log_sha256 is None)
+        unmatched=log_sha256 is None, mode=mode, wind_ne=wind_ne)
     pooling = {"drag_sums": drag_sums, "drag_in_sample": drag_in_sample, "in_sample": in_sample,
                "drag_flown": drag_flown}
     regime_drag = AxisScore(0, None, None, None, "none", _DRAG_NO_REGIMES,
                             drag_score.in_sample)
+
+    nuisance: dict[str, dict[str, object]] = {
+        "wind_ne": {
+            "value": None if wind_est.wind_ne is None else list(wind_est.wind_ne),
+            "source": wind_est.source,
+            "refitted_on_scored": not wind_est.independent,
+        },
+        **drag_nuisance,
+    }
 
     if samples is None:
         lost = AxisScore(0, None, None, None, "none", f"not scored: {no_model}", in_sample)
@@ -1475,7 +1602,9 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
                 f"({no_model}).{unmatched}")
         return Score(scope=scope, scope_note=note, scored_s=0.0, spans=spans,
                      trim=(None, None, None), trim_source="this flight", axes=axes,
-                     regimes=regimes, windows=windows, prediction=None, **pooling)
+                     regimes=regimes, windows=windows, prediction=None, mode=mode,
+                     wind_source=wind_est.source, wind_ne=wind_est.wind_ne,
+                     nuisance=nuisance, **pooling)
 
     geometry = rotor_geometry(ctx.log.params, ctx.vehicle_data)
     scored = within(samples, spans) if spans is not None else samples
@@ -1485,9 +1614,30 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     # thrust per kg without mu_z with mu_z as 0 (the record's R-4 and R-17)
     given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)},
              **({"mu_z": 0.0} if _no_mu_z(values) else {})}
-    # the file's trim, per axis where it is a number; the others estimated below
+    if strict:
+        for axis in ("x", "y"):
+            key = f"speed_{axis}"
+            coeff = model.coefficients.get(key)
+            if coeff is not None and coeff.grade == "none" and "kept" not in (coeff.note or ""):
+                given[key] = 0.0
+    # the file's trim, per axis where it is a number; the others estimated in conditional mode
+    # or frozen to 0 in strict mode
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
-    v_ref = entry.get("v_ref") if entry is not None else None
+    entry_v_ref = entry.get("v_ref") if entry is not None else None
+    if entry_v_ref is not None:
+        v_ref = float(entry_v_ref)
+        v_ref_source = "model file"
+        v_ref_refitted = False
+    elif strict:
+        model_v_ref = _model_v_ref_median(model)
+        v_ref = model_v_ref
+        v_ref_source = "model file (median)" if model_v_ref is not None else "none (strict)"
+        v_ref_refitted = False
+    else:
+        v_ref = None
+        v_ref_source = "this flight"
+        v_ref_refitted = scored.voltage is not None
+
     why = ""
     try:
         p = predict(scored, geometry, given, v_ref=v_ref,
@@ -1495,57 +1645,95 @@ def score_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) ->
     except ValueError as error:
         p, why = _empty(samples.dynamic), str(error)
 
-    # a trim the file does not give: that channel's mean residual at zero trim (None: a channel
-    # not predicted)
+    # a trim the file does not give: mean residual at zero trim in conditional mode, or 0 in strict
     from_file = [v is not None for v in file_trim]
-    trim, predicted = [], dict(p.predicted)
-    for ch, value in zip(("x", "y", "yaw"), file_trim, strict=True):
+    trim: list[float | None] = []
+    predicted = dict(p.predicted)
+    for axis_name, ch, value in zip(_ROTATIONAL, ("x", "y", "yaw"), file_trim, strict=True):
         if value is not None:
-            trim.append(float(value))
+            val_f = float(value)
+            trim.append(val_f)
+            nuisance[f"trim_{axis_name}"] = {
+                "value": val_f, "source": "model file", "refitted_on_scored": False,
+            }
+        elif strict:
+            val_f = 0.0 if ch in p.measured else None
+            trim.append(val_f)
+            nuisance[f"trim_{axis_name}"] = {
+                "value": val_f, "source": "zero (strict)", "refitted_on_scored": False,
+            }
         elif ch in p.measured:
             found = float(np.mean(p.measured[ch] - p.predicted[ch]))
             predicted[ch] = p.predicted[ch] + found
             trim.append(found)
+            nuisance[f"trim_{axis_name}"] = {
+                "value": found, "source": "this flight", "refitted_on_scored": True,
+            }
         else:
             trim.append(None)
+            nuisance[f"trim_{axis_name}"] = {
+                "value": None, "source": "not predicted", "refitted_on_scored": False,
+            }
     p = replace(p, predicted=predicted)
-    trim_source = ("model file" if all(from_file) else "this flight" if not any(from_file)
-                   else _BOTH)
+    actual_v_ref = (
+        v_ref if v_ref is not None
+        else (float(np.median(scored.voltage)) if scored.voltage is not None and len(scored.voltage)
+              else None)
+    )
+    nuisance["v_ref"] = {
+        "value": actual_v_ref,
+        "source": v_ref_source,
+        "refitted_on_scored": v_ref_refitted,
+    }
+    if strict:
+        trim_source = ("model file" if all(from_file) else "zero (strict)" if not any(from_file)
+                       else "model file and zero (strict)")
+    else:
+        trim_source = ("model file" if all(from_file) else "this flight" if not any(from_file)
+                       else _BOTH)
 
-    flow = _flow(ctx, samples, p.t)
+    flow_wind = wind_est.at(p.t) if len(p.t) else wind_est.wind_ne
+    flow = _flow(ctx, samples, p.t, wind_ne=flow_wind)
     rate_hz = min(samples.rate_hz, samples.motor_rate_hz)
+    trim_num = [0.0 if v is None else v for v in trim]
     windows, axes, regimes = score_prediction(
         p, flow, values, in_sample=in_sample,
-        trim=[0.0 if v is None else v for v in trim], rate_hz=rate_hz, why=why)
+        trim=trim_num, rate_hz=rate_hz, why=why)
     axes["drag"] = drag_score
     for scores in regimes.values():
         scores["drag"] = regime_drag
+    horizons = _horizon_errors(p, values, trim_num)
 
     if spans is None:
         spans = _stretch_spans(scored) if len(scored.t) else []
     scored_s = _covered(windows.t0, windows.t1)
-    v_ref_source = "model file" if v_ref is not None else "this flight"
-    note = _scope_note(scope, spans, _terms(from_file, v_ref_source), len(windows.t0),
-                       why) + unmatched
+    wind_note = (_W_Z if wind_est.wind_ne is None
+                 else f"air velocity from {wind_est.source} wind")
+    terms = _terms(from_file, v_ref_source, strict=strict)
+    note = _scope_note(scope, spans, terms, len(windows.t0), why, wind_note=wind_note) + unmatched
     return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans,
                  trim=tuple(trim), trim_source=trim_source, axes=axes, regimes=regimes,
-                 windows=windows, prediction=p, **pooling)
+                 windows=windows, prediction=p, mode=mode,
+                 wind_source=wind_est.source, wind_ne=wind_est.wind_ne,
+                 nuisance=nuisance, horizons=horizons, **pooling)
 
 
-def _terms(trim_from_file: Sequence[bool], v_ref_source: str) -> str:
+def _terms(trim_from_file: Sequence[bool], v_ref_source: str, *, strict: bool = False) -> str:
     """Where the per-flight terms came from: "its trims and V_ref from the model file", "its
     trims from the model file (roll, yaw) and this flight (pitch), V_ref from ..."."""
+    fallback = "zero (strict)" if strict else "this flight"
+    v_label = _SOURCE.get(v_ref_source, v_ref_source)
     if all(trim_from_file) or not any(trim_from_file):
-        trim_source = "model file" if all(trim_from_file) else "this flight"
+        trim_source = "model file" if all(trim_from_file) else fallback
         if trim_source == v_ref_source:
             return f"its trims and V_ref from {_SOURCE[trim_source]}"
-        return f"its trims from {_SOURCE[trim_source]}, V_ref from {_SOURCE[v_ref_source]}"
+        return f"its trims from {_SOURCE[trim_source]}, V_ref from {v_label}"
 
     def axes(flag: bool) -> str:
         return ", ".join(a for a, f in zip(_ROTATIONAL, trim_from_file, strict=True) if f == flag)
 
-    return (f"its trims from the model file ({axes(True)}) and this flight ({axes(False)}), "
-            f"V_ref from {_SOURCE[v_ref_source]}")
+    return (f"its trims from the model file ({axes(True)}) and {_SOURCE[fallback]} "
+            f"({axes(False)}), V_ref from {v_label}")
 
 
 def _what(scope: str, spans: list[tuple[float, float]]) -> str:
@@ -1558,13 +1746,13 @@ def _what(scope: str, spans: list[tuple[float, float]]) -> str:
 
 
 def _scope_note(scope: str, spans: list[tuple[float, float]], terms: str, n_windows: int,
-                why: str) -> str:
+                why: str, *, wind_note: str = _W_Z) -> str:
     what = _what(scope, spans)
     if n_windows == 0:
         where = "the held-out spans" if scope == "holdout" else "the scored samples"
         because = f" ({why})" if why else ""
-        return f"Scored {what}, but no window fits {where}{because}; {_W_Z}."
-    return f"Scored {what}, {n_windows} windows, {terms}; {_W_Z}."
+        return f"Scored {what}, but no window fits {where}{because}; {wind_note}."
+    return f"Scored {what}, {n_windows} windows, {terms}; {wind_note}."
 
 
 # --- several logs ----------------------------------------------------------------------------
@@ -1588,7 +1776,8 @@ def _digest(path: Path) -> str:
 
 
 def _score_file(path: Path, digest: str, model: ModelFile, model_sha256: str, topics: set[str],
-                vehicle_data: VehicleData | None) -> Score:
+                vehicle_data: VehicleData | None, *, mode: str = "conditional",
+                wind_ne: tuple[float, float] | None = None) -> Score:
     """The log's score. Raises ValidationError naming the log."""
     # the pipeline imports the analyzers, whose package imports the validation job, which
     # imports this module: imported here, not at the top (an import cycle by design)
@@ -1600,7 +1789,7 @@ def _score_file(path: Path, digest: str, model: ModelFile, model_sha256: str, to
         raise ValidationError(_named(path, f"cannot read the log: {error}")) from error
     ctx = pipeline.build_context(log, vehicle_data, model, model_sha256, digest)
     try:
-        return score_log(ctx, model, digest)
+        return score_log(ctx, model, digest, mode=mode, wind_ne=wind_ne)
     except NotApplicable as error:
         raise ValidationError(f"{path}: cannot be scored against the model: {error}"
                               ) from error
@@ -1608,7 +1797,9 @@ def _score_file(path: Path, digest: str, model: ModelFile, model_sha256: str, to
 
 def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
                   vehicle_data: VehicleData | None = None,
-                  progress: Callable[[str, float], None] | None = None) -> Report:
+                  progress: Callable[[str, float], None] | None = None, *,
+                  mode: str = "conditional",
+                  wind_ne: tuple[float, float] | None = None) -> Report:
     """Every log scored against the model, and their windows pooled: scored as one set (not a
     mean of the logs' scores), the drag over the logs' drag samples together (pooled_drag). A
     log that is in-sample is listed and scored but left out of the pooled scores when another
@@ -1619,6 +1810,8 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
     from . import vehicle as vehicle_module
     from .analyzers import WITH_MODEL, required_topics
 
+    if mode not in VALIDATION_MODES:
+        raise ValidationError(f"mode must be one of {VALIDATION_MODES}, got {mode!r}")
     paths = [Path(p) for p in paths]
     if not paths:
         raise ValidationError("no logs to score")
@@ -1636,7 +1829,7 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
         if progress is not None:
             progress(f"scoring {path.name}", i / len(paths))
         scored.append((path, digest, _score_file(path, digest, model, model_sha256, topics,
-                                                 vehicle_data)))
+                                                 vehicle_data, mode=mode, wind_ne=wind_ne)))
 
     scores = [score for _, _, score in scored]
     pooled = [s for s in scores if s.scope != "in_sample"] or scores
@@ -1672,12 +1865,22 @@ def validate_logs(model: ModelFile, model_sha256: str, paths: Sequence[Path],
                                        axes["drag"].in_sample)
     if progress is not None:
         progress("done", 1.0)
+    log_entries = []
+    for path, digest, s in scored:
+        item: dict = {
+            "log": path.as_posix(), "sha256": digest, "scope": s.scope,
+            "scope_note": s.scope_note, "scored_s": float(s.scored_s),
+            "axes": dict(s.axes), "regimes": {r: dict(v) for r, v in s.regimes.items()},
+            "mode": s.mode, "wind_source": s.wind_source,
+            "wind_ne": None if s.wind_ne is None else list(s.wind_ne),
+            "nuisance": dict(s.nuisance),
+            "horizons": {ax: {str(h): v for h, v in hm.items()}
+                         for ax, hm in s.horizons.items()},
+        }
+        log_entries.append(item)
     return Report(
         model_sha256=model_sha256,
         created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         engine_version=__version__,
-        logs=[{"log": path.as_posix(), "sha256": digest, "scope": s.scope,
-               "scope_note": s.scope_note, "scored_s": float(s.scored_s),
-               "axes": dict(s.axes), "regimes": {r: dict(v) for r, v in s.regimes.items()}}
-              for path, digest, s in scored],
-        axes=axes, regimes=regimes, scope=scope)
+        logs=log_entries,
+        axes=axes, regimes=regimes, scope=scope, mode=mode)

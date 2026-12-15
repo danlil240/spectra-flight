@@ -87,6 +87,8 @@ large high-rate logs.
 - **Export HTML report... (`Ctrl+E`)** — write a self-contained offline HTML report (summary
   cards, timeline, findings, checks, `param set` proposals, and embedded vector SVG plots) and
   optionally open it in your browser.
+- **Fast model fit (less accurate)** — fit the multicopter model in seconds instead of up to about a
+  minute on a long flight (remembered across sessions; each choice has its own cached results).
 - **Checks file...** / **Use default checks** — choose a custom YAML checks file (remembered
   across sessions; results cached per check file).
 - **Vehicle file...** / **Edit vehicle file...** / **No vehicle file** — open or edit your
@@ -193,7 +195,8 @@ and scripting:
 
 ```bash
 spectra-flight analyze LOG [--checks FILE] [--out DIR] [--vehicle FILE] [--mass-kg KG]
-                       [--model FILE] [--html] [--quiet | --progress-json]
+                       [--model FILE] [--fit accurate|fast] [--html]
+                       [--quiet | --progress-json]
 spectra-flight report RESULTS.results.json [--out FILE.html] [--log LOG] [--no-plots] [--quiet]
 spectra-flight diff BASELINE CANDIDATE [--checks FILE] [--vehicle FILE] [--mass-kg KG]
                     [--job JOB] [--changed-only] [--out FILE.json] [--html FILE.html]
