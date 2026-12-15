@@ -332,9 +332,11 @@ INTERVAL_SLACK = 0.02  # the truth inside the interval or within 2 % of it
 # stock-1, the gate's gentle flight with no doublets: what each part grades (analyze)
 STOCK_1_GRADES = {"thrust_per_kg": "C", "lag_total": "B", "eff_x": "A", "eff_y": "A",
                   "eff_z": "B", "damp_x": "A", "damp_y": "A", "damp_z": "B"}
-# the run whose `analyze` grades the thrust per kg B (its body z R^2 0.61), and so proposes
-# MPC_THR_HOVER; the stock run's stays C (R^2 0.52)
-HOVER_PROPOSED = {"model-changed"}
+# Full-flight `analyze` (since commit 9794601) fits the entire 286.5 s flight including the
+# 60 s quiet hover, keeping body z R^2 under 0.60 on both SIH model runs (~0.52 stock, ~0.53
+# changed), so neither proposes MPC_THR_HOVER at full fit (fast 240 s fit reaches R^2 0.61 on
+# model-changed).
+HOVER_PROPOSED: set[str] = set()
 
 
 def _cases(keys, runs=tuple(MODEL_RUNS)):
@@ -496,9 +498,9 @@ def test_the_changed_run_moves_the_lag(model_run):
 def test_sih_hover_command_and_check(model_run, run):
     """The model's hover command is SIH's, g / (4 SIH_T_MAX / SIH_MASS), within 1 % (THR_MDL_FAC
     0: the thrust demand is the command), and PX4's hover estimate agrees within 10 % (info).
-    The thrust grades C on the stock run (the body z channel's R² is under 0.6, from SIH's
-    accelerometer noise logged at 20 Hz): MPC_THR_HOVER is not proposed, and the note says so.
-    The changed run's reaches 0.61, B: MPC_THR_HOVER is proposed, SIH's hover command."""
+    With full-flight analyze, body z R² stays under 0.60 on both SIH runs (from SIH's
+    accelerometer noise logged at 20 Hz plus the quiet hover portion): MPC_THR_HOVER is not
+    proposed, and the note says so."""
     from spectra_flight.engine.analyzers.model.grade import G
 
     _, results, block, params = model_run(run)
