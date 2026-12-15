@@ -1833,46 +1833,51 @@ def _fit_asymmetric_motor(
             return 1e300, None
         return val + pen, sol
 
-    best_cost = c_sym
-    best_params = (td0, tm0, tm0)
-    starts = [
-        (max(lo_m + 0.002, 0.5 * tm0), min(hi_m - 0.005, 1.5 * tm0 + 0.015)),
-        (min(hi_m - 0.005, 1.5 * tm0 + 0.015), max(lo_m + 0.002, 0.5 * tm0)),
-    ]
-    for s_up, s_dn in starts:
-        if fit_td:
-            z0 = np.array([td0 / 0.01, s_up / 0.02, s_dn / 0.02], dtype=np.float64)
-            simp = np.vstack([z0, z0 + [0.4, 0.0, 0.0], z0 + [0.0, 0.5, 0.0],
-                              z0 + [0.0, 0.0, 0.5]])
+    # Fast 2-point directional probe before running Nelder-Mead: symmetric plants fail this
+    # immediately in 2 evaluations (~5 ms) instead of 200 optimizer evaluations.
+    lo_probe = max(lo_m + 0.002, 0.60 * tm0)
+    hi_probe = min(hi_m - 0.005, 1.45 * tm0 + 0.010)
+    probes = [(lo_probe, hi_probe), (hi_probe, lo_probe)]
+    probe_scores = [(eval_asym(td0, su, sd)[0], su, sd) for su, sd in probes]
+    best_probe_cost, best_su, best_sd = min(probe_scores, key=lambda item: item[0])
+    if (c_sym - best_probe_cost) < 0.004:
+        return None, None, x_star
 
-            def obj(z):
-                return eval_asym(z[0] * 0.01, z[1] * 0.02, z[2] * 0.02)[0]
+    best_cost = best_probe_cost
+    best_params = (td0, best_su, best_sd)
+    if fit_td:
+        z0 = np.array([td0 / 0.01, best_su / 0.02, best_sd / 0.02], dtype=np.float64)
+        simp = np.vstack([z0, z0 + [0.4, 0.0, 0.0], z0 + [0.0, 0.5, 0.0],
+                          z0 + [0.0, 0.0, 0.5]])
 
-            res = minimize(obj, z0, method="Nelder-Mead", options={
-                "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 100})
-            cand = (
-                min(max(float(res.x[0]) * 0.01, lo_d), hi_d),
-                min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
-                min(max(float(res.x[2]) * 0.02, lo_m), hi_m),
-            )
-        else:
-            z0 = np.array([s_up / 0.02, s_dn / 0.02], dtype=np.float64)
-            simp = np.vstack([z0, z0 + [0.5, 0.0], z0 + [0.0, 0.5]])
+        def obj(z):
+            return eval_asym(z[0] * 0.01, z[1] * 0.02, z[2] * 0.02)[0]
 
-            def obj(z):
-                return eval_asym(td0, z[0] * 0.02, z[1] * 0.02)[0]
+        res = minimize(obj, z0, method="Nelder-Mead", options={
+            "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 70})
+        cand = (
+            min(max(float(res.x[0]) * 0.01, lo_d), hi_d),
+            min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
+            min(max(float(res.x[2]) * 0.02, lo_m), hi_m),
+        )
+    else:
+        z0 = np.array([best_su / 0.02, best_sd / 0.02], dtype=np.float64)
+        simp = np.vstack([z0, z0 + [0.5, 0.0], z0 + [0.0, 0.5]])
 
-            res = minimize(obj, z0, method="Nelder-Mead", options={
-                "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 80})
-            cand = (
-                td0,
-                min(max(float(res.x[0]) * 0.02, lo_m), hi_m),
-                min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
-            )
-        c_val, _ = eval_asym(*cand)
-        if c_val < best_cost:
-            best_cost = c_val
-            best_params = cand
+        def obj(z):
+            return eval_asym(td0, z[0] * 0.02, z[1] * 0.02)[0]
+
+        res = minimize(obj, z0, method="Nelder-Mead", options={
+            "initial_simplex": simp, "xatol": 5e-3, "fatol": 1e-5, "maxiter": 60})
+        cand = (
+            td0,
+            min(max(float(res.x[0]) * 0.02, lo_m), hi_m),
+            min(max(float(res.x[1]) * 0.02, lo_m), hi_m),
+        )
+    c_val, _ = eval_asym(*cand)
+    if c_val < best_cost:
+        best_cost = c_val
+        best_params = cand
 
     td_b, tu_b, tdwn_b = best_params
     diff = abs(tu_b - tdwn_b)
