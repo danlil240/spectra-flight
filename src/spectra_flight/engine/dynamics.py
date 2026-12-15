@@ -487,17 +487,125 @@ class FixedWingDynamics:
         return xdot, accel_body, omega_dot
 
 
+def _sigmoid(z: float) -> float:
+    if z >= 40.0:
+        return 1.0
+    if z <= -40.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def _induced_velocity(
+    thrust_n: float, v_par: float, v_perp_norm: float, rho: float, disk_area_m2: float
+) -> float:
+    """Solve momentum-theory rotor induced velocity nu_i from
+    T = 2 * rho * A * nu * sqrt(|v_perp|^2 + (V_par + nu)^2).
+    """
+    if thrust_n <= 1e-9 or disk_area_m2 <= 1e-9:
+        return 0.0
+    two_rho_a = 2.0 * max(rho, 0.1) * disk_area_m2
+    nu_h = math.sqrt(thrust_n / two_rho_a)
+    # Safeguard descending/vortex-ring inflow so Newton remains in positive-thrust branch
+    v_par_eff = max(v_par, -0.5 * nu_h)
+    nu = nu_h
+    vp2 = v_perp_norm * v_perp_norm
+    for _ in range(8):
+        w = v_par_eff + nu
+        s = math.sqrt(vp2 + w * w)
+        if s <= 1e-9:
+            break
+        f = two_rho_a * nu * s - thrust_n
+        df = two_rho_a * (s + (nu * w) / s)
+        step = f / max(df, 1e-9)
+        nu_next = max(0.0, nu - step)
+        if abs(nu_next - nu) <= 1e-9 * max(1.0, nu_h):
+            nu = nu_next
+            break
+        nu = nu_next
+    return nu
+
+
+def _strip_aero(
+    v_loc: np.ndarray,
+    x_hat: np.ndarray,
+    y_hat: np.ndarray,
+    z_hat: np.ndarray,
+    area: float,
+    chord: float,
+    rho: float,
+    *,
+    cl_0: float,
+    cl_alpha: float,
+    cd0: float,
+    induced_k: float,
+    d_alpha: float = 0.0,
+    cl_extra: float = 0.0,
+    cm_att: float = 0.0,
+    stall_alpha_rad: float = math.radians(16.0),
+    stall_sharpness: float = 18.0,
+    flat_plate_cn: float = 1.9,
+    dx_cp: float = 0.25,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Evaluate 3D strip force & quarter-chord moment in local airflow over (-pi, pi]."""
+    u_k = float(np.dot(v_loc, x_hat))
+    w_k = float(np.dot(v_loc, z_hat))
+    v_k = math.hypot(u_k, w_k)
+    if v_k <= 1e-6 or area <= 0.0:
+        zero = np.zeros(3, dtype=np.float64)
+        return zero, zero, 0.0, 0.0
+
+    alpha_raw = math.atan2(w_k, u_k)
+    alpha_eff = alpha_raw + d_alpha
+    sigma = 1.0 - (
+        _sigmoid(stall_sharpness * (stall_alpha_rad - alpha_raw))
+        * _sigmoid(stall_sharpness * (stall_alpha_rad + alpha_raw))
+    )
+
+    sa_eff = math.sin(alpha_eff)
+    ca_eff = math.cos(alpha_eff)
+    cl_att = cl_0 + cl_alpha * alpha_eff + cl_extra
+    cl_fp = flat_plate_cn * sa_eff * abs(sa_eff) * ca_eff
+    cl = (1.0 - sigma) * cl_att + sigma * cl_fp
+    cd = (
+        cd0
+        + (1.0 - sigma) * induced_k * (cl_att * cl_att)
+        + sigma * flat_plate_cn * (abs(sa_eff) ** 3)
+    )
+
+    qbar_k = 0.5 * max(rho, 0.1) * v_k * v_k
+    lift = qbar_k * area * cl
+    drag = qbar_k * area * cd
+    f_k = (lift / v_k) * (w_k * x_hat - u_k * z_hat) - (drag / v_k) * (u_k * x_hat + w_k * z_hat)
+
+    sa_raw = math.sin(alpha_raw)
+    cm = (1.0 - sigma) * cm_att - sigma * dx_cp * flat_plate_cn * sa_raw * abs(sa_raw)
+    tau_k = (qbar_k * area * chord * cm) * y_hat
+    return f_k, tau_k, sigma, alpha_raw
+
+
 @dataclass(frozen=True)
 class VTOLDynamics:
-    """Unified 6-DOF VTOL dynamics combining hover multicopter and cruise fixed-wing physics.
+    """Continuous component-based 6-DOF VTOL dynamics across hover, transition, and cruise.
+
+    Evaluates every rotor, wing strip, horizontal tail, and vertical fin in its local airflow
+    (including ``omega x r_i``, momentum-theory rotor induced slipstream, nacelle tilt vectoring,
+    and post-stall flat-plate blending) and sums forces and moments without artificial ``lambda``
+    force/moment blending.
 
     State: hover-frame x (13 + n_lift_rotors).
-    Input: u = [u_lift (n_rotors), da, de, dr, pusher_throttle, blend_lambda in [0, 1]].
+    Input: u = [u_lift (n_rotors), da, de, dr, pusher_throttle, nacelle_tilt_cmd in [0, 1]].
     """
 
     hover: MulticopterDynamics
     cruise: FixedWingDynamics
     vtol_type: str = "standard"
+    rotor_radius_m: float | None = None
+    wing_immersion: float | None = None
+    pusher_tail_immersion: float | None = None
+    stall_alpha_rad: float = math.radians(16.0)
+    stall_sharpness: float = 18.0
+    flat_plate_cn: float = 1.9
+    post_stall_dx_cp: float = 0.25
 
     @classmethod
     def from_vtol_physical(cls, phys: VTOLPhysical) -> VTOLDynamics:
@@ -515,6 +623,29 @@ class VTOLDynamics:
     def input_dim(self) -> int:
         return self.hover.n_rotors + 5
 
+    def _effective_rotor_radius(self) -> float:
+        if self.rotor_radius_m is not None and self.rotor_radius_m > 0.0:
+            return float(self.rotor_radius_m)
+        radii = np.hypot(self.hover.rotors_x, self.hover.rotors_y)
+        arm = float(np.median(radii)) if len(radii) else 0.25
+        return min(max(0.45 * arm, 0.10), 0.35)
+
+    def _effective_wing_immersion(self) -> float:
+        if self.wing_immersion is not None:
+            return float(np.clip(self.wing_immersion, 0.0, 1.0))
+        if self.vtol_type == "tailsitter":
+            return 0.70
+        if self.vtol_type == "tiltrotor":
+            r_rot = self._effective_rotor_radius()
+            disk_area_tot = self.hover.n_rotors * math.pi * r_rot * r_rot
+            return min(0.15, 0.25 * disk_area_tot / max(self.cruise.wing_area_m2, 1e-6))
+        return 0.0
+
+    def _effective_tail_immersion(self) -> float:
+        if self.pusher_tail_immersion is not None:
+            return float(np.clip(self.pusher_tail_immersion, 0.0, 1.0))
+        return 0.25 if self.vtol_type == "standard" else 0.0
+
     def derivatives(
         self,
         x: np.ndarray,
@@ -525,64 +656,361 @@ class VTOLDynamics:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         n_r = self.hover.n_rotors
         u_arr = np.asarray(u, dtype=np.float64)
-        u_lift = u_arr[:n_r]
-        u_fw = u_arr[n_r : n_r + 4]
-        lam = float(np.clip(u_arr[n_r + 4], 0.0, 1.0))
-
-        # Hover contribution (rotors always active; hover drag & damping weighted by 1 - lam)
-        xdot_h, acc_h, _ = self.hover.derivatives(x, u_lift, wind_ned=wind_ned, rho=rho,
-                                                  v_ratio=v_ratio)
-        if lam <= 1e-12:
-            return xdot_h, acc_h, xdot_h[10:13]
+        u_lift_cmd = np.clip(u_arr[:n_r], 0.0, 1.0)
+        da = float(np.clip(u_arr[n_r], -1.0, 1.0))
+        de = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
+        dr = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
+        thr_p = float(np.clip(u_arr[n_r + 3], 0.0, 1.0))
+        tilt_cmd = float(np.clip(u_arr[n_r + 4], 0.0, 1.0))
 
         vel_ned = np.asarray(x[3:6], dtype=np.float64)
         q = np.asarray(x[6:10], dtype=np.float64)
         omega = np.asarray(x[10:13], dtype=np.float64)
+        u_mot = np.asarray(x[13 : 13 + n_r], dtype=np.float64)
         w_ned = np.zeros(3, dtype=np.float64) if wind_ned is None else np.asarray(wind_ned, float)
+
         qn, r_bn = _quat_to_dcm(q)
         v_air_mc = r_bn.T @ (vel_ned - w_ned)
+        rho_eff = max(float(rho), 0.1)
+        rho_scale = math.sqrt(rho_eff / RHO_SEA_LEVEL)
 
-        # Transform velocity & angular velocity into cruise FW frame for tailsitter
-        if self.vtol_type == "tailsitter":
-            v_air_fw = _R_MC_TO_FW_TAILSITTER @ v_air_mc
-            omega_fw = _R_MC_TO_FW_TAILSITTER @ omega
-            f_fw, tau_fw = self.cruise.aero_wrench(v_air_fw, omega_fw, u_fw, rho)
-            f_fw_mc = _R_MC_TO_FW_TAILSITTER.T @ f_fw
-            tau_fw_mc = _R_MC_TO_FW_TAILSITTER.T @ tau_fw
-        else:
-            f_fw_mc, tau_fw_mc = self.cruise.aero_wrench(v_air_mc, omega, u_fw, rho)
+        # 1. Lift / tilting rotor lag & thrust
+        u_eff = np.clip(u_mot, 0.0, 1.0)
+        tau_vec = np.where(u_lift_cmd > u_eff, self.hover.tau_m_up, self.hover.tau_m_down)
+        u_mot_dot = np.zeros(n_r, dtype=np.float64)
+        active_lag = tau_vec > 1e-6
+        u_mot_dot[active_lag] = (u_lift_cmd[active_lag] - u_eff[active_lag]) / tau_vec[active_lag]
+        u_eff = np.where(active_lag, u_eff, u_lift_cmd)
 
-        # Extract pure rotor force & moment from hover derivative at zero wind/damping
-        u_mot_dot = xdot_h[13:]
-        u_mot = np.clip(np.asarray(x[13 : 13 + n_r], dtype=np.float64), 0.0, 1.0)
         v_scale = (
             max(float(v_ratio), 0.1) ** self.hover.voltage_exponent
             if self.hover.voltage_exponent
             else 1.0
         )
-        f_r = ((1.0 - self.hover.a) * u_mot + self.hover.a * u_mot * u_mot) * v_scale
-        wrench_r = self.hover.mixer @ (self.hover.t_max_n * f_r)
-        a_rotors = np.array([0.0, 0.0, -float(wrench_r[0]) / self.hover.mass_kg])
-        a_drag_h = acc_h - a_rotors
+        f_r = ((1.0 - self.hover.a) * u_eff + self.hover.a * u_eff * u_eff) * v_scale
+        t_r = self.hover.t_max_n * f_r
+        f_hover_ref = (self.hover.mass_kg * G) / max(n_r * self.hover.t_max_n, 1e-9)
 
-        accel_body = a_rotors + (1.0 - lam) * a_drag_h + lam * (f_fw_mc / self.hover.mass_kg)
+        # Nacelle tilt axis e_i(chi) in hover MC FRD frame
+        chi = 0.5 * math.pi * tilt_cmd if self.vtol_type == "tiltrotor" else 0.0
+        e_rotor = np.array([math.sin(chi), 0.0, -math.cos(chi)], dtype=np.float64)
+
+        r_rotor = self._effective_rotor_radius()
+        disk_area = math.pi * r_rotor * r_rotor
+        f_rotors = np.zeros(3, dtype=np.float64)
+        tau_rotors = np.zeros(3, dtype=np.float64)
+        nu_rotors = np.zeros(n_r, dtype=np.float64)
+        n_norm = np.zeros(n_r, dtype=np.float64)
+
+        for i in range(n_r):
+            ri = np.array(
+                [float(self.hover.rotors_x[i]), float(self.hover.rotors_y[i]), 0.0],
+                dtype=np.float64,
+            )
+            ti = float(t_r[i])
+            si = float(self.hover.rotors_spin[i])
+            n_i = min(math.sqrt(max(float(f_r[i]), 0.0) / max(f_hover_ref, 1e-9)), 1.5)
+            n_norm[i] = n_i
+
+            v_loc_i = v_air_mc + np.cross(omega, ri)
+            v_par = float(np.dot(v_loc_i, e_rotor))
+            v_perp = v_loc_i - v_par * e_rotor
+            v_perp_norm = float(np.linalg.norm(v_perp))
+            nu_i = _induced_velocity(ti, v_par, v_perp_norm, rho_eff, disk_area)
+            nu_rotors[i] = nu_i
+
+            f_th_i = ti * e_rotor
+            # Rotor in-plane H-force (momentum drag) proportional to active rotor speed
+            h_i = -(self.hover.mass_kg / max(n_r, 1)) * self.hover.mcoef * rho_scale * n_i * v_perp
+            f_i = f_th_i + h_i
+            f_rotors += f_i
+
+            # Reaction torque: at chi=0 (e=[0,0,-1]), -si*kappa*T*e = [0,0,+si*kappa*T]
+            tau_q_i = -si * (self.hover.kappa_m * ti) * e_rotor
+            # Rotor blade-flapping speed moment in disk plane (scales with active rotor speed)
+            tau_flap_i = (
+                n_i
+                / max(n_r, 1)
+                * np.array(
+                    [
+                        float(self.hover.speed_moment[0]) * float(v_perp[1]),
+                        float(self.hover.speed_moment[1]) * float(v_perp[0]),
+                        0.0,
+                    ],
+                    dtype=np.float64,
+                )
+            )
+            tau_rotors += np.cross(ri, f_i) + tau_q_i + tau_flap_i
+
+        # Active lift-rotor axial inflow damping (mu_z) and rotational damping
+        mean_n = float(np.mean(n_norm)) if n_r else 0.0
+        v_par_mean = float(np.dot(v_air_mc, e_rotor))
+        f_rotors += -self.hover.mass_kg * self.hover.mu_z * mean_n * v_par_mean * e_rotor
+        tau_rotors += -self.hover.damping * mean_n * omega
+
+        # Frame-only bluff drag beyond wing CD0*S (prevents double-counting in cruise)
+        cd0_s_over_m = (self.cruise.cd0 * self.cruise.wing_area_m2) / max(self.hover.mass_kg, 1e-9)
+        dk_x = max(0.0, float(self.hover.k_drag[0]) - cd0_s_over_m)
+        dk_y = max(0.0, float(self.hover.k_drag[1]) - cd0_s_over_m)
+        ux, uy, uz = float(v_air_mc[0]), float(v_air_mc[1]), float(v_air_mc[2])
+        v_mc_norm = math.sqrt(ux * ux + uy * uy + uz * uz)
+        v_xy = math.hypot(ux, uy)
+        if v_xy > 1e-6 and (dk_x > 0.0 or dk_y > 0.0):
+            k_eff = math.hypot(dk_x * ux, dk_y * uy) / v_xy
+            f_rotors += self.hover.mass_kg * np.array(
+                [-0.5 * rho_eff * k_eff * ux * v_mc_norm,
+                 -0.5 * rho_eff * k_eff * uy * v_mc_norm, 0.0],
+                dtype=np.float64,
+            )
+
+        # 2. Cruise/transition component aerodynamics in cruise FW FRD frame
+        rot = _R_MC_TO_FW_TAILSITTER if self.vtol_type == "tailsitter" else np.eye(3)
+        v_air_fw = rot @ v_air_mc
+        omega_fw = rot @ omega
+        e_rotor_fw = rot @ e_rotor
+
+        fw = self.cruise
+        s_wing = float(fw.wing_area_m2)
+        b_wing = float(fw.wing_span_m)
+        c_wing = (
+            float(fw.mean_chord_m) if fw.mean_chord_m is not None else s_wing / max(b_wing, 1e-6)
+        )
+        i_fw = rot @ (self.hover.inertia if self.vtol_type == "tailsitter" else fw.inertia)
+        # Note: diagonal inertia transformation for tailsitter swaps xx <-> zz cleanly
+        i_fw = np.abs(i_fw)
+
+        # Pusher propeller thrust & induced velocity
+        t_push = float(fw.t_max_n) * thr_p
+        e_push_fw = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        nu_push = _induced_velocity(
+            t_push, float(v_air_fw[0]), math.hypot(float(v_air_fw[1]), float(v_air_fw[2])),
+            rho_eff, disk_area,
+        )
+        f_fw = t_push * e_push_fw
+        tau_fw = np.zeros(3, dtype=np.float64)
+
+        # Wing and tail strip geometry
+        x_hat = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        y_hat = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        z_hat = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        l_tail = 0.45 * b_wing
+        s_ht = 0.0 if self.vtol_type == "tailsitter" else 0.20 * s_wing
+        s_vt = 0.12 * s_wing
+
+        cl_alpha_ht = min(2.0, 0.4 * max(fw.cl_alpha, 0.5)) if s_ht > 0.0 else 0.0
+        cl_alpha_vt = min(2.0, 0.4 * max(fw.cl_alpha, 0.5))
+        # Split total aircraft CL_alpha cleanly between wing and tail without double-counting
+        cl_alpha_wing = max(0.5, fw.cl_alpha - (s_ht / max(s_wing, 1e-6)) * cl_alpha_ht)
+
+        # Target dimensionless cruise derivatives
+        cl_da_t = float(fw.ctrl_eff[0]) * float(i_fw[0]) / max(s_wing * b_wing, 1e-9)
+        cm_de_t = float(fw.ctrl_eff[1]) * float(i_fw[1]) / max(s_wing * c_wing, 1e-9)
+        cn_dr_t = float(fw.ctrl_eff[2]) * float(i_fw[2]) / max(s_wing * b_wing, 1e-9)
+        cl_p_t = -2.0 * float(fw.damping_per_pa[0]) * float(i_fw[0]) / max(
+            s_wing * b_wing * b_wing, 1e-9
+        )
+        cm_q_t = -2.0 * float(fw.damping_per_pa[1]) * float(i_fw[1]) / max(
+            s_wing * c_wing * c_wing, 1e-9
+        )
+        cn_r_t = -2.0 * float(fw.damping_per_pa[2]) * float(i_fw[2]) / max(
+            s_wing * b_wing * b_wing, 1e-9
+        )
+        cm_alpha_t = float(fw.pitch_alpha) * float(i_fw[1]) / max(s_wing * c_wing, 1e-9)
+
+        # 2a. 4 spanwise wing strips with rotor propwash slipstream
+        eta_w = self._effective_wing_immersion()
+        y_stations = (-0.375 * b_wing, -0.125 * b_wing, 0.125 * b_wing, 0.375 * b_wing)
+        s_strip = 0.25 * s_wing
+        mean_abs_y = 0.25 * b_wing
+        tau_ail_coeff = -(b_wing * cl_da_t) / (cl_alpha_wing * max(mean_abs_y, 1e-6))
+        slip_acc = 1.0 + 1.0 / math.sqrt(2.0)  # d ~ R_rotor -> 1 + 1/sqrt(2) ~ 1.707
+
+        left_idx = [i for i in range(n_r) if self.hover.rotors_y[i] < 0.0] or list(range(n_r))
+        right_idx = [i for i in range(n_r) if self.hover.rotors_y[i] > 0.0] or list(range(n_r))
+        nu_left = float(np.mean(nu_rotors[left_idx])) if n_r else 0.0
+        nu_right = float(np.mean(nu_rotors[right_idx])) if n_r else 0.0
+
+        sigma_sum = 0.0
+        for y_k in y_stations:
+            r_k = np.array([0.0, y_k, 0.0], dtype=np.float64)
+            v_ak = v_air_fw + np.cross(omega_fw, r_k)
+            d_ail = tau_ail_coeff * (1.0 if y_k > 0.0 else -1.0) * da
+            # Tailsitter elevons pitch directly on the wing strips; conventional wings add cl_de
+            d_ele = (
+                (cm_de_t / max(cl_alpha_wing, 0.5)) * 0.0 if s_ht > 0.0 else 0.0
+            )
+            cm_wing_att = fw.cm_0 + (
+                cm_de_t * de if self.vtol_type == "tailsitter" else 0.0
+            )
+            cl_extra_w = fw.cl_de * de
+
+            f_free, t_free, sig_free, _ = _strip_aero(
+                v_ak, x_hat, y_hat, z_hat, s_strip, c_wing, rho_eff,
+                cl_0=fw.cl_0, cl_alpha=cl_alpha_wing, cd0=fw.cd0, induced_k=fw.induced_k,
+                d_alpha=d_ail + d_ele, cl_extra=cl_extra_w, cm_att=cm_wing_att,
+                stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+                flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+            )
+            if eta_w > 0.0:
+                nu_side = nu_left if y_k < 0.0 else nu_right
+                dv_slip = slip_acc * nu_side * e_rotor_fw
+                f_slip, t_slip, sig_slip, _ = _strip_aero(
+                    v_ak + dv_slip, x_hat, y_hat, z_hat, s_strip, c_wing, rho_eff,
+                    cl_0=fw.cl_0, cl_alpha=cl_alpha_wing, cd0=fw.cd0, induced_k=fw.induced_k,
+                    d_alpha=d_ail + d_ele, cl_extra=cl_extra_w, cm_att=cm_wing_att,
+                    stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+                    flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+                )
+                f_k = eta_w * f_slip + (1.0 - eta_w) * f_free
+                tau_k = eta_w * t_slip + (1.0 - eta_w) * t_free
+                sigma_sum += eta_w * sig_slip + (1.0 - eta_w) * sig_free
+            else:
+                f_k = f_free
+                tau_k = t_free
+                sigma_sum += sig_free
+
+            f_fw += f_k
+            tau_fw += np.cross(r_k, f_k) + tau_k
+
+        sigma_mean = 0.25 * sigma_sum
+
+        # 2b. Horizontal tail strip (standard & tiltrotor)
+        eta_t = self._effective_tail_immersion()
+        if s_ht > 0.0:
+            r_ht = np.array([-l_tail, 0.0, 0.0], dtype=np.float64)
+            v_a_ht = v_air_fw + np.cross(omega_fw, r_ht)
+            # Positive elevator de > 0 -> nose-up +tau_y -> downward lift (-L_ht) at -l_tail
+            tau_ele_ht = -(s_wing * c_wing * cm_de_t) / (
+                s_ht * l_tail * max(cl_alpha_ht, 0.5)
+            )
+            f_ht_free, t_ht_free, _, _ = _strip_aero(
+                v_a_ht, x_hat, y_hat, z_hat, s_ht, 0.6 * c_wing, rho_eff,
+                cl_0=0.0, cl_alpha=cl_alpha_ht, cd0=0.0, induced_k=0.0,
+                d_alpha=tau_ele_ht * de, cm_att=0.0,
+                stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+                flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+            )
+            if eta_t > 0.0 and nu_push > 0.0:
+                dv_p = slip_acc * nu_push * e_push_fw
+                f_ht_slip, t_ht_slip, _, _ = _strip_aero(
+                    v_a_ht + dv_p, x_hat, y_hat, z_hat, s_ht, 0.6 * c_wing, rho_eff,
+                    cl_0=0.0, cl_alpha=cl_alpha_ht, cd0=0.0, induced_k=0.0,
+                    d_alpha=tau_ele_ht * de, cm_att=0.0,
+                    stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+                    flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+                )
+                f_ht = eta_t * f_ht_slip + (1.0 - eta_t) * f_ht_free
+                tau_ht = eta_t * t_ht_slip + (1.0 - eta_t) * t_ht_free
+            else:
+                f_ht = f_ht_free
+                tau_ht = t_ht_free
+            f_fw += f_ht
+            tau_fw += np.cross(r_ht, f_ht) + tau_ht
+
+        # 2c. Vertical fin strip (placed on fuselage centerline; dihedral/rudder roll via 2d)
+        r_vt = np.array([-l_tail, 0.0, 0.0], dtype=np.float64)
+        v_a_vt = v_air_fw + np.cross(omega_fw, r_vt)
+        x_vt = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        y_vt = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+        z_vt = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        tau_rud_vt = (s_wing * b_wing * cn_dr_t) / (
+            s_vt * l_tail * max(cl_alpha_vt, 0.5)
+        )
+        f_vt_free, t_vt_free, _, _ = _strip_aero(
+            v_a_vt, x_vt, y_vt, z_vt, s_vt, 0.6 * c_wing, rho_eff,
+            cl_0=0.0, cl_alpha=cl_alpha_vt, cd0=0.0, induced_k=0.0,
+            d_alpha=tau_rud_vt * dr, cm_att=0.0,
+            stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+            flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+        )
+        if eta_t > 0.0 and nu_push > 0.0:
+            dv_p = slip_acc * nu_push * e_push_fw
+            f_vt_slip, t_vt_slip, _, _ = _strip_aero(
+                v_a_vt + dv_p, x_vt, y_vt, z_vt, s_vt, 0.6 * c_wing, rho_eff,
+                cl_0=0.0, cl_alpha=cl_alpha_vt, cd0=0.0, induced_k=0.0,
+                d_alpha=tau_rud_vt * dr, cm_att=0.0,
+                stall_alpha_rad=self.stall_alpha_rad, stall_sharpness=self.stall_sharpness,
+                flat_plate_cn=self.flat_plate_cn, dx_cp=self.post_stall_dx_cp,
+            )
+            f_vt = eta_t * f_vt_slip + (1.0 - eta_t) * f_vt_free
+            tau_vt = eta_t * t_vt_slip + (1.0 - eta_t) * t_vt_free
+        else:
+            f_vt = f_vt_free
+            tau_vt = t_vt_free
+        f_fw += f_vt
+        tau_fw += np.cross(r_vt, f_vt) + tau_vt
+
+        # 2d. Attached-flow residual stability & cross-coupling derivatives (calibrates cruise)
+        v_fw_mag = float(np.linalg.norm(v_air_fw))
+        if v_fw_mag > 1e-6 and sigma_mean < 0.999:
+            v_safe = max(v_fw_mag, 1.0)
+            qbar_fw = 0.5 * rho_eff * v_fw_mag * v_fw_mag
+            alpha_fw = math.atan2(float(v_air_fw[2]), max(float(v_air_fw[0]), 0.5))
+            beta_fw = (
+                math.asin(min(max(float(v_air_fw[1]) / v_safe, -1.0), 1.0))
+                if v_fw_mag > 0.5
+                else 0.0
+            )
+            p_hat = float(omega_fw[0]) * b_wing / (2.0 * v_safe)
+            q_hat = float(omega_fw[1]) * c_wing / (2.0 * v_safe)
+            r_hat = float(omega_fw[2]) * b_wing / (2.0 * v_safe)
+            att_w = 1.0 - sigma_mean
+
+            # Geometric strip derivatives already generated by wing + tail + fin
+            cl_p_geom = -2.0 * (5.0 / 64.0) * cl_alpha_wing
+            cm_q_geom = -2.0 * (
+                s_ht * l_tail * l_tail / max(s_wing * c_wing * c_wing, 1e-9)
+            ) * cl_alpha_ht
+            cn_r_geom = -2.0 * (
+                s_vt * l_tail * l_tail / max(s_wing * b_wing * b_wing, 1e-9)
+            ) * cl_alpha_vt
+            cm_a_geom = -(s_ht * l_tail / max(s_wing * c_wing, 1e-9)) * cl_alpha_ht
+            cn_b_geom = (s_vt * l_tail / max(s_wing * b_wing, 1e-9)) * cl_alpha_vt
+            cy_b_geom = -(s_vt / max(s_wing, 1e-9)) * cl_alpha_vt
+
+            d_cy = (
+                ((fw.cy_beta - cy_b_geom) if fw.cy_beta != 0.0 else 0.0) * beta_fw
+                + fw.cy_p * p_hat + fw.cy_r * r_hat + fw.cy_dr * dr
+            )
+            d_cl_q = fw.cl_q * q_hat
+            d_cd_b = fw.cd_beta * beta_fw * beta_fw
+            ca_fw, sa_fw = math.cos(alpha_fw), math.sin(alpha_fw)
+            l_res = qbar_fw * s_wing * d_cl_q
+            d_res = qbar_fw * s_wing * d_cd_b
+            f_fw += att_w * np.array(
+                [
+                    l_res * sa_fw - d_res * ca_fw,
+                    qbar_fw * s_wing * d_cy,
+                    -l_res * ca_fw - d_res * sa_fw,
+                ],
+                dtype=np.float64,
+            )
+
+            d_cl = (
+                ((cl_p_t - cl_p_geom) if fw.damping_per_pa[0] != 0.0 else 0.0) * p_hat
+                + fw.cl_beta * beta_fw + fw.cl_r * r_hat + fw.cl_dr * dr
+            )
+            d_cm = (
+                ((cm_alpha_t - cm_a_geom) if fw.pitch_alpha != 0.0 else 0.0) * alpha_fw
+                + ((cm_q_t - cm_q_geom) if fw.damping_per_pa[1] != 0.0 else 0.0) * q_hat
+            )
+            d_cn = (
+                ((cn_r_t - cn_r_geom) if fw.damping_per_pa[2] != 0.0 else 0.0) * r_hat
+                + ((fw.cn_beta - cn_b_geom) if fw.cn_beta != 0.0 else 0.0) * beta_fw
+                + fw.cn_p * p_hat + fw.cn_da * da
+            )
+            tau_fw += att_w * qbar_fw * s_wing * np.array(
+                [b_wing * d_cl, c_wing * d_cm, b_wing * d_cn], dtype=np.float64
+            )
+
+        # 3. Sum all component forces & moments in hover MC FRD frame
+        f_total = f_rotors + (rot.T @ f_fw)
+        tau_total = tau_rotors + (rot.T @ tau_fw)
+
+        accel_body = f_total / self.hover.mass_kg
         vel_dot = r_bn @ accel_body + np.array([0.0, 0.0, G], dtype=np.float64)
         qdot = _quat_dot(qn, omega)
-
-        tau_hover_aero = (
-            np.array(
-                [
-                    float(self.hover.speed_moment[0]) * float(v_air_mc[1]),
-                    float(self.hover.speed_moment[1]) * float(v_air_mc[0]),
-                    0.0,
-                ]
-            )
-            - self.hover.damping * omega
-        )
-        tau_total = wrench_r[1:4] + (1.0 - lam) * tau_hover_aero + lam * tau_fw_mc
-        omega_dot = (
-            tau_total - np.cross(omega, self.hover.inertia * omega)
-        ) / self.hover.inertia
+        omega_dot = (tau_total - np.cross(omega, self.hover.inertia * omega)) / self.hover.inertia
         xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
         return xdot, accel_body, omega_dot
 
