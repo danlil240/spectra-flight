@@ -190,8 +190,10 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
     k_motor = put("motorConstant", p.t_max_n / MAX_ROT_VELOCITY ** 2, "N/(rad/s)^2", "t_max",
                   extra=["maxRotVelocity"])
     put("momentConstant", p.kappa_m, "m", "kappa")
-    put("timeConstantUp", p.lag_s, "s", "lag")
-    put("timeConstantDown", p.lag_s, "s", "lag")
+    lag_up = p.lag_up_s if p.lag_up_s is not None else p.lag_s
+    lag_dn = p.lag_down_s if p.lag_down_s is not None else p.lag_s
+    put("timeConstantUp", lag_up, "s", "lag_up" if p.lag_up_s is not None else "lag")
+    put("timeConstantDown", lag_dn, "s", "lag_down" if p.lag_down_s is not None else "lag")
     if p.mcoef is not None:
         # the rotors' summed drag at hover speed is m * mcoef per m/s
         w_hover = math.sqrt(p.mass_kg * GRAVITY / (n * k_motor))
@@ -261,9 +263,10 @@ def _dropped(p: Physical, det, diff: float, fac: float, flown: float,
         f"folded into the lag: timeConstantUp and timeConstantDown carry lag_total {p.lag_s:.3g} s"
         + (f" (the fit split it: tau_d {tau_d:.3g} s and the motor's own)" if tau_d is not None
            else ""))))
-    dropped.append(Note("spin-up and spin-down", (
-        "the motor model has separate spin-up and spin-down times; the model has one lag: both "
-        f"are {p.lag_s:.3g} s")))
+    if p.lag_up_s is None or p.lag_down_s is None:
+        dropped.append(Note("spin-up and spin-down", (
+            "the motor model has separate spin-up and spin-down times; the model has one lag: both "
+            f"are {p.lag_s:.3g} s")))
     damps = [(axis, det(f"damp_{axis}"), p.damping[k]) for k, axis in enumerate("xyz")]
     shown = [f"damp_{axis} {d:.4g} 1/s ({dI:.4g} N m s/rad)" for axis, d, dI in damps
              if d is not None]
@@ -380,6 +383,8 @@ def _sdf(name: str, p: Physical, r: float, j: float, base_mass: float,
             "      </axis>",
             "    </joint>",
         ]
+    lag_up = p.lag_up_s if p.lag_up_s is not None else p.lag_s
+    lag_dn = p.lag_down_s if p.lag_down_s is not None else p.lag_s
     for i, (_, _, spin) in enumerate(p.rotors):
         out += [
             '    <plugin filename="gz-sim-multicopter-motor-model-system" '
@@ -387,8 +392,8 @@ def _sdf(name: str, p: Physical, r: float, j: float, base_mass: float,
             f"      <jointName>rotor_{i}_joint</jointName>",
             f"      <linkName>rotor_{i}</linkName>",
             f"      <turningDirection>{'ccw' if spin > 0 else 'cw'}</turningDirection>",
-            f"      <timeConstantUp>{f(p.lag_s)}</timeConstantUp>",
-            f"      <timeConstantDown>{f(p.lag_s)}</timeConstantDown>",
+            f"      <timeConstantUp>{f(lag_up)}</timeConstantUp>",
+            f"      <timeConstantDown>{f(lag_dn)}</timeConstantDown>",
             f"      <maxRotVelocity>{f(MAX_ROT_VELOCITY)}</maxRotVelocity>",
             f"      <motorConstant>{f(k_motor)}</motorConstant>",
             f"      <momentConstant>{f(p.kappa_m)}</momentConstant>",
