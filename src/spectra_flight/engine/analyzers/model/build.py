@@ -333,6 +333,24 @@ def _coefficients(fit: ModelFit, grades: dict[str, CoefficientGrade], data: Vehi
     found["torque_to_thrust"] = _kappa(data)
     ordered = {name: found[name] for name in _ORDER}
     ordered.update({k: v for k, v in found.items() if k not in ordered})
+    if (
+        fit.motor_asymmetric
+        and fit.tau_m_up is not None
+        and fit.tau_m_down is not None
+        and math.isfinite(fit.tau_m_up)
+        and math.isfinite(fit.tau_m_down)
+    ):
+        lag_c = ordered["lag_total"]
+        asym_grade = lag_c.grade if lag_c.grade in ("A", "B", "C") else "none"
+        asym_src = "identified" if asym_grade in ("A", "B", "C") else "default"
+        ordered["tau_m_up"] = Coefficient(
+            float(fit.tau_m_up), "s", asym_grade, asym_src, None,
+            "asymmetric motor spin-up time constant",
+        )
+        ordered["tau_m_down"] = Coefficient(
+            float(fit.tau_m_down), "s", asym_grade, asym_src, None,
+            "asymmetric motor spin-down time constant",
+        )
     ordered.update(_drag_coefficients(flights))
     return {name: _rounded(c) for name, c in ordered.items()}
 
@@ -1197,7 +1215,8 @@ def _build_vtol_model(
 
 def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
                 progress: Callable[[str, float], None] | None = None, *,
-                holdout_every: int | None = None, holdout_logs: Sequence[Path] = ()
+                holdout_every: int | None = None, holdout_logs: Sequence[Path] = (),
+                refine_oe: bool = False,
                 ) -> tuple[ModelFile, list[str]]:
     """The model fitted to all the logs together, and its warnings. Supports both multicopter
     and fixed-wing logs (all logs in one call must share the same vehicle class). One mass
@@ -1298,6 +1317,19 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
            f"fitting the {len(paths)} logs together", _FIT_END)
     fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
     fit = _without_setpoints(fit, flights)
+    if refine_oe:
+        from .output_error import OutputErrorConfig, refine_output_error
+
+        try:
+            oe = refine_output_error(
+                [(f.samples, f.geometry) for f in flights],
+                fit,
+                config=OutputErrorConfig(use_fit_priors=True),
+            )
+            if oe.cost_after < oe.cost_before:
+                fit = dataclasses.replace(fit, values=oe.values, trims=oe.trims)
+        except ValueError as err:
+            warnings.append(f"output-error refinement skipped: {err}")
     grades = grade_fit(fit)
     geometry = flights[0].geometry
     for f, own in zip(flights if alone else (), alone, strict=True):

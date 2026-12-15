@@ -118,7 +118,7 @@ LAG_SPLIT_MS = 10.0  # tau_d and tau_m are split when both intervals are narrowe
 # explains the axis). A closed-loop unexcited flight can have high spurious R^2 from feedback noise
 # while having tiny explained signal power, so gating on explained power prevents feedback bias.
 EXCITATION_MIN_POWER_RATIO = 0.10
-EXCITATION_MIN_RATE_VAR_RATIO = 0.08
+EXCITATION_MIN_RATE_VAR_RATIO = 0.18
 EXCITATION_MIN_BEST_R2 = 0.15
 # Shared tau_m with per-log transport delay tau_d_j: adopted over shared tau_d only when the
 # objective improves past both this floor and a BIC penalty, and delays spread by at least 5 ms.
@@ -2079,8 +2079,10 @@ def _ridge_separable(p: _Problem, x_star: np.ndarray) -> tuple[bool, float, floa
     return resolved, float(dj), float(info)
 
 
+ASYM_MIN_TAU_S = 0.005  # physical 5 ms floor prevents 0 ms noise-rectification artifacts
 ASYM_MIN_DIFF_S = 0.005  # require >= 5 ms spin-up vs spin-down difference to adopt asymmetry
 ASYM_MIN_RATIO = 1.15  # require >= 15% ratio between tau_m_up and tau_m_down
+ASYM_MAX_RATIO = 5.0  # reject extreme peak-detector ratios (> 5x) from motor noise
 ASYM_MIN_COST_DROP = 0.02  # dimensionless objective reduction required
 ASYM_MIN_SSR_LOG_DROP = 0.03  # >= ~3% summed residual variance reduction across channels
 
@@ -2106,7 +2108,7 @@ def _fit_asymmetric_motor(
     ssr_sym = {ch: max(float(sol_sym[f"ssr_{ch}"]), 1e-300) for ch in p.channels}
 
     lo_d, hi_d = BOUNDS["tau_d"]
-    lo_m, hi_m = BOUNDS["tau_m"]
+    lo_m, hi_m = max(BOUNDS["tau_m"][0], ASYM_MIN_TAU_S), BOUNDS["tau_m"][1]
     td0, tm0, a0, c0 = (float(v) for v in x_star)
     fit_td = 0 in free
 
@@ -2178,7 +2180,12 @@ def _fit_asymmetric_motor(
     td_b, tu_b, tdwn_b = best_params
     diff = abs(tu_b - tdwn_b)
     ratio = max(tu_b, tdwn_b) / max(min(tu_b, tdwn_b), 1e-4)
-    if diff < ASYM_MIN_DIFF_S or ratio < ASYM_MIN_RATIO:
+    if (
+        min(tu_b, tdwn_b) < ASYM_MIN_TAU_S
+        or diff < ASYM_MIN_DIFF_S
+        or ratio < ASYM_MIN_RATIO
+        or ratio > ASYM_MAX_RATIO
+    ):
         return None, None, x_star
 
     c_asym, sol_asym = eval_asym(td_b, tu_b, tdwn_b)

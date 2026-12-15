@@ -1772,8 +1772,13 @@ def _scope_note(scope: str, spans: list[tuple[float, float]], terms: str, n_wind
 # --- several logs ----------------------------------------------------------------------------
 
 def _coefficient_values(model: ModelFile) -> dict[str, float]:
-    return {key: (math.nan if model.coefficients[key].value is None
-                  else float(model.coefficients[key].value)) for key in KEYS}
+    out = {key: (math.nan if model.coefficients[key].value is None
+                 else float(model.coefficients[key].value)) for key in KEYS}
+    for opt in ("tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z"):
+        c = model.coefficients.get(opt)
+        if c is not None and c.value is not None:
+            out[opt] = float(c.value)
+    return out
 
 
 def _named(path: Path, text: str) -> str:
