@@ -472,6 +472,12 @@ class _Flight:
         self.w = measured(np.ascontiguousarray(s.w.T), dgyro_log)
         # the body rates through the band alone, what the prediction's drive integrates to
         self.w_band = measured(np.ascontiguousarray(s.w.T)) if self.dynamic else None
+        # rigid-body Euler cross-products (qr, pr, pq) computed before linear filtering
+        w_cross_raw = np.stack(
+            [s.w[:, 1] * s.w[:, 2], s.w[:, 0] * s.w[:, 2], s.w[:, 0] * s.w[:, 1]]
+        )
+        self.w_cross = measured(w_cross_raw, dgyro_log)
+        self.w_cross_band = measured(w_cross_raw) if self.dynamic else None
         # each axis's body velocity (roll: y, pitch: x, yaw: none), filtered as the rates are
         self.has_velocity = s.v_xy is not None
         self.v = self.v_band = np.zeros((3, self.n))
@@ -2120,12 +2126,14 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
             eff, damp = _value(values, f"eff_{axis}"), _value(values, f"damp_{axis}")
             speed = _value(values, f"speed_{axis}")
             speed = speed if math.isfinite(speed) else 0.0
+            coup = _value(values, f"coupling_{axis}")
+            coup = coup if math.isfinite(coup) else 0.0
             if math.isfinite(eff):
-                drive[i] = eff * torque[i] + speed * f.v_band[i]
+                drive[i] = eff * torque[i] + speed * f.v_band[i] + coup * f.w_cross_band[i]
             if math.isfinite(eff) and math.isfinite(damp):
                 measured[ch] = f.wdot[i]
                 predicted[ch] = (eff * reg[i + 1] - damp * f.w[i] + speed * f.v[i]
-                                 + trim[i])
+                                 + coup * f.w_cross[i] + trim[i])
         rate = f.w_band
     return Prediction(t=f.t, stretch=f.stretch, dynamic=f.dynamic, measured=measured,
                       predicted=predicted, drive=drive, rate=rate,
