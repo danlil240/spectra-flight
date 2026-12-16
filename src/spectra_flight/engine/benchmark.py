@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import math
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -51,7 +52,38 @@ _METRIC_SPEC: dict[str, tuple[str, str, float]] = {
     "motor_lag_error_ms": ("ms", "abs_lower", 3.0),
     "damping_bias_pct": ("%", "abs_lower", 3.0),
     "ci_coverage_pct": ("%", "higher", 8.0),
+    # the cases' own metrics
+    "thrust_bias_strict_pct": ("%", "abs_lower", 1.5),
+    "thrust_bias_conditional_pct": ("%", "abs_lower", 1.5),
+    "thrust_param_bias_pct": ("%", "abs_lower", 1.5),
+    "motor_lag_shift_ms": ("ms", "abs_lower", 3.0),
+    "shared_tau_m_error_ms": ("ms", "abs_lower", 3.0),
+    "r2_z": ("", "higher", 0.02),
+    "r2_x": ("", "higher", 0.02),
+    "r2_y": ("", "higher", 0.02),
+    "r2_yaw": ("", "higher", 0.02),
+    # no truth to be nearer to (real and SITL flights): a change either way beyond the tolerance
+    "lag_total_ms": ("ms", "stable", 5.0),
+    "tau_m_ms": ("ms", "stable", 5.0),
+    "recovered_tau_d_spread_ms": ("ms", "stable", 3.0),
+    # the run's set-up, not a result
+    "target_tau_d_spread_ms": ("ms", "info", 0.0),
+    "n_seeds": ("", "info", 0.0),
 }
+# a metric not listed above: a change either way beyond this is flagged
+_DEFAULT_SPEC = ("", "stable", 5.0)
+# an axis's error over a prediction horizon (roll_h5s_strict_pct): graded as its axis's error
+_HORIZON_ERROR = re.compile(r"(roll|pitch|yaw)_h\d+s_(strict|conditional)_pct")
+
+
+def _spec(metric: str) -> tuple[str, str, float]:
+    """(unit, direction, default tolerance) of a metric."""
+    if metric in _METRIC_SPEC:
+        return _METRIC_SPEC[metric]
+    match = _HORIZON_ERROR.fullmatch(metric)
+    if match:
+        return _METRIC_SPEC[f"{match[1]}_error_{match[2]}_pct"]
+    return _DEFAULT_SPEC
 
 
 @dataclass(frozen=True)
@@ -80,7 +112,8 @@ class BenchmarkResult:
 
 @dataclass(frozen=True)
 class MetricComparison:
-    """Comparison of a single summary metric between baseline and candidate."""
+    """Comparison of one metric between baseline and candidate: a summary metric (case None)
+    or one case's."""
 
     metric: str
     unit: str
@@ -88,7 +121,11 @@ class MetricComparison:
     candidate: float | None
     delta: float | None
     regressed: bool
-    direction: str  # "lower" | "abs_lower" | "higher"
+    direction: str  # "lower" | "abs_lower" | "higher" | "stable" | "info"
+    case: str | None = None
+    # "ok", "regression", "missing" (the candidate ran its suite but has no finite value),
+    # "not run" (the candidate did not run its suite), "new" (not in the baseline), "n/a"
+    status: str = "ok"
 
 
 @dataclass(frozen=True)
@@ -99,6 +136,8 @@ class BenchmarkComparison:
     candidate_commit: str
     rows: list[MetricComparison]
     has_regressions: bool
+    # the baseline's suites the candidate did not run: their rows are "not run", not passed
+    not_run_suites: list[str] = field(default_factory=list)
 
 
 # --- synthetic ground-truth generator (self-contained, no test imports) --------------------
@@ -732,36 +771,74 @@ def compare_benchmarks(
     candidate: BenchmarkResult,
     tolerances: Mapping[str, float] | None = None,
 ) -> BenchmarkComparison:
-    """Compare summary metrics of `candidate` against `baseline` and flag regressions."""
-    tols = dict(tolerances or {})
-    keys = list(dict.fromkeys([*baseline.summary.keys(), *candidate.summary.keys()]))
-    rows: list[MetricComparison] = []
-    any_reg = False
+    """Compare `candidate` against `baseline`: the summary metrics and every case's metrics.
 
-    for metric in keys:
-        unit, direction, default_tol = _METRIC_SPEC.get(metric, ("", "lower", 5.0))
+    A metric regresses when it moves the wrong way past its tolerance (_METRIC_SPEC, or
+    `tolerances` by metric name). A metric the baseline has a finite value for is "missing", and
+    a regression, when the candidate ran its suite but has no finite value for it (or not the
+    case at all). The rows of a suite the candidate did not run are "not run", neither passed
+    nor failed, and the comparison lists the suite in not_run_suites. A metric or case only the
+    candidate has is "new"."""
+    tols = dict(tolerances or {})
+    ran = set(candidate.suites)
+    rows: list[MetricComparison] = []
+
+    def compare(case: str | None, suite: str, metric: str, b: float | None,
+                c: float | None, in_baseline: bool) -> None:
+        unit, direction, default_tol = _spec(metric)
         tol = float(tols.get(metric, default_tol))
-        b = baseline.summary.get(metric)
-        c = candidate.summary.get(metric)
-        if b is None or c is None or not (math.isfinite(b) and math.isfinite(c)):
-            rows.append(MetricComparison(metric, unit, b, c, None, False, direction))
-            continue
+        b_ok = b is not None and math.isfinite(b)
+        c_ok = c is not None and math.isfinite(c)
+        if not b_ok:
+            status = "new" if c_ok and not in_baseline else "n/a"
+            rows.append(MetricComparison(metric, unit, b, c, None, False, direction, case,
+                                         status))
+            return
+        if suite not in ran:
+            rows.append(MetricComparison(metric, unit, b, c, None, False, direction, case,
+                                         "not run"))
+            return
+        if not c_ok:
+            rows.append(MetricComparison(metric, unit, b, c, None, direction != "info",
+                                         direction, case,
+                                         "missing" if direction != "info" else "n/a"))
+            return
         delta = c - b
         if direction == "lower":
-            regressed = (c - b) > tol
+            regressed = delta > tol
         elif direction == "abs_lower":
             regressed = (abs(c) - abs(b)) > tol
-        else:  # higher is better (e.g. CI coverage %)
-            regressed = (b - c) > tol
-        if regressed:
-            any_reg = True
-        rows.append(MetricComparison(metric, unit, b, c, delta, regressed, direction))
+        elif direction == "higher":
+            regressed = -delta > tol
+        elif direction == "stable":
+            regressed = abs(delta) > tol
+        else:  # "info": the run's set-up
+            regressed = False
+        rows.append(MetricComparison(metric, unit, b, c, delta, regressed, direction, case,
+                                     "regression" if regressed else "ok"))
 
+    for metric in dict.fromkeys([*baseline.summary, *candidate.summary]):
+        compare(None, "synthetic", metric, baseline.summary.get(metric),
+                candidate.summary.get(metric), metric in baseline.summary)
+
+    base_cases = {c.name: c for c in baseline.cases}
+    cand_cases = {c.name: c for c in candidate.cases}
+    for name in dict.fromkeys([*base_cases, *cand_cases]):
+        b_case, c_case = base_cases.get(name), cand_cases.get(name)
+        suite = (b_case or c_case).suite  # type: ignore[union-attr]
+        b_metrics = b_case.metrics if b_case is not None else {}
+        c_metrics = c_case.metrics if c_case is not None else {}
+        for metric in dict.fromkeys([*b_metrics, *c_metrics]):
+            compare(name, suite, metric, b_metrics.get(metric), c_metrics.get(metric),
+                    metric in b_metrics)
+
+    not_run = sorted(set(baseline.suites) - ran)
     return BenchmarkComparison(
         baseline_commit=baseline.git_commit,
         candidate_commit=candidate.git_commit,
         rows=rows,
-        has_regressions=any_reg,
+        has_regressions=any(r.regressed for r in rows),
+        not_run_suites=not_run,
     )
 
 
@@ -772,22 +849,30 @@ def _fmt_val(v: float | None, unit: str) -> str:
 
 
 def format_comparison_markdown(cmp: BenchmarkComparison) -> str:
-    """Render a Markdown comparison table (Metric | Baseline | Candidate | Change | Status)."""
+    """Render the comparison as Markdown: the summary table (Metric | Baseline | Candidate |
+    Change | Status), then one per case (Case | Metric | ...), and the suites not run."""
     lines = [
         f"## Regression Benchmark Comparison (`{cmp.baseline_commit}` -> `{cmp.candidate_commit}`)",
         "",
-        "| Metric | Baseline | Candidate | Change | Status |",
-        "| --- | ---: | ---: | ---: | --- |",
     ]
-    for r in cmp.rows:
-        b_s = _fmt_val(r.baseline, r.unit)
-        c_s = _fmt_val(r.candidate, r.unit)
-        if r.delta is None:
-            d_s = "n/a"
-        else:
-            d_s = f"{r.delta:+.2f} {r.unit}".strip()
-        status = "REGRESSION" if r.regressed else "OK"
-        lines.append(f"| `{r.metric}` | {b_s} | {c_s} | {d_s} | {status} |")
+    if cmp.not_run_suites:
+        lines += [f"**Not run in the candidate:** {', '.join(cmp.not_run_suites)} (their cases "
+                  "are neither passed nor failed).", ""]
+
+    def cells(r: MetricComparison) -> str:
+        d_s = "n/a" if r.delta is None else f"{r.delta:+.2f} {r.unit}".strip()
+        return (f"{_fmt_val(r.baseline, r.unit)} | {_fmt_val(r.candidate, r.unit)} | {d_s} | "
+                f"{r.status.upper() if r.status != 'ok' else 'OK'}")
+
+    lines += ["| Metric | Baseline | Candidate | Change | Status |",
+              "| --- | ---: | ---: | ---: | --- |"]
+    lines += [f"| `{r.metric}` | {cells(r)} |" for r in cmp.rows if r.case is None]
+    case_rows = [r for r in cmp.rows if r.case is not None]
+    if case_rows:
+        lines += ["", "### Per case", "",
+                  "| Case | Metric | Baseline | Candidate | Change | Status |",
+                  "| --- | --- | ---: | ---: | ---: | --- |"]
+        lines += [f"| `{r.case}` | `{r.metric}` | {cells(r)} |" for r in case_rows]
     return "\n".join(lines) + "\n"
 
 
