@@ -1605,6 +1605,23 @@ def _model_v_ref_median(model: ModelFile) -> float | None:
 _NO_V_REF_STRICT = "none (strict): voltage compensation off"
 
 
+def _flight_delay(entry: Mapping[str, object] | None, given: dict[str, float]
+                  ) -> tuple[dict[str, float], dict[str, object]]:
+    """The coefficients to predict with, the transport delay the flight's own when the model
+    file has one for it (the fit took a delay per flight) and the model's delay and lag are both
+    given; and the delay's provenance. A model file's value: never refitted on the scored
+    flight, in either mode."""
+    own = entry.get("tau_d_s") if entry is not None else None
+    tau_d, tau_m = _value(given, "tau_d"), _value(given, "tau_m")
+    if own is not None and math.isfinite(tau_d) and math.isfinite(tau_m):
+        own = float(own)  # type: ignore[arg-type]
+        given = {**given, "tau_d": own, "lag_total": own + tau_m}
+        return given, {"value": own, "source": "model file (this flight)",
+                       "refitted_on_scored": False}
+    return given, {"value": tau_d if math.isfinite(tau_d) else None, "source": "model",
+                   "refitted_on_scored": False}
+
+
 def _mc_v_ref(entry_v_ref: float | None, model: ModelFile, scored: ModelSamples,
               given: dict[str, float], strict: bool
               ) -> tuple[float | None, dict[str, object], dict[str, float]]:
@@ -1746,6 +1763,7 @@ def score_log(
             coeff = model.coefficients.get(key)
             if coeff is not None and coeff.grade == "none" and "kept" not in (coeff.note or ""):
                 given[key] = 0.0
+    given, nuisance["tau_d"] = _flight_delay(entry, given)
     # the file's trim, per axis where it is a number; the others estimated in conditional mode
     # or frozen to 0 in strict mode
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
