@@ -7,7 +7,11 @@ recorded actuator commands, reducing reliance on noisy differentiated angular ac
                + || P_0^{-1/2} (theta - theta_0) ||^2
 
 Supports:
-- Transport delay (tau_d) and symmetric or asymmetric motor lag (tau_m_up, tau_m_down)
+- Transport delay (tau_d) and symmetric or asymmetric motor lag (tau_m_up, tau_m_down); a
+  Level-1 fit with an asymmetric motor is simulated with its up/down lag held, so the refined
+  parameters are tuned on the motor the saved model and validation use
+- Per-flight, per-axis excitation weights from the Level-1 fit (a flight gated out of an axis
+  adds nothing to that axis's residuals; a flight that excites only yaw still refines yaw)
 - Rotational effectiveness (eff_x/y/z), damping (damp_x/y/z), speed stability (speed_x/y)
 - Optional rigid-body Euler cross-coupling (coupling_x/y/z) via coupled RK2 integration
 - Optional Bayesian physical priors (theta_0, P_0) for weakly observable parameters
@@ -15,15 +19,16 @@ Supports:
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.optimize import least_squares
 
 from ...rotors import RotorGeometry
-from .fit import BOUNDS, ModelFit, _pieces, effective_command
+from .fit import BOUNDS, CHANNELS, ModelFit, _pieces, effective_command, predict
 from .samples import ModelSamples
 
 _AXES = ("roll", "pitch", "yaw")
@@ -61,6 +66,8 @@ class OutputErrorResult:
     nfev: int
     converged: bool
     param_std: dict[str, float]
+    # flight index -> shooting segments selected from it
+    segments_per_flight: dict[int, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -74,7 +81,49 @@ class _Segment:
     v_ratio: np.ndarray | None  # (m,) V / v_ref
     mix_rot: np.ndarray  # (3, N) rows: -y, x, spin
     start_idx: int  # index in segment where scored shooting window begins
-    score_energy: float  # excitation energy for top-k segment selection
+    axis_energy: np.ndarray  # (3,) weighted rate variance per axis, for segment selection
+    axis_weight: np.ndarray  # (3,) the flight's Level-1 weight of roll, pitch and yaw
+
+
+_WEIGHT_KEYS = ("x", "y", "yaw")
+
+
+def _axis_weights(flight_weights: Sequence[Mapping[str, float]], count: int) -> np.ndarray:
+    """(count, 3) per-flight weights of roll, pitch and yaw from the Level-1 fit: 1 where the
+    fit gave none, and an axis no flight is weighted on counts every flight (as Level 1 does)."""
+    out = np.ones((count, 3), dtype=np.float64)
+    for fi in range(min(count, len(flight_weights))):
+        for ax, key in enumerate(_WEIGHT_KEYS):
+            out[fi, ax] = max(float(flight_weights[fi].get(key, 1.0)), 0.0)
+    for ax in range(3):
+        if not np.any(out[:, ax] > 0.0):
+            out[:, ax] = 1.0
+    return out
+
+
+def _select(candidates: list[_Segment], max_segments: int) -> list[_Segment]:
+    """The top-excited segments, with each axis given its share: the best `max_segments / 3`
+    per axis (by that axis's weighted rate variance) first, then the best overall."""
+    if not candidates:
+        return []
+    energy = np.array([c.axis_energy for c in candidates])  # (n, 3)
+    top = np.max(energy, axis=0)
+    norm = energy / np.where(top > 0.0, top, 1.0)
+    total = norm.sum(axis=1)
+    k = max(1, max_segments)
+    chosen: list[int] = []
+    per_axis = max(1, k // 3)
+    for ax in range(3):
+        order = [i for i in np.argsort(-norm[:, ax], kind="stable") if norm[i, ax] > 0.0]
+        for i in order[:per_axis]:
+            if i not in chosen and len(chosen) < k:
+                chosen.append(int(i))
+    for i in np.argsort(-total, kind="stable"):
+        if len(chosen) >= k:
+            break
+        if int(i) not in chosen:
+            chosen.append(int(i))
+    return [candidates[i] for i in chosen]
 
 
 def _build_segments(
@@ -85,21 +134,17 @@ def _build_segments(
 ) -> list[_Segment]:
     """Slice dynamic flights into top-excited multiple-shooting segments with motor preroll.
 
-    When `flight_weights` is present from a multi-flight Level-1 fit, flights whose roll and
-    pitch weights are both zero are skipped so quiet/closed-loop hover logs do not pollute
-    rotational shooting segments.
-    """
+    `flight_weights` (from a multi-flight Level-1 fit) are applied per axis: a flight gated out
+    of every rotational axis is skipped, and segments are chosen so each axis gets its share
+    from the flights weighted on it."""
     candidates: list[_Segment] = []
-    has_active_rp = any(
-        (w.get("x", 0.0) > 0.0 or w.get("y", 0.0) > 0.0) for w in flight_weights
-    )
+    weights = _axis_weights(flight_weights, len(flights))
     for fi, (s, g) in enumerate(flights):
         if not s.dynamic or len(s.t) < 20:
             continue
-        if has_active_rp and fi < len(flight_weights):
-            fw = flight_weights[fi]
-            if fw.get("x", 0.0) <= 0.0 and fw.get("y", 0.0) <= 0.0:
-                continue
+        aw = weights[fi]
+        if not np.any(aw > 0.0):
+            continue
         mix_rot = np.vstack([-g.y, g.x, g.spin])
         v_ref = v_refs[fi] if fi < len(v_refs) else None
         if v_ref is None and s.voltage is not None and len(s.voltage):
@@ -125,7 +170,7 @@ def _build_segments(
                 k1 = int(np.searchsorted(ts, t_cur + cfg.segment_s))
                 if k1 - k0 >= 15:
                     w_win = s.w[i0 + k0 : i0 + k1]
-                    energy = float(np.sum(np.var(w_win, axis=0)))
+                    energy = np.var(w_win, axis=0) * aw
                     sl = slice(i0 + k_pre, i0 + k1)
                     candidates.append(
                         _Segment(
@@ -138,15 +183,15 @@ def _build_segments(
                             v_ratio=None if v_ratio_all is None else v_ratio_all[sl],
                             mix_rot=mix_rot,
                             start_idx=k0 - k_pre,
-                            score_energy=energy,
+                            axis_energy=energy,
+                            axis_weight=aw.copy(),
                         )
                     )
                 t_cur += cfg.stride_s
 
     if not candidates:
         raise ValueError("no dynamic segments long enough for output-error refinement")
-    candidates.sort(key=lambda seg: seg.score_energy, reverse=True)
-    return candidates[: max(1, cfg.max_segments)]
+    return _select(candidates, cfg.max_segments)
 
 
 def _integrate_decoupled(
@@ -293,11 +338,20 @@ def refine_output_error(
         lo_b.append(lo)
         hi_b.append(hi)
 
-    # Motor delay & lag
+    # Motor delay & lag. A Level-1 asymmetric motor is held (its up/down lag simulated as
+    # identified) unless include_asymmetric_lag refines it: the motor the saved model and
+    # validation use is the one the other parameters are tuned on.
     td0 = float(vals0.get("tau_d", 0.01))
     tm0 = float(vals0.get("tau_m", 0.03))
+    held_asym = (
+        None if cfg.include_asymmetric_lag or not initial_fit.motor_asymmetric
+        or initial_fit.tau_m_up is None or initial_fit.tau_m_down is None
+        else (float(initial_fit.tau_m_up), float(initial_fit.tau_m_down))
+    )
     add_param("tau_d", td0, BOUNDS["tau_d"][0], BOUNDS["tau_d"][1])
-    if cfg.include_asymmetric_lag:
+    if held_asym is not None:
+        pass
+    elif cfg.include_asymmetric_lag:
         tu0 = initial_fit.tau_m_up if initial_fit.tau_m_up is not None else tm0
         tdn0 = initial_fit.tau_m_down if initial_fit.tau_m_down is not None else tm0
         add_param("tau_m_up", tu0, BOUNDS["tau_m"][0], BOUNDS["tau_m"][1])
@@ -343,16 +397,21 @@ def refine_output_error(
 
     idx_of = {name: i for i, name in enumerate(names)}
 
-    # Normalize each axis by its rate signal spread across all scored segments
+    # Normalize each axis by its rate signal spread across the scored segments, each segment's
+    # points counted with its flight's weight on that axis
     axis_ref_sq = np.zeros(3, dtype=np.float64)
-    total_scored_pts = 0
+    axis_pts = np.zeros(3, dtype=np.float64)
     for seg in segments:
         w_sc = seg.w[seg.start_idx :]
-        total_scored_pts += len(w_sc)
+        axis_pts += seg.axis_weight * len(w_sc)
         diff0 = w_sc - w_sc[0]
-        axis_ref_sq += np.sum(diff0 * diff0, axis=0)
-    axis_scale = np.sqrt(np.maximum(axis_ref_sq / max(total_scored_pts, 1), 1e-4))
-    inv_sqrt_n = 1.0 / math.sqrt(max(total_scored_pts, 1))
+        axis_ref_sq += seg.axis_weight * np.sum(diff0 * diff0, axis=0)
+    axis_scale = np.sqrt(np.maximum(axis_ref_sq / np.maximum(axis_pts, 1.0), 1e-4))
+    # per segment, per axis: sqrt(weight / points) / scale, so with all weights 1 each axis's
+    # cost is its mean squared normalised error, as before
+    col_scale = [
+        np.sqrt(seg.axis_weight / np.maximum(axis_pts, 1.0)) / axis_scale for seg in segments
+    ]
 
     # Prior residual scaling: keep prior term well-scaled relative to total data weight
     prior_entries = [
@@ -363,7 +422,9 @@ def refine_output_error(
 
     def simulate_errors(theta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         td = float(theta[idx_of["tau_d"]])
-        if cfg.include_asymmetric_lag:
+        if held_asym is not None:
+            tu, tdn = held_asym
+        elif cfg.include_asymmetric_lag:
             tu = float(theta[idx_of["tau_m_up"]])
             tdn: float | None = float(theta[idx_of["tau_m_down"]])
         else:
@@ -382,7 +443,7 @@ def refine_output_error(
 
         err_list = []
         raw_sq = np.zeros(3, dtype=np.float64)
-        for seg in segments:
+        for seg, scale in zip(segments, col_scale, strict=True):
             ub = effective_command(seg.u, seg.t, seg.stretch, td, tu, tdn)
             f_m = (1.0 - a_val) * ub + a_val * ub * ub
             if seg.v_ratio is not None and c_val != 0.0:
@@ -408,8 +469,8 @@ def refine_output_error(
             else:
                 w_hat = _integrate_decoupled(w_sc[0], d_sc, t_sc, damp)
             err = w_hat - w_sc
-            raw_sq += np.sum(err * err, axis=0)
-            err_list.append((err / axis_scale[None, :]).ravel() * inv_sqrt_n)
+            raw_sq += seg.axis_weight * np.sum(err * err, axis=0)
+            err_list.append((err * scale[None, :]).ravel())
 
         if prior_entries:
             p_res = np.array(
@@ -460,7 +521,9 @@ def refine_output_error(
     for name, i in idx_of.items():
         if not name.startswith("trim_"):
             out_values[name] = float(x_opt[i])
-    if cfg.include_asymmetric_lag:
+    if held_asym is not None:
+        out_values["tau_m_up"], out_values["tau_m_down"] = held_asym
+    if held_asym is not None or cfg.include_asymmetric_lag:
         out_values["tau_m"] = 0.5 * (out_values["tau_m_up"] + out_values["tau_m_down"])
     out_values["lag_total"] = out_values["tau_d"] + out_values["tau_m"]
 
@@ -472,11 +535,11 @@ def refine_output_error(
         )
 
     init_rms = {
-        ax: math.sqrt(float(sq0[i]) / max(total_scored_pts, 1))
+        ax: math.sqrt(float(sq0[i]) / max(float(axis_pts[i]), 1.0))
         for i, ax in enumerate(_AXES)
     }
     ref_rms = {
-        ax: math.sqrt(float(sq1[i]) / max(total_scored_pts, 1))
+        ax: math.sqrt(float(sq1[i]) / max(float(axis_pts[i]), 1.0))
         for i, ax in enumerate(_AXES)
     }
     init_norm = {
@@ -501,4 +564,150 @@ def refine_output_error(
         nfev=int(sol.nfev),
         converged=bool(sol.success),
         param_std=param_std,
+        segments_per_flight={fi: sum(1 for seg in segments if seg.flight_idx == fi)
+                             for fi in seg_flights},
     )
+
+
+# --- taking a refinement into a ModelFit ---------------------------------------------------
+
+_Z90 = 1.645  # half-width of a 90 % normal interval in standard errors
+_REFINED_NOTE = ("the output-error refinement moved it outside the Level-1 interval (Level-1 "
+                 "estimate {old:.4g}): the two estimates disagree")
+
+
+def _refined_interval(key: str, new: float, old: float, interval: tuple[float, float],
+                      std: float) -> tuple[float, float]:
+    """The refined value's interval: the Level-1 interval's half-widths (or the refinement's
+    Gauss-Newton 90 % half-width, the wider) about the refined value. It is not widened to hold
+    the Level-1 estimate: the refinement is there to correct that estimate's bias, and an
+    interval reaching back to it grows past grade C exactly when the correction is largest (the
+    note says so instead). A Level-1 interval of no width (no bootstrap) stays one: no interval
+    is made up from the refinement's Gauss-Newton s.e. alone, which its autocorrelated residuals
+    make too small."""
+    lo, hi = interval
+    if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo or not math.isfinite(old):
+        return (new, new)
+    gn = _Z90 * std if math.isfinite(std) else 0.0
+    out_lo = new - max(old - lo, gn)
+    out_hi = new + max(hi - old, gn)
+    if key in BOUNDS:
+        out_lo, out_hi = max(out_lo, BOUNDS[key][0]), min(out_hi, BOUNDS[key][1])
+    return (out_lo, out_hi)
+
+
+def _fit_quality(fit: ModelFit, values: Mapping[str, float], trims: Sequence[np.ndarray],
+                 tau_d_per_flight: Sequence[float] | None,
+                 flights: Sequence[tuple[ModelSamples, RotorGeometry]]
+                 ) -> tuple[dict[str, float], dict[str, float], dict]:
+    """R^2 and residual RMS per channel over all flights, as Level 1 defines them (weighted by
+    the flights' channel weights; the total about the pooled mean), and the first flight's
+    curves, at `values`."""
+    weights = fit.flight_weights
+    sums: dict[str, list[float]] = {ch: [0.0, 0.0, 0.0, 0.0] for ch in CHANNELS}  # ssr y yy n
+    curves: dict = {}
+    for fi, (s, g) in enumerate(flights):
+        given = dict(values)
+        if tau_d_per_flight is not None and fi < len(tau_d_per_flight):
+            given["tau_d"] = float(tau_d_per_flight[fi])
+        trim = trims[fi] if fi < len(trims) else None
+        trim = None if trim is None or not np.all(np.isfinite(trim)) else list(trim)
+        v_ref = fit.v_ref[fi] if fi < len(fit.v_ref) else None
+        try:
+            p = predict(s, g, given, trim=trim, v_ref=v_ref, fit_rate_hz=fit.fit_rate_hz)
+        except ValueError:
+            continue
+        if fi == 0:
+            curves = {ch: (p.t, p.measured[ch], p.predicted[ch]) for ch in p.measured}
+        for ch in p.measured:
+            w = float(weights[fi].get(ch, 1.0)) if fi < len(weights) else 1.0
+            y, err = p.measured[ch], p.measured[ch] - p.predicted[ch]
+            acc = sums[ch]
+            acc[0] += w * float(np.dot(err, err))
+            acc[1] += w * float(np.sum(y))
+            acc[2] += w * float(np.dot(y, y))
+            acc[3] += w * len(y)
+    r2 = dict(fit.r2)
+    rms = dict(fit.residual_rms)
+    for ch, (ssr, sy, syy, n) in sums.items():
+        if n <= 0.0:
+            continue
+        sst = syy - sy * sy / n
+        r2[ch] = 1.0 - ssr / sst if sst > 0.0 else math.nan
+        rms[ch] = math.sqrt(max(ssr, 0.0) / n)
+    return r2, rms, curves
+
+
+def apply_refinement(
+    fit: ModelFit,
+    oe: OutputErrorResult,
+    flights: Sequence[tuple[ModelSamples, RotorGeometry]],
+) -> tuple[ModelFit, list[str]]:
+    """The Level-1 fit with an output-error refinement taken in, and the warnings: the fit
+    unchanged when the solver did not converge or the refinement did not lower its cost.
+
+    What follows the refined values: their intervals (_refined_interval) and notes, the
+    bootstrap draws (shifted by the refinement), the trims, R^2, residual RMS and curves
+    (recomputed at the refined values), per-flight delays (shifted with tau_d), the
+    asymmetric motor's up/down lag, and AT_BOUND (dropped where the value moved)."""
+    if not oe.converged:
+        return fit, [f"output-error refinement not used: the solver did not converge in "
+                     f"{oe.nfev} evaluations (the Level-1 fit is kept)"]
+    if not oe.cost_after < oe.cost_before:
+        return fit, ["output-error refinement not used: it did not lower the trajectory cost "
+                     "(the Level-1 fit is kept)"]
+
+    old = fit.values
+    values = {k: (float(oe.values[k]) if k in oe.values else v) for k, v in old.items()}
+    refined = [k for k in oe.param_std if k in old]
+    tau_m_up, tau_m_down = fit.tau_m_up, fit.tau_m_down
+    if fit.motor_asymmetric and "tau_m_up" in oe.values and "tau_m_down" in oe.values:
+        tau_m_up, tau_m_down = float(oe.values["tau_m_up"]), float(oe.values["tau_m_down"])
+        values["tau_m"] = 0.5 * (tau_m_up + tau_m_down)
+    if math.isfinite(values.get("tau_d", math.nan)) and math.isfinite(values.get("tau_m",
+                                                                                  math.nan)):
+        values["lag_total"] = values["tau_d"] + values["tau_m"]
+
+    std = dict(oe.param_std)
+    if "tau_d" in refined or "tau_m" in refined:
+        refined.append("lag_total")
+        std["lag_total"] = math.sqrt(std.get("tau_d", 0.0) ** 2 + std.get("tau_m", 0.0) ** 2)
+
+    intervals = dict(fit.intervals)
+    notes = dict(fit.notes)
+    draws = dict(fit.bootstrap_draws)
+    at_bound = dict(fit.at_bound)
+    for key in refined:
+        new, before = values[key], old[key]
+        lo1, hi1 = fit.intervals.get(key, (math.nan, math.nan))
+        intervals[key] = _refined_interval(key, new, before, (lo1, hi1), std.get(key, math.nan))
+        if new != before:
+            if hi1 > lo1 and not lo1 <= new <= hi1:  # a disagreement worth a grade C
+                note = _REFINED_NOTE.format(old=before)
+                notes[key] = f"{notes[key]}; {note}" if key in notes else note
+            if key in draws:
+                draws[key] = np.asarray(draws[key], dtype=np.float64) + (new - before)
+            at_bound.pop(key, None)
+
+    trims = [
+        np.asarray(fit.trims[fi], dtype=np.float64)
+        if fi < len(fit.trims) and not np.any(np.isfinite(fit.trims[fi]))
+        else np.asarray(oe.trims[fi], dtype=np.float64)
+        for fi in range(len(oe.trims))
+    ]
+    tau_d_per_flight = fit.tau_d_per_flight
+    if tau_d_per_flight is not None:
+        shift = values["tau_d"] - old["tau_d"]
+        tau_d_per_flight = [float(td) + shift for td in tau_d_per_flight]
+
+    predict_values = dict(values)
+    if fit.motor_asymmetric and tau_m_up is not None and tau_m_down is not None:
+        predict_values["tau_m_up"], predict_values["tau_m_down"] = tau_m_up, tau_m_down
+    r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
+
+    return dataclasses.replace(
+        fit, values=values, intervals=intervals, notes=notes, bootstrap_draws=draws,
+        at_bound=at_bound, trims=trims, r2=r2, residual_rms=rms,
+        curves=curves or fit.curves, tau_d_per_flight=tau_d_per_flight,
+        tau_m_up=tau_m_up, tau_m_down=tau_m_down,
+    ), []

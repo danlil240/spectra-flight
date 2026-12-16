@@ -930,6 +930,71 @@ def _fw_flow(ctx: AnalysisContext, s, t: np.ndarray) -> Flow:
                 speed_h=speed_h, speed_v=speed_v)
 
 
+def _trim_source(from_file: Sequence[bool], strict: bool) -> str:
+    """Score.trim_source for per-axis trims taken from the file or not."""
+    if all(from_file):
+        return "model file"
+    if strict:
+        return "zero (strict)" if not any(from_file) else "model file and zero (strict)"
+    return "this flight" if not any(from_file) else _BOTH
+
+
+def _trim_nuisance(prefix: str, trim: Sequence[float | None], from_file: Sequence[bool],
+                   strict: bool) -> dict[str, dict[str, object]]:
+    """The nuisance entries of per-axis trims: from the file, zero (strict) or this flight."""
+    out: dict[str, dict[str, object]] = {}
+    for axis, value, filed in zip(_ROTATIONAL, trim, from_file, strict=True):
+        if filed:
+            src, refit = "model file", False
+        elif value is None:
+            src, refit = "not predicted", False
+        elif strict:
+            src, refit = "zero (strict)", False
+        else:
+            src, refit = "this flight", True
+        out[f"{prefix}_{axis}"] = {"value": value, "source": src, "refitted_on_scored": refit}
+    return out
+
+
+def _fw_v_ref(entry_v_ref: float | None, model_median: float | None, scored_v_ref: float,
+              strict: bool) -> tuple[float, float | None, str, bool]:
+    """The fixed-wing reference airspeed: (used, reported value, source, refitted). V_ref only
+    converts the qbar-scaled trims; in strict mode without one in the file, the trims it would
+    convert are 0, so the scored flight's airspeed is used but nothing is fitted on it."""
+    if entry_v_ref is not None and entry_v_ref > 0:
+        return float(entry_v_ref), float(entry_v_ref), "model file", False
+    if strict:
+        if model_median is not None and model_median > 0:
+            return model_median, model_median, "model file (median)", False
+        return float(scored_v_ref), None, "none (strict)", False
+    return float(scored_v_ref), float(scored_v_ref), "this flight", True
+
+
+def _fw_trims(p0, scored, file_trim: Sequence[float | None], v_ref: float, strict: bool
+              ) -> list[float | None]:
+    """Per-axis fixed-wing trims (rad/s^2 at q_ref(v_ref)): the file's; a missing one is 0 in
+    strict mode, or the qbar-weighted mean residual on the scored flight in conditional mode."""
+    from .analyzers.model import fixed_wing as fw_model
+
+    q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref ** 2)
+    qbar_at = np.interp(p0.t, scored.t, scored.qbar)
+    q_denom = float(np.sum(qbar_at * qbar_at))
+    trim: list[float | None] = []
+    for ch, raw_tr in zip(("x", "y", "yaw"), file_trim, strict=True):
+        if raw_tr is not None:
+            trim.append(float(raw_tr))
+        elif ch not in p0.measured:
+            trim.append(None)
+        elif strict:
+            trim.append(0.0)
+        elif q_denom > 1e-6:
+            tau_pa = float(np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom)
+            trim.append(tau_pa * q_ref)
+        else:
+            trim.append(None)
+    return trim
+
+
 def _score_fw_log(
     ctx: AnalysisContext,
     model: ModelFile,
@@ -938,10 +1003,11 @@ def _score_fw_log(
     mode: str = "conditional",
     wind_ne: tuple[float, float] | None = None,
 ) -> Score:
-    """Score a fixed-wing log against a fixed-wing ModelFile."""
+    """Score a fixed-wing log against a fixed-wing ModelFile. In strict mode a trim the model
+    file does not give is 0 (not estimated on the scored flight) and V_ref is the file's."""
     from .analyzers.model import fixed_wing as fw_model
 
-    del mode
+    strict = mode == "strict"
     wind_est = resolve_wind(ctx, explicit_wind_ne=wind_ne, allow_drag_fit=False)
     try:
         samples, no_model = fw_model.fw_model_samples(ctx, wind_ne=wind_ne), ""
@@ -996,40 +1062,38 @@ def _score_fw_log(
                   else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
     v_ref_entry = entry.get("v_ref") if entry is not None else None
-    v_ref_used = (
-        float(v_ref_entry) if (v_ref_entry is not None and v_ref_entry > 0) else scored.v_ref
-    )
-    q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref_used ** 2)
+    v_ref_used, v_ref_value, v_ref_source, v_ref_refitted = _fw_v_ref(
+        v_ref_entry, _model_v_ref_median(model) if strict else None, scored.v_ref, strict)
 
-    # Estimate missing per-flight qbar-scaled trims on `scored`
+    # Missing per-flight qbar-scaled trims: estimated on `scored` (conditional) or 0 (strict)
     from_file = [v is not None for v in file_trim]
     trim: list[float | None] = []
     why = ""
     try:
         p0 = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=file_trim)
-        qbar_at = np.interp(p0.t, scored.t, scored.qbar)
-        q_denom = float(np.sum(qbar_at * qbar_at))
-        for ch, raw_tr in zip(("x", "y", "yaw"), file_trim, strict=True):
-            if raw_tr is not None:
-                trim.append(float(raw_tr))
-            elif ch in p0.measured and q_denom > 1e-6:
-                tau_pa = float(np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom)
-                trim.append(tau_pa * q_ref)
-            else:
-                trim.append(None)
+        trim = _fw_trims(p0, scored, file_trim, v_ref_used, strict)
         fwp = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=trim)
     except ValueError as error:
         fwp = None
         why = str(error)
         trim = [None, None, None]
+    nuisance: dict[str, dict[str, object]] = {
+        "wind_ne": {
+            "value": None if wind_est.wind_ne is None else list(wind_est.wind_ne),
+            "source": wind_est.source,
+            "refitted_on_scored": not wind_est.independent,
+        },
+        **_trim_nuisance("trim", trim, from_file, strict),
+        "v_ref": {"value": v_ref_value, "source": v_ref_source,
+                  "refitted_on_scored": v_ref_refitted},
+    }
     if fwp is None and drag_sums is None:
         raise NotApplicable(
             f"no scorable fixed-wing rotational windows ({why}) and no glide polar score "
             f"({drag_score.note})"
         )
 
-    trim_source = ("model file" if all(from_file) else "this flight" if not any(from_file)
-                   else _BOTH)
+    trim_source = _trim_source(from_file, strict)
     skip = {"drag": _NO_DRAG, "thrust": _FW_NO_THRUST}
     for axis in _ROTATIONAL:
         if values[_FW_AXIS_EFF[axis]] is None:
@@ -1095,13 +1159,13 @@ def _score_fw_log(
         spans = [(float(scored.t[i0]), float(scored.t[i1 - 1]))
                  for i0, i1 in _pieces(scored.stretch)] if len(scored.t) else []
     scored_s = _covered(windows.t0, windows.t1)
-    v_ref_source = "model file" if v_ref_entry is not None else "this flight"
-    note = _scope_note(scope, spans, _terms(from_file, v_ref_source), len(windows.t0),
-                       why).replace(f"; {_W_Z}", "") + unmatched
+    note = _scope_note(scope, spans, _terms(from_file, v_ref_source, strict=strict),
+                       len(windows.t0), why).replace(f"; {_W_Z}", "") + unmatched
     return Score(scope=scope, scope_note=note, scored_s=scored_s, spans=spans,
                  trim=tuple(trim), trim_source=trim_source, axes=axes, regimes=regimes,
                  windows=windows, prediction=pred_compat,
-                 wind_source=samples.wind_source, wind_ne=samples.wind_ne, **pooling)
+                 wind_source=samples.wind_source, wind_ne=samples.wind_ne,
+                 nuisance=nuisance, **pooling)
 
 
 def _merge_display_parts(
@@ -1205,9 +1269,23 @@ def _vtol_assumed(model: ModelFile) -> dict[str, str]:
     return out
 
 
-def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | None) -> Score:
-    """Score a VTOL log against a `type == 'vtol'` ModelFile across hover and cruise phases."""
+def _score_vtol_log(
+    ctx: AnalysisContext,
+    model: ModelFile,
+    log_sha256: str | None,
+    *,
+    mode: str = "conditional",
+    wind_ne: tuple[float, float] | None = None,
+) -> Score:
+    """Score a VTOL log against a `type == 'vtol'` ModelFile across hover and cruise phases.
+    In strict mode nothing is estimated on the scored flight: a trim the file does not give is
+    0, V_ref is the file's, and the hover drag's wind and accelerometer bias are not solved.
+    An explicit `wind_ne` is used by the hover samples, the hover drag and the cruise samples."""
     from .analyzers.model import fixed_wing as fw_model
+
+    strict = mode == "strict"
+    nuisance: dict[str, dict[str, object]] = {}
+    wind_est = resolve_wind(ctx, explicit_wind_ne=wind_ne, allow_drag_fit=False)
 
     _same_vtol_rotors(ctx, model)
     vtol_type = ctx.vehicle.vtol_type or model.geometry.get("vtol_type") or "unknown"
@@ -1253,12 +1331,15 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
             if any(v is not None for v in h_drag.values())
             else (None, "")
         )
-        h_drag_score, h_drag_sums, h_drag_flown, _ = _drag_score(
+        h_drag_score, h_drag_sums, h_drag_flown, h_drag_nuisance = _drag_score(
             h_drag, h_ds, no_h_drag, spans, drag_in_sample, in_sample,
-            unmatched=log_sha256 is None,
+            unmatched=log_sha256 is None, mode=mode, wind_ne=wind_ne,
         )
+        nuisance.update(h_drag_nuisance)
         try:
-            h_samples = model_samples(ctx_hover)
+            h_samples = model_samples(ctx_hover, wind_est.wind_ne)
+            if wind_est.wind_series is not None and wind_est.wind_t is not None:
+                h_samples = model_samples(ctx_hover, wind_est.at(h_samples.t))
             h_geom, _, _ = hover_rotor_geometry(ctx.log.params, ctx.vehicle_data)
             h_scored = within(h_samples, spans) if spans is not None else h_samples
             if len(h_scored.t) > 0:
@@ -1272,7 +1353,10 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
                     (entry.get("trim_rad_s2") if entry is not None else None)
                     or (None, None, None)
                 )
-                v_ref = entry.get("v_ref") if entry is not None else None
+                v_ref, v_ref_nuisance, given = _mc_v_ref(
+                    entry.get("v_ref") if entry is not None else None, model, h_scored,
+                    given, strict)
+                nuisance["v_ref"] = v_ref_nuisance
                 hp = predict(
                     h_scored, h_geom, given, v_ref=v_ref,
                     trim=[0.0 if v is None else float(v) for v in file_trim],
@@ -1282,18 +1366,17 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
                 for ch, val in zip(("x", "y", "yaw"), file_trim, strict=True):
                     if val is not None:
                         hover_trim.append(float(val))
-                    elif ch in hp.measured:
+                    elif ch not in hp.measured:
+                        hover_trim.append(None)
+                    elif strict:
+                        hover_trim.append(0.0)
+                    else:
                         found = float(np.mean(hp.measured[ch] - hp.predicted[ch]))
                         pred_map[ch] = hp.predicted[ch] + found
                         hover_trim.append(found)
-                    else:
-                        hover_trim.append(None)
                 hp = replace(hp, predicted=pred_map)
-                hover_trim_src = (
-                    "model file" if all(from_file)
-                    else "this flight" if not any(from_file)
-                    else _BOTH
-                )
+                hover_trim_src = _trim_source(from_file, strict)
+                nuisance.update(_trim_nuisance("trim", hover_trim, from_file, strict))
                 flow = _flow(ctx_hover, h_samples, hp.t)
                 rate_hz = min(h_samples.rate_hz, h_samples.motor_rate_hz)
                 hw, _, _ = score_prediction(
@@ -1329,7 +1412,7 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
             unmatched=log_sha256 is None,
         )
         try:
-            c_samples = fw_model.fw_model_samples(ctx_cruise)
+            c_samples = fw_model.fw_model_samples(ctx_cruise, wind_ne=wind_ne)
             c_scored = fw_model.within_fw(c_samples, spans) if spans is not None else c_samples
             if len(c_scored.t) > 0:
                 fw_vals = {
@@ -1342,28 +1425,17 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
                     or (None, None, None)
                 )
                 fw_vref_entry = entry.get("fw_v_ref_m_s") if entry is not None else None
-                v_ref_used = (
-                    float(fw_vref_entry)
-                    if (fw_vref_entry is not None and fw_vref_entry > 0)
-                    else c_scored.v_ref
-                )
-                q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref_used ** 2)
+                v_ref_used, c_v_value, c_v_source, c_v_refit = _fw_v_ref(
+                    fw_vref_entry, _model_median(model, "fw_v_ref_m_s") if strict else None,
+                    c_scored.v_ref, strict)
                 p0 = fw_model.predict_fw(
                     c_scored, fw_vals, v_ref=v_ref_used, trim_rad_s2=fw_file_trim
                 )
-                qbar_at = np.interp(p0.t, c_scored.t, c_scored.qbar)
-                q_denom = float(np.sum(qbar_at * qbar_at))
-                fw_trim: list[float | None] = []
-                for ch, raw_tr in zip(("x", "y", "yaw"), fw_file_trim, strict=True):
-                    if raw_tr is not None:
-                        fw_trim.append(float(raw_tr))
-                    elif ch in p0.measured and q_denom > 1e-6:
-                        tau_pa = float(
-                            np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom
-                        )
-                        fw_trim.append(tau_pa * q_ref)
-                    else:
-                        fw_trim.append(None)
+                fw_trim = _fw_trims(p0, c_scored, fw_file_trim, v_ref_used, strict)
+                nuisance.update(_trim_nuisance(
+                    "cruise_trim", fw_trim, [v is not None for v in fw_file_trim], strict))
+                nuisance["cruise_v_ref"] = {"value": c_v_value, "source": c_v_source,
+                                            "refitted_on_scored": c_v_refit}
                 fwp = fw_model.predict_fw(
                     c_scored, fw_vals, v_ref=v_ref_used, trim_rad_s2=fw_trim
                 )
@@ -1502,18 +1574,57 @@ def _score_vtol_log(ctx: AnalysisContext, model: ModelFile, log_sha256: str | No
         phase_bits.append(f"{n_c_win} cruise windows")
     phase_desc = " + ".join(phase_bits) if phase_bits else "drag only"
     note = f"Scored {_what(scope, used_spans)}: VTOL ({vtol_type}), {phase_desc}.{unmatched}"
+    nuisance = {
+        "wind_ne": {
+            "value": None if wind_est.wind_ne is None else list(wind_est.wind_ne),
+            "source": wind_est.source,
+            "refitted_on_scored": not wind_est.independent,
+        },
+        **nuisance,
+    }
     return Score(
         scope=scope, scope_note=note, scored_s=scored_s, spans=used_spans,
         trim=tuple(hover_trim), trim_source=hover_trim_src, axes=axes, regimes=regimes,
-        windows=disp_win, prediction=disp_pred, extra_parts=extra_parts, **pooling,
+        windows=disp_win, prediction=disp_pred, extra_parts=extra_parts,
+        wind_source=wind_est.source, wind_ne=wind_est.wind_ne, nuisance=nuisance, **pooling,
     )
 
 
-def _model_v_ref_median(model: ModelFile) -> float | None:
-    vals = [float(f["v_ref"]) for f in model.flights
-            if f.get("fitted", True) and f.get("v_ref") is not None
-            and math.isfinite(float(f["v_ref"]))]
+def _model_median(model: ModelFile, key: str) -> float | None:
+    """The median of a per-flight number over the model's fitted flights (None: none has it)."""
+    vals = [float(f[key]) for f in model.flights
+            if f.get("fitted", True) and f.get(key) is not None
+            and math.isfinite(float(f[key]))]
     return float(np.median(vals)) if vals else None
+
+
+def _model_v_ref_median(model: ModelFile) -> float | None:
+    return _model_median(model, "v_ref")
+
+
+_NO_V_REF_STRICT = "none (strict): voltage compensation off"
+
+
+def _mc_v_ref(entry_v_ref: float | None, model: ModelFile, scored: ModelSamples,
+              given: dict[str, float], strict: bool
+              ) -> tuple[float | None, dict[str, object], dict[str, float]]:
+    """The multicopter (or VTOL hover) V_ref to predict with, its nuisance entry, and `given`
+    (changed only when strict mode has no V_ref: then the voltage compensation is switched off,
+    since normalising by the scored flight's own median voltage would fit it on scored data)."""
+    if entry_v_ref is not None:
+        return float(entry_v_ref), {"value": float(entry_v_ref), "source": "model file",
+                                    "refitted_on_scored": False}, given
+    if strict:
+        median = _model_v_ref_median(model)
+        if median is not None:
+            return median, {"value": median, "source": "model file (median)",
+                            "refitted_on_scored": False}, given
+        return None, {"value": None, "source": _NO_V_REF_STRICT,
+                      "refitted_on_scored": False}, {**given, "c": 0.0}
+    own = (float(np.median(scored.voltage))
+           if scored.voltage is not None and len(scored.voltage) else None)
+    return None, {"value": own, "source": "this flight",
+                  "refitted_on_scored": scored.voltage is not None}, given
 
 
 def score_log(
@@ -1544,7 +1655,8 @@ def score_log(
         if kind != "vtol":
             raise NotApplicable(f"not a VTOL (the log says {kind}); the model is for VTOL "
                                 "vehicles")
-        return replace(_score_vtol_log(ctx, model, log_sha256), mode=mode)
+        return replace(_score_vtol_log(ctx, model, log_sha256, mode=mode, wind_ne=wind_ne),
+                       mode=mode)
     if model.type == "fixed_wing":
         if kind != "fixed_wing":
             raise NotApplicable(f"not a fixed-wing (the log says {kind}); the model is for "
@@ -1637,20 +1749,9 @@ def score_log(
     # the file's trim, per axis where it is a number; the others estimated in conditional mode
     # or frozen to 0 in strict mode
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
-    entry_v_ref = entry.get("v_ref") if entry is not None else None
-    if entry_v_ref is not None:
-        v_ref = float(entry_v_ref)
-        v_ref_source = "model file"
-        v_ref_refitted = False
-    elif strict:
-        model_v_ref = _model_v_ref_median(model)
-        v_ref = model_v_ref
-        v_ref_source = "model file (median)" if model_v_ref is not None else "none (strict)"
-        v_ref_refitted = False
-    else:
-        v_ref = None
-        v_ref_source = "this flight"
-        v_ref_refitted = scored.voltage is not None
+    v_ref, v_ref_nuisance, given = _mc_v_ref(
+        entry.get("v_ref") if entry is not None else None, model, scored, given, strict)
+    v_ref_source = str(v_ref_nuisance["source"])
 
     why = ""
     try:
@@ -1689,16 +1790,7 @@ def score_log(
                 "value": None, "source": "not predicted", "refitted_on_scored": False,
             }
     p = replace(p, predicted=predicted)
-    actual_v_ref = (
-        v_ref if v_ref is not None
-        else (float(np.median(scored.voltage)) if scored.voltage is not None and len(scored.voltage)
-              else None)
-    )
-    nuisance["v_ref"] = {
-        "value": actual_v_ref,
-        "source": v_ref_source,
-        "refitted_on_scored": v_ref_refitted,
-    }
+    nuisance["v_ref"] = v_ref_nuisance
     if strict:
         trim_source = ("model file" if all(from_file) else "zero (strict)" if not any(from_file)
                        else "model file and zero (strict)")

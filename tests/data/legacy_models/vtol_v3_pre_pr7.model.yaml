@@ -1,0 +1,127 @@
+format: spectra-flight-model
+version: 3
+vehicle: vtol_val
+type: vtol
+engine_version: 0.2.3
+created: '2026-12-16T06:09:55Z'
+flights:
+- log: /repo/out/vtol.ulg
+  sha256: 0f48c2e11c19b082d10c5ee6fdf16179e6957310a2c3be960da1b03e581ac72c
+  duration_s: 175.0
+  mass_kg: 3.0
+  mass_source: file
+  trim_rad_s2: [0.147841, -0.098883, 0.0500785]
+  v_ref: 24.0
+  w_z_source: ground velocity
+  thr_mdl_fac: 0.35
+  holdout_s: []
+  fitted: true
+  fw_v_ref_m_s: 19.0
+  fw_trim_rad_s2: [0.331655, -0.631713, 0.177029]
+geometry:
+  source: vehicle_file
+  vtol_type: standard
+  rotor_count: 4
+  rotors:
+  - {x: 0.3, y: 0.3, spin: 1}
+  - {x: -0.3, y: -0.3, spin: 1}
+  - {x: 0.3, y: -0.3, spin: -1}
+  - {x: -0.3, y: 0.3, spin: -1}
+  pusher_count: 1
+  pusher_indices: [4]
+  wing_area_m2: 0.5
+  wing_span_m: 2.0
+  mean_chord_m: 0.25
+  aspect_ratio: 8.0
+  airspd_trim_m_s: 18.0
+coefficients:
+  thrust_per_kg: {value: 4.99929, interval: [4.99833, 4.99983], unit: m/s^2, grade: A, source: identified}
+  thrust_max: {value: 14.9979, interval: [14.995, 14.9995], unit: N, grade: A, source: identified, note: with
+      mass 3 kg from the vehicle file}
+  a: {value: 0.349583, interval: [0.349188, 0.349757], unit: '', grade: A, source: identified}
+  c: {value: 0.0, unit: '', grade: none, source: default, note: 'not determined: the battery voltage did
+      not change (spans 0.0%, 2% needed)'}
+  tau_d: {value: 0.010429, interval: [0.0104034, 0.0109508], unit: s, grade: A, source: identified}
+  tau_m: {value: 0.0245268, interval: [0.024102, 0.0245708], unit: s, grade: A, source: identified}
+  lag_total: {value: 0.0349558, interval: [0.0349215, 0.0350656], unit: s, grade: A, source: identified}
+  eff_x: {value: 249.935, interval: [249.845, 249.955], unit: rad/s^2/m, grade: A, source: identified}
+  eff_y: {value: 333.212, interval: [333.058, 333.24], unit: rad/s^2/m, grade: A, source: identified}
+  eff_z: {value: 3.15774, interval: [3.15639, 3.15867], unit: rad/s^2, grade: A, source: identified}
+  damp_x: {value: 0.397879, interval: [0.397488, 0.399536], unit: 1/s, grade: A, source: identified}
+  damp_y: {value: 0.348427, interval: [0.34786, 0.35077], unit: 1/s, grade: A, source: identified}
+  damp_z: {value: 0.250073, interval: [0.249057, 0.251705], unit: 1/s, grade: A, source: identified}
+  speed_x: {value: 0.0, unit: rad/s^2/(m/s), grade: none, source: default, note: 'not determined, held
+      at 0: fitted for multicopters only, as a VTOL''s wing and tail give moments with the speed that
+      are not the rotors'''}
+  speed_y: {value: 0.0, unit: rad/s^2/(m/s), grade: none, source: default, note: 'not determined, held
+      at 0: fitted for multicopters only, as a VTOL''s wing and tail give moments with the speed that
+      are not the rotors'''}
+  mu_z: {value: 0.12013, interval: [0.119032, 0.121023], unit: 1/s, grade: A, source: identified}
+  mass: {value: 3.0, unit: kg, grade: n/a, source: vehicle_file, note: from the vehicle file (vtol.yaml)}
+  inertia_xx: {value: 0.06, unit: kg m^2, grade: n/a, source: measured, note: 'identified 0.0600 kg m²
+      (thrust_max_n / eff_x; the rotor positions come from the log''s allocation parameters and may not
+      be physical), +0 % from the measured'}
+  inertia_yy: {value: 0.045, unit: kg m^2, grade: n/a, source: measured, note: 'identified 0.0450 kg m²
+      (thrust_max_n / eff_y; the rotor positions come from the log''s allocation parameters and may not
+      be physical), +0 % from the measured'}
+  inertia_zz: {value: 0.095, unit: kg m^2, grade: n/a, source: measured, note: 'identified 0.0950 kg m²
+      (thrust_max_n * torque_to_thrust_m / eff_z), -0 % from the measured'}
+  torque_to_thrust: {value: 0.02, unit: m, grade: n/a, source: measured, note: the vehicle file's torque_to_thrust_m}
+  bcoef_x: {value: null, unit: kg/m^2, grade: none, source: not_determined, note: 'Drag not measured:
+      no in-air time above 3 m with rotation under 1 rad/s. To measure drag, fly straight legs at several
+      speeds, out and back on two perpendicular lines, at several headings (or with sideways legs too),
+      so the air moves along both body axes, on a calm day, above 10 m.'}
+  bcoef_y: {value: null, unit: kg/m^2, grade: none, source: not_determined, note: 'Drag not measured:
+      no in-air time above 3 m with rotation under 1 rad/s. To measure drag, fly straight legs at several
+      speeds, out and back on two perpendicular lines, at several headings (or with sideways legs too),
+      so the air moves along both body axes, on a calm day, above 10 m.'}
+  mcoef: {value: null, unit: 1/s, grade: none, source: not_determined, note: 'Drag not measured: no in-air
+      time above 3 m with rotation under 1 rad/s. To measure drag, fly straight legs at several speeds,
+      out and back on two perpendicular lines, at several headings (or with sideways legs too), so the
+      air moves along both body axes, on a calm day, above 10 m.'}
+  ld_max: {value: 12.0871, unit: '', grade: B, source: identified, note: from fixed-wing glide polar (grade
+      B)}
+  v_bg: {value: 11.1828, unit: m/s, grade: B, source: identified, note: from fixed-wing glide polar (grade
+      B)}
+  v_ms: {value: 8.49707, unit: m/s, grade: B, source: identified, note: from fixed-wing glide polar (grade
+      B)}
+  cd0: {value: 0.0317772, unit: '', grade: B, source: identified, note: from fixed-wing glide polar (grade
+      B)}
+  induced_k: {value: 0.0538495, unit: '', grade: B, source: identified, note: from fixed-wing glide polar
+      (grade B)}
+  oswald_e: {value: 0.738887, unit: '', grade: B, source: identified, note: from fixed-wing glide polar
+      (grade B)}
+  cl_0: {value: null, unit: '', grade: none, source: not_determined, note: non-physical lift slope (-0.54
+      1/rad; wind or low excitation)}
+  cl_alpha: {value: null, unit: 1/rad, grade: none, source: not_determined, note: non-physical lift slope
+      (-0.54 1/rad; wind or low excitation)}
+  roll_ctrl_eff: {value: 0.159997, interval: [0.159992, 0.160001], unit: rad/s^2/Pa, grade: A, source: identified}
+  roll_damp: {value: 0.0180001, interval: [0.017993, 0.0180094], unit: m/(Pa*s^2), grade: A, source: identified}
+  pitch_ctrl_eff: {value: 0.119812, interval: [0.118362, 0.121375], unit: rad/s^2/Pa, grade: A, source: identified}
+  pitch_damp: {value: 0.0157476, interval: [0.0131297, 0.0183738], unit: m/(Pa*s^2), grade: B, source: identified}
+  pitch_alpha: {value: null, unit: rad/s^2/(Pa*rad), grade: none, source: not_determined, note: 'pitch_alpha
+      90% interval [-0.000325, 0.00698] crosses zero'}
+  yaw_ctrl_eff: {value: 0.0549988, interval: [0.0549939, 0.0550026], unit: rad/s^2/Pa, grade: A, source: identified}
+  yaw_damp: {value: 0.0120125, interval: [0.0119968, 0.0120286], unit: m/(Pa*s^2), grade: A, source: identified}
+  cl_da: {value: 0.00959982, interval: [0.00959954, 0.00960005], unit: '', grade: A, source: identified,
+    note: 'from roll_ctrl_eff, inertia_xx, and wing geometry'}
+  cl_p: {value: -0.00108, interval: [-0.00108056, -0.00107958], unit: 1/rad, grade: A, source: identified,
+    note: 'from roll_damp, inertia_xx, and wing geometry'}
+  cm_de: {value: 0.0431323, interval: [0.0426105, 0.043695], unit: '', grade: A, source: identified, note: 'from
+      pitch_ctrl_eff, inertia_yy, and wing geometry'}
+  cm_q: {value: -0.0453532, interval: [-0.0529165, -0.0378134], unit: 1/rad, grade: B, source: identified,
+    note: 'from pitch_damp, inertia_yy, and wing geometry'}
+  cm_alpha: {value: null, unit: 1/rad, grade: none, source: not_determined, note: 'pitch_alpha is not
+      determined (pitch_alpha 90% interval [-0.000325, 0.00698] crosses zero)'}
+  cn_dr: {value: 0.00522488, interval: [0.00522442, 0.00522524], unit: '', grade: A, source: identified,
+    note: 'from yaw_ctrl_eff, inertia_zz, and wing geometry'}
+  cn_r: {value: -0.00114119, interval: [-0.00114272, -0.0011397], unit: 1/rad, grade: A, source: identified,
+    note: 'from yaw_damp, inertia_zz, and wing geometry'}
+not_modelled: [rotor inertia, asymmetric motor response, inflow, ground effect, gyroscopic terms, products
+    of inertia, battery model, rotor aerodynamics beyond the reduced form, propwash over control surfaces,
+  nonlinear stall and post-stall aerodynamics, 'sideslip and lateral cross-coupling (C_l_beta, C_n_beta,
+    C_Y_beta)', servo actuator deadband and rate limits, gyroscopic propeller moments, products of inertia
+    (I_xz), battery voltage sag on propulsion, transition aerodynamics and lift-to-wing handoff blending,
+  wing-rotor aerodynamic interference and downwash, tiltrotor nacelle tilt servo dynamics]
+excitation: {thrust: 0.412569, hover_roll: 132.342, hover_pitch: 220.393, hover_yaw: 198.784, cruise_roll: 0.1887,
+  cruise_pitch: 0.1561, cruise_yaw: 0.1408, glide: 34.62}
