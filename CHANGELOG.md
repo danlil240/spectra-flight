@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Per-flight transport delays are kept in the model file.** When the logs' delays differ, the
+  multicopter fit takes one per flight, but the file kept only the shared `tau_d`. Each fitted
+  flight now carries its own `tau_d_s`, and validating a flight of the model predicts it with
+  that delay; a new flight takes the shared one. The validation report says which it used.
+  Releases before this one cannot read a file that has `tau_d_s`.
 - **Strict validation of fixed-wing and VTOL models** no longer fits anything on the flight it
   scores. Fixed-wing ignored `--mode strict` and estimated each trim the model file lacks on the
   scored flight. VTOL did the same for its hover and cruise trims and V_ref, solved the hover

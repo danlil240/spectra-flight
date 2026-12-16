@@ -373,18 +373,22 @@ def _rounded(c: Coefficient) -> Coefficient:
 def _flights(entries: Sequence[tuple[_Flight, bool, list[tuple[float, float]]]], fit: ModelFit,
              data: VehicleData | None) -> list[dict]:
     """The model file's flights, one per (flight, held out, spans left out of the fit). The
-    fitted ones, in order, take the fit's trims and v_ref; a held-out log has none."""
+    fitted ones, in order, take the fit's trims and v_ref, and their own transport delay when
+    the fit took one per flight; a held-out log has none."""
     mass = data.mass_kg if data is not None else None
-    fitted = iter(zip(fit.trims, fit.v_ref, strict=True))
+    delays = (fit.tau_d_per_flight if fit.tau_d_per_flight is not None
+              else [None] * len(fit.trims))
+    fitted = iter(zip(fit.trims, fit.v_ref, delays, strict=True))
     out = []
     for f, held, spans in entries:
+        tau_d = None
         if held:
             trims, v_ref = None, None
         else:
-            trim, v_ref = next(fitted)
+            trim, v_ref, tau_d = next(fitted)
             trims = [_number(v) for v in np.asarray(trim, dtype=np.float64)]
             trims = None if all(v is None for v in trims) else trims
-        out.append({
+        entry = {
             "log": f.path.as_posix(),
             "sha256": f.sha256,
             "duration_s": _number(f.duration_s),
@@ -396,7 +400,10 @@ def _flights(entries: Sequence[tuple[_Flight, bool, list[tuple[float, float]]]],
             "thr_mdl_fac": _number(f.samples.thr_mdl_fac),
             "holdout_s": spans,
             "fitted": not held,
-        })
+        }
+        if tau_d is not None and _number(tau_d) is not None:
+            entry["tau_d_s"] = _number(tau_d)
+        out.append(entry)
     return out
 
 

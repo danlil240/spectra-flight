@@ -190,7 +190,10 @@ _FLIGHT_TEXTS = ("mass_source", "w_z_source")
 _FLIGHT_KEYS_V1 = ("log", "sha256", "duration_s", "mass_kg", "mass_source", "trim_rad_s2",
                    "v_ref", "w_z_source")
 _FLIGHT_KEYS = (*_FLIGHT_KEYS_V1, "thr_mdl_fac", "holdout_s", "fitted")
-_FLIGHT_KEYS_OPTIONAL_V2 = ("fw_v_ref_m_s", "fw_trim_rad_s2")
+_FLIGHT_KEYS_OPTIONAL_V2 = ("fw_v_ref_m_s", "fw_trim_rad_s2", "tau_d_s")
+# a fitted flight's own transport delay (written when the fit took one per flight), in the
+# fit's bounds for tau_d
+_TAU_D_RANGE_S = (0.0, 0.1)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -235,7 +238,8 @@ class ModelFile:
     engine_version: str
     created: str  # ISO 8601 UTC, "2026-11-22T10:00:00Z"
     # Per log (_FLIGHT_KEYS): thr_mdl_fac is a float or None, holdout_s a list of (t0, t1)
-    # tuples, fitted a bool (False: held out whole)
+    # tuples, fitted a bool (False: held out whole); optional tau_d_s, a fitted flight's own
+    # transport delay when the fit took one per flight (the tau_d coefficient is the shared one)
     flights: list[dict]
     geometry: dict
     coefficients: dict[str, Coefficient]
@@ -381,6 +385,13 @@ def _flight(i: int, raw: Any, where: str, version: int) -> dict:
                                  f"not {fac!r}")
         out["thr_mdl_fac"] = None if fac is None else float(fac)
         out["holdout_s"] = _holdout(raw["holdout_s"], where, f"{key}.holdout_s")
+        if "tau_d_s" in raw:
+            tau_d = raw["tau_d_s"]
+            lo, hi = _TAU_D_RANGE_S
+            if tau_d is not None and (not _is_number(tau_d) or not lo <= float(tau_d) <= hi):
+                raise ModelFileError(f"{where}: {key}.tau_d_s must be a number from {lo:g} to "
+                                     f"{hi:g} s or null, not {tau_d!r}")
+            out["tau_d_s"] = None if tau_d is None else float(tau_d)
         if "fw_v_ref_m_s" in raw:
             fw_vr = raw["fw_v_ref_m_s"]
             if fw_vr is not None and (not _is_number(fw_vr) or float(fw_vr) <= 0.0):
