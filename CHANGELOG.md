@@ -34,6 +34,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   microseconds, on another clock). Finding a flight without arming data then failed, and the
   vertical drag fit and the crash model check could mix the two. Motor commands now come from
   one topic only; a lift motor that topic lacks makes the vertical drag fit say so.
+- **Trim in a turn with wind** (`stability.solve_trim`): a steady turn was solved as steady
+  over the ground, so a constant wind changed the bank, pitch and controls of the same
+  air-relative turn (a 5 m/s wind took a 0.50 rad bank to 0.38). It is now solved as steady
+  in the air. Nothing in the engine calls it in a turn yet.
 - **Benchmark comparison (`scripts/benchmark_regression.py --baseline`)** compared only the
   synthetic summary, so a regression on a real or SITL flight, a case that stopped running or a
   metric that came back empty all passed. It now compares every case's metrics too:
