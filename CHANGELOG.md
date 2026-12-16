@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Logs with both motor commands and PWM outputs:** when `actuator_motors` logged fewer outputs
+  than the code asked for, the missing ones were read from `actuator_outputs` (PWM, in
+  microseconds, on another clock). Finding a flight without arming data then failed, and the
+  vertical drag fit and the crash model check could mix the two. Motor commands now come from
+  one topic only; a lift motor that topic lacks makes the vertical drag fit say so.
 - **Per-flight transport delays are kept in the model file.** When the logs' delays differ, the
   multicopter fit takes one per flight, but the file kept only the shared `tau_d`. Each fitted
   flight now carries its own `tau_d_s`, and validating a flight of the model predicts it with

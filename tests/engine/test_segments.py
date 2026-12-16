@@ -327,3 +327,37 @@ def test_real_octo_log(octo_log_path):
     assert len(seg.in_air) >= 1
     assert seg.takeoff_t is not None and seg.landing_t is not None
     assert seg.takeoff_t < seg.landing_t
+
+
+def test_motor_commands_are_not_mixed_with_pwm_outputs(stateless):
+    """A log whose actuator_motors holds only the outputs in use (here 4) and that also logs
+    actuator_outputs (PWM, 16 outputs, another rate): the flight comes from actuator_motors alone,
+    as when there is no PWM topic. Before, outputs 4 and up fell back to actuator_outputs, whose
+    samples do not line up with actuator_motors' (and whose units are microseconds)."""
+    motors = {k: v for k, v in stateless.topics[("actuator_motors", 0)].items()
+              if k == "timestamp" or k in {f"control[{i}]" for i in range(4)}}
+    t_pwm = np.arange(0.0, 60.0, 0.02)
+    pwm = {"timestamp": t_pwm, **{f"output[{i}]": np.full(len(t_pwm), 1500.0) for i in range(16)}}
+    mixed = dataclasses.replace(stateless, topics={
+        **stateless.topics, ("actuator_motors", 0): motors, ("actuator_outputs", 0): pwm})
+    seg = segment_flight(mixed)
+    assert seg.inferred
+    assert seg.in_air == segment_flight(stateless).in_air
+
+
+def test_vertical_drag_refuses_a_lift_motor_only_pwm_logs():
+    """A quad whose actuator_motors lacks a lift motor's command: not fitted from that motor's PWM
+    output (microseconds, another clock) but refused."""
+    from spectra_flight.engine.analyzers.base import NotApplicable
+    from spectra_flight.engine.analyzers.drag.vertical import _motors_on_grid
+    from spectra_flight.engine.pipeline import build_context
+
+    log = model_flight_log(duration_s=60.0)
+    motors = {k: v for k, v in log.topics[("actuator_motors", 0)].items()
+              if k == "timestamp" or k in {f"control[{i}]" for i in range(3)}}
+    t_pwm = np.arange(0.0, 60.0, 0.02)
+    pwm = {"timestamp": t_pwm, **{f"output[{i}]": np.full(len(t_pwm), 1500.0) for i in range(16)}}
+    ctx = build_context(dataclasses.replace(log, topics={
+        **log.topics, ("actuator_motors", 0): motors, ("actuator_outputs", 0): pwm}))
+    with pytest.raises(NotApplicable, match="does not log all"):
+        _motors_on_grid(ctx, np.linspace(5.0, 50.0, 200))

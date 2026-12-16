@@ -270,3 +270,35 @@ def test_resolve_all_lists_every_instance_and_skips_all_nan(log):
         "vehicle_imu_status.accel_vibration_metric", "vehicle_imu_status#1.accel_vibration_metric",
     ]
     assert resolve_all(dataclasses.replace(log, topics={}), "imu.accel_vibration_metric") == []
+
+
+def _motors_and_pwm(n_motor_fields: int):
+    """A hover log whose actuator_motors holds only control[0..n-1], with PWM actuator_outputs
+    (16 outputs, another rate) beside it."""
+    log = quad_hover_log()
+    motors = {k: v for k, v in log.topics[("actuator_motors", 0)].items()
+              if k == "timestamp" or k in {f"control[{i}]" for i in range(n_motor_fields)}}
+    t_pwm = np.arange(0.0, float(log.duration_s), 0.02)
+    pwm = {"timestamp": t_pwm, **{f"output[{i}]": np.full(len(t_pwm), 1500.0)
+                                  for i in range(16)}}
+    return dataclasses.replace(log, topics={**log.topics, ("actuator_motors", 0): motors,
+                                            ("actuator_outputs", 0): pwm})
+
+
+def test_motor_signals_come_from_output_0s_topic_only():
+    from spectra_flight.engine.topic_map import motor_signals
+
+    log = _motors_and_pwm(3)
+    got = motor_signals(log, range(6))
+    assert [s is not None for s in got] == [True, True, True, False, False, False]
+    assert all(s.name.startswith("actuator_motors.") for s in got if s is not None)
+
+
+def test_motor_signals_fall_back_to_pwm_only_as_a_whole():
+    from spectra_flight.engine.topic_map import motor_signals
+
+    log = _motors_and_pwm(3)
+    pwm_only = dataclasses.replace(log, topics={k: v for k, v in log.topics.items()
+                                                if k[0] != "actuator_motors"})
+    got = motor_signals(pwm_only, range(4))
+    assert all(s is not None and s.name.startswith("actuator_outputs.") for s in got)

@@ -148,7 +148,7 @@ def _motors_on_grid(
     ref0 = topic_map.resolve(log, "motors.output0")
     if ref0 is None or parse_ref(ref0)[1] != "actuator_motors":
         raise NotApplicable("no actuator_motors (normalised motor commands) in the log")
-    motors = [topic_map.get(log, f"motors.output{i}") for i in lift_indices]
+    motors = topic_map.motor_signals(log, lift_indices)
     if any(m is None for m in motors):
         raise NotApplicable(f"actuator_motors does not log all {n_rotors} lift motor channels")
 

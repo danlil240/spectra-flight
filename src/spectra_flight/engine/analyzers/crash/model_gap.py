@@ -125,7 +125,7 @@ def crash_samples(
     ref = topic_map.resolve(log, "motors.output0")
     if ref is None or parse_ref(ref)[1] != "actuator_motors":
         return None
-    motors = [topic_map.get(log, f"motors.output{i}") for i in range(n_rotors)]
+    motors = topic_map.motor_signals(log, range(n_rotors))
     if any(m is None for m in motors):
         return None
     tm = np.asarray(motors[0].t, dtype=np.float64)

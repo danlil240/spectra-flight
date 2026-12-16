@@ -214,8 +214,9 @@ def _inferred_flight(log: FlightLog) -> FlightSegments:
     ref = topic_map.resolve(log, "motors.output0")
     if z is None or ref is None or parse_ref(ref)[1] != "actuator_motors":
         return FlightSegments()
-    motors = [topic_map.get(log, f"motors.output{i}") for i in range(MAX_MOTORS)]
-    commands = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors if m is not None])
+    # every output from actuator_motors: never one of the PWM outputs, on another clock
+    motors = [m for m in topic_map.motor_signals(log, range(MAX_MOTORS)) if m is not None]
+    commands = np.stack([np.asarray(m.y, dtype=np.float64) for m in motors])
     used = np.isfinite(commands)  # unused outputs are NaN, and all of them while disarmed
     mean = np.where(used, commands, 0.0).sum(axis=0) / np.maximum(used.sum(axis=0), 1)
     running = mean > RUNNING
