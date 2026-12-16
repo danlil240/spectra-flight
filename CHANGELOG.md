@@ -29,6 +29,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Benchmark comparison (`scripts/benchmark_regression.py --baseline`)** compared only the
+  synthetic summary, so a regression on a real or SITL flight, a case that stopped running or a
+  metric that came back empty all passed. It now compares every case's metrics too:
+  - a metric or case missing from a suite that ran counts as a regression;
+  - a suite the candidate did not run is listed as not run, neither passed nor failed;
+  - real and SITL delays (`lag_total_ms`, `tau_m_ms`), which have no truth, are flagged when they
+    move more than 5 ms either way.
+  The Markdown report adds a per-case table.
 - **Per-flight transport delays are kept in the model file.** When the logs' delays differ, the
   multicopter fit takes one per flight, but the file kept only the shared `tau_d`. Each fitted
   flight now carries its own `tau_d_s`, and validating a flight of the model predicts it with
