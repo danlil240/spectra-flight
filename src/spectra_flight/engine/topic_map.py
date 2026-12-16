@@ -360,6 +360,23 @@ def get(log: FlightLog, canonical: str) -> Signal | None:
     return None if ref is None else log.signal(ref)
 
 
+def motor_signals(log: FlightLog, indices: Iterable[int]) -> list[Signal | None]:
+    """The motor commands at `indices` (motors.output<i>), all from the topic output 0 resolves
+    to: None for an output that topic does not log, never one from the other topic. Each output
+    resolves on its own, so a log whose actuator_motors holds fewer outputs would otherwise mix
+    in PWM actuator_outputs (another clock, microseconds). All None when output 0 is absent."""
+    ref0 = resolve(log, "motors.output0")
+    if ref0 is None:
+        return [None for _ in indices]
+    source = parse_ref(ref0)[1:3]
+    out: list[Signal | None] = []
+    for i in indices:
+        ref = resolve(log, f"motors.output{i}")
+        out.append(log.signal(ref) if ref is not None and parse_ref(ref)[1:3] == source
+                   else None)
+    return out
+
+
 def _instance_ref(topic: str, multi_id: int, field_name: str) -> str:
     return f"{topic}#{multi_id}.{field_name}" if multi_id else f"{topic}.{field_name}"
 

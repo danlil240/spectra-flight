@@ -29,6 +29,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Logs with both motor commands and PWM outputs:** when `actuator_motors` logged fewer outputs
+  than the code asked for, the missing ones were read from `actuator_outputs` (PWM, in
+  microseconds, on another clock). Finding a flight without arming data then failed, and the
+  vertical drag fit and the crash model check could mix the two. Motor commands now come from
+  one topic only; a lift motor that topic lacks makes the vertical drag fit say so.
 - **Trim in a turn with wind** (`stability.solve_trim`): a steady turn was solved as steady
   over the ground, so a constant wind changed the bank, pitch and controls of the same
   air-relative turn (a 5 m/s wind took a 0.50 rad bank to 0.38). It is now solved as steady
