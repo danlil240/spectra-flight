@@ -179,7 +179,12 @@ def _trim_residual_state(
     rho: float,
     v_ratio: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate 6-DOF steady-state residual ``[v_b_dot(3), omega_dot(3)]`` and full state ``x``."""
+    """Evaluate 6-DOF steady-state residual ``[v_air_b_dot(3), omega_dot(3)]`` and full state ``x``.
+
+    Steady flight is steady in the air: in a constant wind the ground velocity's body components
+    turn with the wind's while the vehicle turns, the air-relative velocity's do not. Its rate in
+    body axes is ``a + g - omega x (v - w)_b`` (the wind's body components change at
+    ``-omega x w_b``), so the transport term takes the air-relative velocity."""
     qn, r_bn = _quat_to_dcm(q)
     omega = r_bn.T @ np.array([0.0, 0.0, float(turn_rate_rad_s)], dtype=np.float64)
     x = np.zeros(dyn.state_dim, dtype=np.float64)
@@ -193,10 +198,11 @@ def _trim_residual_state(
     _, accel_body, omega_dot = dyn.derivatives(
         x, u, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
     )
-    v_b = r_bn.T @ vel_ned_target
+    wind = np.zeros(3) if wind_ned is None else np.asarray(wind_ned, dtype=np.float64)
+    v_air_b = r_bn.T @ (vel_ned_target - wind)
     g_b = r_bn.T @ np.array([0.0, 0.0, G], dtype=np.float64)
-    v_b_dot = accel_body + g_b - np.cross(omega, v_b)
-    return np.concatenate([v_b_dot, omega_dot]), x
+    v_air_b_dot = accel_body + g_b - np.cross(omega, v_air_b)
+    return np.concatenate([v_air_b_dot, omega_dot]), x
 
 
 def _target_vel_ned(

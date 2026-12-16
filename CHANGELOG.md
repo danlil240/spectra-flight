@@ -29,6 +29,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Trim in a turn with wind** (`stability.solve_trim`): a steady turn was solved as steady
+  over the ground, so a constant wind changed the bank, pitch and controls of the same
+  air-relative turn (a 5 m/s wind took a 0.50 rad bank to 0.38). It is now solved as steady
+  in the air. Nothing in the engine calls it in a turn yet.
 - **Per-flight transport delays are kept in the model file.** When the logs' delays differ, the
   multicopter fit takes one per flight, but the file kept only the shared `tau_d`. Each fitted
   flight now carries its own `tau_d_s`, and validating a flight of the model predicts it with
