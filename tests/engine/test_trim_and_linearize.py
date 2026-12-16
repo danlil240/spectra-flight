@@ -376,3 +376,17 @@ def test_controllability_bode_margins_and_lqr_stabilization():
 
     fw_cl = simulate(fw, x_fw0, fb_fw, duration_s=3.0, dt=0.005)
     assert abs(fw_cl.x[-1, 11]) < 0.03
+
+
+@pytest.mark.parametrize("wind", [(5.0, -3.0, 0.0), (-4.0, 2.0, 0.0)])
+def test_turning_trim_in_a_constant_wind_is_the_air_relative_turn(wind):
+    """A steady turn in a constant wind is steady in the air, not over the ground: the trim is
+    that of the same turn in still air (same bank, pitch and controls), and it converges."""
+    fw = _fw_aircraft()
+    still = solve_trim(fw, airspeed=15.0, turn_rate_rad_s=0.35)
+    windy = solve_trim(fw, airspeed=15.0, turn_rate_rad_s=0.35,
+                       wind_ned=np.array(wind, dtype=np.float64))
+    assert still.converged and windy.converged, (still.residual_norm, windy.residual_norm)
+    assert windy.phi_rad == pytest.approx(still.phi_rad, abs=1e-4)
+    assert windy.theta_rad == pytest.approx(still.theta_rad, abs=1e-4)
+    assert np.allclose(windy.u, still.u, atol=1e-4), (windy.u, still.u)
