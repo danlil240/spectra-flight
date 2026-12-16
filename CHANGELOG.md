@@ -29,6 +29,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   validate and export as before. Earlier releases cannot read version 3 files.
 
 ### Fixed
+- **Strict validation of fixed-wing and VTOL models** no longer fits anything on the flight it
+  scores. Fixed-wing ignored `--mode strict` and estimated each trim the model file lacks on the
+  scored flight. VTOL did the same for its hover and cruise trims and V_ref, solved the hover
+  drag's wind and accelerometer bias there, and ignored `--wind`. A missing trim is now 0 in
+  strict mode and V_ref comes from the model file, as for multicopters. The report lists each of
+  these terms and where it came from. Strict fixed-wing and VTOL errors on a new flight are now
+  larger and honest; expect the pitch error to rise most, since part of its trim belongs to the
+  airframe.
+- **Strict validation without a V_ref in the model file** no longer normalises the battery
+  voltage by the scored flight's own median: the voltage compensation is switched off instead.
+- **`model --refine-oe`:**
+  - A refined coefficient's interval, fit quality (R², residual RMS), curves and bootstrap draws
+    now follow the refined value; before, the Level-1 ones were kept, so a refined value could
+    sit outside its own interval. The interval keeps the Level-1 width about the refined value;
+    when the refinement leaves the Level-1 interval, the coefficient says so and is graded C.
+  - The refinement is used only when its solver converged and it lowered the trajectory cost;
+    otherwise the Level-1 fit is kept with a warning.
+  - Excitation weights apply per axis. A flight that only excites yaw now refines yaw (it was
+    dropped), and a flight gated out of an axis adds nothing to that axis's residuals.
+  - A model with asymmetric motor lag is refined with that lag, the one the saved model and
+    validation use, rather than with a symmetric one.
+- **Fixed-wing and VTOL model files written before the extended aerodynamic derivatives**
+  (cd_beta, cl_q, cy_*, roll_beta, ...) load again, with those coefficients not determined.
+  Before, reading them failed with `coefficients.cd_beta is missing`.
 - **Multicopter model intervals** now always hold the fitted value. The delay's could miss it by a
   few microseconds, or by milliseconds on a log the model fits badly.
 

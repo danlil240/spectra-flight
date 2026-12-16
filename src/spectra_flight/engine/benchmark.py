@@ -131,8 +131,10 @@ def _synth_flight(
     quiet: bool = False,
     wdot_noise: float = 1.5,
     fz_noise: float = 0.3,
+    excite: tuple[bool, bool, bool] = (True, True, True),
 ) -> tuple[ModelSamples, RotorGeometry, dict[str, float]]:
-    """Deterministic closed-loop multicopter synthetic dataset with exact ground truth."""
+    """Deterministic closed-loop multicopter synthetic dataset with exact ground truth.
+    `excite`: which of roll, pitch and yaw get the rate doublets (the others are held at 0)."""
     rng = np.random.default_rng(seed)
     g = _quad_x_geometry()
     n = int(round(duration_s * rate_hz))
@@ -151,8 +153,9 @@ def _synth_flight(
             sign = 1.0 if (k // 3) % 2 == 0 else -1.0
             m1 = (t >= t0) & (t < t0 + 0.5)
             m2 = (t >= t0 + 0.5) & (t < t0 + 1.0)
-            w_sp[m1, axis] = sign * amp
-            w_sp[m2, axis] = -sign * amp
+            if excite[axis]:
+                w_sp[m1, axis] = sign * amp
+                w_sp[m2, axis] = -sign * amp
             t0 += 4.5
             k += 1
         step_t = 6.0

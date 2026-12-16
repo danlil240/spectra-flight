@@ -1,0 +1,67 @@
+format: spectra-flight-model
+version: 3
+vehicle: skywalker_x8
+type: fixed_wing
+engine_version: 0.2.3
+created: '2026-12-16T06:09:54Z'
+flights:
+- log: /repo/out/fw.ulg
+  sha256: 07f7ab476bc3a83fad639d34a012cb4a5f859441f0d24c11627ca96696839012
+  duration_s: 120.0
+  mass_kg: 2.0
+  mass_source: file
+  trim_rad_s2: [0.395144, -0.593861, 0.198321]
+  v_ref: 17.9751
+  w_z_source: logged
+  thr_mdl_fac: null
+  holdout_s: []
+  fitted: true
+geometry: {source: vehicle_file, wing_area_m2: 0.4, wing_span_m: 1.8, mean_chord_m: 0.222222, aspect_ratio: 8.1,
+  airspd_trim_m_s: 18.0}
+coefficients:
+  ld_max: {value: 13.0104, unit: '', grade: A, source: identified, note: from fixed-wing glide polar (grade
+      A)}
+  v_bg: {value: 10.1254, unit: m/s, grade: A, source: identified, note: from fixed-wing glide polar (grade
+      A)}
+  v_ms: {value: 7.69364, unit: m/s, grade: A, source: identified, note: from fixed-wing glide polar (grade
+      A)}
+  cd0: {value: 0.0300082, unit: '', grade: A, source: identified, note: from fixed-wing glide polar (grade
+      A)}
+  induced_k: {value: 0.0492176, unit: '', grade: A, source: identified, note: from fixed-wing glide polar
+      (grade A)}
+  oswald_e: {value: 0.798445, unit: '', grade: A, source: identified, note: from fixed-wing glide polar
+      (grade A)}
+  cl_0: {value: 0.25, interval: [0.249971, 0.250041], unit: '', grade: A, source: identified, note: from
+      body-z specific force vs inertial body-frame alpha}
+  cl_alpha: {value: 4.7999, interval: [4.79956, 4.80018], unit: 1/rad, grade: A, source: identified, note: from
+      body-z specific force vs inertial body-frame alpha}
+  roll_ctrl_eff: {value: 0.180022, interval: [0.179992, 0.180053], unit: rad/s^2/Pa, grade: A, source: identified}
+  roll_damp: {value: 0.449978, interval: [0.449879, 0.450078], unit: m/(Pa*s^2), grade: A, source: identified}
+  pitch_ctrl_eff: {value: 0.120028, interval: [0.120001, 0.120049], unit: rad/s^2/Pa, grade: A, source: identified}
+  pitch_damp: {value: 0.35006, interval: [0.349912, 0.350184], unit: m/(Pa*s^2), grade: A, source: identified}
+  pitch_alpha: {value: -0.0900211, interval: [-0.0900954, -0.0899443], unit: rad/s^2/(Pa*rad), grade: A,
+    source: identified, note: 'using inertial body-frame alpha = atan2(w_b, u_b)'}
+  yaw_ctrl_eff: {value: 0.0699686, interval: [0.069938, 0.0699996], unit: rad/s^2/Pa, grade: A, source: identified}
+  yaw_damp: {value: 0.219804, interval: [0.219646, 0.219977], unit: m/(Pa*s^2), grade: A, source: identified}
+  cl_da: {value: 0.0200024, interval: [0.0199992, 0.0200059], unit: '', grade: A, source: identified,
+    note: 'from roll_ctrl_eff, inertia_xx, and wing geometry'}
+  cl_p: {value: -0.0555528, interval: [-0.0555652, -0.0555407], unit: 1/rad, grade: A, source: identified,
+    note: 'from roll_damp, inertia_xx, and wing geometry'}
+  cm_de: {value: 0.162038, interval: [0.162002, 0.162066], unit: '', grade: A, source: identified, note: 'from
+      pitch_ctrl_eff, inertia_yy, and wing geometry'}
+  cm_q: {value: -4.25323, interval: [-4.25474, -4.25143], unit: 1/rad, grade: A, source: identified, note: 'from
+      pitch_damp, inertia_yy, and wing geometry'}
+  cm_alpha: {value: -0.121528, interval: [-0.121629, -0.121425], unit: 1/rad, grade: A, source: identified,
+    note: 'from pitch_alpha, inertia_yy, and wing geometry'}
+  cn_dr: {value: 0.0174922, interval: [0.0174845, 0.0174999], unit: '', grade: A, source: identified,
+    note: 'from yaw_ctrl_eff, inertia_zz, and wing geometry'}
+  cn_r: {value: -0.0610567, interval: [-0.0611046, -0.0610129], unit: 1/rad, grade: A, source: identified,
+    note: 'from yaw_damp, inertia_zz, and wing geometry'}
+  mass: {value: 2.0, unit: kg, grade: n/a, source: vehicle_file, note: from vehicle.yaml}
+  inertia_xx: {value: 0.08, unit: kg m^2, grade: n/a, source: measured, note: from vehicle.yaml inertia_kg_m2}
+  inertia_yy: {value: 0.12, unit: kg m^2, grade: n/a, source: measured, note: from vehicle.yaml inertia_kg_m2}
+  inertia_zz: {value: 0.18, unit: kg m^2, grade: n/a, source: measured, note: from vehicle.yaml inertia_kg_m2}
+not_modelled: [propwash over control surfaces, nonlinear stall and post-stall aerodynamics, 'sideslip
+    and lateral cross-coupling (C_l_beta, C_n_beta, C_Y_beta)', servo actuator deadband and rate limits,
+  gyroscopic propeller moments, products of inertia (I_xz), ground effect, battery voltage sag on propulsion]
+excitation: {roll: 0.1824, pitch: 0.1586, yaw: 0.1442, glide: 35.96}

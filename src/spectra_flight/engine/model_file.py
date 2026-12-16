@@ -143,6 +143,20 @@ FW_COEFFICIENTS = (
     "cn_beta", "cn_p", "cn_r", "cn_da", "cn_dr",
     "mass", "inertia_xx", "inertia_yy", "inertia_zz",
 )
+# The extended aerodynamic derivatives added to FW_COEFFICIENTS within version 3 -> their unit.
+# A fixed-wing or VTOL file written before them (any version) reads them as not determined.
+EXTENDED_AERO = {
+    "cd_beta": "1/rad^2", "cl_q": "1/rad", "cl_de": "",
+    "cy_beta": "1/rad", "cy_p": "1/rad", "cy_r": "1/rad", "cy_dr": "",
+    "roll_beta": "rad/s^2/(Pa*rad)", "roll_yaw_rate": "m/(Pa*s^2)",
+    "roll_rudder": "rad/s^2/Pa",
+    "yaw_beta": "rad/s^2/(Pa*rad)", "yaw_roll_rate": "m/(Pa*s^2)", "yaw_aileron": "rad/s^2/Pa",
+    "cl_beta": "1/rad", "cl_r": "1/rad", "cl_dr": "",
+    "cm_0": "",
+    "cn_beta": "1/rad", "cn_p": "1/rad", "cn_da": "",
+}
+_EXTENDED_AERO_NOTE = ("not determined: the model file was written before the extended "
+                       "aerodynamic derivatives (an older engine); fit the logs again")
 # Every coefficient of a VTOL model file (version 2 on): shared rigid-body (hover FRD frame),
 # hover multicopter propulsion/dynamics/drag, and cruise fixed-wing aerodynamics/control
 VTOL_COEFFICIENTS = (
@@ -604,6 +618,14 @@ def _parse(data: Any, where: str) -> ModelFile:
                                    "hold it; fit the logs again")
                  for name, unit in SINCE_VERSION_3.items() if name in expected_coeffs}
         expected_coeffs = tuple(name for name in expected_coeffs if name not in older)
+    if model_type in ("fixed_wing", "vtol"):
+        # a file of the layout before the extended derivatives: every one of them is absent
+        absent = [name for name in EXTENDED_AERO if name not in coefficients]
+        if len(absent) == len(EXTENDED_AERO):
+            older.update({name: Coefficient(None, EXTENDED_AERO[name], "none", "not_determined",
+                                            None, _EXTENDED_AERO_NOTE)
+                          for name in absent})
+            expected_coeffs = tuple(name for name in expected_coeffs if name not in older)
     optional_coeffs = (
         OPTIONAL_COEFFICIENTS if version >= 3 and model_type in ("multicopter", "vtol") else ()
     )

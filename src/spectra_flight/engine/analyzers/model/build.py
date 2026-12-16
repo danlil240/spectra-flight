@@ -1318,18 +1318,16 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
     fit = _without_setpoints(fit, flights)
     if refine_oe:
-        from .output_error import OutputErrorConfig, refine_output_error
+        from .output_error import OutputErrorConfig, apply_refinement, refine_output_error
 
+        pairs = [(f.samples, f.geometry) for f in flights]
         try:
-            oe = refine_output_error(
-                [(f.samples, f.geometry) for f in flights],
-                fit,
-                config=OutputErrorConfig(use_fit_priors=True),
-            )
-            if oe.cost_after < oe.cost_before:
-                fit = dataclasses.replace(fit, values=oe.values, trims=oe.trims)
+            oe = refine_output_error(pairs, fit, config=OutputErrorConfig(use_fit_priors=True))
         except ValueError as err:
             warnings.append(f"output-error refinement skipped: {err}")
+        else:
+            fit, why = apply_refinement(fit, oe, pairs)
+            warnings += why
     grades = grade_fit(fit)
     geometry = flights[0].geometry
     for f, own in zip(flights if alone else (), alone, strict=True):
