@@ -66,7 +66,12 @@ def _rich_fw_model() -> ModelFile:
         "cn_p": _ident(-0.03),
         "cn_da": _ident(-0.02),
     })
-    return dataclasses.replace(base, vehicle="oct_fw", coefficients=co)
+    return dataclasses.replace(
+        base,
+        vehicle="oct_fw",
+        geometry={**base.geometry, "pusher_t_max_n": 18.0, "pusher_v_zero_m_s": 36.0},
+        coefficients=co,
+    )
 
 
 def _rich_vtol_model(vtol_type: str) -> ModelFile:

@@ -179,6 +179,7 @@ _COEFFICIENT_KEYS = ("value", "interval", "unit", "grade", "source", "note")
 _GEOMETRY_KEYS = ("source", "rotor_count", "rotors")
 _FW_GEOMETRY_KEYS = ("source", "wing_area_m2", "wing_span_m", "mean_chord_m", "aspect_ratio",
                      "airspd_trim_m_s")
+_FW_GEOMETRY_OPTIONAL = ("pusher_t_max_n", "pusher_v_zero_m_s")
 _VTOL_GEOMETRY_KEYS = (
     "source", "vtol_type", "rotor_count", "rotors", "pusher_count", "pusher_indices",
     "wing_area_m2", "wing_span_m", "mean_chord_m", "aspect_ratio", "airspd_trim_m_s",
@@ -451,7 +452,7 @@ def _geometry(raw: Any, where: str, model_type: str = MODEL_TYPE) -> dict:
 
 
 def _fw_geometry(raw: dict, where: str) -> dict:
-    _unknown(raw, _FW_GEOMETRY_KEYS, where, "geometry")
+    _unknown(raw, (*_FW_GEOMETRY_KEYS, *_FW_GEOMETRY_OPTIONAL), where, "geometry")
     for part in _FW_GEOMETRY_KEYS:
         if part not in raw:
             raise ModelFileError(f"{where}: geometry.{part} is missing")
@@ -468,11 +469,18 @@ def _fw_geometry(raw: dict, where: str) -> dict:
             out[part] = float(val)
         else:
             out[part] = None
+    for part in _FW_GEOMETRY_OPTIONAL:
+        if part in raw and raw[part] is not None:
+            val = raw[part]
+            if not _is_number(val) or float(val) <= 0.0:
+                raise ModelFileError(f"{where}: geometry.{part} must be a positive number or "
+                                     f"null, not {val!r}")
+            out[part] = float(val)
     return out
 
 
 def _vtol_geometry(raw: dict, where: str) -> dict:
-    _unknown(raw, _VTOL_GEOMETRY_KEYS, where, "geometry")
+    _unknown(raw, (*_VTOL_GEOMETRY_KEYS, *_FW_GEOMETRY_OPTIONAL), where, "geometry")
     for part in _VTOL_GEOMETRY_KEYS:
         if part not in raw:
             raise ModelFileError(f"{where}: geometry.{part} is missing")
@@ -529,6 +537,13 @@ def _vtol_geometry(raw: dict, where: str) -> dict:
             out[part] = float(val)
         else:
             out[part] = None
+    for part in _FW_GEOMETRY_OPTIONAL:
+        if part in raw and raw[part] is not None:
+            val = raw[part]
+            if not _is_number(val) or float(val) <= 0.0:
+                raise ModelFileError(f"{where}: geometry.{part} must be a positive number or "
+                                     f"null, not {val!r}")
+            out[part] = float(val)
     return out
 
 

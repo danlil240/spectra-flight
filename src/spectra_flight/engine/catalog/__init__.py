@@ -17,6 +17,7 @@ from .schema import (
     COEFF_SOURCES,
     INCH_TO_M,
     MATERIALS,
+    AdvancePoint,
     BatterySpec,
     BenchComboSpec,
     BenchPoint,
@@ -32,6 +33,7 @@ from .solver import (
     PropulsionSolution,
     PropulsionSpec,
     SolvedPoint,
+    propeller_coeffs_at_j,
     solve_propulsion,
 )
 
@@ -44,6 +46,7 @@ __all__ = [
     "INCH_TO_M",
     "MATERIALS",
     "RHO_ISA",
+    "AdvancePoint",
     "BatterySpec",
     "BenchComboSpec",
     "BenchPoint",
@@ -62,6 +65,7 @@ __all__ = [
     "import_thrust_stand_csv",
     "load_catalog",
     "parse_catalog_file",
+    "propeller_coeffs_at_j",
     "save_user_entry",
     "solve_propulsion",
     "user_catalog_dir",

@@ -268,6 +268,7 @@ class FixedWingDynamics:
     pitch_alpha: float  # rad/s^2/(Pa*rad)
     wing_span_m: float = 1.80
     mean_chord_m: float | None = None
+    v_zero_thrust_m_s: float | None = None
     cl_q: float = 0.0
     cl_de: float = 0.0
     cd_beta: float = 0.0
@@ -301,6 +302,7 @@ class FixedWingDynamics:
             pitch_alpha=0.0 if phys.pitch_alpha is None else float(phys.pitch_alpha),
             wing_span_m=float(phys.wing_span_m),
             mean_chord_m=float(phys.mean_chord_m),
+            v_zero_thrust_m_s=phys.v_zero_thrust_m_s,
             cl_q=float(phys.cl_q),
             cl_de=float(phys.cl_de),
             cd_beta=float(phys.cd_beta),
@@ -445,7 +447,11 @@ class FixedWingDynamics:
         lift = qbar * self.wing_area_m2 * cl
         drag = qbar * self.wing_area_m2 * cd
         side = qbar * self.wing_area_m2 * cy
-        thrust = self.t_max_n * thr
+        if self.v_zero_thrust_m_s is not None and self.v_zero_thrust_m_s > 0.0:
+            v_fwd = max(float(v_air[0]), 0.0)
+            thrust = self.t_max_n * thr * max(0.0, 1.0 - v_fwd / self.v_zero_thrust_m_s)
+        else:
+            thrust = self.t_max_n * thr
 
         ca, sa = math.cos(alpha), math.sin(alpha)
         f_body = np.array([thrust - drag * ca + lift * sa, side, -drag * sa - lift * ca])
@@ -783,8 +789,16 @@ class VTOLDynamics:
         # Note: diagonal inertia transformation for tailsitter swaps xx <-> zz cleanly
         i_fw = np.abs(i_fw)
 
-        # Pusher propeller thrust & induced velocity
-        t_push = float(fw.t_max_n) * thr_p
+        # Pusher propeller thrust & induced velocity (airspeed-dependent when V_0 is known)
+        if fw.v_zero_thrust_m_s is not None and fw.v_zero_thrust_m_s > 0.0:
+            v_fwd_fw = max(float(v_air_fw[0]), 0.0)
+            t_push = (
+                float(fw.t_max_n)
+                * thr_p
+                * max(0.0, 1.0 - v_fwd_fw / float(fw.v_zero_thrust_m_s))
+            )
+        else:
+            t_push = float(fw.t_max_n) * thr_p
         e_push_fw = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         nu_push = _induced_velocity(
             t_push, float(v_air_fw[0]), math.hypot(float(v_air_fw[1]), float(v_air_fw[2])),

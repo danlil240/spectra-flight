@@ -30,6 +30,7 @@ CATALOG_VERSION = 1
 CATEGORIES = ("motor", "esc", "propeller", "battery", "bench_combo")
 COEFF_SOURCES = (
     "apc_static",
+    "apc_dynamic",
     "uiuc_tunnel",
     "bench_torque",
     "bench_electrical_fit",
@@ -89,6 +90,7 @@ _PROP_KEYS = _COMMON_KEYS | {
     "blades",
     "ct0",
     "cq0",
+    "advance_curve",
     "coeff_source",
     "mass_g",
     "material",
@@ -116,6 +118,7 @@ _COMBO_KEYS = _COMMON_KEYS | {
     "points",
 }
 _POINT_KEYS = {"throttle", "thrust_n", "current_a", "rpm", "torque_nm", "power_w"}
+_ADVANCE_KEYS = {"j", "ct", "cq"}
 
 
 class CatalogError(ValueError):
@@ -181,6 +184,15 @@ class EscSpec:
 
 
 @dataclass(frozen=True)
+class AdvancePoint:
+    """One advance-ratio sample `(J, C_T(J), C_Q(J))` for forward-flight propeller modeling."""
+
+    j: float
+    ct: float
+    cq: float
+
+
+@dataclass(frozen=True)
 class PropellerSpec:
     id: str
     brand: str
@@ -192,6 +204,7 @@ class PropellerSpec:
     category: str = "propeller"
     ct0: float | None = None
     cq0: float | None = None
+    advance_curve: tuple[AdvancePoint, ...] = ()
     coeff_source: str | None = None
     mass_g: float | None = None
     material: str | None = None
@@ -206,6 +219,25 @@ class PropellerSpec:
     @property
     def diameter_m(self) -> float:
         return self.diameter_in * INCH_TO_M
+
+    @property
+    def pitch_m(self) -> float:
+        return self.pitch_in * INCH_TO_M
+
+    @property
+    def j_zero_thrust(self) -> float:
+        """Advance ratio J_0 where thrust C_T(J) crosses zero (from advance_curve or pitch/D)."""
+        if len(self.advance_curve) >= 2:
+            for p0, p1 in zip(self.advance_curve, self.advance_curve[1:], strict=False):
+                if p0.ct > 0.0 and p1.ct <= 0.0 and p1.j > p0.j:
+                    frac = p0.ct / (p0.ct - p1.ct)
+                    return p0.j + frac * (p1.j - p0.j)
+            last = self.advance_curve[-1]
+            first = self.advance_curve[0]
+            if last.j > first.j and first.ct > last.ct > 0.0:
+                slope = (last.ct - first.ct) / (last.j - first.j)
+                return first.j - first.ct / slope
+        return max(0.2, 1.05 * (self.pitch_in / max(self.diameter_in, 1e-6)))
 
     @property
     def label(self) -> str:
@@ -486,6 +518,34 @@ def _parse_propeller(raw: dict, where: str, origin: str) -> PropellerSpec:
     max_tip_mach = _float(raw.get("max_tip_mach"), where, "max_tip_mach", default=0.70)
     if max_tip_mach <= 0.3 or max_tip_mach > 0.95:
         raise CatalogError(f"{where}: max_tip_mach must be in (0.3, 0.95], not {max_tip_mach:g}")
+    adv_raw = raw.get("advance_curve")
+    advance_curve: list[AdvancePoint] = []
+    if adv_raw is not None:
+        if not isinstance(adv_raw, list) or len(adv_raw) < 2:
+            raise CatalogError(f"{where}: advance_curve must be a list of at least 2 points")
+        prev_j = -1.0
+        for idx, pt in enumerate(adv_raw):
+            pwhere = f"{where}.advance_curve[{idx}]"
+            if not isinstance(pt, dict):
+                raise CatalogError(f"{pwhere}: must be a mapping of j, ct, cq")
+            _unknown(pt, _ADVANCE_KEYS, pwhere)
+            j_val = _float(pt.get("j"), pwhere, "j", required=True, allow_zero=True)
+            ct_raw = pt.get("ct")
+            if (
+                isinstance(ct_raw, bool)
+                or not isinstance(ct_raw, (int, float))
+                or not math.isfinite(float(ct_raw))
+            ):
+                raise CatalogError(f"{pwhere}: ct must be a finite number, not {ct_raw!r}")
+            ct_val = float(ct_raw)
+            cq_val = _float(pt.get("cq"), pwhere, "cq", required=True, allow_zero=True)
+            if j_val <= prev_j:
+                raise CatalogError(
+                    f"{pwhere}: advance_curve j values must be strictly ascending "
+                    f"({j_val:g} <= {prev_j:g})"
+                )
+            prev_j = j_val
+            advance_curve.append(AdvancePoint(j=j_val, ct=ct_val, cq=cq_val))
     return PropellerSpec(
         id=raw["id"],
         brand=_text(raw.get("brand"), where, "brand", required=True),
@@ -495,6 +555,7 @@ def _parse_propeller(raw: dict, where: str, origin: str) -> PropellerSpec:
         blades=_int(raw.get("blades"), where, "blades", required=True, min_value=2),
         ct0=ct0,
         cq0=cq0,
+        advance_curve=tuple(advance_curve),
         coeff_source=coeff_source,
         mass_g=_float(raw.get("mass_g"), where, "mass_g"),
         material=material,

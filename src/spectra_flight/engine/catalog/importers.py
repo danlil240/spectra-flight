@@ -78,6 +78,7 @@ def import_apc_dat(
 
     header_lines: list[str] = []
     static_rows: list[tuple[float, float, float]] = []  # (rpm, ct, cp)
+    sweep_rows: dict[float, list[tuple[float, float, float]]] = {}  # rpm -> [(j, ct, cp)]
     current_rpm: float | None = None
     in_first_block = False
 
@@ -86,6 +87,7 @@ def import_apc_dat(
         if rpm_match:
             current_rpm = float(rpm_match.group(1))
             in_first_block = True
+            sweep_rows.setdefault(current_rpm, [])
             continue
         if not in_first_block:
             if line.strip():
@@ -98,10 +100,15 @@ def import_apc_dat(
             continue
         try:
             v = float(parts[0])
+            j_val = float(parts[1])
             ct = float(parts[3])
             cp = float(parts[4])
         except ValueError:
             continue
+        if not all(math.isfinite(x) for x in (v, j_val, ct, cp)):
+            continue
+        if j_val >= 0.0 and cp >= 0.0:
+            sweep_rows[current_rpm].append((j_val, ct, cp))
         if abs(v) <= 1e-6 and ct > 0.0 and cp > 0.0:
             static_rows.append((current_rpm, ct, cp))
 
@@ -113,10 +120,35 @@ def import_apc_dat(
     static_rows.sort(key=lambda r: r[0])
     # Drop lowest idle RPM block when at least 3 RPM sweeps exist
     usable = static_rows[1:] if len(static_rows) >= 3 else static_rows
+    usable_rpms = {r[0] for r in usable}
     ct0 = float(median(r[1] for r in usable))
     cp0 = float(median(r[2] for r in usable))
     cq0 = cp0 / (2.0 * math.pi)
     max_rpm = max(r[0] for r in static_rows)
+
+    # M6.1: Aggregate non-zero advance-ratio J rows from usable RPM blocks into C_T(J), C_Q(J).
+    j_bins: dict[float, list[tuple[float, float]]] = {}
+    for rpm_k in usable_rpms:
+        for j_val, ct_val, cp_val in sweep_rows.get(rpm_k, ()):
+            if j_val <= 1e-6:
+                continue
+            j_key = round(j_val / 0.05) * 0.05
+            j_bins.setdefault(round(j_key, 4), []).append((ct_val, cp_val / (2.0 * math.pi)))
+
+    advance_curve: list[dict[str, float]] = []
+    if j_bins:
+        advance_curve.append({"j": 0.0, "ct": round(ct0, 6), "cq": round(cq0, 6)})
+        saw_nonpos = False
+        for j_key in sorted(j_bins):
+            cts = [pt[0] for pt in j_bins[j_key]]
+            cqs = [pt[1] for pt in j_bins[j_key]]
+            ct_m = float(median(cts))
+            cq_m = max(0.0, float(median(cqs)))
+            advance_curve.append({"j": round(j_key, 4), "ct": round(ct_m, 6), "cq": round(cq_m, 6)})
+            if ct_m <= 0.0:
+                if saw_nonpos:
+                    break
+                saw_nonpos = True
 
     d_in, p_in, suffix, model = _parse_apc_dimensions(header_lines, file_path.name)
     slug_parts = [_slug(brand), f"{d_in:g}x{p_in:g}"]
@@ -134,12 +166,14 @@ def import_apc_dat(
         "blades": int(blades),
         "ct0": round(ct0, 6),
         "cq0": round(cq0, 6),
-        "coeff_source": "apc_static",
+        "coeff_source": "apc_dynamic" if len(advance_curve) >= 2 else "apc_static",
         "material": "glass_nylon",
         "max_rpm": round(max_rpm, 1),
         "tags": ["apc", "imported"],
         "source_note": f"Imported from APC performance file {file_path.name}",
     }
+    if len(advance_curve) >= 2:
+        entry["advance_curve"] = advance_curve
     # Verify schema before returning
     parse_catalog_file(dump_catalog_entries([entry]), str(file_path))
     return entry

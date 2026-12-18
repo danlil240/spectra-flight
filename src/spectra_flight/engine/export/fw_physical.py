@@ -54,7 +54,8 @@ class FWPhysical:
     airspd_trim_m_s: float
     airspd_min_m_s: float
     airspd_max_m_s: float
-    t_max_n: float  # nominal max propeller thrust (N)
+    t_max_n: float  # max static propeller thrust (N)
+    v_zero_thrust_m_s: float | None = None  # zero-thrust pitch speed V_0 [m/s] (None: static)
     cl_q: float = 0.0
     cl_de: float = 0.0
     cd_beta: float = 0.0
@@ -268,10 +269,23 @@ def fw_physical(
     v_min = max(8.0, 0.72 * v_trim)
     v_max = max(v_trim + 6.0, 1.6 * v_trim)
 
-    t_max = NOMINAL_THRUST_TO_WEIGHT * m * G
-    notes.append(Note("max thrust", f"fixed-wing model has no thrust-stand curve: nominal "
-                      f"T_max = {t_max:.2f} N ({NOMINAL_THRUST_TO_WEIGHT:g} * weight) taken"))
-    exported.append(Exported("t_max", t_max, "N", "nominal", "n/a"))
+    raw_tmax = model.geometry.get("pusher_t_max_n")
+    if raw_tmax is not None and _positive(float(raw_tmax)):
+        t_max = float(raw_tmax)
+        exported.append(Exported("t_max", t_max, "N", "pusher propulsion catalog", "n/a"))
+    else:
+        t_max = NOMINAL_THRUST_TO_WEIGHT * m * G
+        notes.append(Note("max thrust", f"fixed-wing model has no thrust-stand curve: nominal "
+                          f"T_max = {t_max:.2f} N ({NOMINAL_THRUST_TO_WEIGHT:g} * weight) taken"))
+        exported.append(Exported("t_max", t_max, "N", "nominal", "n/a"))
+
+    raw_vzero = model.geometry.get("pusher_v_zero_m_s")
+    v_zero_thrust: float | None = None
+    if raw_vzero is not None and _positive(float(raw_vzero)):
+        v_zero_thrust = float(raw_vzero)
+        exported.append(Exported(
+            "v_zero_thrust", v_zero_thrust, "m/s", "pusher propulsion catalog", "n/a"
+        ))
 
     # 9. Extended 6-component aerodynamic derivatives (default to 0.0 if undetermined)
     def _opt_dimless(key: str, unit: str) -> float:
@@ -331,6 +345,7 @@ def fw_physical(
             pitch_alpha=det("pitch_alpha"),
             airspd_trim_m_s=v_trim, airspd_min_m_s=v_min, airspd_max_m_s=v_max,
             t_max_n=t_max,
+            v_zero_thrust_m_s=v_zero_thrust,
             cl_q=cl_q_val, cl_de=cl_de_val, cd_beta=cd_beta_val, cm_0=cm_0_val,
             cy_beta=cy_beta_val, cy_p=cy_p_val, cy_r=cy_r_val, cy_dr=cy_dr_val,
             cl_beta=cl_beta_val, cl_r=cl_r_val, cl_dr=cl_dr_val,

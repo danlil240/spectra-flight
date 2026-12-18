@@ -691,13 +691,24 @@ def _build_fw_model(
     exc = fw_model.fw_excitation(fit, glide_s)
     name = (vehicle_data.vehicle if vehicle_data is not None and vehicle_data.vehicle
             else (flights[0].airframe or flights[0].path.stem))
+    geom = dict(flights[0].geometry)
+    p_sol = (
+        (vehicle_data.pusher_solution or vehicle_data.propulsion_solution)
+        if vehicle_data is not None
+        else None
+    )
+    if p_sol is not None:
+        if p_sol.total_max_thrust_n is not None and p_sol.total_max_thrust_n > 0.0:
+            geom["pusher_t_max_n"] = _number(p_sol.total_max_thrust_n)
+        if p_sol.v_zero_thrust_m_s is not None and p_sol.v_zero_thrust_m_s > 0.0:
+            geom["pusher_v_zero_m_s"] = _number(p_sol.v_zero_thrust_m_s)
     model = ModelFile(
         vehicle=name,
         type="fixed_wing",
         engine_version=__version__,
         created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         flights=flight_entries,
-        geometry=flights[0].geometry,
+        geometry=geom,
         coefficients=co,
         not_modelled=list(fw_model.FW_NOT_MODELLED),
         excitation={k: _number(v) for k, v in exc.items()},
@@ -884,7 +895,9 @@ def _empty_fw_coefficients(reason: str) -> dict[str, Coefficient]:
     }
 
 
-def _vtol_geometry_dict(flights: Sequence[_VTOLFlight]) -> dict:
+def _vtol_geometry_dict(
+    flights: Sequence[_VTOLFlight], vehicle_data: VehicleData | None = None
+) -> dict:
     ref_h = next((f for f in flights if f.hover_geometry is not None), None)
     fw_g = flights[0].fw_geometry
     vtype = flights[0].vtol_type
@@ -906,7 +919,7 @@ def _vtol_geometry_dict(flights: Sequence[_VTOLFlight]) -> dict:
         rotor_count = 0
         pusher_indices = []
         source = fw_g["source"]
-    return {
+    geom_out: dict[str, object] = {
         "source": source,
         "vtol_type": vtype,
         "rotor_count": rotor_count,
@@ -919,6 +932,13 @@ def _vtol_geometry_dict(flights: Sequence[_VTOLFlight]) -> dict:
         "aspect_ratio": fw_g["aspect_ratio"],
         "airspd_trim_m_s": fw_g["airspd_trim_m_s"],
     }
+    if vehicle_data is not None and vehicle_data.pusher_solution is not None:
+        psol = vehicle_data.pusher_solution
+        if psol.total_max_thrust_n is not None and psol.total_max_thrust_n > 0.0:
+            geom_out["pusher_t_max_n"] = _number(psol.total_max_thrust_n)
+        if psol.v_zero_thrust_m_s is not None and psol.v_zero_thrust_m_s > 0.0:
+            geom_out["pusher_v_zero_m_s"] = _number(psol.v_zero_thrust_m_s)
+    return geom_out
 
 
 def _build_vtol_model(
@@ -1211,7 +1231,7 @@ def _build_vtol_model(
         engine_version=__version__,
         created=_dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         flights=flight_entries,
-        geometry=_vtol_geometry_dict(loaded),
+        geometry=_vtol_geometry_dict(loaded, vehicle_data),
         coefficients=co,
         not_modelled=list(VTOL_NOT_MODELLED),
         excitation=exc,

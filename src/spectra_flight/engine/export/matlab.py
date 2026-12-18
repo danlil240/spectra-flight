@@ -493,7 +493,11 @@ def _fw_params_m(name: str, phys: FWPhysical) -> str:
     cl_trim = (phys.mass_kg * G) / max(q_trim * phys.wing_area_m2, 1e-6)
     alpha_trim = (cl_trim - phys.cl_0) / max(phys.cl_alpha, 1e-6)
     cd_trim = phys.cd0 + phys.induced_k * (cl_trim ** 2)
-    thr_trim = min(max((q_trim * phys.wing_area_m2 * cd_trim) / max(phys.t_max_n, 1e-6), 0.0), 1.0)
+    v_zero = 0.0 if phys.v_zero_thrust_m_s is None else float(phys.v_zero_thrust_m_s)
+    t_avail_trim = phys.t_max_n * (
+        max(0.05, 1.0 - phys.airspd_trim_m_s / v_zero) if v_zero > 0.0 else 1.0
+    )
+    thr_trim = min(max((q_trim * phys.wing_area_m2 * cd_trim) / max(t_avail_trim, 1e-6), 0.0), 1.0)
 
     ctrl_eff = (phys.roll_ctrl_eff, phys.pitch_ctrl_eff, phys.yaw_ctrl_eff)
     return f"""function p = {name}_params()
@@ -546,7 +550,8 @@ p.aero.damping_per_pa = {_mrow(phys.damping_per_pa)};  % [L_p, M_q, N_r] [m/(Pa*
 p.aero.pitch_alpha = {_mnum(pitch_alpha)};        % longitudinal static stability [rad/s^2/(Pa*rad)]
 
 % Propulsion & trim reference
-p.propulsion = struct('t_max', {_mnum(phys.t_max_n)});  % max forward thrust [N]
+p.propulsion = struct('t_max', {_mnum(phys.t_max_n)}, ...
+    'v_zero_thrust_m_s', {_mnum(v_zero)});  % max static thrust [N], zero-thrust pitch speed [m/s]
 p.trim = struct();
 p.trim.airspeed_m_s = {_mnum(phys.airspd_trim_m_s)};
 p.trim.airspeed_min_m_s = {_mnum(phys.airspd_min_m_s)};
@@ -616,7 +621,12 @@ CY = p.aero.cy_beta * beta + p.aero.cy_p * p_hat + p.aero.cy_r * r_hat + p.aero.
 L = qbar * p.wing.area * CL;
 D = qbar * p.wing.area * CD;
 Y = qbar * p.wing.area * CY;
-T = p.propulsion.t_max * thr;
+if p.propulsion.v_zero_thrust_m_s > 0.0
+    T = p.propulsion.t_max * thr * ...
+        max(0.0, 1.0 - max(v_air(1), 0.0) / p.propulsion.v_zero_thrust_m_s);
+else
+    T = p.propulsion.t_max * thr;
+end
 
 ca = cos(alpha); sa = sin(alpha);
 F_body = [T - D*ca + L*sa; Y; -D*sa - L*ca];
@@ -822,7 +832,8 @@ p.cruise.aero = struct( ...
     'ctrl_eff', {_mrow((c.roll_ctrl_eff, c.pitch_ctrl_eff, c.yaw_ctrl_eff))}, ...
     'damping_per_pa', {_mrow(c.damping_per_pa)}, ...
     'pitch_alpha', {_mnum(pitch_alpha)});
-p.cruise.propulsion = struct('t_max', {_mnum(c.t_max_n)});
+p.cruise.propulsion = struct('t_max', {_mnum(c.t_max_n)}, ...
+    'v_zero_thrust_m_s', {_mnum(0.0 if c.v_zero_thrust_m_s is None else c.v_zero_thrust_m_s)});
 p.cruise.trim = struct('airspeed_m_s', {_mnum(c.airspd_trim_m_s)}, ...
     'airspeed_min_m_s', {_mnum(c.airspd_min_m_s)}, 'airspeed_max_m_s', {_mnum(c.airspd_max_m_s)});
 
@@ -924,7 +935,12 @@ CY = p.cruise.aero.cy_beta * beta + p.cruise.aero.cy_p * p_hat ...
 L = qbar * p.cruise.wing.area * CL;
 D = qbar * p.cruise.wing.area * CD;
 Y = qbar * p.cruise.wing.area * CY;
-T_p = p.cruise.propulsion.t_max * thr_p;
+if p.cruise.propulsion.v_zero_thrust_m_s > 0.0
+    T_p = p.cruise.propulsion.t_max * thr_p * ...
+        max(0.0, 1.0 - max(v_air_fw(1), 0.0) / p.cruise.propulsion.v_zero_thrust_m_s);
+else
+    T_p = p.cruise.propulsion.t_max * thr_p;
+end
 ca = cos(alpha); sa = sin(alpha);
 F_cruise_fw = [T_p - D*ca + L*sa; Y; -D*sa - L*ca];
 
@@ -1096,7 +1112,12 @@ else
 end
 I_fw = abs(rot * I_src);
 
-t_push = p.cruise.propulsion.t_max * thr_p;
+if p.cruise.propulsion.v_zero_thrust_m_s > 0.0
+    t_push = p.cruise.propulsion.t_max * thr_p * ...
+        max(0.0, 1.0 - max(v_air_fw(1), 0.0) / p.cruise.propulsion.v_zero_thrust_m_s);
+else
+    t_push = p.cruise.propulsion.t_max * thr_p;
+end
 e_push_fw = [1.0; 0.0; 0.0];
 nu_push = local_induced_velocity( ...
     t_push, v_air_fw(1), hypot(v_air_fw(2), v_air_fw(3)), rho_eff, disk_area);

@@ -49,6 +49,7 @@ class PropulsionSpec:
     rho_kg_m3: float = RHO_ISA
     physics_only: bool = False
     vehicle_type: str | None = None
+    airspeed_m_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,41 @@ class PropulsionSolution:
     combo_id: str | None
     warnings: tuple[str, ...]
     notes: tuple[str, ...]
+    airspeed_m_s: float = 0.0
+    v_zero_thrust_m_s: float | None = None
+
+
+def propeller_coeffs_at_j(prop: PropellerSpec, j: float) -> tuple[float, float]:
+    """Evaluate `(C_T(J), C_Q(J))` at advance ratio `j >= 0`.
+
+    Interpolates `prop.advance_curve` when present; otherwise uses linear pitch-speed decay
+    from `(ct0, cq0)` toward `prop.j_zero_thrust`.
+    """
+    j_clamped = max(0.0, float(j))
+    if len(prop.advance_curve) >= 2:
+        pts = prop.advance_curve
+        if j_clamped <= pts[0].j:
+            return pts[0].ct, max(0.0, pts[0].cq)
+        for p0, p1 in zip(pts, pts[1:], strict=False):
+            if p0.j <= j_clamped <= p1.j:
+                frac = (j_clamped - p0.j) / max(p1.j - p0.j, 1e-12)
+                ct = p0.ct + frac * (p1.ct - p0.ct)
+                cq = p0.cq + frac * (p1.cq - p0.cq)
+                return ct, max(0.0, cq)
+        # Extrapolate cleanly past last point (clamping thrust to >= 0 when windmilling)
+        p0, p1 = pts[-2], pts[-1]
+        slope_t = (p1.ct - p0.ct) / max(p1.j - p0.j, 1e-12)
+        ct_ext = p1.ct + slope_t * (j_clamped - p1.j)
+        return max(0.0, ct_ext), max(0.0, p1.cq)
+    ct0 = float(prop.ct0 or 0.0)
+    cq0 = float(prop.cq0 or 0.0)
+    if j_clamped <= 1e-9:
+        return ct0, cq0
+    j0 = prop.j_zero_thrust
+    ratio = j_clamped / max(j0, 1e-6)
+    ct = ct0 * max(0.0, 1.0 - ratio)
+    cq = cq0 * max(0.15, 1.0 - 0.5 * min(ratio, 1.3) ** 2)
+    return ct, cq
 
 
 def _resolve_voltage(
@@ -220,6 +256,7 @@ def _solve_tier2_physics(
     voltage_v: float,
     rotor_count: int,
     rho: float,
+    airspeed_m_s: float = 0.0,
 ) -> tuple[SolvedPoint, ...]:
     assert motor.resistance_ohm is not None and motor.no_load_current_a is not None
     assert prop.ct0 is not None and prop.cq0 is not None
@@ -228,8 +265,9 @@ def _solve_tier2_physics(
     kt = ke
     d = prop.diameter_m
     inv_2pi2 = 1.0 / ((2.0 * math.pi) ** 2)
-    k_t = prop.ct0 * rho * (d ** 4) * inv_2pi2
-    k_q = prop.cq0 * rho * (d ** 5) * inv_2pi2
+    k_t0 = prop.ct0 * rho * (d ** 4) * inv_2pi2
+    k_q0 = prop.cq0 * rho * (d ** 5) * inv_2pi2
+    v_air = max(0.0, float(airspeed_m_s))
 
     r_esc = esc.resistance_ohm if esc is not None else DEFAULT_ESC_RESISTANCE_OHM
     eta_e = esc.efficiency if esc is not None else DEFAULT_ESC_EFFICIENCY
@@ -259,15 +297,42 @@ def _solve_tier2_physics(
         if rhs <= 0.0:
             omega = 0.0
             i_m = max(0.0, u * voltage_v / r_tot)
-        else:
+            thrust = 0.0
+            torque = 0.0
+        elif v_air <= 1e-6:
             b = (kt * ke) / r_tot
             c = -kt * rhs
-            disc = b * b - 4.0 * k_q * c
-            omega = (-b + math.sqrt(max(disc, 0.0))) / (2.0 * k_q)
+            disc = b * b - 4.0 * k_q0 * c
+            omega = (-b + math.sqrt(max(disc, 0.0))) / (2.0 * k_q0)
             i_m = (u * voltage_v - ke * omega) / r_tot
+            thrust = k_t0 * omega * omega
+            torque = k_q0 * omega * omega
+        else:
+            # Solve tau_motor(omega) = tau_prop(omega, J(omega)) on [0, omega_noload] via bisection
+            omega_hi = max(0.0, (u * voltage_v - r_tot * motor.no_load_current_a) / ke)
+            lo, hi = 0.0, omega_hi
+            for _ in range(36):
+                mid = 0.5 * (lo + hi)
+                if mid <= 1e-6:
+                    lo = mid
+                    continue
+                j_mid = (2.0 * math.pi * v_air) / (mid * d)
+                _, cq_mid = propeller_coeffs_at_j(prop, j_mid)
+                kq_mid = cq_mid * rho * (d ** 5) * inv_2pi2
+                i_mid = (u * voltage_v - ke * mid) / r_tot
+                tau_m = kt * (i_mid - motor.no_load_current_a)
+                tau_p = kq_mid * mid * mid
+                if tau_m > tau_p:
+                    lo = mid
+                else:
+                    hi = mid
+            omega = 0.5 * (lo + hi)
+            i_m = (u * voltage_v - ke * omega) / r_tot
+            j_eq = (2.0 * math.pi * v_air) / max(omega * d, 1e-9)
+            ct_eq, cq_eq = propeller_coeffs_at_j(prop, j_eq)
+            thrust = max(0.0, ct_eq * rho * (d ** 4) * inv_2pi2 * omega * omega)
+            torque = max(0.0, cq_eq * rho * (d ** 5) * inv_2pi2 * omega * omega)
         rpm = omega * 60.0 / (2.0 * math.pi)
-        thrust = k_t * omega * omega
-        torque = k_q * omega * omega
         i_batt_per_motor = (u * i_m) / eta_e
         v_batt_loaded = max(0.0, voltage_v - r_batt * rotor_count * i_batt_per_motor)
         power_w = v_batt_loaded * i_batt_per_motor
@@ -363,6 +428,11 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
 
     rotor_count = max(1, int(spec.rotor_count))
     rho = float(spec.rho_kg_m3)
+    airspeed_m_s = float(spec.airspeed_m_s)
+    if not math.isfinite(airspeed_m_s) or airspeed_m_s < 0.0:
+        raise CatalogError(
+            f"airspeed_m_s must be a non-negative finite number, not {spec.airspeed_m_s!r}"
+        )
     warnings: list[str] = []
     notes: list[str] = []
 
@@ -378,8 +448,16 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
     kappa_note = ""
     combo_id: str | None = None
 
-    # Tier 1: published bench combo match
-    if motor is not None and prop is not None and voltage_v is not None and not spec.physics_only:
+    # Tier 1: published bench combo match (static only; airspeed_m_s > 0 prefers dynamic physics
+    # when the propeller has advance-ratio data, or scales bench thrust by pitch speed)
+    use_tier1 = (
+        motor is not None
+        and prop is not None
+        and voltage_v is not None
+        and not spec.physics_only
+        and not (airspeed_m_s > 0.0 and len(prop.advance_curve) >= 2)
+    )
+    if use_tier1:
         combos = catalog.find_combos(motor.id, prop.id)
         match = _select_combo(combos, voltage_v, esc.id if esc is not None else None)
         if match is not None:
@@ -387,13 +465,32 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
             points, kappa, kappa_source, kappa_note = _solve_tier1_bench(
                 combo, rel_diff, voltage_v, rho, prop, notes
             )
+            if airspeed_m_s > 0.0 and points and points[-1].rpm:
+                v0_est = (points[-1].rpm / 60.0) * prop.diameter_m * prop.j_zero_thrust
+                scale_v = max(0.0, 1.0 - airspeed_m_s / max(v0_est, 1e-6))
+                points = tuple(
+                    SolvedPoint(
+                        throttle=pt.throttle,
+                        thrust_n=pt.thrust_n * scale_v,
+                        rpm=pt.rpm,
+                        current_a=pt.current_a,
+                        torque_nm=pt.torque_nm,
+                        power_w=pt.power_w,
+                        voltage_v=pt.voltage_v,
+                    )
+                    for pt in points
+                )
+                notes.append(
+                    f"Scaled static bench thrust to V={airspeed_m_s:.1f} m/s using pitch speed "
+                    f"V_0={v0_est:.1f} m/s (factor {scale_v:.2f})."
+                )
             tier = "catalog_bench"
             thrust_source = "catalog_bench"
             combo_id = combo.id
             thrust_curve = tuple((pt.throttle, round(pt.thrust_n, 4)) for pt in points)
             notes.insert(0, f"Matched bench table {combo.id} ({combo.source_note}).")
 
-    # Tier 2: coupled electromechanical solver
+    # Tier 2: coupled electromechanical solver (supports static V=0 and cruise V>0 via C_T(J))
     if tier == "partial" and motor is not None and prop is not None and voltage_v is not None:
         missing: list[str] = []
         if motor.resistance_ohm is None:
@@ -411,14 +508,17 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
             )
             kappa, kappa_source, kappa_note = _prop_kappa(prop)
         else:
-            points = _solve_tier2_physics(motor, esc, prop, battery, voltage_v, rotor_count, rho)
+            points = _solve_tier2_physics(
+                motor, esc, prop, battery, voltage_v, rotor_count, rho, airspeed_m_s=airspeed_m_s
+            )
             tier = "catalog_derived"
             thrust_source = "catalog_derived"
             thrust_curve = tuple((pt.throttle, round(pt.thrust_n, 4)) for pt in points)
             kappa, kappa_source, kappa_note = _prop_kappa(prop)
+            v_str = f", V={airspeed_m_s:.1f} m/s" if airspeed_m_s > 0.0 else ""
             notes.append(
                 f"Solved coupled steady-state motor+prop model at {voltage_v:.2f} V, "
-                f"rho={rho:.3f} kg/m^3 ({prop.coeff_source or 'catalog'})."
+                f"rho={rho:.3f} kg/m^3{v_str} ({prop.coeff_source or 'catalog'})."
             )
     elif tier == "partial":
         kappa, kappa_source, kappa_note = _prop_kappa(prop)
@@ -508,6 +608,9 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
             )
 
     prop_mass_kg = _compute_mass_rollup(motor, esc, prop, battery, rotor_count)
+    v_zero_thrust_m_s: float | None = None
+    if prop is not None and max_rpm is not None and max_rpm > 0.0:
+        v_zero_thrust_m_s = (max_rpm / 60.0) * prop.diameter_m * prop.j_zero_thrust
 
     return PropulsionSolution(
         tier=tier,
@@ -531,4 +634,6 @@ def solve_propulsion(catalog: Catalog, spec: PropulsionSpec) -> PropulsionSoluti
         combo_id=combo_id,
         warnings=tuple(warnings),
         notes=tuple(notes),
+        airspeed_m_s=airspeed_m_s,
+        v_zero_thrust_m_s=v_zero_thrust_m_s,
     )

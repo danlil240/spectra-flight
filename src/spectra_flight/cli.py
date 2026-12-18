@@ -575,6 +575,12 @@ def _build_parser() -> argparse.ArgumentParser:
     cat_solve.add_argument("--mass-kg", type=float, help="take-off mass [kg] for hover/TWR check")
     cat_solve.add_argument("--rho", type=float, default=RHO_ISA, help="air density [kg/m^3]")
     cat_solve.add_argument(
+        "--airspeed",
+        type=float,
+        default=0.0,
+        help="forward airspeed [m/s] for dynamic C_T(J)/C_Q(J) cruise thrust (default 0)",
+    )
+    cat_solve.add_argument(
         "--physics-only", action="store_true", help="skip bench combo tables and use physics solver"
     )
     cat_solve.add_argument("--json", action="store_true", help="output solution as JSON")
@@ -1299,6 +1305,7 @@ def _catalog(args: argparse.Namespace) -> int:
                     mass_kg=args.mass_kg,
                     rho_kg_m3=args.rho,
                     physics_only=args.physics_only,
+                    airspeed_m_s=args.airspeed,
                 ),
             )
             if args.json:
@@ -1308,6 +1315,8 @@ def _catalog(args: argparse.Namespace) -> int:
                     "voltage_source": sol.voltage_source,
                     "cells_s": sol.cells_s,
                     "rho_kg_m3": sol.rho_kg_m3,
+                    "airspeed_m_s": sol.airspeed_m_s,
+                    "v_zero_thrust_m_s": sol.v_zero_thrust_m_s,
                     "prop_diameter_m": sol.prop_diameter_m,
                     "thrust_curve": [
                         {"throttle": u, "thrust_n": t} for u, t in sol.thrust_curve
@@ -1342,6 +1351,8 @@ def _catalog(args: argparse.Namespace) -> int:
                     f"Max thrust:       {sol.max_thrust_per_rotor_n:.2f} N/rotor "
                     f"({sol.total_max_thrust_n:.2f} N total)"
                 )
+            if sol.v_zero_thrust_m_s is not None:
+                _write(f"Zero-thrust V_0:  {sol.v_zero_thrust_m_s:.1f} m/s")
             if sol.max_current_per_motor_a is not None:
                 _write(f"Max current:      {sol.max_current_per_motor_a:.1f} A/motor")
             if sol.twr is not None:
