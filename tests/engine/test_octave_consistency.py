@@ -133,3 +133,49 @@ def test_octave_catches_reintroduced_damping_sign_bug():
     )
     assert not rep.ok
     assert rep.max_rel_err > 1e-3
+
+
+def test_octave_linearized_eigenvalues_match_python_stability():
+    """M3.4: Exported MATLAB `p.linear.A_body` loads cleanly in GNU Octave and its eigenvalues
+    match `analyze_model_stability` to < 1e-9."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    import numpy as np
+
+    from spectra_flight.engine.export import ExportOptions, matlab
+    from spectra_flight.engine.stability import analyze_model_stability
+
+    for model in (_rich_mc_model(), _rich_fw_model()):
+        exp = matlab.export(model, ExportOptions(name="lin_check"))
+        stab = analyze_model_stability(model)
+        py_eigs = np.sort_complex(np.linalg.eigvals(stab.linear.A_body))
+
+        with tempfile.TemporaryDirectory(prefix="spectra_oct_lin_") as tmp:
+            tmp_dir = Path(tmp)
+            for fname, content in exp.files.items():
+                (tmp_dir / fname).write_text(content, encoding="utf-8")
+            script = (
+                "p = lin_check_params();\n"
+                "ev = eig(p.linear.A_body);\n"
+                "fid = fopen('eigs.csv', 'w');\n"
+                "for k = 1:length(ev)\n"
+                "    fprintf(fid, '%.17g,%.17g\\n', real(ev(k)), imag(ev(k)));\n"
+                "end\n"
+                "fclose(fid);\n"
+            )
+            (tmp_dir / "check_eigs.m").write_text(script, encoding="utf-8")
+            proc = subprocess.run(
+                [_OCTAVE, "--no-gui", "--quiet", "--eval", "check_eigs"],
+                cwd=str(tmp_dir),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            assert proc.returncode == 0, proc.stderr
+            raw = np.loadtxt(tmp_dir / "eigs.csv", delimiter=",", ndmin=2)
+            oct_eigs = np.sort_complex(raw[:, 0] + 1j * raw[:, 1])
+
+        assert np.allclose(oct_eigs, py_eigs, rtol=1e-9, atol=1e-9), (oct_eigs, py_eigs)

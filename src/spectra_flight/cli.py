@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -89,6 +90,11 @@ from spectra_flight.engine.replay import REQUIRED_TOPICS as REPLAY_TOPICS
 from spectra_flight.engine.report import ReportError, write_html_report
 from spectra_flight.engine.results import JOBS, Finding, Results, read_results
 from spectra_flight.engine.rotors import GeometryError, rotor_geometry
+from spectra_flight.engine.stability import (
+    StabilityError,
+    analyze_model_stability,
+    stability_to_dict,
+)
 from spectra_flight.engine.validation import AXES as VALIDATION_AXES
 from spectra_flight.engine.validation import (
     REGIMES,
@@ -598,6 +604,51 @@ def _build_parser() -> argparse.ArgumentParser:
     pre.add_argument("vehicle", type=Path, help="vehicle specification YAML file")
     pre.add_argument("--out", type=Path, required=True, help="output model YAML file")
     pre.add_argument("--mass-kg", type=float, default=None, help="override total mass in kg")
+
+    stab = sub.add_parser(
+        "stability",
+        help="solve equilibrium trim, 3-param attitude linearization (A, B), modes, and rank",
+    )
+    stab.add_argument("model", type=Path, help="vehicle model YAML file")
+    stab.add_argument(
+        "--airspeed",
+        type=float,
+        default=None,
+        help="trim airspeed in m/s (default: 0 for MC/VTOL hover, trim airspeed for fixed-wing)",
+    )
+    stab.add_argument(
+        "--climb-deg", type=float, default=0.0, help="flight-path angle gamma in deg (default 0)"
+    )
+    stab.add_argument(
+        "--turn-rate-deg-s",
+        type=float,
+        default=0.0,
+        help="coordinated turn rate in deg/s (default 0)",
+    )
+    stab.add_argument(
+        "--heading-deg", type=float, default=0.0, help="heading angle psi in deg (default 0)"
+    )
+    stab.add_argument(
+        "--wind",
+        type=str,
+        default=None,
+        help="ambient NED wind as 'N,E,D' or 'N,E' in m/s (default 0,0,0)",
+    )
+    stab.add_argument("--rho", type=float, default=RHO_ISA, help="air density in kg/m^3")
+    stab.add_argument(
+        "--tilt",
+        type=float,
+        default=None,
+        help="optional VTOL nacelle tilt hint in [0, 1]",
+    )
+    stab.add_argument("--mass-kg", type=float, default=None, help="override vehicle mass in kg")
+    stab.add_argument(
+        "--require-lateral",
+        action="store_true",
+        help="fail if lateral sideslip derivatives are absent",
+    )
+    stab.add_argument("--out", type=Path, default=None, help="write full stability JSON to path")
+    stab.add_argument("--json", action="store_true", help="print full stability JSON to stdout")
     return parser
 
 
@@ -1371,12 +1422,102 @@ def _preflight(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _parse_wind_ned(text: str | None) -> np.ndarray | None:
+    if text is None:
+        return None
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    if len(parts) not in (2, 3):
+        raise ValueError(f"--wind {text!r}: expected 'N,E' or 'N,E,D' in m/s")
+    vals = [float(p) for p in parts]
+    if len(vals) == 2:
+        vals.append(0.0)
+    return np.array(vals, dtype=np.float64)
+
+
+def _stability(args: argparse.Namespace) -> int:
+    try:
+        model = read_model_file(args.model)
+        wind = _parse_wind_ned(args.wind)
+        res = analyze_model_stability(
+            model,
+            airspeed=args.airspeed,
+            flight_path_angle_rad=math.radians(args.climb_deg),
+            turn_rate_rad_s=math.radians(args.turn_rate_deg_s),
+            heading_rad=math.radians(args.heading_deg),
+            wind_ned=wind,
+            rho=args.rho,
+            tilt_hint=args.tilt,
+            mass_kg=args.mass_kg,
+            require_lateral=args.require_lateral,
+        )
+        payload = stability_to_dict(res)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except (OSError, ValueError, ModelFileError, ExportError, StabilityError) as exc:
+        _write(f"spectra-flight: error: {exc}", sys.stderr)
+        return EXIT_USAGE
+    except Exception as exc:
+        _write(f"spectra-flight: internal error: {type(exc).__name__}: {exc}", sys.stderr)
+        return EXIT_INTERNAL
+
+    if args.json:
+        _write(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    t = res.trim
+    _write(
+        f"Stability ({res.vehicle}, {res.vehicle_type}) — regime: {t.regime}, "
+        f"V={t.airspeed_m_s:.2f} m/s, converged={t.converged} (res={t.residual_norm:.2e})"
+    )
+    _write(
+        f"Trim attitude: roll={math.degrees(t.phi_rad):+.2f} deg, "
+        f"pitch={math.degrees(t.theta_rad):+.2f} deg, yaw={math.degrees(t.psi_rad):+.2f} deg"
+    )
+    u_pairs = ", ".join(
+        f"{name}={val:.4g}"
+        for name, val in zip(res.linear.input_names, t.u, strict=True)
+    )
+    _write(f"Trim inputs:   {u_pairs}")
+    ctrl = res.controllability
+    _write(
+        f"Core (A, B):   {res.linear.A_core.shape[0]}x{res.linear.A_core.shape[1]}, "
+        f"controllability rank {ctrl.rank}/{ctrl.state_dim} "
+        f"({'controllable' if ctrl.is_controllable else 'rank-deficient'})"
+    )
+    _write("")
+    rows = [("mode", "eigenvalue", "wn [rad/s]", "zeta", "f [Hz]", "tau [s]", "stable")]
+    for m in res.modes.modes:
+        eig_str = (
+            f"{m.eigval.real:+.4g} ± {abs(m.eigval.imag):.4g}j"
+            if m.is_oscillatory
+            else f"{m.eigval.real:+.4g}"
+        )
+        tau_str = f"{m.time_constant_s:.3g}" if math.isfinite(m.time_constant_s) else "inf"
+        rows.append((
+            m.kind,
+            eig_str,
+            f"{m.omega_n:.4g}",
+            f"{m.zeta:.3f}" if m.is_oscillatory else "-",
+            f"{m.freq_hz:.3g}" if m.is_oscillatory else "-",
+            tau_str,
+            "yes" if m.is_stable else "NO",
+        ))
+    for line in _table(rows):
+        _write(line)
+    for w in res.modes.warnings:
+        _write(f"Warning: {w}")
+    if args.out is not None:
+        _write(f"Wrote stability JSON -> {args.out}")
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     commands = {"measures": _measures, "model": _model, "validate": _validate,
                 "export": _export, "replay-plan": _replay_plan, "compare": _compare,
                 "crash": _crash, "report": _report, "diff": _diff, "catalog": _catalog,
-                "preflight": _preflight}
+                "preflight": _preflight, "stability": _stability}
     return commands.get(args.command, _analyze)(args)
 
 

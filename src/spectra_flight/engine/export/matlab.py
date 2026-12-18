@@ -59,6 +59,79 @@ def _mrow(values) -> str:
     return "[" + ", ".join(_mnum(v) for v in values) + "]"
 
 
+def _mmat(mat) -> str:
+    """Format a 2D array as a readable multi-line MATLAB matrix literal."""
+    rows = [", ".join(_mnum(float(v)) for v in row) for row in mat]
+    if not rows:
+        return "[]"
+    return "[\n    " + ";\n    ".join(rows) + "\n]"
+
+
+def _mcell(items) -> str:
+    return "{" + ", ".join(_mstr(str(s)) for s in items) + "}"
+
+
+def _linear_block_m(prefix: str, lin, trim, lateral_ok: bool) -> str:
+    """Emit MATLAB struct assignments for a linearized 3-param attitude-error system."""
+    return (
+        f"{prefix} = struct();\n"
+        f"{prefix}.regime = {_mstr(trim.regime)};\n"
+        f"{prefix}.airspeed_m_s = {_mnum(trim.airspeed_m_s)};\n"
+        f"{prefix}.converged = {'true' if trim.converged else 'false'};\n"
+        f"{prefix}.lateral_observability_ok = {'true' if lateral_ok else 'false'};\n"
+        f"{prefix}.state_names = {_mcell(lin.state_names)};\n"
+        f"{prefix}.input_names = {_mcell(lin.input_names)};\n"
+        f"{prefix}.x_trim = {_mrow(lin.x_trim)}.';\n"
+        f"{prefix}.u_trim = {_mrow(lin.u_trim)}.';\n"
+        f"{prefix}.A = {_mmat(lin.A)};\n"
+        f"{prefix}.B = {_mmat(lin.B)};\n"
+        f"{prefix}.A_body = {_mmat(lin.A_body)};\n"
+        f"{prefix}.B_body = {_mmat(lin.B_body)};\n"
+    )
+
+
+def _mc_linear_m(phys: Physical, c_volt: float) -> str:
+    from ..dynamics import MulticopterDynamics
+    from ..stability import linearize_reduced, solve_trim
+
+    dyn = MulticopterDynamics.from_physical(phys, voltage_exponent=c_volt)
+    trim = solve_trim(dyn, airspeed=0.0)
+    lin = linearize_reduced(dyn, trim.x, trim.u)
+    return "% Linearized 3-parameter attitude-error state-space (hover trim)\n" + _linear_block_m(
+        "p.linear", lin, trim, True
+    )
+
+
+def _fw_linear_m(phys: FWPhysical) -> str:
+    from ..dynamics import FixedWingDynamics
+    from ..stability import has_sideslip_derivatives, linearize_reduced, solve_trim
+
+    dyn = FixedWingDynamics.from_fw_physical(phys)
+    trim = solve_trim(dyn, airspeed=phys.airspd_trim_m_s)
+    lin = linearize_reduced(dyn, trim.x, trim.u)
+    return "% Linearized 3-parameter attitude-error state-space (cruise trim)\n" + _linear_block_m(
+        "p.linear", lin, trim, has_sideslip_derivatives(dyn)
+    )
+
+
+def _vtol_linear_m(vp: VTOLPhysical) -> str:
+    from ..dynamics import VTOLDynamics
+    from ..stability import has_sideslip_derivatives, linearize_reduced, solve_trim
+
+    dyn = VTOLDynamics.from_vtol_physical(vp)
+    t_hov = solve_trim(dyn, airspeed=0.0)
+    l_hov = linearize_reduced(dyn, t_hov.x, t_hov.u)
+    t_cru = solve_trim(dyn, airspeed=vp.cruise.airspd_trim_m_s)
+    l_cru = linearize_reduced(dyn, t_cru.x, t_cru.u)
+    lat_ok = has_sideslip_derivatives(dyn.cruise)
+    return (
+        "% Linearized 3-parameter attitude-error state-space (hover & cruise trims)\n"
+        "p.linear = struct();\n"
+        + _linear_block_m("p.linear.hover", l_hov, t_hov, True)
+        + _linear_block_m("p.linear.cruise", l_cru, t_cru, lat_ok)
+    )
+
+
 def _hover_esc_command(t_max_n: float, a: float, mass_kg: float, n_rotors: int) -> float:
     """Normalized hover ESC command c in [0, 1] solving N * t_max * ((1-a)*c + a*c^2) = m*g."""
     f_req = (mass_kg * G) / max(n_rotors * t_max_n, 1e-9)
@@ -152,7 +225,8 @@ p.drag.mu_z = {_mnum(mu_z)};          % linear body z drag [1/s]
 % Battery & PX4 reference
 p.voltage = struct('exponent', {_mnum(c_volt)});
 p.px4 = struct('thr_mdl_fac', {_mnum(flown_fac)});
-end
+
+{_mc_linear_m(phys, c_volt)}end
 """
 
 
@@ -479,7 +553,8 @@ p.trim.airspeed_min_m_s = {_mnum(phys.airspd_min_m_s)};
 p.trim.airspeed_max_m_s = {_mnum(phys.airspd_max_m_s)};
 p.trim.alpha_rad = {_mnum(alpha_trim)};
 p.trim.throttle = {_mnum(thr_trim)};
-end
+
+{_fw_linear_m(phys)}end
 """
 
 
@@ -733,7 +808,8 @@ p.cruise.aero = struct( ...
 p.cruise.propulsion = struct('t_max', {_mnum(c.t_max_n)});
 p.cruise.trim = struct('airspeed_m_s', {_mnum(c.airspd_trim_m_s)}, ...
     'airspeed_min_m_s', {_mnum(c.airspd_min_m_s)}, 'airspeed_max_m_s', {_mnum(c.airspd_max_m_s)});
-end
+
+{_vtol_linear_m(vp)}end
 """
 
 

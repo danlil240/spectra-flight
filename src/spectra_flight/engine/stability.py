@@ -1335,3 +1335,144 @@ def lqr_gain(
     eigs_cl = np.linalg.eigvals(a_cl)
     is_stable = bool(np.all(np.real(eigs_cl) < -1e-9))
     return LQRResult(K=k_mat, P=p_mat, closed_loop_eigs=eigs_cl, is_stable=is_stable)
+
+
+# --- high-level model stability analysis & serialization (CLI / MATLAB / GUI) ----------------
+
+
+@dataclass(frozen=True)
+class StabilityAnalysis:
+    """Complete trim, reduced linearization, modal analysis, and controllability bundle."""
+
+    vehicle: str
+    vehicle_type: str
+    trim: TrimResult
+    linear: LinearizedSystem
+    modes: ModalReport
+    controllability: ControllabilityResult
+
+
+def _finite_or_none(val: float) -> float | None:
+    return float(val) if math.isfinite(val) else None
+
+
+def analyze_model_stability(
+    model,
+    *,
+    airspeed: float | None = None,
+    flight_path_angle_rad: float = 0.0,
+    turn_rate_rad_s: float = 0.0,
+    heading_rad: float = 0.0,
+    wind_ned: np.ndarray | None = None,
+    rho: float = RHO_SEA_LEVEL,
+    v_ratio: float = 1.0,
+    tilt_hint: float | None = None,
+    mass_kg: float | None = None,
+    require_lateral: bool = False,
+    strict_trim: bool = False,
+) -> StabilityAnalysis:
+    """Run trim, 3-parameter attitude-error linearization, modal analysis, and controllability
+    on a ``ModelFile``."""
+    from .dynamics import dynamics_from_model
+
+    dyn = dynamics_from_model(model, mass_kg=mass_kg)
+    if airspeed is None:
+        if isinstance(dyn, FixedWingDynamics):
+            v_trim = model.geometry.get("airspd_trim_m_s")
+            airspeed = float(v_trim) if v_trim is not None else 16.0
+        else:
+            airspeed = 0.0
+
+    trim = solve_trim(
+        dyn,
+        airspeed=float(airspeed),
+        flight_path_angle_rad=float(flight_path_angle_rad),
+        turn_rate_rad_s=float(turn_rate_rad_s),
+        heading_rad=float(heading_rad),
+        wind_ned=wind_ned,
+        rho=float(rho),
+        v_ratio=float(v_ratio),
+        tilt_hint=tilt_hint,
+        strict=strict_trim,
+    )
+    lin = linearize_reduced(
+        dyn,
+        trim.x,
+        trim.u,
+        wind_ned=wind_ned,
+        rho=float(rho),
+        v_ratio=float(v_ratio),
+    )
+    modes = analyze_modes(lin, dyn=dyn, require_lateral=require_lateral)
+    ctrl = check_controllability(lin.A_core, lin.B_core)
+    return StabilityAnalysis(
+        vehicle=str(model.vehicle),
+        vehicle_type=str(model.type),
+        trim=trim,
+        linear=lin,
+        modes=modes,
+        controllability=ctrl,
+    )
+
+
+def stability_to_dict(analysis: StabilityAnalysis) -> dict:
+    """Convert a ``StabilityAnalysis`` into a JSON-serializable dictionary."""
+    t = analysis.trim
+    lin = analysis.linear
+    mr = analysis.modes
+    ctrl = analysis.controllability
+    return {
+        "format": "spectra-flight-stability",
+        "version": 1,
+        "vehicle": analysis.vehicle,
+        "type": analysis.vehicle_type,
+        "regime": t.regime,
+        "converged": bool(t.converged),
+        "residual_norm": float(t.residual_norm),
+        "trim": {
+            "airspeed_m_s": float(t.airspeed_m_s),
+            "flight_path_angle_rad": float(t.flight_path_angle_rad),
+            "turn_rate_rad_s": float(t.turn_rate_rad_s),
+            "phi_rad": float(t.phi_rad),
+            "theta_rad": float(t.theta_rad),
+            "psi_rad": float(t.psi_rad),
+            "x_trim": [float(v) for v in t.x],
+            "u_trim": [float(v) for v in t.u],
+        },
+        "linear": {
+            "state_names": list(lin.state_names),
+            "input_names": list(lin.input_names),
+            "A": [[float(v) for v in row] for row in lin.A],
+            "B": [[float(v) for v in row] for row in lin.B],
+            "A_body": [[float(v) for v in row] for row in lin.A_body],
+            "B_body": [[float(v) for v in row] for row in lin.B_body],
+            "A_core": [[float(v) for v in row] for row in lin.A_core],
+            "B_core": [[float(v) for v in row] for row in lin.B_core],
+        },
+        "modes": [
+            {
+                "kind": m.kind,
+                "real": float(m.eigval.real),
+                "imag": float(m.eigval.imag),
+                "omega_n_rad_s": float(m.omega_n),
+                "zeta": float(m.zeta),
+                "freq_hz": float(m.freq_hz),
+                "time_constant_s": _finite_or_none(m.time_constant_s),
+                "period_s": _finite_or_none(m.period_s),
+                "is_oscillatory": bool(m.is_oscillatory),
+                "is_stable": bool(m.is_stable),
+                "participation": {k: float(v) for k, v in m.participation.items()},
+            }
+            for m in mr.modes
+        ],
+        "lateral_observability_ok": bool(mr.lateral_observability_ok),
+        "dominant_stability": bool(mr.dominant_stability),
+        "warnings": list(mr.warnings),
+        "controllability": {
+            "rank": int(ctrl.rank),
+            "state_dim": int(ctrl.state_dim),
+            "is_controllable": bool(ctrl.is_controllable),
+            "pbh_min_singular_value": float(ctrl.pbh_min_singular_value),
+            "kalman_min_singular_value": float(ctrl.kalman_min_singular_value),
+        },
+    }

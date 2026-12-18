@@ -177,6 +177,8 @@ def test_multicopter_matlab_export_files_math_and_manifest(tmp_path: Path):
     assert "p.drag.mcoef = 0.18;" in params_m
     assert "p.drag.mu_z = 0.3;" in params_m
     assert "p.voltage = struct('exponent', 1.1);" in params_m
+    assert "p.linear.A = [" in params_m and "p.linear.B = [" in params_m
+    assert "p.linear.A_body = [" in params_m and "p.linear.B_body = [" in params_m
     assert "-p.rotors.y;" in params_m and "p.rotors.x;" in params_m
 
     assert "%#codegen" in dyn_m
@@ -258,6 +260,8 @@ def test_fixed_wing_matlab_export(tmp_path: Path):
     assert "p.aero.cl_alpha = 4.8;" in params_m
     assert "p.aero.pitch_alpha = -0.08;" in params_m
     assert "p.trim.airspeed_m_s = 17.5;" in params_m
+    assert "p.linear.A = [" in params_m and "p.linear.B = [" in params_m
+    assert "p.linear.regime = 'cruise';" in params_m
     assert "%#codegen" in dyn_m
     assert "(%d states, %d inputs)\\n', mdl, 13, 4" in sim_m
 
@@ -319,6 +323,7 @@ def test_vtol_matlab_export_all_subtypes(monkeypatch, tmp_path: Path, vtol_type:
     assert tau == pytest.approx([-0.02, 0.04, -0.03])
 
     assert f"p.vtol_type = '{vtol_type}';" in params_m
+    assert "p.linear.hover.A = [" in params_m and "p.linear.cruise.A = [" in params_m
     if vtol_type == "tailsitter":
         assert "p.rot_mc_to_fw = [0, 0, -1; 0, 1, 0; 1, 0, 0];" in params_m
         # Verify tailsitter inertia swap between hover p.I and cruise p.cruise.I

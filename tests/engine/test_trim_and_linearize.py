@@ -390,3 +390,59 @@ def test_turning_trim_in_a_constant_wind_is_the_air_relative_turn(wind):
     assert windy.phi_rad == pytest.approx(still.phi_rad, abs=1e-4)
     assert windy.theta_rad == pytest.approx(still.theta_rad, abs=1e-4)
     assert np.allclose(windy.u, still.u, atol=1e-4), (windy.u, still.u)
+
+
+def test_stability_cli_multicopter_and_fixed_wing(tmp_path, capsys):
+    """M3.4: `spectra-flight stability` solves trim, linearizes (A, B), reports modes, and
+    respects --require-lateral and --out/--json."""
+    import json
+
+    from spectra_flight import cli
+    from spectra_flight.engine.model_file import write_model_file
+    from tests.engine.test_export_matlab import _fw_model
+    from tests.engine.test_export_physical import _ident
+
+    mc_path = tmp_path / "quad.model.yaml"
+    write_model_file(_mc_model(), mc_path)
+    out_json = tmp_path / "quad.stability.json"
+    rc = cli.main(["stability", str(mc_path), "--out", str(out_json)])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "regime: hover" in out_text
+    assert "Wrote stability JSON" in out_text
+    payload = json.loads(out_json.read_text(encoding="utf-8"))
+    assert payload["format"] == "spectra-flight-stability"
+    assert payload["converged"] is True
+    assert len(payload["linear"]["A"]) == len(payload["linear"]["state_names"])
+    assert len(payload["modes"]) > 0
+
+    # Fixed-wing without sideslip derivatives refuses --require-lateral
+    fw_base = _fw_model()
+    fw_path = tmp_path / "fw_nolat.model.yaml"
+    write_model_file(fw_base, fw_path)
+    rc_fail = cli.main(["stability", str(fw_path), "--require-lateral"])
+    assert rc_fail != 0
+    assert "sideslip" in capsys.readouterr().err.lower()
+
+    # With sideslip derivatives populated, --require-lateral --json succeeds in a windy turn
+    co = dict(fw_base.coefficients)
+    co.update({
+        "cy_beta": _ident(-0.45),
+        "cl_beta": _ident(-0.09),
+        "cn_beta": _ident(0.14),
+    })
+    fw_lat = replace(fw_base, coefficients=co)
+    fw_lat_path = tmp_path / "fw_lat.model.yaml"
+    write_model_file(fw_lat, fw_lat_path)
+    rc_ok = cli.main([
+        "stability", str(fw_lat_path), "--airspeed", "18",
+        "--turn-rate-deg-s", "10", "--wind", "4,-2,0",
+        "--require-lateral", "--json",
+    ])
+    assert rc_ok == 0
+    fw_payload = json.loads(capsys.readouterr().out)
+    assert fw_payload["converged"] is True
+    assert fw_payload["lateral_observability_ok"] is True
+    kinds = {m["kind"] for m in fw_payload["modes"]}
+    assert "short_period" in kinds
+    assert "dutch_roll" in kinds
