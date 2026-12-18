@@ -112,9 +112,10 @@ def test_octave_fixed_wing_matches_dynamics_engine():
 
 
 @pytest.mark.parametrize("vtol_type", ("standard", "tiltrotor", "tailsitter"))
-def test_octave_vtol_matches_dynamics_engine(vtol_type: str):
+@pytest.mark.parametrize("vtol_mode", ("blended", "component"))
+def test_octave_vtol_matches_dynamics_engine(vtol_type: str, vtol_mode: str):
     rep = check_octave_consistency(
-        _rich_vtol_model(vtol_type), n_samples=200, seed=13, rtol=1e-9, vtol_mode="blended"
+        _rich_vtol_model(vtol_type), n_samples=200, seed=13, rtol=1e-9, vtol_mode=vtol_mode
     )
     assert rep.ok, rep.details
 

@@ -377,3 +377,49 @@ def test_cli_export_to_matlab_and_list(tmp_path: Path, capsys):
     assert (out_dir / "cli_quad_params.m").exists()
     assert (out_dir / "build_cli_quad_simulink.m").exists()
     assert (out_dir / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("vtol_type", ("standard", "tiltrotor", "tailsitter"))
+def test_vtol_component_matlab_export_option(monkeypatch, tmp_path: Path, vtol_type: str):
+    """M8.4: `--vtol-model component` exports continuous slipstream/strip VTOL MATLAB dynamics
+    while keeping `blended` as an option."""
+    k = VTOL_MODEL_KNOBS
+    vd = VehicleData(
+        vehicle=f"comp_{vtol_type}",
+        type="vtol",
+        mass_kg=k["mass_kg"],
+        mass_source="file",
+        torque_to_thrust_m=k["torque_to_thrust"],
+        wing_area_m2=k["wing_area_m2"],
+        wing_span_m=k["wing_span_m"],
+        inertia_xx_kg_m2=k["inertia_xx"],
+        inertia_yy_kg_m2=k["inertia_yy"],
+        inertia_zz_kg_m2=k["inertia_zz"],
+        source="vtol.yaml",
+    )
+    p_ulg = tmp_path / f"{vtol_type}.ulg"
+    p_ulg.write_bytes(f"vtol-comp-{vtol_type}".encode())
+    log = vtol_model_log(vtol_type=vtol_type, seed=62)
+    monkeypatch.setattr(pipeline, "load_ulog", lambda path, topics=None: log)
+    model, _ = build_model([p_ulg], vd)
+    model_path = tmp_path / f"{vtol_type}.model.yaml"
+    write_model_file(model, model_path)
+
+    out_dir = tmp_path / f"comp_{vtol_type}"
+    rc = cli.main([
+        "export", str(model_path), "--to", "matlab",
+        "--vtol-model", "component", "--out", str(out_dir),
+    ])
+    assert rc == 0
+    prefix = f"comp_{vtol_type}"
+    params_m = (out_dir / f"{prefix}_params.m").read_text(encoding="utf-8")
+    dyn_m = (out_dir / f"{prefix}_dynamics.m").read_text(encoding="utf-8")
+    _assert_matlab_balanced(params_m)
+    _assert_matlab_balanced(dyn_m)
+    assert "p.vtol_model = 'component';" in params_m
+    assert "p.component = struct(" in params_m
+    assert "local_induced_velocity" in dyn_m and "local_strip_aero" in dyn_m
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    dropped_whats = {n["what"] for n in manifest["dropped"]}
+    assert "transition aerodynamics" not in dropped_whats
+    assert "transition geometry parameters" in dropped_whats

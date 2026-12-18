@@ -63,6 +63,7 @@ class ExportOptions:
     mass_kg: float | None = None
     thr_mdl_fac: float | None = None  # the vehicle's flown THR_MDL_FAC, when given
     name: str | None = None  # the exported vehicle's name; default the model's
+    vtol_model: str = "blended"  # "blended" (scalar blend) or "component" (strip + slipstream)
 
 
 @dataclass(frozen=True)

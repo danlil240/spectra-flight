@@ -1366,7 +1366,9 @@ def check_octave_consistency(
         raise FileNotFoundError("GNU Octave executable ('octave' or 'octave-cli') not found")
 
     dyn = dynamics_from_model(model, mass_kg=mass_kg)
-    exp = matlab.export(model, ExportOptions(mass_kg=mass_kg, name="oct_check"))
+    exp = matlab.export(
+        model, ExportOptions(mass_kg=mass_kg, name="oct_check", vtol_model=vtol_mode)
+    )
     xs, us, winds, rhos = _random_test_cases(dyn, n_samples, seed)
 
     with tempfile.TemporaryDirectory(prefix="spectra_octave_") as tmp:

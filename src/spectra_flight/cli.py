@@ -418,6 +418,13 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--thr-mdl-fac", type=float, metavar="F",
                         help="the vehicle's flown THR_MDL_FAC; default: the model's flights'")
     export.add_argument("--name", help="the exported vehicle's name; default: the model's")
+    export.add_argument(
+        "--vtol-model",
+        choices=("blended", "component"),
+        default="blended",
+        help="VTOL MATLAB dynamics model: blended (scalar hover/cruise blend, default) or "
+        "component (continuous rotor slipstream + post-stall wing/tail strips)",
+    )
     export.add_argument("--list", action="store_true", help="print the registered targets")
     export.add_argument("--quiet", action="store_true", help="print only the folder written")
     replay = sub.add_parser(
@@ -926,7 +933,9 @@ def _export(args: argparse.Namespace) -> int:
         return EXIT_USAGE
     try:
         model = read_model_file(args.model)
-        options = ExportOptions(args.mass_kg, args.thr_mdl_fac, args.name)
+        options = ExportOptions(
+            args.mass_kg, args.thr_mdl_fac, args.name, vtol_model=args.vtol_model
+        )
         result = write_export(model, args.model, args.to, options, args.out)
         _, validation_line = validation_block(args.model, file_sha256(args.model))
     except (OSError, ModelFileError, ExportError) as exc:
