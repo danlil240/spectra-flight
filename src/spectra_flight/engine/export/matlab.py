@@ -48,7 +48,7 @@ def _mnum(value: float | None, *, default: float = 0.0) -> str:
         return "Inf" if v > 0 else "-Inf"
     if not math.isfinite(v):
         return "0.0"
-    return f"{v:.8g}"
+    return f"{v:.15g}"
 
 
 def _mstr(text: str) -> str:
@@ -598,14 +598,18 @@ def _export_fw(model: ModelFile, options: ExportOptions) -> Export:
             "lift model is linear C_L = C_L0 + C_L_alpha * alpha without post-stall separation",
         ),
         Note(
-            "lateral side force",
-            "aerodynamic side-force derivative C_Y(beta) is not identified and set to zero",
-        ),
-        Note(
             "servo lag",
             "control surface actuator lag and rate limits are not modelled in the reference block",
         ),
     ]
+    if abs(phys.cy_beta) <= 0.0:
+        dropped.insert(
+            1,
+            Note(
+                "lateral side force",
+                "aerodynamic side-force derivative C_Y(beta) is not identified and set to zero",
+            ),
+        )
     trim_init = (
         "V0 = p.trim.airspeed_m_s;\n"
         "a0 = p.trim.alpha_rad;\n"
@@ -653,6 +657,8 @@ def _vtol_params_m(name: str, vp: VTOLPhysical, c_volt: float) -> str:
     ky = 0.0 if h.bcoef[1] is None else 1.0 / h.bcoef[1]
     mcoef = 0.0 if h.mcoef is None else h.mcoef
     mu_z = 0.0 if h.mu_z is None else h.mu_z
+    lag_up = h.lag_up_s if h.lag_up_s is not None else h.lag_s
+    lag_dn = h.lag_down_s if h.lag_down_s is not None else h.lag_s
     u_hover = _hover_esc_command(h.t_max_n, h.a, h.mass_kg, n)
     pitch_alpha = 0.0 if c.pitch_alpha is None else c.pitch_alpha
     rot_str = (
@@ -689,6 +695,8 @@ p.hover.t_max = {_mnum(h.t_max_n)};
 p.hover.a = {_mnum(h.a)};
 p.hover.kappa = {_mnum(h.kappa_m)};
 p.hover.lag_s = {_mnum(h.lag_s)};
+p.hover.tau_m_up = {_mnum(lag_up)};
+p.hover.tau_m_down = {_mnum(lag_dn)};
 p.hover.u_hover = {_mnum(u_hover)};
 p.hover.rotors = struct('x', {_mrow(xs)}, 'y', {_mrow(ys)}, 'spin', {_mrow(spins)});
 p.hover.mixer = [
@@ -698,6 +706,7 @@ p.hover.mixer = [
     p.hover.kappa * p.hover.rotors.spin
 ];
 p.hover.damping = {_mrow(h.damping)};
+p.hover.speed_moment = {_mrow(h.speed_moment)};
 p.hover.drag = struct('bcoef_x', {_mnum(bx)}, 'bcoef_y', {_mnum(by)}, ...
     'k_x', {_mnum(kx)}, 'k_y', {_mnum(ky)}, 'mcoef', {_mnum(mcoef)}, 'mu_z', {_mnum(mu_z)});
 p.hover.voltage_exponent = {_mnum(c_volt)};
@@ -773,19 +782,20 @@ blend = min(max(u({n_rotors + 5}), 0.0), 1.0);
 
 % --- Hover (MC) lift rotors & drag ---
 u_eff = min(max(u_mot(:), 0.0), 1.0);
-if p.hover.lag_s > 1e-6
-    u_mot_dot = (u_lift_cmd(:) - u_eff) / p.hover.lag_s;
-else
-    u_mot_dot = zeros({n_rotors}, 1);
-    u_eff = u_lift_cmd(:);
-end
+tau_vec = p.hover.tau_m_down * ones(size(u_lift_cmd));
+tau_vec(u_lift_cmd > u_eff) = p.hover.tau_m_up;
+u_mot_dot = zeros({n_rotors}, 1);
+active_lag = tau_vec > 1e-6;
+u_mot_dot(active_lag) = (u_lift_cmd(active_lag) - u_eff(active_lag)) ./ tau_vec(active_lag);
+u_eff(~active_lag) = u_lift_cmd(~active_lag);
 f_r = (1.0 - p.hover.a) * u_eff + p.hover.a * (u_eff .^ 2);
 wrench = p.hover.mixer * (p.hover.t_max * f_r);
 F_hover = [0.0; 0.0; -wrench(1)];
-tau_hover = wrench(2:4) - (1.0 - blend) * (p.hover.damping(:) .* omega);
 
 v_air_mc = R.' * (vel_ned - wind_ned(:));
 ux = v_air_mc(1); uy = v_air_mc(2); uz = v_air_mc(3);
+tau_speed_mc = [p.hover.speed_moment(1) * uy; p.hover.speed_moment(2) * ux; 0.0];
+tau_hover = wrench(2:4) + (1.0 - blend) * (tau_speed_mc - p.hover.damping(:) .* omega);
 v_norm = sqrt(ux*ux + uy*uy + uz*uz);
 v_xy = sqrt(ux*ux + uy*uy);
 if v_xy > 1e-6

@@ -12,6 +12,7 @@ from spectra_flight.engine.analyzers.model.grade import (
     NEGATIVE_DAMPING,
     NEGATIVE_DRAG,
     NEGATIVE_EFFECTIVENESS,
+    THRUST_CURVE_HELD_REASON,
     WHAT_TO_FLY,
     CoefficientGrade,
     excitation,
@@ -131,6 +132,10 @@ def test_c_is_graded_on_its_absolute_half_width(default_fit):
 def test_held_nan_and_notes(default_fit):
     held = _with(default_fit, held={"a": "held at the autopilot's value"})
     assert grade_fit(held)["a"] == CoefficientGrade("none", "held at the autopilot's value")
+    # M4.0d: when thrust curve a is held (not fitted), thrust_per_kg cannot grade better than C
+    t_held = grade_fit(held)["thrust_per_kg"]
+    assert t_held.grade == "C"
+    assert THRUST_CURVE_HELD_REASON in (t_held.reason or "")
     nan = _with(default_fit, values={**default_fit.values, "mu_z": math.nan})
     assert grade_fit(nan)["mu_z"].grade == "none"
     noted = _with(default_fit, notes={"eff_y": "widened to the bound"})

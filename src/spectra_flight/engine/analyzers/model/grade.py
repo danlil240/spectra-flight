@@ -26,6 +26,9 @@ GRADE_C_MIN_R2_ROTATIONAL = 0.15
 ABSOLUTE = ("a", "c")
 
 LAG_SPLIT_REASON = "the flight fixes the total, not the split; sharp doublets would"
+THRUST_CURVE_HELD_REASON = (
+    "the thrust curve a is held (not fitted); thrust_per_kg depends on the assumed curve"
+)
 NO_INTERVALS = "no intervals (bootstrap off)"
 NEGATIVE_DAMPING = "negative damping is not physical"
 NEGATIVE_DRAG = "a negative body z drag is not physical"
@@ -146,7 +149,12 @@ def grade_fit(fit: ModelFit) -> dict[str, CoefficientGrade]:
             out[key] = (_grade_one(fit, "lag_total") if fit.lag_split
                         else CoefficientGrade("none", LAG_SPLIT_REASON))
         else:
-            out[key] = _grade_one(fit, key)
+            g = _grade_one(fit, key)
+            if key == "thrust_per_kg" and "a" in fit.held and g.grade in ("A", "B", "C"):
+                reason = (f"{g.reason}; {THRUST_CURVE_HELD_REASON}"
+                          if g.reason else THRUST_CURVE_HELD_REASON)
+                g = CoefficientGrade("C", reason)
+            out[key] = g
     return out
 
 

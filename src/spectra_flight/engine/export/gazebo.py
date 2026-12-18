@@ -520,20 +520,50 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
     )
     _check_inertia(base_inertia)
 
-    # AdvancedLiftDrag parameters matching identified parabolic drag polar & lift curve exactly
+    # AdvancedLiftDrag parameters matching identified parabolic drag polar, lift curve, and
+    # static pitch/yaw stiffness (M_alpha via horizontal tail CLa, N_beta via vertical tail CLa)
+    # while keeping total aircraft lift slope (S_w * CLa_w + S_ht * CLa_ht = S * CLa) exact.
     half_area = put("wing half_area", 0.5 * p.wing_area_m2, "m^2", "wing_area_m2")
     cl0 = put("wing CL0", p.cl_0, "", "cl_0")
-    cla = put("wing CLa", p.cl_alpha, "1/rad", "cl_alpha")
     cd0 = put("wing CD0", p.cd0, "", "cd0")
     oswald_e = max(0.1, min(1.5, 1.0 / (math.pi * p.aspect_ratio * p.induced_k)))
     eff = put("wing eff", oswald_e, "", "induced_k", "wing_area_m2", "wing_span_m")
 
+    htail_area = 0.20 * p.wing_area_m2
+    vtail_area = 0.12 * p.wing_area_m2
+    max_tail_cla = 6.0
+
+    # Horizontal tail lift slope from identified static pitch stability (qbar*Iyy*pitch_alpha):
+    # lift L_ht = qbar * S_ht * CLa_ht * alpha at cp=(-tail_arm, 0, 0) yields pitch accel
+    # qdot = -(qbar * S_ht * tail_arm * CLa_ht / Iyy) * alpha =>
+    # CLa_ht = -pitch_alpha * Iyy / (S_ht * tail_arm)
+    htail_cla = 0.0
+    htail_clamped = False
+    if p.pitch_alpha is not None and p.pitch_alpha < 0.0:
+        htail_cla_target = (-p.pitch_alpha * p.inertia[1]) / (htail_area * tail_arm)
+        max_for_wing = max(0.0, 0.75 * p.cl_alpha * (p.wing_area_m2 / htail_area))
+        htail_cla_cap = min(max_tail_cla, max_for_wing)
+        htail_cla = min(htail_cla_target, htail_cla_cap)
+        htail_clamped = htail_cla < htail_cla_target * (1.0 - 1e-6)
+        htail_cla = put("horizontal_tail CLa", htail_cla, "1/rad", "pitch_alpha", "inertia_yy")
+
+    wing_cla_val = p.cl_alpha - (htail_area / p.wing_area_m2) * htail_cla
+    cla = put("wing CLa", wing_cla_val, "1/rad", "cl_alpha")
+
+    # Vertical tail lift slope from weathercock stiffness N_beta = qbar * S * b * cn_beta:
+    # side force at cp=(-tail_arm, 0, 0.08) with upward=(0,1,0) yields +yaw restoring torque
+    # N = qbar * S_vt * tail_arm * CLa_vt * beta => CLa_vt = S * b * cn_beta / (S_vt * tail_arm)
+    vtail_cla = 0.0
+    vtail_clamped = False
+    if p.cn_beta > 0.0:
+        vtail_cla_target = (p.wing_area_m2 * p.wing_span_m * p.cn_beta) / (vtail_area * tail_arm)
+        vtail_cla = min(vtail_cla_target, max_tail_cla)
+        vtail_clamped = vtail_cla < vtail_cla_target * (1.0 - 1e-6)
+        vtail_cla = put("vertical_tail CLa", vtail_cla, "1/rad", "cn_beta")
+
     # Control-joint rad-to-CL calibrated with identified polarity:
     # - PX4 CA_SV_CS0_TYPE=1 (left aileron) & CA_SV_CS1_TYPE=2 (right aileron) deflect oppositely,
     #   so identical rad_to_cl sign on left/right wings generates pure roll torque with zero heave.
-    # - Horizontal/vertical tail use CL0=0, CLa=0 so total aircraft lift/drag equals the wing's.
-    htail_area = 0.20 * p.wing_area_m2
-    vtail_area = 0.12 * p.wing_area_m2
     ail_sign = 1.0 if p.cl_da >= 0.0 else -1.0
     ele_sign = 1.0 if p.cm_de >= 0.0 else -1.0
     rud_sign = 1.0 if p.cn_dr >= 0.0 else -1.0
@@ -596,11 +626,29 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
         else "Gazebo AdvancedLiftDrag has no explicit rotational damping parameters; "
         "model determined none",
     ))
-    if p.pitch_alpha is not None:
+    if p.pitch_alpha is None:
         dropped.append(Note(
             "static pitch stability M_alpha",
-            f"identified pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) is represented only "
-            "approximately via wing/tail geometry in AdvancedLiftDrag",
+            "pitch_alpha was not determined, so horizontal_tail CLa is set to 0 "
+            "(no aerodynamic pitch stiffness)",
+        ))
+    elif p.pitch_alpha >= 0.0:
+        dropped.append(Note(
+            "static pitch stability M_alpha",
+            f"non-negative pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) is not modelled "
+            "by tail geometry; horizontal_tail CLa is set to 0",
+        ))
+    elif htail_clamped:
+        dropped.append(Note(
+            "static pitch stability M_alpha",
+            f"identified pitch_alpha {p.pitch_alpha:.4g} rad/s^2/(Pa*rad) exceeds tail geometry "
+            f"cap; horizontal_tail CLa clamped to {htail_cla:.3g} 1/rad",
+        ))
+    if vtail_clamped:
+        dropped.append(Note(
+            "weathercock yaw stability N_beta",
+            f"identified cn_beta {p.cn_beta:.4g} exceeds vertical tail cap; "
+            f"vertical_tail CLa clamped to {vtail_cla:.3g} 1/rad",
         ))
     ext_active = [
         f"{name}={val:.4g}"
@@ -608,7 +656,8 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
             ("cl_q", p.cl_q), ("cl_de", p.cl_de), ("cd_beta", p.cd_beta), ("cm_0", p.cm_0),
             ("cy_beta", p.cy_beta), ("cy_p", p.cy_p), ("cy_r", p.cy_r), ("cy_dr", p.cy_dr),
             ("cl_beta", p.cl_beta), ("cl_r", p.cl_r), ("cl_dr", p.cl_dr),
-            ("cn_beta", p.cn_beta), ("cn_p", p.cn_p), ("cn_da", p.cn_da),
+            *([] if p.cn_beta > 0.0 and not vtail_clamped else [("cn_beta", p.cn_beta)]),
+            ("cn_p", p.cn_p), ("cn_da", p.cn_da),
         )
         if abs(val) > 0.0
     ]
@@ -624,8 +673,8 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
 
     name = model_name(options, model)
     sdf = _fw_sdf(name, p, sub_mass, sub_j, base_mass, base_inertia, half_area, cl0, cla, cd0,
-                  eff, htail_area, vtail_area, tail_arm, fuse_len, wing_cp_y, ail_rad_to_cl,
-                  ele_rad_to_cl, rud_rad_to_cl, k_motor)
+                  eff, htail_area, vtail_area, htail_cla, vtail_cla, tail_arm, fuse_len,
+                  wing_cp_y, ail_rad_to_cl, ele_rad_to_cl, rud_rad_to_cl, k_motor)
     config = _fw_config(name, model.vehicle)
     lines = [
         f"# {TARGET_VERSION} fixed-wing parameters of {name}, exported by spectra-flight",
@@ -643,9 +692,9 @@ def _export_fixed_wing(model: ModelFile, options: ExportOptions) -> Export:
 def _fw_sdf(
     name: str, p: FWPhysical, sub_mass: float, sub_j: float, base_mass: float,
     base_inertia: tuple[float, ...], half_area: float, cl0: float, cla: float, cd0: float,
-    eff: float, htail_area: float, vtail_area: float, tail_arm: float, fuse_len: float,
-    wing_cp_y: float, ail_rad_to_cl: float, ele_rad_to_cl: float, rud_rad_to_cl: float,
-    k_motor: float,
+    eff: float, htail_area: float, vtail_area: float, htail_cla: float, vtail_cla: float,
+    tail_arm: float, fuse_len: float, wing_cp_y: float, ail_rad_to_cl: float,
+    ele_rad_to_cl: float, rud_rad_to_cl: float, k_motor: float,
 ) -> str:
     f = _fmt
     out = [
@@ -729,17 +778,17 @@ def _fw_sdf(
         "    </joint>",
     ]
 
-    # AdvancedLiftDrag surfaces: full parabolic polar (CD0 + CL^2/(pi*eff*AR)) on left/right
-    # wings; pure control surfaces (CL0=0, CLa=0, CD0=0) on horizontal/vertical tails so total
-    # aircraft lift/drag matches the identified polar without double-counting.
+    # AdvancedLiftDrag surfaces: parabolic polar on left/right wings; horizontal/vertical tails
+    # carry htail_cla (for M_alpha) and vtail_cla (for N_beta) while wing CLa is reduced by
+    # (S_ht / S) * htail_cla so total aircraft lift slope matches the identified polar exactly.
     lift_drag_specs = (
         ("left_wing", half_area, cl0, cla, cd0, p.aspect_ratio, eff, f"0 {f(wing_cp_y)} 0",
          "0 0 1", "left_aileron_joint", ail_rad_to_cl),
         ("right_wing", half_area, cl0, cla, cd0, p.aspect_ratio, eff, f"0 {f(-wing_cp_y)} 0",
          "0 0 1", "right_aileron_joint", ail_rad_to_cl),
-        ("horizontal_tail", htail_area, 0.0, 0.0, 0.0, 4.0, 0.8, f"{f(-tail_arm)} 0 0",
+        ("horizontal_tail", htail_area, 0.0, htail_cla, 0.0, 4.0, 0.8, f"{f(-tail_arm)} 0 0",
          "0 0 1", "elevator_joint", ele_rad_to_cl),
-        ("vertical_tail", vtail_area, 0.0, 0.0, 0.0, 3.0, 0.8, f"{f(-tail_arm)} 0 0.08",
+        ("vertical_tail", vtail_area, 0.0, vtail_cla, 0.0, 3.0, 0.8, f"{f(-tail_arm)} 0 0.08",
          "0 1 0", "rudder_joint", rud_rad_to_cl),
     )
     for (

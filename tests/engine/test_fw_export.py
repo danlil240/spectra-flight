@@ -63,10 +63,21 @@ def test_fw_gazebo_export_valid_sdf_and_manifest(monkeypatch, tmp_path):
         pl for pl in plugins if pl.attrib.get("filename") == "gz-sim-advanced-lift-drag-system"
     ]
     assert len(lift_drag) == 4  # left wing, right wing, htail, vtail
-    left_wing, right_wing = lift_drag[0], lift_drag[1]
+    left_wing, right_wing, htail, vtail = lift_drag
     assert float(left_wing.findtext("area")) == pytest.approx(0.20, rel=0.01)
     assert float(left_wing.findtext("CD0")) == pytest.approx(FW_MODEL_KNOBS["cd0"], rel=0.15)
-    assert float(left_wing.findtext("CLa")) == pytest.approx(FW_MODEL_KNOBS["cl_alpha"], rel=0.12)
+    wing_cla = float(left_wing.findtext("CLa"))
+    htail_cla = float(htail.findtext("CLa"))
+    htail_area = float(htail.findtext("area"))
+    wing_area = 2.0 * float(left_wing.findtext("area"))
+    # M1.5: horizontal tail provides identified static pitch stiffness M_alpha while preserving
+    # exact total aircraft lift slope (S_wing * CLa_wing + S_ht * CLa_ht = S * CLa_total).
+    assert htail_cla > 0.0
+    total_cla = (wing_area * wing_cla + htail_area * htail_cla) / wing_area
+    assert total_cla == pytest.approx(FW_MODEL_KNOBS["cl_alpha"], rel=0.12)
+    tail_arm = abs(float(htail.findtext("cp").split()[0]))
+    pitch_alpha_sdf = -(htail_area * tail_arm * htail_cla) / FW_MODEL_KNOBS["inertia_yy"]
+    assert pitch_alpha_sdf == pytest.approx(FW_MODEL_KNOBS["pitch_alpha"], rel=0.20)
     assert float(left_wing.findtext("eff")) == pytest.approx(FW_MODEL_KNOBS["oswald_e"], rel=0.15)
     # Left and right ailerons share control_joint_rad_to_cl sign (PX4 drives CS0/CS1 oppositely)
     assert float(left_wing.findtext("control_joint_rad_to_cl")) == pytest.approx(
@@ -142,3 +153,36 @@ def test_fw_export_refuses_missing_required_effectiveness(monkeypatch, tmp_path)
     for target in ("gazebo", "sih"):
         with pytest.raises(ExportError, match="roll_ctrl_eff"):
             write_export(bad_model, model_path, target, ExportOptions(), tmp_path / f"bad_{target}")
+
+
+def test_fw_gazebo_export_vtail_weathercock_and_missing_pitch_alpha(monkeypatch, tmp_path):
+    """M1.5: vertical tail CLa matches identified cn_beta; missing pitch_alpha sets htail CLa=0
+    and records an honest dropped note."""
+    model, model_path = _build_fw_model(monkeypatch, tmp_path, _fw_vehicle())
+    co = dict(model.coefficients)
+    co["cn_beta"] = Coefficient(0.12, "", "B", "identified", (0.10, 0.14))
+    co["pitch_alpha"] = Coefficient(None, "rad/s^2/(Pa rad)", "none", "not_determined")
+    mod = dataclasses.replace(model, coefficients=co)
+    out_dir = tmp_path / "out_vtail"
+    write_export(mod, model_path, "gazebo", ExportOptions(), out_dir)
+
+    root = ET.fromstring((out_dir / "model" / "skywalker_x8" / "model.sdf").read_text("utf-8"))
+    lift_drag = [
+        pl for pl in root.findall(".//plugin")
+        if pl.attrib.get("filename") == "gz-sim-advanced-lift-drag-system"
+    ]
+    _lw, _rw, htail, vtail = lift_drag
+    assert float(htail.findtext("CLa")) == 0.0
+    vtail_cla = float(vtail.findtext("CLa"))
+    vtail_area = float(vtail.findtext("area"))
+    tail_arm = abs(float(vtail.findtext("cp").split()[0]))
+    cn_beta_sdf = (vtail_area * tail_arm * vtail_cla) / (
+        FW_MODEL_KNOBS["wing_area_m2"] * FW_MODEL_KNOBS["wing_span_m"]
+    )
+    assert cn_beta_sdf == pytest.approx(0.12, rel=1e-4)
+
+    manifest = json.loads((out_dir / "manifest.json").read_text("utf-8"))
+    dropped_map = {n["what"]: n["text"] for n in manifest["dropped"]}
+    assert "static pitch stability M_alpha" in dropped_map
+    assert "CLa is set to 0" in dropped_map["static pitch stability M_alpha"]
+    assert "cn_beta" not in dropped_map.get("extended lateral/cross derivatives", "")

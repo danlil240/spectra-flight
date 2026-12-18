@@ -35,6 +35,8 @@ jobs:
             --suites synthetic \
             --seeds "$SEEDS" \
             --bootstrap "$BOOT" \
+            --baseline benchmarks/baseline.json \
+            --fail-on-regression \
             --out benchmark-result.json \
             --markdown benchmark-summary.md
           cat benchmark-summary.md >> "$GITHUB_STEP_SUMMARY"

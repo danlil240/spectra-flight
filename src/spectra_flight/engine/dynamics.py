@@ -17,8 +17,12 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -1014,6 +1018,96 @@ class VTOLDynamics:
         xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
         return xdot, accel_body, omega_dot
 
+    def blended_derivatives(
+        self,
+        x: np.ndarray,
+        u: np.ndarray,
+        wind_ned: np.ndarray | None = None,
+        rho: float = RHO_SEA_LEVEL,
+        v_ratio: float = 1.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Blended hover/cruise 6-DOF VTOL dynamics matching the scalar-blend MATLAB export.
+
+        Input: ``u = [u_lift (n_rotors), da, de, dr, throttle_pusher, blend in [0, 1]]``.
+        """
+        n_r = self.hover.n_rotors
+        u_arr = np.asarray(u, dtype=np.float64)
+        u_lift_cmd = np.clip(u_arr[:n_r], 0.0, 1.0)
+        da = float(np.clip(u_arr[n_r], -1.0, 1.0))
+        de = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
+        dr = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
+        thr_p = float(np.clip(u_arr[n_r + 3], 0.0, 1.0))
+        blend = float(np.clip(u_arr[n_r + 4], 0.0, 1.0))
+
+        vel_ned = np.asarray(x[3:6], dtype=np.float64)
+        q = np.asarray(x[6:10], dtype=np.float64)
+        omega = np.asarray(x[10:13], dtype=np.float64)
+        u_mot = np.asarray(x[13 : 13 + n_r], dtype=np.float64)
+        w_ned = np.zeros(3, dtype=np.float64) if wind_ned is None else np.asarray(wind_ned, float)
+
+        qn, r_bn = _quat_to_dcm(q)
+
+        # Hover lift rotors & asymmetric lag
+        u_eff = np.clip(u_mot, 0.0, 1.0)
+        tau_vec = np.where(u_lift_cmd > u_eff, self.hover.tau_m_up, self.hover.tau_m_down)
+        u_mot_dot = np.zeros(n_r, dtype=np.float64)
+        active = tau_vec > 1e-6
+        u_mot_dot[active] = (u_lift_cmd[active] - u_eff[active]) / tau_vec[active]
+        u_eff = np.where(active, u_eff, u_lift_cmd)
+
+        v_scale = (
+            max(float(v_ratio), 0.1) ** self.hover.voltage_exponent
+            if self.hover.voltage_exponent
+            else 1.0
+        )
+        f_r = ((1.0 - self.hover.a) * u_eff + self.hover.a * u_eff * u_eff) * v_scale
+        wrench = self.hover.mixer @ (self.hover.t_max_n * f_r)
+        f_hover = np.array([0.0, 0.0, -float(wrench[0])], dtype=np.float64)
+
+        v_air_mc = r_bn.T @ (vel_ned - w_ned)
+        ux, uy, uz = float(v_air_mc[0]), float(v_air_mc[1]), float(v_air_mc[2])
+        tau_speed_mc = np.array(
+            [float(self.hover.speed_moment[0]) * uy, float(self.hover.speed_moment[1]) * ux, 0.0],
+            dtype=np.float64,
+        )
+        tau_hover = wrench[1:4] + (1.0 - blend) * (tau_speed_mc - self.hover.damping * omega)
+
+        v_norm = math.sqrt(ux * ux + uy * uy + uz * uz)
+        v_xy = math.hypot(ux, uy)
+        if v_xy > 1e-6:
+            k_eff = math.hypot(
+                float(self.hover.k_drag[0]) * ux, float(self.hover.k_drag[1]) * uy
+            ) / v_xy
+        else:
+            k_eff = 0.0
+        rho_scale = math.sqrt(max(float(rho), 0.1) / RHO_SEA_LEVEL)
+        f_drag_mc = self.hover.mass_kg * np.array(
+            [
+                -0.5 * rho * k_eff * ux * v_norm - self.hover.mcoef * rho_scale * ux,
+                -0.5 * rho * k_eff * uy * v_norm - self.hover.mcoef * rho_scale * uy,
+                -self.hover.mu_z * uz,
+            ],
+            dtype=np.float64,
+        )
+
+        # Cruise FW aerodynamics & pusher
+        rot = _R_MC_TO_FW_TAILSITTER if self.vtol_type == "tailsitter" else np.eye(3)
+        v_air_fw = rot @ v_air_mc
+        omega_fw = rot @ omega
+        f_cruise_fw, tau_cruise_fw = self.cruise.aero_wrench(
+            v_air_fw, omega_fw, np.array([da, de, dr, thr_p], dtype=np.float64), rho=rho
+        )
+
+        f_total = f_hover + (1.0 - blend) * f_drag_mc + blend * (rot.T @ f_cruise_fw)
+        tau_total = tau_hover + blend * (rot.T @ tau_cruise_fw)
+
+        accel_body = f_total / self.hover.mass_kg
+        vel_dot = r_bn @ accel_body + np.array([0.0, 0.0, G], dtype=np.float64)
+        qdot = _quat_dot(qn, omega)
+        omega_dot = (tau_total - np.cross(omega, self.hover.inertia * omega)) / self.hover.inertia
+        xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
+        return xdot, accel_body, omega_dot
+
 
 def dynamics_from_model(
     model: ModelFile, mass_kg: float | None = None
@@ -1197,3 +1291,161 @@ def check_matlab_consistency(model: ModelFile, mass_kg: float | None = None) -> 
                 mismatches.append(f"{key}: matlab={got} vs unified={expected}")
 
     return ConsistencyReport(ok=len(mismatches) == 0, mismatches=mismatches)
+
+
+@dataclass(frozen=True)
+class OctaveConsistencyReport:
+    """Result of executing an exported MATLAB `_dynamics.m` in GNU Octave vs `dynamics.py`."""
+
+    ok: bool
+    n_samples: int
+    max_rel_err: float
+    max_abs_err: float
+    rtol: float
+    details: str = ""
+
+
+def _random_test_cases(
+    dyn: MulticopterDynamics | FixedWingDynamics | VTOLDynamics,
+    n_samples: int,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate `n_samples` random valid `(x, u, wind_ned, rho)` tuples for `dyn`."""
+    rng = np.random.default_rng(seed)
+    xs = np.zeros((n_samples, dyn.state_dim), dtype=np.float64)
+    us = np.zeros((n_samples, dyn.input_dim), dtype=np.float64)
+    winds = rng.uniform(-6.0, 6.0, size=(n_samples, 3))
+    rhos = rng.uniform(0.95, 1.30, size=(n_samples,))
+
+    xs[:, 0:3] = rng.uniform(-50.0, 50.0, size=(n_samples, 3))
+    if isinstance(dyn, FixedWingDynamics):
+        xs[:, 3] = rng.uniform(10.0, 28.0, size=n_samples)
+        xs[:, 4:6] = rng.uniform(-4.0, 4.0, size=(n_samples, 2))
+    else:
+        xs[:, 3:6] = rng.uniform(-12.0, 12.0, size=(n_samples, 3))
+    quats = rng.normal(size=(n_samples, 4))
+    quats /= np.linalg.norm(quats, axis=1, keepdims=True)
+    xs[:, 6:10] = quats
+    xs[:, 10:13] = rng.uniform(-2.0, 2.0, size=(n_samples, 3))
+
+    if isinstance(dyn, MulticopterDynamics):
+        xs[:, 13:] = rng.uniform(0.05, 0.95, size=(n_samples, dyn.n_rotors))
+        us[:, :] = rng.uniform(0.05, 0.95, size=(n_samples, dyn.n_rotors))
+    elif isinstance(dyn, FixedWingDynamics):
+        us[:, 0:3] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
+        us[:, 3] = rng.uniform(0.0, 1.0, size=n_samples)
+    else:
+        nr = dyn.hover.n_rotors
+        xs[:, 13:] = rng.uniform(0.05, 0.95, size=(n_samples, nr))
+        us[:, :nr] = rng.uniform(0.05, 0.95, size=(n_samples, nr))
+        us[:, nr : nr + 3] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
+        us[:, nr + 3] = rng.uniform(0.0, 1.0, size=n_samples)
+        us[:, nr + 4] = rng.uniform(0.0, 1.0, size=n_samples)
+
+    return xs, us, winds, rhos
+
+
+def check_octave_consistency(
+    model: ModelFile,
+    *,
+    n_samples: int = 200,
+    seed: int = 0,
+    rtol: float = 1e-9,
+    mass_kg: float | None = None,
+    octave_bin: str | None = None,
+    mutate_dynamics: Callable[[str], str] | None = None,
+    vtol_mode: str = "blended",
+) -> OctaveConsistencyReport:
+    """Execute the exported MATLAB `_dynamics.m` in GNU Octave at `n_samples` random states and
+    compare `[xdot, accel_body, omega_dot]` against `dynamics_from_model(model)`.
+
+    Raises `FileNotFoundError` if `octave` is not installed.
+    """
+    exe = octave_bin or shutil.which("octave") or shutil.which("octave-cli")
+    if not exe:
+        raise FileNotFoundError("GNU Octave executable ('octave' or 'octave-cli') not found")
+
+    dyn = dynamics_from_model(model, mass_kg=mass_kg)
+    exp = matlab.export(model, ExportOptions(mass_kg=mass_kg, name="oct_check"))
+    xs, us, winds, rhos = _random_test_cases(dyn, n_samples, seed)
+
+    with tempfile.TemporaryDirectory(prefix="spectra_octave_") as tmp:
+        tmp_dir = Path(tmp)
+        for fname, content in exp.files.items():
+            if fname == "oct_check_dynamics.m" and mutate_dynamics is not None:
+                content = mutate_dynamics(content)
+            (tmp_dir / fname).write_text(content, encoding="utf-8")
+
+        nx, nu = dyn.state_dim, dyn.input_dim
+        inputs = np.hstack([xs, us, winds, rhos[:, None]])
+        np.savetxt(tmp_dir / "inputs.csv", inputs, delimiter=",", fmt="%.17g")
+
+        driver = f"""p = oct_check_params();
+data = dlmread('inputs.csv', ',');
+N = size(data, 1);
+nx = {nx};
+nu = {nu};
+out = zeros(N, nx + 6);
+for k = 1:N
+    row = data(k, :).';
+    x = row(1:nx);
+    u = row(nx + 1 : nx + nu);
+    wind = row(nx + nu + 1 : nx + nu + 3);
+    rho = row(nx + nu + 4);
+    [xdot, acc, wdot] = oct_check_dynamics(x, u, wind, rho, p);
+    out(k, :) = [xdot(:).', acc(:).', wdot(:).'];
+end
+fid = fopen('outputs.csv', 'w');
+fmt = [repmat('%.17g,', 1, size(out, 2) - 1), '%.17g\\n'];
+for k = 1:N
+    fprintf(fid, fmt, out(k, :));
+end
+fclose(fid);
+"""
+        (tmp_dir / "run_check.m").write_text(driver, encoding="utf-8")
+        proc = subprocess.run(
+            [exe, "--no-gui", "--quiet", "--eval", "run_check"],
+            cwd=str(tmp_dir),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return OctaveConsistencyReport(
+                ok=False,
+                n_samples=n_samples,
+                max_rel_err=math.inf,
+                max_abs_err=math.inf,
+                rtol=rtol,
+                details=f"octave failed (rc={proc.returncode}): {proc.stderr.strip()}",
+            )
+        oct_out = np.loadtxt(tmp_dir / "outputs.csv", delimiter=",", ndmin=2)
+
+    py_out = np.empty_like(oct_out)
+    for k in range(n_samples):
+        if isinstance(dyn, VTOLDynamics) and vtol_mode == "blended":
+            xd, acc, wd = dyn.blended_derivatives(xs[k], us[k], wind_ned=winds[k], rho=rhos[k])
+        else:
+            xd, acc, wd = dyn.derivatives(xs[k], us[k], wind_ned=winds[k], rho=rhos[k])
+        py_out[k] = np.concatenate([xd, acc, wd])
+
+    diff = np.abs(oct_out - py_out)
+    max_abs = float(np.max(diff))
+    denom = np.maximum(np.linalg.norm(py_out, axis=1), 1e-12)
+    rel_per_sample = np.linalg.norm(oct_out - py_out, axis=1) / denom
+    max_rel = float(np.max(rel_per_sample))
+    worst_idx = int(np.argmax(rel_per_sample))
+    ok = math.isfinite(max_rel) and max_rel < rtol
+    details = (
+        f"max_rel_err={max_rel:.3e} (sample {worst_idx}), "
+        f"max_abs_err={max_abs:.3e}, rtol={rtol:.1e}"
+    )
+    return OctaveConsistencyReport(
+        ok=ok,
+        n_samples=n_samples,
+        max_rel_err=max_rel,
+        max_abs_err=max_abs,
+        rtol=rtol,
+        details=details,
+    )

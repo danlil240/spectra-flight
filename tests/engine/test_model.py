@@ -189,9 +189,12 @@ def test_no_thrust_curve_proposal_without_steps_or_doublets():
     assert "THR_MDL_FAC" not in results.proposals
     (fac,) = [n for n in results.proposal_notes if n.startswith("THR_MDL_FAC")]
     assert fac.startswith("THR_MDL_FAC not proposed") and "held at the autopilot's value" in fac
-    # hover still fixes thrust_per_kg cleanly (grade B), so MPC_THR_HOVER is proposed
-    assert results.model["thrust_per_kg"]["grade"] in ("A", "B")
-    assert results.proposals["MPC_THR_HOVER"] == pytest.approx(0.5, abs=0.02)
+    # M4.0d: with thrust curve a held (not fitted), thrust_per_kg is capped at grade C because
+    # its value depends on the assumed curve, so MPC_THR_HOVER is withheld too.
+    assert results.model["thrust_per_kg"]["grade"] == "C"
+    assert "MPC_THR_HOVER" not in results.proposals
+    (hover_note,) = [n for n in results.proposal_notes if n.startswith("MPC_THR_HOVER")]
+    assert "thrust curve a is held" in hover_note
     # the thrust finding's span and the held a's are one number, said the same way
     said = re.search(r"the summed command spanned (\d\.\d\d) of its range per rotor \(1st to "
                      r"99th percentile\)", by_id(results)["model.thrust"].detail, re.IGNORECASE)
