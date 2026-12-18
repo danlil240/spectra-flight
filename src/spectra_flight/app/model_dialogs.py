@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import QObject, Qt, QUrl
 from PySide6.QtCore import Signal as QtSignal
 from PySide6.QtGui import QDesktopServices
@@ -40,6 +43,12 @@ from spectra_flight.engine.model_file import (
     file_sha256,
     read_model_file,
     write_model_file,
+)
+from spectra_flight.engine.preflight import PreflightAssembly, assemble_preflight_model
+from spectra_flight.engine.stability import (
+    StabilityAnalysis,
+    analyze_model_stability,
+    stability_to_dict,
 )
 from spectra_flight.engine.validation import (
     AXES as VALIDATION_AXES,
@@ -232,6 +241,12 @@ class ModelIdentifyDialog(QDialog):
             ),
         )
 
+        self.refine_oe_check = QCheckBox(
+            "Level-2 output-error trajectory refinement (--refine-oe)"
+        )
+        self.refine_oe_check.setChecked(False)
+        form.addRow("Refinement", self.refine_oe_check)
+
         self.use_in_window = QCheckBox("Load this model in the main window after fitting")
         self.use_in_window.setChecked(True)
         form.addRow("", self.use_in_window)
@@ -289,6 +304,7 @@ class ModelIdentifyDialog(QDialog):
         holdout_every = (
             self.holdout_every_spin.value() if self.holdout_every_check.isChecked() else None
         )
+        refine_oe = self.refine_oe_check.isChecked()
 
         self._set_busy(True, "Fitting vehicle model...")
 
@@ -296,12 +312,14 @@ class ModelIdentifyDialog(QDialog):
             vehicle_data = load_vehicle_file(vehicle_text) if vehicle_text else None
             if mass_kg is not None:
                 vehicle_data = with_mass(vehicle_data, mass_kg)
+            extra_kw = {"refine_oe": True} if refine_oe else {}
             model, warnings = build_model(
                 logs,
                 vehicle_data,
                 progress=self._bridge.emit_progress,
                 holdout_every=holdout_every,
                 holdout_logs=holdout_logs,
+                **extra_kw,
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             write_model_file(model, out_path)
@@ -417,6 +435,15 @@ class ModelValidateDialog(QDialog):
             _path_row(self, self.vehicle_edit, "Select vehicle file", _YAML_FILTER),
         )
 
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Conditional (estimate missing trims/V_ref/wind)", "conditional")
+        self.mode_combo.addItem("Strict (frozen model parameters, no refitting)", "strict")
+        form.addRow("Validation mode", self.mode_combo)
+
+        self.wind_edit = QLineEdit()
+        self.wind_edit.setPlaceholderText("(optional horizontal wind 'N,E' m/s NED)")
+        form.addRow("Wind [m/s]", self.wind_edit)
+
         self.out_edit = QLineEdit()
         self.out_edit.setPlaceholderText("(default: <model>.validation.json beside the model)")
         form.addRow(
@@ -474,15 +501,33 @@ class ModelValidateDialog(QDialog):
             self._show_error(f"Output path {out_path} would overwrite input log {clash}.")
             return
         vehicle_text = self.vehicle_edit.text().strip()
+        val_mode = str(self.mode_combo.currentData() or "conditional")
+        wind_text = self.wind_edit.text().strip()
+        wind_ne: tuple[float, float] | None = None
+        if wind_text:
+            parts = [p.strip() for p in wind_text.split(",") if p.strip()]
+            if len(parts) != 2:
+                self._show_error("Wind must be two comma-separated numbers 'N,E' in m/s.")
+                return
+            try:
+                wind_ne = (float(parts[0]), float(parts[1]))
+            except ValueError:
+                self._show_error(f"Wind must be numeric 'N,E' (got {wind_text!r}).")
+                return
 
-        self._set_busy(True, "Validating model on logs...")
+        self._set_busy(True, f"Validating model ({val_mode}) on logs...")
 
         def work() -> tuple[ValidationReport, Path]:
             vehicle_data = load_vehicle_file(vehicle_text) if vehicle_text else None
             model = read_model_file(model_path)
             sha = file_sha256(model_path)
+            extra_kw: dict[str, object] = {}
+            if val_mode != "conditional":
+                extra_kw["mode"] = val_mode
+            if wind_ne is not None:
+                extra_kw["wind"] = wind_ne
             report = validate_logs(
-                model, sha, logs, vehicle_data, progress=self._bridge.emit_progress
+                model, sha, logs, vehicle_data, progress=self._bridge.emit_progress, **extra_kw
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             write_validation(report, out_path)
@@ -607,6 +652,13 @@ class ModelExportDialog(QDialog):
         self.thr_mdl_fac_edit = QLineEdit()
         self.thr_mdl_fac_edit.setPlaceholderText("(optional THR_MDL_FAC override)")
         form.addRow("THR_MDL_FAC", self.thr_mdl_fac_edit)
+
+        self.vtol_model_combo = QComboBox()
+        self.vtol_model_combo.addItem("Blended (scalar hover/cruise blend)", "blended")
+        self.vtol_model_combo.addItem(
+            "Component (continuous rotor slipstream + post-stall strips)", "component"
+        )
+        form.addRow("VTOL MATLAB model", self.vtol_model_combo)
         layout.addWidget(inputs)
 
         action_row = QHBoxLayout()
@@ -664,6 +716,7 @@ class ModelExportDialog(QDialog):
                 self._show_error("THR_MDL_FAC must be a number.")
                 return
         vehicle_name = self.name_edit.text().strip() or None
+        vtol_model = str(self.vtol_model_combo.currentData() or "blended")
         model_path = Path(model_text)
         out_dir = Path(out_text)
 
@@ -671,7 +724,7 @@ class ModelExportDialog(QDialog):
 
         def work() -> tuple[Export, Path, str | None]:
             model = read_model_file(model_path)
-            options = ExportOptions(mass_kg, thr_mdl_fac, vehicle_name)
+            options = ExportOptions(mass_kg, thr_mdl_fac, vehicle_name, vtol_model=vtol_model)
             result = write_export(model, model_path, str(target), options, out_dir)
             _, val_line = validation_block(model_path, file_sha256(model_path))
             return result, out_dir, val_line
@@ -721,6 +774,371 @@ class ModelExportDialog(QDialog):
     def _open_folder(self) -> None:
         if self.export_dir is not None:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.export_dir.resolve())))
+
+    def closeEvent(self, event) -> None:  # noqa: ANN001, N802
+        self._closed = True
+        super().closeEvent(event)
+
+
+# ── Pre-flight model assembly ────────────────────────────────────────────────
+
+
+class PreflightModelDialog(QDialog):
+    """Assemble an exportable pre-flight model YAML from a vehicle spec before first flight."""
+
+    model_written = QtSignal(object)  # Path
+
+    def __init__(
+        self,
+        vehicle_file: Path | None = None,
+        mass_kg: float | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._task: BackgroundTask | None = None
+        self._closed = False
+        self.assembly: PreflightAssembly | None = None
+        self.written_path: Path | None = None
+
+        self.setWindowTitle("Assemble pre-flight vehicle model")
+        self.resize(740, 540)
+
+        layout = QVBoxLayout(self)
+        inputs = QGroupBox("Vehicle specification & output")
+        form = QFormLayout(inputs)
+
+        self.vehicle_edit = QLineEdit(str(vehicle_file) if vehicle_file else "")
+        self.vehicle_edit.setPlaceholderText("Vehicle YAML with propulsion hardware specs")
+        form.addRow(
+            "Vehicle file",
+            _path_row(self, self.vehicle_edit, "Select vehicle file", _YAML_FILTER),
+        )
+
+        self.mass_edit = QLineEdit("" if mass_kg is None else f"{mass_kg:g}")
+        self.mass_edit.setPlaceholderText("(optional mass override in kg)")
+        form.addRow("Mass [kg]", self.mass_edit)
+
+        default_out = (
+            str(vehicle_file.with_suffix(".preflight.model.yaml"))
+            if vehicle_file is not None
+            else "preflight.model.yaml"
+        )
+        self.out_edit = QLineEdit(default_out)
+        form.addRow(
+            "Output model",
+            _path_row(
+                self,
+                self.out_edit,
+                "Save pre-flight model YAML",
+                _YAML_FILTER,
+                save=True,
+                default_suffix=".yaml",
+            ),
+        )
+
+        self.use_in_window = QCheckBox("Load this model in the main window after assembly")
+        self.use_in_window.setChecked(True)
+        form.addRow("", self.use_in_window)
+        layout.addWidget(inputs)
+
+        action_row = QHBoxLayout()
+        self.run_button = QPushButton("Assemble model")
+        self.run_button.setDefault(True)
+        self.run_button.clicked.connect(self.run_preflight)
+        action_row.addWidget(self.run_button)
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        self.status_label = QLabel(
+            "Select a vehicle YAML with propulsion specs, then click Assemble model."
+        )
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.status_label)
+
+        self.coeff_table = _make_table(["Coefficient", "Value", "Unit", "Grade", "Source"])
+        layout.addWidget(self.coeff_table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def run_preflight(self) -> None:
+        vehicle_text = self.vehicle_edit.text().strip()
+        if not vehicle_text:
+            self._show_error("Choose a vehicle YAML file.")
+            return
+        out_text = self.out_edit.text().strip()
+        if not out_text:
+            self._show_error("Choose an output model YAML path.")
+            return
+        mass_kg: float | None = None
+        if self.mass_edit.text().strip():
+            try:
+                mass_kg = float(self.mass_edit.text().strip())
+            except ValueError:
+                self._show_error("Mass must be a number.")
+                return
+        out_path = Path(out_text)
+        self._set_busy(True, "Assembling pre-flight model...")
+
+        def work() -> tuple[PreflightAssembly, Path]:
+            vdata = load_vehicle_file(vehicle_text)
+            asm = assemble_preflight_model(vdata, mass_kg=mass_kg)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            write_model_file(asm.model, out_path)
+            return asm, out_path
+
+        task = BackgroundTask(work)
+        self._task = task
+        task.signals.done.connect(self._on_done)
+        task.signals.failed.connect(self._on_failed)
+        task.start()
+
+    def _on_done(self, _tag: object, result: object) -> None:
+        if self._closed:
+            return
+        asm, out_path = result  # type: ignore[misc]
+        assert isinstance(asm, PreflightAssembly) and isinstance(out_path, Path)
+        self.assembly = asm
+        self.written_path = out_path
+        self._set_busy(False, "")
+        warn_text = f" | Warnings: {'; '.join(asm.warnings)}" if asm.warnings else ""
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
+        self.status_label.setText(
+            f"Saved {out_path} — TWR {asm.twr:.2f}, hover throttle {asm.hover_throttle:.2f}"
+            f"{warn_text}"
+        )
+        rows = list(asm.model.coefficients.items())
+        self.coeff_table.setRowCount(len(rows))
+        for r, (name, coeff) in enumerate(rows):
+            val_text = format_number(coeff.value) or "-"
+            self.coeff_table.setItem(r, 0, _cell(name))
+            self.coeff_table.setItem(r, 1, _cell(val_text, align_right=True))
+            self.coeff_table.setItem(r, 2, _cell(coeff.unit))
+            self.coeff_table.setItem(r, 3, _cell(coeff.grade))
+            self.coeff_table.setItem(r, 4, _cell(coeff.source))
+        if self.use_in_window.isChecked():
+            self.model_written.emit(out_path)
+
+    def _on_failed(self, _tag: object, text: str) -> None:
+        if self._closed:
+            return
+        self._set_busy(False, "")
+        self._show_error(text)
+
+    def _show_error(self, text: str) -> None:
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
+        self.status_label.setText(text)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self.run_button.setEnabled(not busy)
+        if busy:
+            self.status_label.setStyleSheet("")
+            self.status_label.setText(message)
+
+    def closeEvent(self, event) -> None:  # noqa: ANN001, N802
+        self._closed = True
+        super().closeEvent(event)
+
+
+# ── Trim, linearization & modal stability analysis ───────────────────────────
+
+
+class StabilityAnalysisDialog(QDialog):
+    """Solve equilibrium trim, 3-parameter attitude linearization (A, B), and dynamic modes."""
+
+    def __init__(
+        self,
+        model_file: Path | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._task: BackgroundTask | None = None
+        self._closed = False
+        self.analysis: StabilityAnalysis | None = None
+
+        self.setWindowTitle("Trim, linearization & stability analysis")
+        self.resize(840, 620)
+
+        layout = QVBoxLayout(self)
+        inputs = QGroupBox("Trim operating point")
+        form = QFormLayout(inputs)
+
+        self.model_edit = QLineEdit(str(model_file) if model_file else "")
+        form.addRow(
+            "Model file",
+            _path_row(self, self.model_edit, "Select model file", _YAML_FILTER),
+        )
+
+        self.airspeed_edit = QLineEdit()
+        self.airspeed_edit.setPlaceholderText("(blank: 0 m/s hover, or model cruise trim airspeed)")
+        form.addRow("Airspeed [m/s]", self.airspeed_edit)
+
+        self.climb_edit = QLineEdit("0")
+        form.addRow("Climb angle [deg]", self.climb_edit)
+
+        self.turn_rate_edit = QLineEdit("0")
+        form.addRow("Turn rate [deg/s]", self.turn_rate_edit)
+
+        self.wind_edit = QLineEdit()
+        self.wind_edit.setPlaceholderText("(optional NED wind 'N,E,D' or 'N,E' m/s)")
+        form.addRow("Wind [m/s]", self.wind_edit)
+
+        self.require_lateral_check = QCheckBox(
+            "Require lateral-directional sideslip derivatives"
+        )
+        form.addRow("", self.require_lateral_check)
+        layout.addWidget(inputs)
+
+        action_row = QHBoxLayout()
+        self.run_button = QPushButton("Analyze stability")
+        self.run_button.setDefault(True)
+        self.run_button.clicked.connect(self.run_analysis)
+        action_row.addWidget(self.run_button)
+
+        self.save_json_button = QPushButton("Save JSON...")
+        self.save_json_button.setEnabled(False)
+        self.save_json_button.clicked.connect(self._save_json)
+        action_row.addWidget(self.save_json_button)
+        action_row.addStretch(1)
+        layout.addLayout(action_row)
+
+        self.status_label = QLabel("Choose a model YAML and click Analyze stability.")
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(self.status_label)
+
+        self.modes_table = _make_table(
+            ["Mode", "Eigenvalue", "wn [rad/s]", "zeta", "f [Hz]", "tau [s]", "Stable"]
+        )
+        layout.addWidget(self.modes_table, 1)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def run_analysis(self) -> None:
+        model_text = self.model_edit.text().strip()
+        if not model_text:
+            self._show_error("Choose a model YAML file.")
+            return
+        try:
+            airspeed = (
+                float(self.airspeed_edit.text().strip())
+                if self.airspeed_edit.text().strip()
+                else None
+            )
+            climb_deg = float(self.climb_edit.text().strip() or "0")
+            turn_deg_s = float(self.turn_rate_edit.text().strip() or "0")
+        except ValueError:
+            self._show_error("Airspeed, climb angle, and turn rate must be numeric.")
+            return
+
+        wind_ned: np.ndarray | None = None
+        wind_text = self.wind_edit.text().strip()
+        if wind_text:
+            parts = [p.strip() for p in wind_text.split(",") if p.strip()]
+            if len(parts) not in (2, 3):
+                self._show_error("Wind must be 'N,E' or 'N,E,D' in m/s.")
+                return
+            try:
+                vals = [float(p) for p in parts]
+                if len(vals) == 2:
+                    vals.append(0.0)
+                wind_ned = np.array(vals, dtype=np.float64)
+            except ValueError:
+                self._show_error("Wind entries must be numeric.")
+                return
+
+        model_path = Path(model_text)
+        req_lat = self.require_lateral_check.isChecked()
+        self._set_busy(True, "Solving trim & linearizing...")
+
+        def work() -> StabilityAnalysis:
+            model = read_model_file(model_path)
+            return analyze_model_stability(
+                model,
+                airspeed=airspeed,
+                flight_path_angle_rad=math.radians(climb_deg),
+                turn_rate_rad_s=math.radians(turn_deg_s),
+                wind_ned=wind_ned,
+                require_lateral=req_lat,
+            )
+
+        task = BackgroundTask(work)
+        self._task = task
+        task.signals.done.connect(self._on_done)
+        task.signals.failed.connect(self._on_failed)
+        task.start()
+
+    def _on_done(self, _tag: object, result: object) -> None:
+        if self._closed:
+            return
+        assert isinstance(result, StabilityAnalysis)
+        self.analysis = result
+        self._set_busy(False, "")
+        self.save_json_button.setEnabled(True)
+        t = result.trim
+        ctrl = result.controllability
+        warn_s = f" | Warnings: {'; '.join(result.modes.warnings)}" if result.modes.warnings else ""
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_PASS_TEXT};")
+        self.status_label.setText(
+            f"{result.vehicle} ({t.regime}, V={t.airspeed_m_s:.1f} m/s) — "
+            f"roll={math.degrees(t.phi_rad):+.1f}°, pitch={math.degrees(t.theta_rad):+.1f}°, "
+            f"rank {ctrl.rank}/{ctrl.state_dim}{warn_s}"
+        )
+        modes = result.modes.modes
+        self.modes_table.setRowCount(len(modes))
+        for r, m in enumerate(modes):
+            eig_str = (
+                f"{m.eigval.real:+.4g} ± {abs(m.eigval.imag):.4g}j"
+                if m.is_oscillatory
+                else f"{m.eigval.real:+.4g}"
+            )
+            tau_str = f"{m.time_constant_s:.3g}" if math.isfinite(m.time_constant_s) else "inf"
+            self.modes_table.setItem(r, 0, _cell(m.kind))
+            self.modes_table.setItem(r, 1, _cell(eig_str, align_right=True))
+            self.modes_table.setItem(r, 2, _cell(f"{m.omega_n:.4g}", align_right=True))
+            self.modes_table.setItem(
+                r, 3, _cell(f"{m.zeta:.3f}" if m.is_oscillatory else "-", align_right=True)
+            )
+            self.modes_table.setItem(
+                r, 4, _cell(f"{m.freq_hz:.3g}" if m.is_oscillatory else "-", align_right=True)
+            )
+            self.modes_table.setItem(r, 5, _cell(tau_str, align_right=True))
+            self.modes_table.setItem(r, 6, _cell("yes" if m.is_stable else "NO"))
+
+    def _save_json(self) -> None:
+        if self.analysis is None:
+            return
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Save stability JSON", "stability.json", _JSON_FILTER
+        )
+        if chosen:
+            path = Path(chosen)
+            if not path.suffix:
+                path = path.with_suffix(".json")
+            path.write_text(
+                json.dumps(stability_to_dict(self.analysis), indent=2) + "\n", encoding="utf-8"
+            )
+            self.status_label.setText(f"Saved stability JSON -> {path}")
+
+    def _on_failed(self, _tag: object, text: str) -> None:
+        if self._closed:
+            return
+        self._set_busy(False, "")
+        self._show_error(text)
+
+    def _show_error(self, text: str) -> None:
+        self.status_label.setStyleSheet(f"color: {theme.STATUS_FAIL_TEXT};")
+        self.status_label.setText(text)
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        self.run_button.setEnabled(not busy)
+        if busy:
+            self.status_label.setStyleSheet("")
+            self.status_label.setText(message)
 
     def closeEvent(self, event) -> None:  # noqa: ANN001, N802
         self._closed = True

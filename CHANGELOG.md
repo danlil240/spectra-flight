@@ -8,6 +8,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Unified 6-DOF dynamics engine (`engine/dynamics.py`):** authoritative Python 6-DOF nonlinear
+  dynamics for multicopters, fixed-wing aircraft, and component-based VTOLs (including tailsitter
+  90° frame rotation), RK4 simulation, and GNU Octave export verification (`pytest -m octave`,
+  < 1e-9 relative error across 200 random states for all vehicle types and VTOL subtypes, plus a
+  dedicated Octave CI job).
+- **Automatic trim, 3-parameter attitude linearization & stability analysis (`engine/stability.py`,
+  `spectra-flight stability`):** equilibrium trim solver (hover, cruise, climb, coordinated turn
+  in wind), 3-parameter attitude-error linearization `(A, B)`, modal decomposition & classification
+  (refusing Dutch roll/spiral when sideslip derivatives are absent), controllability rank, Bode /
+  disk stability margins, LQR synthesis, JSON output (`--out`/`--json`), and linearized `p.linear`
+  matrices exported directly in MATLAB `_params.m`.
+- **Extended fixed-wing aerodynamics & component-based VTOL transition:** wind-aware air-relative
+  angle of attack and sideslip (`engine/air_velocity.py`), evidence-gated 6-component lateral and
+  longitudinal derivatives (`CL_q`, `CL_de`, `CD_beta`, `CY_*`, `Cl_*`, `Cn_*`), continuous
+  component-based VTOL transition (rotor slipstream + post-stall wing/tail strips) in Python and
+  as `--vtol-model component` in `--to matlab` (keeping `--vtol-model blended` as default).
+- **Higher-fidelity multicopter identification & observability:**
+  - Multi-flight motor lag identification with per-flight transport delays (`tau_d_per_flight`),
+    shared motor lag (`tau_m`), BIC-gated asymmetric spin-up/spin-down lag (`tau_m_up`, `tau_m_down`),
+    and lag diagnostics (`lag_diagnostics.py`).
+  - Rigid-body Euler cross-coupling (`coupling.py`) projected onto the physical inertia manifold.
+  - Level-2 multiple-shooting nonlinear output-error refinement (`spectra-flight model --refine-oe`).
+  - Parameter observability diagnostics (scaled sensitivity SVD, Fisher information, joint
+    bootstrap correlation matrix, excitation SNR) and short-flight IV/CI calibration.
+  - Strict vs. conditional validation modes (`--mode strict|conditional`, `--wind`) with
+    multi-horizon (1, 2, 5, 10 s) rate errors and structured nuisance provenance.
+- **3-tier regression benchmark suite & baseline (`benchmarks/baseline.json`,
+  `scripts/benchmark_regression.py`):** synthetic ground-truth, SITL (SIH + Gazebo x500), and real
+  flight logs (Eschmann 2024 + public PX4 logs) with CI baseline comparison (`--baseline
+  benchmarks/baseline.json --fail-on-regression`).
+- **Pre-flight vehicle model assembly (`spectra-flight preflight`) & dynamic propulsion (M6.1–6.2):**
+  - Assemble exportable SIH/Gazebo/MATLAB models from hardware catalog specs before first flight.
+  - Expanded built-in propulsion catalog across multicopter, fixed-wing, and VTOL hardware.
+  - APC `.dat` importer now preserves full advance-ratio curves (`C_T(J)`, `C_Q(J)`) as
+    `advance_curve`, `spectra-flight catalog solve --airspeed` solves cruise equilibrium and
+    zero-thrust pitch speed `V_0`, and fixed-wing / VTOL models support airspeed-dependent pusher
+    thrust (`pusher_v_zero_m_s`) in Python and MATLAB exports.
+- **Desktop GUI (`spectra-flight-app`) catch-up:** added `--refine-oe` toggle in **Identify
+  vehicle model**, strict/conditional mode & wind inputs in **Validate model**, VTOL MATLAB
+  blended/component selector in **Export model**, and new **Tools → Assemble pre-flight model...**
+  and **Tools → Trim & stability analysis...** dialogs.
 - **Flights in logs without arming or land detector data:** the flight is now found from the
   motor commands and the height, and the summary says so. Such logs used to
   be reported as having no flight, and `spectra-flight model` refused them. Nothing is inferred
@@ -27,8 +68,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   fit** in the app, gives the old quick fit.
 - **Model files are now version 3**, with the two new coefficients. Versions 1 and 2 still read,
   validate and export as before. Earlier releases cannot read version 3 files.
+- **Held-linear thrust curve grading (M4.0d):** when motor command span is below `0.40` and the
+  thrust curve `a` is held rather than fitted, `thrust_per_kg` is now capped at grade C with an
+  explicit note (instead of grading A/B as if the curve were known).
 
 ### Fixed
+- **Gazebo fixed-wing export pitch & yaw stiffness (M1.5):** horizontal and vertical tail
+  `AdvancedLiftDrag` surfaces now receive calibrated `CLa` from identified `pitch_alpha`
+  (`M_alpha`) and `cn_beta` (`N_beta`) while reducing wing `CLa` by `(S_ht / S) * CLa_ht` to keep
+  total aircraft lift slope exact, with honest manifest notes when omitted or clamped.
 - **Logs with both motor commands and PWM outputs:** when `actuator_motors` logged fewer outputs
   than the code asked for, the missing ones were read from `actuator_outputs` (PWM, in
   microseconds, on another clock). Finding a flight without arming data then failed, and the

@@ -1,6 +1,6 @@
 # Dynamics and identification roadmap
 
-**Status: draft for review, 2026-12-13.** Nothing here is started, except the MATLAB rate-damping fix (`0014b04`, v0.2.3).
+**Status: updated 2026-12-18 (PRs #5–#13 + `feat/roadmap-next`).** All software-deliverable milestones (M1–M5, M6.1–6.2, M7.1–7.2, M8.1–8.2/8.4) are implemented and verified on `i9` (including GNU Octave `< 1e-9` equivalence and committed 3-tier M2.5 baseline). Remaining open items (M6.3–6.4, M8.3, and real-vehicle inertia/transition replay) wait on suitable physical flight logs. M4.5 (rotor spin-up yaw reaction) was measured against the M2.5 baseline and **rejected by its gate** (regressed `sitl:gazebo_x500` strict yaw `9.37% -> 11.94%` and `real:eschmann_holdout_65` `105.61% -> 127.40%`).
 
 This plan answers an outside review of the v0.2.2 dynamics ("what can we do better?"). Every claim in it that matters here was checked against the code of v0.2.2 plus that fix. The order below follows the code, not the review: some suggestions moved up, some shrank, and some wait for data. Each milestone gets its own design and step-by-step plan before work starts. The target physics is already written in [physics-model.md](../design/physics-model.md) and is not repeated here.
 
@@ -231,7 +231,8 @@ Ruled out: yaw pulling the shared time constants (without yaw the result is 42 m
 | 4.0a | Find the flight from motor commands and height when the state topics are missing, and say so | Done on `fix/motor-lag-and-flight-detection` |
 | 4.0b | Add the velocity moment to roll and pitch: fit, model file, prediction, validation and the exporters | Done on the same branch (Daniel, 2026-12-14). SIH and Gazebo cannot hold it and say so |
 | 4.0c | Fit each axis only on the flights that excite it | Tested, not adopted: the lag returns, the held-out error does not improve consistently |
-| 4.0d | Do not grade the thrust as if the curve were known when it is only held | Not started |
+| 4.0d | Do not grade the thrust as if the curve were known when it is only held | Done (`feat/roadmap-next`: capped at grade C with explicit reason) |
+| 4.5 | Rotor spin-up reaction on yaw | Measured and **not adopted** (failed M2.5 gate: regressed `gazebo_x500` yaw 9.37% -> 11.94% and `eschmann_holdout_65` yaw 105.61% -> 127.40% due to closed-loop derivative noise confounding without ESC RPM) |
 
 On 4.0d: with the branch's flight detection and the 1 m height limit, the four logs' commands span 0.398 of their range, just under the 0.40 the thrust curve needs. The curve is held linear, the thrust per kg comes out at 5.66 m/s^2 and still grades B. With a curve of 0.8 the same samples give 9.78 and fit better (R2 0.84 against 0.68).
 
@@ -242,6 +243,6 @@ On 4.0d: with the branch's flight detection and the 1 m height limit, the four l
 
 ## Open decisions
 
-1. **Octave in CI** for 1.2? Recommended. Otherwise the check runs only on machines with MATLAB.
-2. **i9 checkout location** for this repository, so `AGENTS.md` can record it.
-3. **Own flight data:** a vehicle with measured mass and inertia, and later a tailsitter transition.
+1. **Octave in CI** for 1.2: **Done** (added `octave` Ubuntu 24.04 job in `.github/workflows/ci.yml` + `spectra-flight-dev:py312-octave` image on `i9`).
+2. **i9 checkout location**: **Done** (`~/projects/spectra-flight`, recorded in `AGENTS.md`).
+3. **Own flight data:** still open — a vehicle with measured mass and inertia, high-rate `esc_status` RPM logs (for M6.3–6.4), and a tailsitter/VTOL transition log with known geometry (for M8.3).

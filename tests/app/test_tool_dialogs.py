@@ -209,3 +209,44 @@ def test_validate_and_replay_dialogs_input_guards(qtbot):
     cmp_dlg.run_compare()
     assert "Choose the real log" in cmp_dlg.status_label.text()
     assert replay_dialogs_module is not None
+
+
+def test_preflight_and_stability_dialogs(qtbot, tmp_path):
+    from spectra_flight.app.model_dialogs import PreflightModelDialog, StabilityAnalysisDialog
+    from spectra_flight.engine.model_file import write_model_file
+    from tests.engine.test_export_physical import _model as _mc_model
+
+    # 1. Pre-flight assembly dialog from a minimal catalog-backed quad vehicle YAML
+    veh_yaml = tmp_path / "quad.yaml"
+    veh_yaml.write_text(
+        "vehicle: gui_preflight_quad\n"
+        "type: multicopter\n"
+        "mass_kg: 1.6\n"
+        "propulsion:\n"
+        "  rotor_count: 4\n"
+        "  components:\n"
+        "    motor: tmotor_mn3508_kv580\n"
+        "    propeller: tmotor_p15x5_cf\n"
+        "    battery_cells: 4\n",
+        encoding="utf-8",
+    )
+    out_model = tmp_path / "preflight.model.yaml"
+    pf_dlg = PreflightModelDialog(vehicle_file=veh_yaml)
+    qtbot.addWidget(pf_dlg)
+    pf_dlg.out_edit.setText(str(out_model))
+    pf_dlg.run_preflight()
+    qtbot.waitUntil(lambda: pf_dlg.written_path == out_model, timeout=15000)
+    assert out_model.is_file()
+    assert pf_dlg.coeff_table.rowCount() > 0
+
+    # 2. Stability analysis dialog on a model YAML
+    stab_model = tmp_path / "stab.model.yaml"
+    write_model_file(_mc_model(), stab_model)
+    st_dlg = StabilityAnalysisDialog(model_file=stab_model)
+    qtbot.addWidget(st_dlg)
+    st_dlg.run_analysis()
+    qtbot.waitUntil(lambda: st_dlg.analysis is not None, timeout=15000)
+    assert st_dlg.analysis is not None
+    assert st_dlg.analysis.trim.converged is True
+    assert st_dlg.modes_table.rowCount() > 0
+    assert st_dlg.save_json_button.isEnabled()

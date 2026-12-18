@@ -13,6 +13,8 @@ from spectra_flight.app.model_dialogs import (
     ModelExportDialog,
     ModelIdentifyDialog,
     ModelValidateDialog,
+    PreflightModelDialog,
+    StabilityAnalysisDialog,
 )
 from spectra_flight.app.replay_dialogs import ReplayCompareDialog, ReplayPlanDialog
 from spectra_flight.app.report_dialog import ExportReportDialog
@@ -58,6 +60,12 @@ class ToolsMixin:
         self.validate_model_action = QAction("&Validate model...", self)
         self.validate_model_action.triggered.connect(self.open_validate_model_dialog)
 
+        self.preflight_model_action = QAction("Assemble &pre-flight model...", self)
+        self.preflight_model_action.triggered.connect(self.open_preflight_model_dialog)
+
+        self.stability_analysis_action = QAction("Trim && &stability analysis...", self)
+        self.stability_analysis_action.triggered.connect(self.open_stability_dialog)
+
         self.export_model_action = QAction(
             icons.icon("export", theme.TEXT_SECONDARY, 16), "&Export model to simulator...", self
         )
@@ -78,7 +86,9 @@ class ToolsMixin:
         tools_menu.insertAction(anchor, self.diff_action)
         tools_menu.insertSeparator(anchor)
         tools_menu.insertAction(anchor, self.identify_model_action)
+        tools_menu.insertAction(anchor, self.preflight_model_action)
         tools_menu.insertAction(anchor, self.validate_model_action)
+        tools_menu.insertAction(anchor, self.stability_analysis_action)
         tools_menu.insertAction(anchor, self.export_model_action)
         tools_menu.insertSeparator(anchor)
         tools_menu.insertAction(anchor, self.replay_plan_action)
@@ -182,6 +192,28 @@ class ToolsMixin:
             lambda: ModelExportDialog(model_file=self._model_path, parent=self),
         )
         assert isinstance(dialog, ModelExportDialog)
+        return dialog
+
+    def open_preflight_model_dialog(self) -> PreflightModelDialog:
+        def make() -> PreflightModelDialog:
+            dlg = PreflightModelDialog(
+                vehicle_file=self._vehicle_path,
+                mass_kg=self.log_mass(),
+                parent=self,
+            )
+            dlg.model_written.connect(self.set_model_file)
+            return dlg
+
+        dialog = self._show_tool_dialog("preflight_model", make)
+        assert isinstance(dialog, PreflightModelDialog)
+        return dialog
+
+    def open_stability_dialog(self) -> StabilityAnalysisDialog:
+        dialog = self._show_tool_dialog(
+            "stability_analysis",
+            lambda: StabilityAnalysisDialog(model_file=self._model_path, parent=self),
+        )
+        assert isinstance(dialog, StabilityAnalysisDialog)
         return dialog
 
     def open_replay_plan_dialog(self) -> ReplayPlanDialog:
