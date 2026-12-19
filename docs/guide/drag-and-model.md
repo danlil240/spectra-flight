@@ -142,7 +142,9 @@ Headless CLI equivalent:
 ```bash
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG] [--fit accurate|fast]
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] [--mass-kg KG]
-                     [--holdout-every N] [--holdout-log LOG ...] [--quiet]
+                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe] [--quiet]
+spectra-flight preflight VEHICLE.yaml --out MODEL.yaml [--mass-kg KG]
+spectra-flight stability MODEL.yaml [--airspeed M_S] [--wind N,E[,D]] [--out stability.json]
 ```
 
 Identifies the multicopter's reduced-form dynamics from ESC commands (`actuator_motors` undone
@@ -150,17 +152,45 @@ through the logged `THR_MDL_FAC`), body angular velocity/acceleration, and body-
 force:
 
 - **Thrust:** `thrust_per_kg` (`T_max/m`), thrust curve `a` in `f(u) = (1 − a)·u + a·u²`,
-  battery voltage exponent `c`, and body-z drag `mu_z`.
-- **Motor response:** transport delay `tau_d` and first-order lag `tau_m`; always reported as
+  battery voltage exponent `c`, and body-z drag `mu_z`. When collective command span is too
+  narrow and `a` is held at the flown `THR_MDL_FAC` (rather than fitted from flight),
+  `thrust_per_kg` is capped at grade **C** (note: `a held at flown THR_MDL_FAC`).
+- **Motor response:** transport delay `tau_d`, first-order lag `tau_m`, and optional asymmetric
+  spin-up / spin-down lags (`tau_up`, `tau_down`) when excited; always reported as
   `lag_total = tau_d + tau_m`, and split only when both 90 % intervals are narrower than 10 ms.
 - **Roll, pitch, yaw:** control effectiveness (`eff_x`, `eff_y`, `eff_z`), rate damping
-  (`damp_x`, `damp_y`, `damp_z`), and per-flight trims.
+  (`damp_x`, `damp_y`, `damp_z`), rigid-body cross-coupling (`ω × (I ω)` when inertia ratios are
+  available), and per-flight trims.
 - **Speed stability:** the moment of the air flowing across the rotors, `speed_x` (roll per m/s
   of sideways speed) and `speed_y` (pitch per m/s of forward speed), in rad/s² per m/s. With the
   rotors above the centre of mass `speed_x` is negative and `speed_y` positive. Multicopters
   only; a VTOL's hover model leaves it out.
 - **Physical values:** `thrust_max`, `inertia_xx`, `inertia_yy`, `inertia_zz` when `mass_kg`
   (and `torque_to_thrust_m` for `zz`) are supplied.
+- **Observability diagnostics:** each model fit inspects parameter collinearity / Fisher
+  information and flags under-excited parameters honestly instead of silently extrapolating.
+
+### Level-2 output-error refinement (`--refine-oe`)
+
+Passing `--refine-oe` to `spectra-flight model` (or checking **Run Level-2 OE refinement** in
+**Tools → Identify vehicle model...**) runs a multiple-shooting nonlinear output-error pass on
+top of the Level-1 IV/regression seed. It jointly refines effectiveness, damping, lag, thrust,
+and trims by minimizing 6-DOF roll-out error over multi-second windows—accepting the refined
+parameters only when held-out / residual fit improves without violating physical bounds.
+
+### Pre-flight assembly (`spectra-flight preflight`) & trim / stability (`spectra-flight stability`)
+
+- **Before first flight:** `spectra-flight preflight VEHICLE.yaml --out preflight.model.yaml`
+  (GUI: **Tools → Assemble pre-flight model...**) builds a valid `model.yaml` from `vehicle.yaml`
+  geometry, mass, inertia, wing specs, and the propulsion catalog (`catalog_bench` /
+  `catalog_derived`). Every coefficient is tagged with its pre-flight source and grade so you
+  can check trim, eigenmodes, and Gazebo/MATLAB simulation before flying, then refine from real
+  flight logs later.
+- **Trim, linearization & modal analysis:** `spectra-flight stability MODEL.yaml` (GUI:
+  **Tools → Trim & stability analysis...**) solves nonlinear 6-DOF equilibrium trim (at a chosen
+  `--airspeed`, `--climb-deg`, `--turn-rate-deg-s`, `--heading-deg`, `--wind`, and `--rho`),
+  computes the 3-parameter attitude-error linearized `(A, B)` matrices, checks controllability
+  rank, and classifies longitudinal/lateral eigenmodes.
 
 Every coefficient carries a 90 % block-bootstrap interval, a grade (`A`, `B`, `C`, or `none`
 from interval width and channel R²), and a source. Negative damping or negative body-z drag is
@@ -227,9 +257,9 @@ lag within 4 ms; `mu_z` reads 6–14 % low due to estimator vertical-velocity er
 `gz_x500`: thrust per kg within 0.3 %, roll/pitch/yaw effectiveness within 4 %, `a` within
 0.02 of `1.0`, and lag `23.2–23.7 ms` (between 12.5 ms up and 25 ms down).
 
-Not modelled (listed in every model file): rotor inertia, asymmetric motor spin-up/spin-down,
-inflow, ground effect, gyroscopic coupling, products of inertia, battery sag dynamics beyond
-`c`, and rotor aerodynamics beyond the reduced form.
+Not modelled (listed in every model file): rotor inertia, inflow, ground effect, gyroscopic
+coupling, products of inertia, battery sag dynamics beyond `c`, and rotor aerodynamics beyond
+the reduced form.
 
 ---
 
@@ -246,8 +276,9 @@ Headless CLI equivalent:
 
 ```bash
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] \
-                     [--holdout-every N] [--holdout-log LOG ...]
-spectra-flight validate MODEL.yaml LOG [LOG ...] [--vehicle FILE] [--out FILE] [--quiet]
+                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe]
+spectra-flight validate MODEL.yaml LOG [LOG ...] [--vehicle FILE] \
+                        [--mode conditional|strict] [--wind NORTH,EAST] [--out FILE] [--quiet]
 spectra-flight analyze LOG --model MODEL.yaml [--vehicle FILE]
 ```
 
@@ -260,11 +291,18 @@ Before exporting or trusting a model, score it on data the fit did not see:
   whole flight for an unseen log, or the whole flight marked **in-sample** (capped at grade C)
   for a fitted log with no hold-out. In-sample logs are excluded from the pooled table
   whenever any hold-out log is present.
+- **`--mode conditional` vs `--mode strict`:** `conditional` (default) allows missing per-flight
+  trims, reference voltage `V_ref`, or drag wind to be fitted on the scored flight (and reports
+  every fitted quantity transparently). `strict` freezes all model parameters with zero refitting
+  on scored data—the gold standard for unseen-flight generalization and regression benchmarks.
+- **`--wind NORTH,EAST`:** supplies an independent ambient horizontal wind vector (NED, m/s) for
+  air-relative velocity scoring in strict or conditional mode.
 
 ### Scoring and grades
 
 Scored data is cut into overlapping 1 s windows (0.5 s step), labelled `aggressive`,
-`climb or descent`, `forward`, `hover`, or `other`, and scored at two levels:
+`climb or descent`, `forward`, `hover`, or `other`, and scored at two levels (plus multi-horizon
+roll-out errors at **1 s, 2 s, 5 s, and 10 s** in `MODEL.validation.json`):
 
 - **Level 1:** predicted vs measured angular acceleration and body-z specific force (matched
   filters).

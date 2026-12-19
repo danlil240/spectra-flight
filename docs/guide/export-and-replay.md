@@ -10,8 +10,9 @@ never starts Docker or a simulator;
 ### In the desktop app (`spectra-flight-app`)
 
 - **Export a model:** **Tools → Export model to simulator...** — choose the model YAML, pick a
-  target (`gazebo`, `matlab`, `sih`, or any installed plug-in), choose an output folder, and
-  review the generated files and provenance notes (with an **Open export folder** shortcut).
+  target (`gazebo`, `matlab`, `sih`, or any installed plug-in), optionally select the VTOL MATLAB
+  dynamics model (`blended` or `component`), choose an output folder, and review the generated
+  files and provenance notes (with an **Open export folder** shortcut).
 - **Create a replay plan:** **Tools → Create replay plan...** — select the real `.ulg` log,
   target simulator, segment length, and output folder to generate `plan.json` and
   `controller.params`.
@@ -22,7 +23,8 @@ never starts Docker or a simulator;
 
 ```bash
 spectra-flight export MODEL.yaml --to sih|gazebo|matlab --out EXPORT/ \
-                      [--mass-kg KG] [--thr-mdl-fac F] [--name NAME] [--list] [--quiet]
+                      [--mass-kg KG] [--thr-mdl-fac F] [--name NAME] \
+                      [--vtol-model blended|component] [--list] [--quiet]
 spectra-flight replay-plan LOG --to sih|gazebo --out PLAN/ \
                            [--segment-s S] [--max-s S] [--quiet]
 spectra-flight compare REAL.ulg SIM.ulg --plan PLAN/plan.json [--out FILE] [--quiet]
@@ -70,7 +72,7 @@ mixed with a nominal mass.
   voltage effect, non-rectangular rotor spread, speed stability (SIH has no moment from the air
   velocity).
 
-**Gazebo (`--to gazebo`, gz-garden, 1 to 8 rotors):**
+**Gazebo (`--to gazebo`, gz-garden, multicopter 1–8 rotors, fixed-wing & VTOL):**
 - Writes `model/<name>/model.sdf`, `model/<name>/model.config`, `vehicle.params`
   (`CA_ROTOR_COUNT`, `CA_ROTORn_PX/PY/KM`, `SIM_GZ_EC_FUNC/MIN/MAX`, `THR_MDL_FAC`,
   `FD_ESCS_EN 0`), and `README.md` with launch instructions (`PX4_SYS_AUTOSTART=4001`,
@@ -78,25 +80,38 @@ mixed with a nominal mass.
 - Converts PX4 body FRD positions `(x, y)` to Gazebo FLU `(x, −y)` once, splits rotor link
   mass/inertia off the base link so total mass and inertia match the model file, and refuses
   inertias that violate the rigid-body triangle inequality (which Gazebo cannot load).
-- *Dropped:* rotational damping (no term in `MulticopterMotorModel`), speed-squared drag and
-  body-z drag (`rotorDragCoefficient` represents `mcoef` across the rotor plane only),
+- For fixed-wing models, computes horizontal and vertical tail `AdvancedLiftDrag` lift slopes
+  (`CLa`) from identified pitch/yaw stiffness (`cm_alpha` / `cn_beta`) and tail moment arms
+  instead of using fixed placeholder slopes, recording the exact mapping in `MANIFEST.md`.
+- *Dropped (multicopter):* rotational damping (no term in `MulticopterMotorModel`), speed-squared
+  drag and body-z drag (`rotorDragCoefficient` represents `mcoef` across the rotor plane only),
   separate spin-up/spin-down times, transport delay as a delay, voltage effect, speed stability
-  (no coefficient for it in the motor model), and thrust
-  curve beyond `THR_MDL_FAC` (Gazebo idle speed taken as `0`). Assumes `maxRotVelocity`
-  1000 rad/s.
+  (no coefficient for it in the motor model), and thrust curve beyond `THR_MDL_FAC` (Gazebo idle
+  speed taken as `0`). Assumes `maxRotVelocity` 1000 rad/s.
 
 **MATLAB / Simulink (`--to matlab`, R2020b+ / GNU Octave, multicopter, fixed-wing & VTOL):**
-- Writes `<name>_params.m` (SI parameter struct `p` with provenance), `<name>_dynamics.m`
-  (`%#codegen` 6-DOF rigid-body dynamics in NED / body FRD), `build_<name>_simulink.m`
-  (programmatic Simulink `.slx` reference-model builder wiring a MATLAB Function block and
-  state Integrator), `simulate_<name>.m` (5 s `ode45` trim check), and `README.md`.
-- Preserves the exact thrust curve `a`, EKF2 blended body drag + momentum drag + vertical
-  drag, per-axis rotational damping, multicopter speed stability (`p.speed_moment`, on the air
-  velocity, so wind acts through it too), fixed-wing drag polar & rotational derivatives, and
-  VTOL hover/cruise models (including the tailsitter 90° body-frame rotation).
+- Writes `<name>_params.m` (15-significant-digit SI parameter struct `p` with provenance plus
+  pre-computed equilibrium trim and linearized `p.linear.A`, `p.linear.B`, `p.linear.A_body`,
+  `p.linear.B_body` matrices), `<name>_dynamics.m` (`%#codegen` 6-DOF rigid-body dynamics in NED /
+  body FRD), `build_<name>_simulink.m` (programmatic Simulink `.slx` reference-model builder
+  wiring a MATLAB Function block and state Integrator), `simulate_<name>.m` (5 s `ode45` trim
+  check), and `README.md`.
+- Preserves the exact thrust curve `a`, asymmetric motor lags (`tau_up`/`tau_down`), EKF2 blended
+  body drag + momentum drag + vertical drag, per-axis rotational damping, rigid-body
+  cross-coupling, multicopter speed stability (`p.speed_moment`, on the air velocity, so wind acts
+  through it too), fixed-wing 6-component drag/lift/sideforce and roll/pitch/yaw rotational
+  derivatives (including `C_Y(beta)` and airspeed-dependent pusher thrust via `v_zero_thrust_m_s`),
+  and VTOL hover/cruise models (including the tailsitter 90° body-frame rotation).
+- **VTOL dynamics mode (`--vtol-model`):** `blended` (default) uses a smooth scalar hover/cruise
+  blend; `--vtol-model component` exports continuous component-based VTOL dynamics (momentum-theory
+  rotor slipstream over wing/tail strips plus post-stall flat-plate aerodynamics across all three
+  architectures: standard quadplane, tiltrotor, and tailsitter).
+- **GNU Octave verification:** every exported MATLAB dynamics script and `p.linear` Jacobian is
+  cross-checked against Python `dynamics.py` in CI (`pytest -m octave`) to `< 1e-9` absolute
+  agreement.
 - *Dropped:* pure transport delay folded into first-order `lag_s`, battery discharge/voltage
-  sag dynamics (exponent `c` is exported in `p`), fixed-wing post-stall nonlinearity and
-  `C_Y(beta)`, and VTOL transition aerodynamics beyond linear hover/cruise blending.
+  sag dynamics (exponent `c` is exported in `p`), and fixed-wing post-stall nonlinearity in
+  linear-aero fixed-wing mode.
 
 ### Example SIH export output
 

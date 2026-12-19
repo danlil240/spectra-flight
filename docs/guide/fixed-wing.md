@@ -16,9 +16,10 @@ and crash investigation — to airplane physics.
 2. *(Optional)* Add mass and wing geometry via **File → Edit vehicle file...** (or **File →
    Vehicle file...** with a `plane.yaml`) to compute $C_{D0}$, induced drag factor $k$, and
    Oswald efficiency $e$.
-3. Use **Tools → Identify vehicle model...**, **Tools → Validate model...**, and **Tools →
-   Export model to simulator...** to fit, validate, and export your airplane model to Gazebo,
-   PX4 SIH, or MATLAB / Simulink.
+3. Use **Tools → Assemble pre-flight model...**, **Tools → Identify vehicle model...**,
+   **Tools → Validate model...**, **Tools → Trim & stability analysis...**, and **Tools →
+   Export model to simulator...** to build, fit, validate, linearize, and export your airplane
+   model to Gazebo, PX4 SIH, or MATLAB / Simulink.
 
 ### Headless CLI (CI & scripting)
 
@@ -114,18 +115,25 @@ checks, fixed-wing logs run the **`stall_airspeed`** suspect:
 ## Fixed-wing model identification, validation & simulator export
 
 ```bash
+# Or assemble a pre-flight fixed-wing model before first flight
+spectra-flight preflight plane.yaml --out plane.preflight.model.yaml
+
 # Fit a fixed-wing aerodynamic & rotational model across one or more logs (holding out 25%)
 spectra-flight model flight1.ulg flight2.ulg --vehicle plane.yaml --holdout-every 4 --out plane.model.yaml
 
-# Score predictions on held-out spans or unseen flights (writes plane.model.validation.json)
-spectra-flight validate plane.model.yaml flight1.ulg unseen_flight.ulg --vehicle plane.yaml
+# Check cruise equilibrium trim, linearized (A, B), and longitudinal/lateral eigenmodes
+spectra-flight stability plane.model.yaml --airspeed 18 --out plane.stability.json
+
+# Score predictions on held-out spans or unseen flights (conditional or strict mode)
+spectra-flight validate plane.model.yaml flight1.ulg unseen_flight.ulg --vehicle plane.yaml --mode strict
 
 # Or inspect validation plots and findings inside analyze
 spectra-flight analyze unseen_flight.ulg --model plane.model.yaml --vehicle plane.yaml
 
-# Export to PX4 v1.15.4 Gazebo (gz_advanced_plane, airframe 4008) or SIH (airframe 10041)
+# Export to PX4 v1.15.4 Gazebo (gz_advanced_plane, airframe 4008), SIH (10041), or MATLAB / Simulink
 spectra-flight export plane.model.yaml --to gazebo --out export-plane-gz/
 spectra-flight export plane.model.yaml --to sih --out export-plane-sih/
+spectra-flight export plane.model.yaml --to matlab --out export-plane-matlab/
 ```
 
 ### What the fixed-wing model identifies
@@ -134,20 +142,33 @@ spectra-flight export plane.model.yaml --to sih --out export-plane-sih/
   static pitch stability (`pitch_alpha`, when angle-of-attack excitation is sufficient and
   non-collinear), and mass-free glide polar (`ld_max`, `v_bg`, `v_ms`).
 - **With `plane.yaml` (`mass_kg`, `wing.area_m2`, `wing.span_m`, `inertia_kg_m2`):** adds
-  parabolic drag (`cd0`, `induced_k`, `oswald_e`), lift curve (`cl_0`, `cl_alpha`), and
-  dimensionless rotational derivatives (`cl_da`, `cl_p`, `cm_de`, `cm_q`, `cm_alpha`, `cn_dr`,
-  `cn_r`).
+  parabolic drag (`cd0`, `induced_k`, `oswald_e`), lift curve (`cl_0`, `cl_alpha`, plus
+  `cl_q`, `cl_de` when excited), wind-aware air-relative sideslip & lateral-directional
+  derivatives (`cd_beta`, `cy_beta`, `cy_dr`, `cl_beta`, `cl_r`, `cl_dr`, `cn_beta`, `cn_p`,
+  `cn_da`), and primary rotational derivatives (`cl_da`, `cl_p`, `cm_de`, `cm_q`, `cm_alpha`,
+  `cn_dr`, `cn_r`).
+- **Airspeed-dependent pusher thrust:** when `plane.yaml` supplies a dynamic propeller catalog
+  entry (`advance_curve`, e.g., from an APC `PER3_*.dat` file), `spectra-flight` carries
+  `v_zero_thrust_m_s` into the fixed-wing model, 6-DOF dynamics, trim/stability solver, and
+  MATLAB export so cruise thrust falls off realistically with airspeed instead of holding static
+  $V = 0$ bench thrust.
 - Any unexcited or underdetermined term is reported honestly as `not_determined` with a note
-  naming the maneuver or `plane.yaml` field required.
+  naming the maneuver or `plane.yaml` field required. Similarly, `spectra-flight stability`
+  reports lateral modes honestly and refuses to fabricate Dutch roll / spiral modes when sideslip
+  derivatives are absent (`--require-lateral` exits non-zero in that case).
 
 ### Simulator exports & provenance manifests
 - **Gazebo (`--to gazebo`):** generates a self-contained SDF 1.9 fixed-wing model
   (`model/<name>/model.sdf`, `model.config`, `vehicle.params`, `README.md`) with wing/tail
-  `gz-sim-advanced-lift-drag-system` plugins (`CD0`, `CL0`, `CLa`, `aspect_ratio`, `eff`),
-  revolute aileron/elevator/rudder joints driven by `JointPositionController` (`servo_0..3`),
-  an airspeed sensor, and a propeller thruster.
+  `gz-sim-advanced-lift-drag-system` plugins (`CD0`, `CL0`, `CLa`, `aspect_ratio`, `eff`)—
+  computing horizontal and vertical tail `CLa` from identified pitch/yaw stiffness (`cm_alpha`,
+  `cn_beta`) and tail moment arms—revolute aileron/elevator/rudder joints driven by
+  `JointPositionController` (`servo_0..3`), an airspeed sensor, and a propeller thruster.
 - **SIH (`--to sih`):** writes PX4 v1.15.4 SIH fixed-wing parameters (`SYS_AUTOSTART 10041`,
   `SIH_VEHICLE_TYPE 1`, mass, inertia, mean rotational damping `SIH_KDW`, and `FW_AIRSPD_*`).
-- Both targets write `manifest.json` and `MANIFEST.md` listing every exported value, every
+- **MATLAB / Simulink (`--to matlab`):** writes 6-DOF `%#codegen` dynamics with full 6-component
+  aerodynamics, airspeed-dependent pusher thrust (`v_zero_thrust_m_s`), and pre-computed trim +
+  linearized `p.linear` `(A, B)` state-space matrices, verified in GNU Octave to `< 1e-9`.
+- All targets write `manifest.json` and `MANIFEST.md` listing every exported value, every
   nominal assumption, and every aerodynamic term dropped by the target simulator.
 

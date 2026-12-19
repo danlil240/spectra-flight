@@ -17,7 +17,7 @@ headlessly via `spectra-flight` for automated regression gates.
 
 ---
 
-## What it does (0.2.0 — multicopters, fixed-wing & VTOL)
+## What it does (0.3.0 — multicopters, fixed-wing & VTOL)
 
 - **Interactive Qt 6 + Spectra desktop app** (`spectra-flight-app`):
   - **Findings panel & linked Spectra plots:** findings grouped by job (failures first); clicking
@@ -29,9 +29,12 @@ headlessly via `spectra-flight` for automated regression gates.
     pane hints, offline **Quick Guide & Shortcuts** (`F1`), clickable header config chips
     (`Checks`, `Vehicle`, `Model`), HTML report export (**File → Export HTML report**), two-log
     flight comparison (**Tools → Compare two flights**), guided Vehicle & Propulsion editor
-    (toolbar **Vehicle** / **File → Edit vehicle file**), physical model identification, multi-log
-    validation, simulator export (**Tools → Identify / Validate / Export model**), and closed-loop
-    replay planning & comparison (**Tools → Replay plan / Compare replay**).
+    (toolbar **Vehicle** / **File → Edit vehicle file**), pre-flight model assembly (**Tools →
+    Assemble pre-flight model**), physical model identification with optional Level-2 OE
+    refinement, conditional/strict multi-log validation, trim & stability analysis (**Tools →
+    Trim & stability analysis**), simulator export (**Tools → Export model to simulator**,
+    including component-based VTOL MATLAB export), and closed-loop replay planning & comparison
+    (**Tools → Replay plan / Compare replay**).
 - **Flight summary & health** *(all PX4 vehicles)*: duration, distance, max speed/altitude/
   tilt, airspeed & stall margin, battery use across packs, vibration, accelerometer clipping,
   estimator resets, GPS quality, RC/data-link losses, dropouts, and changed parameters.
@@ -51,12 +54,18 @@ headlessly via `spectra-flight` for automated regression gates.
 - **Offline propulsion hardware catalog (`spectra-flight catalog` & Vehicle Form)**: curated
   offline library of standard COTS motors, ESCs, propellers, batteries, and official static bench
   tables, with one-click bench combos, a searchable/sortable **Catalog Browser** with compatibility
-  filtering, a two-tier physics propulsion solver with live KPI preview, honest provenance into
-  `model.yaml` & exports, and offline APC `.dat` / RCbenchmark-Tyto CSV importers.
-- **Physical vehicle model, validation & export**: identifies multicopter, fixed-wing, and
-  unified VTOL models with 90 % block-bootstrap intervals; scores hold-out flights; exports to
-  **PX4 SIH**, **Gazebo**, and **MATLAB / Simulink** with provenance manifests; and renders
-  standalone offline **HTML reports**.
+  filtering, a two-tier static + dynamic airspeed (`--airspeed`, APC `C_T(J)`/`C_Q(J)`) propulsion
+  solver with live KPI preview, honest provenance into `model.yaml` & exports, and offline APC
+  `.dat` / RCbenchmark-Tyto CSV importers.
+- **Physical vehicle model, stability, validation & export**: assembles pre-flight models from
+  hardware specs (`spectra-flight preflight`); identifies multicopter, fixed-wing (including
+  6-component aero derivatives), and unified VTOL models with 90 % block-bootstrap intervals and
+  optional Level-2 output-error refinement (`--refine-oe`); computes equilibrium trim, linearized
+  `(A, B)` state-space matrices, and eigenmodes (`spectra-flight stability`); scores held-out
+  flights in conditional or strict frozen-parameter mode (`--mode strict`, multi-horizon 1–10 s);
+  exports to **PX4 SIH**, **Gazebo** (with fixed-wing tail stiffness), and **MATLAB / Simulink**
+  (with `p.linear` A/B matrices, component-based VTOL dynamics, and GNU Octave `< 1e-9` CI
+  verification) alongside provenance manifests; and renders standalone offline **HTML reports**.
 
 ---
 
@@ -96,9 +105,12 @@ Inside the app:
 - **Export an offline HTML report:** **File → Export HTML report...** (`Ctrl+E`).
 - **Compare two flights:** **Tools → Compare two flights...** (`Ctrl+D`) to inspect check
   regressions, measure deltas, and changed PX4 parameters, with one-click HTML/JSON export.
-- **Identify, validate & export a vehicle model:** **Tools → Identify vehicle model...**,
-  **Tools → Validate model...**, and **Tools → Export model to simulator...** (PX4 SIH, Gazebo,
-  or MATLAB / Simulink).
+- **Assemble, identify, analyze, validate & export a vehicle model:** **Tools → Assemble
+  pre-flight model...** (before first flight), **Tools → Identify vehicle model...** (with
+  optional Level-2 `--refine-oe`), **Tools → Validate model...** (`conditional` or `strict` mode
+  with optional NED wind), **Tools → Trim & stability analysis...** (equilibrium trim, modes,
+  and rank), and **Tools → Export model to simulator...** (PX4 SIH, Gazebo, or MATLAB / Simulink
+  including component-based VTOL dynamics).
 - **Closed-loop replay:** **Tools → Create replay plan...** and **Tools → Compare real vs
   simulated replay...**.
 
@@ -113,10 +125,14 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html
 # Compare two flights and fail CI on any check regression
 spectra-flight diff baseline.ulg candidate.ulg --fail-on-regression --html diff.html
 
-# Identify, validate, and export a physical vehicle model
-spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --out quad.model.yaml
-spectra-flight validate quad.model.yaml flight.ulg other_flight.ulg --vehicle quad.yaml
+# Identify (with optional Level-2 OE refinement), check trim/stability, validate strictly, and export
+spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --refine-oe --out quad.model.yaml
+spectra-flight stability quad.model.yaml
+spectra-flight validate quad.model.yaml flight.ulg other_flight.ulg --vehicle quad.yaml --mode strict
 spectra-flight export quad.model.yaml --to matlab --out export-quad-matlab/
+
+# Or assemble a pre-flight model from hardware specs before first flight
+spectra-flight preflight quad.yaml --out preflight.model.yaml
 
 # Investigate a crash or in-flight failsafe (optionally with per-rotor model counterfactuals)
 spectra-flight crash flight.ulg --model quad.model.yaml
@@ -145,19 +161,26 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Current status & known limits
 
-`0.2.0` expands `spectra-flight` across multicopters, fixed-wing aircraft, and VTOLs, with all
-core analysis, reporting, diff, model-ID, validation, export, and replay workflows available in
-both the Qt 6 desktop app and the headless CLI:
+`0.3.0` delivers a full unified 6-DOF dynamics, identification, validation, trim/stability,
+pre-flight assembly, and simulator export suite across multicopters, fixed-wing aircraft, and
+VTOLs—with every workflow available in both the Qt 6 desktop app and the headless CLI:
 
-- **Proven:** end-to-end model identification, hold-out validation, export, and closed-loop
-  replay are verified on simulated vehicles in PX4 v1.15.4 SIH and Gazebo (`gz_x500`); four
-  public quadrotor logs replay cleanly through the replay pipeline.
-- **Not yet proven on a real vehicle's own model:** none of the seven public test logs
-  fits at grade B or better on all axes, so real-vehicle closed-loop round-trip validation is
-  still open. If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick
-  doublets and climbs that you can share publicly, open an issue—it helps directly.
-- **Not yet implemented:** VTOL transition fitting, Sphera exporter (private plug-in), and
-  ground/water/helicopter classes.
+- **Proven & continuously verified:**
+  - End-to-end model identification, hold-out validation, export, and closed-loop replay are
+    verified on PX4 v1.15.4 SIH and Gazebo (`gz_x500`); four public quadrotor logs replay cleanly
+    through the replay pipeline.
+  - Every MATLAB / Simulink export (multicopter, fixed-wing, and all 6 VTOL blended/component
+    variants, plus linearized `p.linear` `A`/`B` matrices and airspeed-dependent pusher thrust)
+    is verified in GNU Octave against Python `dynamics.py` to `< 1e-9` in CI (`pytest -m octave`).
+  - A 3-tier regression benchmark (`benchmarks/baseline.json` — synthetic ground truth, PX4 SITL,
+    and real flight hold-outs) guards identification accuracy in scheduled CI.
+- **Not yet proven on a real vehicle's own model:** none of the public quadrotor logs fits at
+  grade B or better on all axes, so real-vehicle closed-loop round-trip validation is still open.
+  If you have a high-rate (`SDLOG_PROFILE=17`) multicopter flight with stick doublets and climbs
+  that you can share publicly, open an issue—it helps directly.
+- **Not yet implemented:** VTOL transition parameter fitting from flight logs (component-based
+  forward transition dynamics & MATLAB export are implemented; log-based transition ID is open),
+  Sphera exporter (private plug-in), and ground/water/helicopter classes.
 - **Desktop app platforms:** Linux wheels of `spectra-plot>=0.4.2` bundle `libspectra_embed.so`
   out of the box. Windows and macOS GUI support follows Spectra's own wheel builds.
 

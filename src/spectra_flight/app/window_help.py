@@ -247,10 +247,12 @@ class QuickGuideDialog(QDialog):
             ),
             (
                 "Step 4",
-                "Attach Vehicle/Propulsion data, diff logs & export",
+                "Attach Vehicle/Propulsion data, model, analyze stability & export",
                 "Click the Vehicle button or header chip to configure mass and COTS propulsion. "
-                "Use Tools to compare two flights (Ctrl+D), identify/validate a physical model, "
-                "or export to Gazebo / PX4 SIH / MATLAB & HTML reports (Ctrl+E).",
+                "Use Tools to compare flights (Ctrl+D), assemble a pre-flight model, identify "
+                "(with optional Level-2 OE) and strictly validate a physical model, run trim & "
+                "stability analysis, or export to Gazebo / PX4 SIH / MATLAB and HTML reports "
+                "(Ctrl+E).",
             ),
         )
         for step, title, text in steps:

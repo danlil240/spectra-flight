@@ -62,8 +62,11 @@ propulsion:
 ```
 
 For VTOLs and fixed-wing aircraft, add an optional `propulsion.pusher` block (`motor`, `esc`,
-`propeller`, `count`); it is solved independently for reporting and warnings and never leaks a
-static ($V = 0$) thrust curve into fixed-wing cruise drag polar fits.
+`propeller`, `count`). When the pusher propeller carries a dynamic advance-ratio table
+(`advance_curve`, e.g., imported from an APC `PER3_*.dat` file), `spectra-flight` solves
+airspeed-dependent thrust $T(u, V)$ and zero-thrust airspeed `v_zero_thrust_m_s` for fixed-wing
+and VTOL cruise/transition dynamics and MATLAB export. Static ($V = 0$) catalog thrust curves are
+never substituted into powered-cruise drag polar fits.
 
 ---
 
@@ -79,8 +82,13 @@ When `spectra-flight` loads a vehicle file with `propulsion.components`:
 2. **Tier 2 — Coupled electromechanical solver (`catalog_derived`):** For arbitrary combinations
    without a matching bench table, the solver finds steady-state motor + ESC + propeller +
    battery equilibrium ($V_m = u V_{\text{oc}} - \frac{N u^2 R_{\text{batt}}}{\eta_e} I_m =
-   (R_m + R_{\text{esc}}) I_m + K_e \Omega$, $K_t(I_m - I_0) = C_{Q0} \rho n^2 D^5$) across
+   (R_m + R_{\text{esc}}) I_m + K_e \Omega$, $K_t(I_m - I_0) = C_Q(J) \rho n^2 D^5$) across
    throttle points, and derives $\kappa = (C_{Q0}/C_{T0}) D$.
+   - **Dynamic forward airspeed (`--airspeed V`):** when a propeller defines `advance_curve`
+     ($C_T(J)$, $C_Q(J)$ vs advance ratio $J = V / (n D)$, tagged `apc_dynamic`), the coupled
+     solver evaluates forward-flight thrust, torque, power, and zero-thrust airspeed
+     (`v_zero_thrust_m_s`, where $C_T(J) = 0$) at any airspeed $V > 0$, falling back to a linear
+     pitch-speed model when only static `(ct0, cq0)` and pitch are present.
 3. **Graceful degradation:** Unpublished motor specs (`resistance_ohm`, `no_load_current_a`) or
    propeller coefficients (`ct0`, `cq0`) are never fabricated; partial-spec hardware still resolves
    Tier 1 bench tables, `prop_diameter_m`, and mass subtotals while warning clearly if Tier 2
@@ -107,9 +115,11 @@ spectra-flight catalog list --category combo
 spectra-flight catalog search mn3508
 spectra-flight catalog show apc_10x4.5_mr
 
-# Solve a propulsion combination headlessly (table or JSON)
+# Solve a propulsion combination headlessly (static hover or dynamic cruise --airspeed)
 spectra-flight catalog solve --motor tmotor_mn3508_kv580 --esc holybro_tekko32_f4_45a \
     --propeller apc_15x5.5_mr --cells 6 --rotors 4 --mass-kg 3.0
+spectra-flight catalog solve --motor tmotor_mn3508_kv580 --propeller apc_10x7_e \
+    --cells 4 --rotors 1 --airspeed 18.0 --json
 spectra-flight catalog solve --motor tmotor_mn3508_kv580 --propeller tmotor_p15x5_cf \
     --battery tattu_6s_5000mah_25c --rotors 4 --json
 
@@ -132,7 +142,7 @@ Overlay lookup order (later layers override earlier entries with the same `id`):
 Import standard third-party data files offline (CLI or **Import custom part...** in the app):
 
 ```bash
-# Import an APC PER3_*.dat static propeller performance file
+# Import an APC PER3_*.dat propeller performance file (extracts static ct0/cq0 AND full C_T(J)/C_Q(J) advance_curve)
 spectra-flight catalog import-apc PER3_10x45MR.dat
 
 # Import an RCbenchmark or Tyto Robotics thrust-stand CSV as a bench_combo

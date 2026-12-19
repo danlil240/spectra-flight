@@ -107,14 +107,23 @@ large high-rate logs.
 - **Compare two flights... (`Ctrl+D`)** — compare any two `.ulg` or `.results.json` files across
   checks, findings, catalogue measures, and changed PX4 parameters, with job/changed-only
   filters and one-click HTML and JSON export.
+- **Assemble pre-flight model...** — build a `model.yaml` directly from a `vehicle.yaml` hardware
+  specification and propulsion catalog before first flight (with optional mass override, ready for
+  trim/stability checks and simulator export).
 - **Identify vehicle model...** — fit a physical multicopter, fixed-wing, or VTOL model across
-  one or more logs with optional block or whole-log hold-outs, inspect identified coefficients
-  and grades in a table, and optionally load the new model straight into the main window.
-- **Validate model...** — score a model file across held-out spans or unseen flights and view
-  the pooled axis-by-regime table while writing `<model>.validation.json`.
+  one or more logs with optional block or whole-log hold-outs and Level-2 output-error refinement
+  (**Run Level-2 OE refinement (`--refine-oe`)**), inspect identified coefficients and grades in
+  a table, and optionally load the new model straight into the main window.
+- **Validate model...** — score a model file across held-out spans or unseen flights in
+  `conditional` or `strict` (frozen-parameter) mode with optional ambient NED wind, and view the
+  pooled axis-by-regime table while writing `<model>.validation.json`.
+- **Trim & stability analysis...** — compute equilibrium trim, linearized state-space `(A, B)`
+  matrices, controllability rank, and longitudinal/lateral eigenmodes (phugoid, short-period,
+  Dutch roll, roll subsidence, spiral) for any vehicle model at a chosen airspeed, climb angle,
+  turn rate, heading, wind, and air density, with JSON export.
 - **Export model to simulator...** — export a model file to **PX4 SIH**, **Gazebo**, **MATLAB /
-  Simulink**, or any installed exporter plug-in, reviewing the provenance manifest notes and
-  opening the output folder directly.
+  Simulink** (with selectable `blended` or `component` VTOL dynamics), or any installed exporter
+  plug-in, reviewing the provenance manifest notes and opening the output folder directly.
 - **Create replay plan...** — build a closed-loop simulator replay plan (`plan.json` and
   `controller.params`) from the open flight.
 - **Compare real vs simulated replay...** — compare a real flight log against its simulated
@@ -203,13 +212,19 @@ spectra-flight diff BASELINE CANDIDATE [--checks FILE] [--vehicle FILE] [--mass-
                     [--fail-on-regression] [--quiet]
 spectra-flight crash LOG [--model FILE] [--vehicle FILE] [--mass-kg KG] [--out DIR] [--quiet]
 spectra-flight measures [LOG]
+spectra-flight preflight VEHICLE.yaml --out MODEL.yaml [--mass-kg KG]
 spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
-                     [--holdout-every N] [--holdout-log LOG ...] [--quiet]
-spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--out FILE] [--quiet]
+                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe] [--quiet]
+spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--out FILE]
+                        [--mode conditional|strict] [--wind NORTH,EAST] [--quiet]
+spectra-flight stability MODEL [--airspeed M_S] [--climb-deg DEG] [--turn-rate-deg-s DEG_S]
+                         [--heading-deg DEG] [--wind N,E[,D]] [--rho KG_M3] [--tilt T]
+                         [--mass-kg KG] [--require-lateral] [--out FILE.json] [--json]
 spectra-flight export MODEL --to NAME --out DIR [--mass-kg KG] [--thr-mdl-fac F]
-                      [--name NAME] [--list] [--quiet]
+                      [--name NAME] [--vtol-model blended|component] [--list] [--quiet]
 spectra-flight replay-plan LOG --to NAME --out DIR [--segment-s S] [--max-s S] [--quiet]
 spectra-flight compare REAL SIM --plan PLAN.json [--out FILE] [--quiet]
+spectra-flight catalog list|search|show|solve|import-apc|import-csv ...
 ```
 
 `analyze` prints a summary and findings table and writes `<log name>.results.json` (plus

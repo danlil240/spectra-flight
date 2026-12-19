@@ -1080,7 +1080,7 @@ checks:
       </section>
 
       <!-- ── FIXED-WING & VTOL ────────────────────────────────────────── -->
-      <section class="doc-section" id="vehicles" data-search="fixed-wing plane vtol quadplane tiltrotor tailsitter hover transition cruise phase segmentation airspeed stall margin">
+      <section class="doc-section" id="vehicles" data-search="fixed-wing plane vtol quadplane tiltrotor tailsitter hover transition cruise phase segmentation airspeed stall margin component slipstream pusher lateral sideslip">
         <div class="section-head">
           <div class="section-icon" style="color:var(--cyan);background:var(--cyan-soft);border-color:rgba(56,189,248,0.35);">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.8 19.2L16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>
@@ -1094,7 +1094,7 @@ checks:
             <ul>
               <li>Airspeed validation, stall margin monitoring, and <code>stall_airspeed</code> / pitot crash suspect.</li>
               <li>Shared rate/attitude/oscillation/noise/limits tuning + dedicated <code>tecs_tuning</code> and <code>FW_*</code> configured limits.</li>
-              <li>Built-in <code>checks_fixed_wing.yaml</code>, glide ratio &amp; drag polar, rotational aerodynamic derivative model ID, and Gazebo <code>gz_advanced_plane</code> / PX4 SIH (<code>10041</code>) / MATLAB export.</li>
+              <li>Built-in <code>checks_fixed_wing.yaml</code>, glide ratio &amp; drag polar, 6-component longitudinal/lateral aerodynamic derivative ID with airspeed-dependent pusher thrust, cruise trim &amp; eigenmode analysis, and Gazebo <code>gz_advanced_plane</code> (with tail <code>CLa</code> stiffness) / PX4 SIH (<code>10041</code>) / MATLAB export.</li>
             </ul>
           </div>
           <div class="card accent-top-amber">
@@ -1102,46 +1102,54 @@ checks:
             <ul>
               <li>Automatic subtype detection via <code>vtol_vehicle_status</code> &amp; <code>tiltrotor_extra_controls</code>.</li>
               <li>4-phase segmentation (<code>hover</code>, <code>transition_to_fw</code>, <code>cruise</code>, <code>transition_to_mc</code>) shown directly on the color-coded Timeline strip.</li>
-              <li>Runner-level phase dispatch (<code>hover.*</code> multicopter + <code>cruise.*</code> fixed-wing), tailsitter <code>+90°</code> body-frame rotation, standard VTOL hover pusher masking, <code>vtol_transition</code> analyzer, <code>when: phase == ...</code> checks, and unified hover+cruise physical model with cross-phase inertia transfer.</li>
+              <li>Runner-level phase dispatch (<code>hover.*</code> multicopter + <code>cruise.*</code> fixed-wing), tailsitter <code>+90°</code> body-frame rotation, standard VTOL hover pusher masking, <code>vtol_transition</code> analyzer, <code>when: phase == ...</code> checks, unified hover+cruise physical model with cross-phase inertia transfer, strict validation, and component-based VTOL transition dynamics in MATLAB export (<code>--vtol-model component</code>).</li>
             </ul>
           </div>
         </div>
       </section>
 
       <!-- ── VEHICLE MODEL, VALIDATION, EXPORT & REPLAY ───────────────── -->
-      <section class="doc-section" id="model" data-search="vehicle data file form mass override model identification closed-loop instrumental variables bootstrap holdout validation export sih gazebo matlab simulink manifest replay plan compare">
+      <section class="doc-section" id="model" data-search="vehicle data file form mass override preflight model identification closed-loop instrumental variables refine-oe output error bootstrap trim stability linearization eigenmodes holdout strict validation wind export sih gazebo matlab simulink octave component vtol manifest replay plan compare airspeed advance_curve">
         <div class="section-head">
           <div class="section-icon">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
           </div>
-          <h2>Vehicle Data, Physical Model ID, Validation &amp; Export</h2>
+          <h2>Vehicle Data, Pre-Flight, Model ID, Stability, Validation &amp; Export</h2>
         </div>
         <p class="section-lead">
-          Build one versioned, physical vehicle model with honest uncertainty from ordinary or maneuver flights, prove it on held-out data, export it to simulators, and run closed-loop replay checks—all from the GUI or CLI.
+          Assemble a pre-flight model from hardware specs, identify one versioned 6-DOF physical model with honest uncertainty from flight logs, inspect trim &amp; eigenmodes, prove it under strict hold-out validation, and export Octave-verified simulator packages—all from the GUI or CLI.
         </p>
 
         <div class="grid-2">
           <div class="card">
-            <div class="card-title">1. Vehicle Data Form &amp; Propulsion Hardware Catalog</div>
-            <p>Click toolbar <strong>Vehicle</strong>, the header <code>Vehicle:</code> chip menu, or <strong>File → Edit vehicle file...</strong> to open a guided, live-validated form with section unlock hints, smart Wing visibility, and an offline <strong>Propulsion Hardware Catalog</strong>. Pick a published <strong>Bench combo</strong> in one click or open the tabbed, searchable/sortable <strong>Catalog Browser</strong> (with role chips, cell/voltage &amp; physics-solver compatibility filters, <code>★ Bench</code> pinning, and pusher-isolated browsing) to preview live KPI tiles (Max Thrust, TWR/Hover, Peak Current, Mass) and derive diameter, thrust curves, and <code>torque_to_thrust_m</code> with honest provenance—plus offline APC <code>.dat</code> and RCbenchmark/Tyto CSV importers.</p>
+            <div class="card-title">1. Vehicle Data Form &amp; Propulsion Catalog</div>
+            <p>Click toolbar <strong>Vehicle</strong>, the header <code>Vehicle:</code> chip menu, or <strong>File → Edit vehicle file...</strong> to open a guided, live-validated form with an offline <strong>Propulsion Hardware Catalog</strong>. Pick a published <strong>Bench combo</strong> in one click or browse compatible motors, ESCs, props, and packs with live KPI tiles—plus offline APC <code>.dat</code> (static &amp; dynamic <code>C_T(J)</code>/<code>C_Q(J)</code> advance curves for <code>--airspeed</code> pusher thrust) and RCbenchmark/Tyto CSV importers.</p>
           </div>
           <div class="card">
-            <div class="card-title">2. Identify Vehicle Model</div>
-            <p><strong>Tools → Identify vehicle model...</strong> fits multicopter, fixed-wing, or unified VTOL models across one or multiple logs with closed-loop IV estimation, 90% block-bootstrap intervals, excitation grading, and explicit <code>not_determined</code> reporting when data only pins down a ratio.</p>
+            <div class="card-title">2. Pre-Flight Model Assembly</div>
+            <p><strong>Tools → Assemble pre-flight model...</strong> (<code>spectra-flight preflight</code>) builds a complete <code>model.yaml</code> from <code>vehicle.yaml</code> geometry, mass, inertia, wing specs, and propulsion catalog entries before your first flight—tagged with honest pre-flight provenance so you can check trim, stability, and simulation immediately.</p>
           </div>
           <div class="card">
-            <div class="card-title">3. Hold-Out Validation</div>
-            <p><strong>Tools → Validate model...</strong> scores a model on unseen logs or held-out time blocks across short open-loop windows by axis and flight regime, writing <code>&lt;model&gt;.validation.json</code>. Load the model via <strong>File → Model file...</strong> to score every opened flight live.</p>
+            <div class="card-title">3. Identify Vehicle Model &amp; Level-2 OE</div>
+            <p><strong>Tools → Identify vehicle model...</strong> fits multicopter, fixed-wing (including 6-component lateral/longitudinal derivatives), or unified VTOL models across logs with closed-loop IV estimation, asymmetric motor lag, cross-coupling, observability checks, 90% block-bootstrap intervals, optional multiple-shooting Level-2 refinement (<code>--refine-oe</code>), and explicit <code>not_determined</code> reporting.</p>
           </div>
           <div class="card">
-            <div class="card-title">4. Simulator Export &amp; Closed-Loop Replay</div>
-            <p><strong>Tools → Export model to simulator...</strong> writes ready-to-run models with full <code>manifest.json</code> / <code>MANIFEST.md</code> provenance (what was identified, assumed, or dropped) for <strong>PX4 SIH</strong>, <strong>Gazebo (gz-garden)</strong>, <strong>MATLAB / Simulink</strong> (<code>%#codegen</code> 6-DOF + programmatic <code>.slx</code> builder), or custom plug-ins via the <code>spectra_flight.exporters</code> entry point. Verify closed-loop fidelity via <strong>Create replay plan...</strong> and <strong>Compare real vs simulated replay...</strong>.</p>
+            <div class="card-title">4. Trim, Linearization &amp; Stability</div>
+            <p><strong>Tools → Trim &amp; stability analysis...</strong> (<code>spectra-flight stability</code>) solves nonlinear 6-DOF equilibrium trim at any airspeed, climb angle, turn rate, wind, and air density, computes 3-parameter attitude-error linearized <code>(A, B)</code> matrices and controllability rank, and classifies phugoid, short-period, Dutch roll, roll subsidence, and spiral modes.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">5. Hold-Out &amp; Strict Validation</div>
+            <p><strong>Tools → Validate model...</strong> scores a model on unseen logs or held-out blocks in <code>conditional</code> or frozen-parameter <code>strict</code> mode (with optional ambient NED <code>--wind</code> and 1/2/5/10 s multi-horizon roll-outs), writing <code>&lt;model&gt;.validation.json</code>. Load a model via <strong>File → Model file...</strong> to score every opened flight live.</p>
+          </div>
+          <div class="card">
+            <div class="card-title">6. Simulator Export &amp; Closed-Loop Replay</div>
+            <p><strong>Tools → Export model to simulator...</strong> writes provenance-backed packages (<code>manifest.json</code> / <code>MANIFEST.md</code>) for <strong>PX4 SIH</strong>, <strong>Gazebo</strong> (including fixed-wing tail <code>CLa</code> stiffness), <strong>MATLAB / Simulink</strong> (<code>%#codegen</code> 6-DOF, <code>p.linear</code> A/B matrices, <code>--vtol-model blended|component</code>, verified in GNU Octave to <code>&lt; 1e-9</code> in CI), or custom plug-ins—plus <strong>Create replay plan...</strong> and <strong>Compare real vs simulated replay...</strong>.</p>
           </div>
         </div>
       </section>
 
       <!-- ── REPORTS, SHORTCUTS & CLI ─────────────────────────────────── -->
-      <section class="doc-section" id="shortcuts" data-search="html report export standalone svg keyboard shortcuts menu reference cli commands analyze report diff crash measures model validate export replay-plan compare">
+      <section class="doc-section" id="shortcuts" data-search="html report export standalone svg keyboard shortcuts menu reference cli commands analyze report diff crash measures preflight model validate stability export replay-plan compare catalog refine-oe strict vtol-model airspeed">
         <div class="section-head">
           <div class="section-icon" style="color:var(--emerald-text);background:var(--emerald-bg);border-color:var(--emerald-border);">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -1187,12 +1195,14 @@ checks:
               <tr><td><code>spectra-flight diff BASELINE CANDIDATE [--fail-on-regression] [--html F]</code></td><td>Compare two <code>.ulg</code> or <code>.results.json</code> files across params, checks, findings &amp; measures</td></tr>
               <tr><td><code>spectra-flight crash LOG [--model M]</code></td><td>Focused crash onset backtracking, ranked suspects, and per-rotor counterfactuals</td></tr>
               <tr><td><code>spectra-flight measures [LOG]</code></td><td>List all catalogue check measures (and measured values when a log is given)</td></tr>
-              <tr><td><code>spectra-flight model LOG... --vehicle V --out M.model.yaml</code></td><td>Identify a physical multicopter, fixed-wing, or VTOL model across one or more logs</td></tr>
-              <tr><td><code>spectra-flight validate MODEL LOG... --vehicle V</code></td><td>Score a model file on held-out spans or unseen flights</td></tr>
-              <tr><td><code>spectra-flight export MODEL --to sih|gazebo|matlab --out DIR</code></td><td>Export an identified model with provenance manifest to target simulator</td></tr>
-              <tr><td><code>spectra-flight replay-plan LOG --target sih|gazebo --out DIR</code></td><td>Extract closed-loop setpoint replay plan (<code>plan.json</code> &amp; <code>controller.params</code>)</td></tr>
+              <tr><td><code>spectra-flight preflight VEHICLE.yaml --out M.model.yaml [--mass-kg KG]</code></td><td>Assemble a pre-flight vehicle model from hardware specs &amp; catalog before first flight</td></tr>
+              <tr><td><code>spectra-flight model LOG... --vehicle V [--refine-oe] --out M.model.yaml</code></td><td>Identify a physical multicopter, fixed-wing, or VTOL model (optional Level-2 OE refinement)</td></tr>
+              <tr><td><code>spectra-flight validate MODEL LOG... [--mode conditional|strict] [--wind N,E]</code></td><td>Score a model file on held-out spans or unseen flights (with multi-horizon errors)</td></tr>
+              <tr><td><code>spectra-flight stability MODEL [--airspeed V] [--wind N,E[,D]] [--out F.json]</code></td><td>Solve equilibrium trim, linearized <code>(A, B)</code> matrices, controllability rank &amp; eigenmodes</td></tr>
+              <tr><td><code>spectra-flight export MODEL --to sih|gazebo|matlab [--vtol-model blended|component] --out DIR</code></td><td>Export a model with provenance manifest (and GNU Octave-verified MATLAB dynamics)</td></tr>
+              <tr><td><code>spectra-flight replay-plan LOG --to sih|gazebo --out DIR</code></td><td>Extract closed-loop setpoint replay plan (<code>plan.json</code> &amp; <code>controller.params</code>)</td></tr>
               <tr><td><code>spectra-flight compare REAL.ulg SIM.ulg --plan plan.json</code></td><td>Compare real flight response against its closed-loop simulated replay</td></tr>
-              <tr><td><code>spectra-flight catalog list|search|show|solve|import-apc|import-csv</code></td><td>Browse, search, solve, and extend the offline propulsion hardware catalog</td></tr>
+              <tr><td><code>spectra-flight catalog list|search|show|solve [--airspeed V]|import-apc|import-csv</code></td><td>Browse, search, solve static/dynamic propulsion, and extend the offline catalog</td></tr>
             </tbody>
           </table>
         </div>
