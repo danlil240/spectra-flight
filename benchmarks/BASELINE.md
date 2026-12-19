@@ -1,6 +1,6 @@
 ## Benchmark Summary (`unknown`, v0.3.0)
 
-- Created: `2026-12-19T19:58:07Z`
+- Created: `2026-12-19T21:02:13Z`
 - Suites: `synthetic, sitl, real`
 
 | Metric | Value |
@@ -96,15 +96,15 @@ Notes: train=flight.ulg, test=flight.ulg, vehicle=gz-x500.yaml
 
 | Metric | Value |
 | --- | ---: |
-| `roll_error_strict_pct` | 28.223 |
-| `pitch_error_strict_pct` | 44.672 |
-| `yaw_error_strict_pct` | 6.764 |
-| `thrust_bias_strict_pct` | 0.024 |
-| `roll_error_conditional_pct` | 27.251 |
-| `pitch_error_conditional_pct` | 37.264 |
-| `yaw_error_conditional_pct` | 6.753 |
-| `thrust_bias_conditional_pct` | 0.024 |
-| `lag_total_ms` | 24.204 |
+| `roll_error_strict_pct` | 21.902 |
+| `pitch_error_strict_pct` | 34.680 |
+| `yaw_error_strict_pct` | 6.974 |
+| `thrust_bias_strict_pct` | 0.011 |
+| `roll_error_conditional_pct` | 21.118 |
+| `pitch_error_conditional_pct` | 28.677 |
+| `yaw_error_conditional_pct` | 6.964 |
+| `thrust_bias_conditional_pct` | 0.011 |
+| `lag_total_ms` | 24.483 |
 
 #### `real:eschmann_all4`
 Notes: logs=4

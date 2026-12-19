@@ -619,6 +619,34 @@ def run_sitl_benchmarks(
                     [f"log={fw_log.name}", "holdout_every=2"],
                 )
             )
+        sih_fw_tr = fw_logs_dir / "sih-fw-train.ulg"
+        sih_fw_te = fw_logs_dir / "sih-fw-test.ulg"
+        if sih_fw_tr.is_file() and sih_fw_te.is_file():
+            model_sih_fw, _ = build_model([sih_fw_tr], None)
+            metrics_sih_fw = _extract_validation_metrics(model_sih_fw, [sih_fw_te])
+            metrics_sih_fw.pop("thrust_bias_strict_pct", None)
+            metrics_sih_fw.pop("thrust_bias_conditional_pct", None)
+            cases.append(
+                BenchmarkCase(
+                    "sitl:fw_sih",
+                    "sitl",
+                    metrics_sih_fw,
+                    [f"train={sih_fw_tr.name}", f"test={sih_fw_te.name}"],
+                )
+            )
+        sih_vt_tr = fw_logs_dir / "sih-vtol-train.ulg"
+        sih_vt_te = fw_logs_dir / "sih-vtol-test.ulg"
+        if sih_vt_tr.is_file() and sih_vt_te.is_file():
+            model_sih_vt, _ = build_model([sih_vt_tr], None)
+            metrics_sih_vt = _extract_validation_metrics(model_sih_vt, [sih_vt_te])
+            cases.append(
+                BenchmarkCase(
+                    "sitl:vtol_sih",
+                    "sitl",
+                    metrics_sih_vt,
+                    [f"train={sih_vt_tr.name}", f"test={sih_vt_te.name}"],
+                )
+            )
     return cases
 
 

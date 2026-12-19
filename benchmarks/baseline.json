@@ -2,7 +2,7 @@
   "format": "spectra-flight-benchmark",
   "version": 1,
   "engine_version": "0.3.0",
-  "created": "2026-12-19T19:58:07Z",
+  "created": "2026-12-19T21:02:13Z",
   "git_commit": "unknown",
   "suites": [
     "synthetic",
@@ -111,15 +111,15 @@
       "name": "sitl:gazebo_x500",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 28.223331896373804,
-        "pitch_error_strict_pct": 44.67230119520321,
-        "yaw_error_strict_pct": 6.763974992570838,
-        "thrust_bias_strict_pct": 0.023983670011276718,
-        "roll_error_conditional_pct": 27.250881470258843,
-        "pitch_error_conditional_pct": 37.26391627289251,
-        "yaw_error_conditional_pct": 6.753438717893101,
-        "thrust_bias_conditional_pct": 0.0239836655867304,
-        "lag_total_ms": 24.2044
+        "roll_error_strict_pct": 21.902374321636707,
+        "pitch_error_strict_pct": 34.67980938185281,
+        "yaw_error_strict_pct": 6.974465003986949,
+        "thrust_bias_strict_pct": 0.011489618692559005,
+        "roll_error_conditional_pct": 21.11807395489573,
+        "pitch_error_conditional_pct": 28.676794046545922,
+        "yaw_error_conditional_pct": 6.964002686253677,
+        "thrust_bias_conditional_pct": 0.01148961426856913,
+        "lag_total_ms": 24.4833
       },
       "notes": [
         "train=flight.ulg",

@@ -21,10 +21,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, sosfilt, sosfilt_zi, sosfiltfilt
 
 from ... import topic_map
 from ...air_velocity import body_air_velocity, resolve_wind
+from ...filters import lowpass as causal_lowpass
 from ...model_file import FW_COEFFICIENTS, Coefficient
 from ...results import Finding, PlotPanel, PlotSpec
 from ...signals import Signal
@@ -144,6 +145,7 @@ _CS_ELEVON_L = 5
 _CS_ELEVON_R = 6
 _CS_VTAIL_L = 7
 _CS_VTAIL_R = 8
+_CS_AILERON_SINGLE = 15  # single-channel aileron (e.g. SIH airplane, standard VTOL, Y-harness RC)
 
 
 @dataclass(frozen=True)
@@ -170,6 +172,9 @@ class FWModelSamples:
     throttle: np.ndarray | None = None  # (n,) normalized pusher throttle [0, 1], or None
     wind_source: str = "ground_velocity"
     wind_ne: tuple[float, float] | None = None
+    # IMU_DGYRO_CUTOFF [Hz] when ang_accel came from PX4's causally filtered xyz_derivative;
+    # None when ang_accel came from np.gradient or the log carries no cutoff parameter.
+    dgyro_cutoff_hz: float | None = None
 
 
 @dataclass(frozen=True)
@@ -338,7 +343,7 @@ def _extract_surfaces(ctx: AnalysisContext, t: np.ndarray) -> tuple[np.ndarray, 
                 by_type.setdefault(t_val, []).append(idx)
 
     primary_types = {
-        _CS_AILERON_L, _CS_AILERON_R, _CS_ELEVATOR, _CS_RUDDER,
+        _CS_AILERON_L, _CS_AILERON_R, _CS_AILERON_SINGLE, _CS_ELEVATOR, _CS_RUDDER,
         _CS_ELEVON_L, _CS_ELEVON_R, _CS_VTAIL_L, _CS_VTAIL_R,
     }
     nan_col = np.full(len(t), np.nan)
@@ -346,9 +351,11 @@ def _extract_surfaces(ctx: AnalysisContext, t: np.ndarray) -> tuple[np.ndarray, 
         ail = nan_col.copy()
         ele = nan_col.copy()
         rud = nan_col.copy()
-        # Aileron: left/right aileron or elevon differential
+        # Aileron: left/right aileron, single-channel aileron, or elevon differential
         if _CS_AILERON_L in by_type and _CS_AILERON_R in by_type:
             ail = 0.5 * (avail[by_type[_CS_AILERON_L][0]] - avail[by_type[_CS_AILERON_R][0]])
+        elif _CS_AILERON_SINGLE in by_type:
+            ail = avail[by_type[_CS_AILERON_SINGLE][0]]
         elif _CS_AILERON_L in by_type:
             ail = avail[by_type[_CS_AILERON_L][0]]
         elif _CS_AILERON_R in by_type:
@@ -448,8 +455,12 @@ def fw_model_samples(
 
     # Angular acceleration: prefer logged xyz_derivative, else numerical gradient of rates
     acc_sigs = [sig(ctx, f"angular_accel.{ax}") for ax in "xyz"]
+    dgyro_cutoff_hz: float | None = None
     if all(s is not None and len(s.t) >= 20 for s in acc_sigs):
         ang_accel = np.column_stack([_interp_finite(t, s) for s in acc_sigs])  # type: ignore[arg-type]
+        raw_dg = ctx.log.params.get("IMU_DGYRO_CUTOFF")
+        if raw_dg is not None and math.isfinite(float(raw_dg)) and float(raw_dg) > 0.0:
+            dgyro_cutoff_hz = float(raw_dg)
     else:
         ang_accel = np.full_like(rates, np.nan)
         for sid in np.unique(stretch):
@@ -563,6 +574,7 @@ def fw_model_samples(
         throttle=None if throttle is None else throttle[sel],
         wind_source=wind_est.source,
         wind_ne=wind_est.wind_ne,
+        dgyro_cutoff_hz=dgyro_cutoff_hz,
     )
 
 
@@ -581,6 +593,7 @@ def _slice_fw(samples: FWModelSamples, mask: np.ndarray) -> FWModelSamples:
             ay_b=None if samples.ay_b is None else empty,
             throttle=None if samples.throttle is None else empty,
             wind_source=samples.wind_source, wind_ne=samples.wind_ne,
+            dgyro_cutoff_hz=samples.dgyro_cutoff_hz,
         )
     # Re-index stretches wherever time jumps or original stretch id changes
     idx = np.flatnonzero(mask)
@@ -605,6 +618,7 @@ def _slice_fw(samples: FWModelSamples, mask: np.ndarray) -> FWModelSamples:
         ay_b=None if samples.ay_b is None else samples.ay_b[idx],
         throttle=None if samples.throttle is None else samples.throttle[idx],
         wind_source=samples.wind_source, wind_ne=samples.wind_ne,
+        dgyro_cutoff_hz=samples.dgyro_cutoff_hz,
     )
 
 
@@ -698,6 +712,7 @@ def _filtered_axis_arrays(
         ok &= mask
         raw_extras.append((sp.key, col))
 
+    dgyro_sos = causal_lowpass(samples.dgyro_cutoff_hz, samples.rate_hz)
     t_list, y_list, qd_list, qw_list, q_list = [], [], [], [], []
     ex_lists: dict[str, list[np.ndarray]] = {k: [] for k, _ in raw_extras}
     for sid in np.unique(samples.stretch):
@@ -716,7 +731,14 @@ def _filtered_axis_arrays(
             y = samples.ang_accel[sub, ax_idx]
             qd = qbar * surf[sub]
             qw = -qbar * (samples.rates[sub, ax_idx] / samples.v_tas[sub])
-            cols = [y, qd, qw, qbar, *(col[sub] for _, col in raw_extras)]
+            reg_cols = [qd, qw, qbar, *(col[sub] for _, col in raw_extras)]
+            if dgyro_sos is not None:
+                reg_mat = np.column_stack(reg_cols)
+                zi = sosfilt_zi(dgyro_sos)[:, :, None] * reg_mat[0][None, None, :]
+                reg_mat, _ = sosfilt(dgyro_sos, reg_mat, axis=0, zi=zi)
+                cols = [y, *(reg_mat[:, j] for j in range(reg_mat.shape[1]))]
+            else:
+                cols = [y, *reg_cols]
             mat = _lowpass(np.column_stack(cols), samples.rate_hz)
             keep = (ts >= ts[0] + EDGE_TRIM_S) & (ts <= ts[-1] - EDGE_TRIM_S)
             if np.sum(keep) < 10:
@@ -1621,9 +1643,15 @@ def predict_fw(
 
                 damp_rate_raw = np.maximum(0.0, qbar * damp_c / v)
                 acc_p_raw = drive_raw - damp_rate_raw * rate
+                dgyro_sos_p = causal_lowpass(samples.dgyro_cutoff_hz, samples.rate_hz)
+                if dgyro_sos_p is not None and len(acc_p_raw) >= 5:
+                    zi_p = sosfilt_zi(dgyro_sos_p) * float(acc_p_raw[0])
+                    acc_p_matched, _ = sosfilt(dgyro_sos_p, acc_p_raw, zi=zi_p)
+                else:
+                    acc_p_matched = acc_p_raw
 
                 mat = _lowpass(
-                    np.column_stack([acc_m, acc_p_raw, drive_raw, damp_rate_raw, rate]),
+                    np.column_stack([acc_m, acc_p_matched, drive_raw, damp_rate_raw, rate]),
                     samples.rate_hz,
                 )
                 meas_parts[ch].append(mat[keep, 0])

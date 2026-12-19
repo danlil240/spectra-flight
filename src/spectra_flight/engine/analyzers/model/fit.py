@@ -2149,10 +2149,12 @@ def _fit_asymmetric_motor(
             return 1e300, None
         return val + pen, sol
 
-    # Fast 2-point directional probe before running Nelder-Mead: symmetric plants fail this
-    # immediately in 2 evaluations (~5 ms) instead of 200 optimizer evaluations.
-    lo_probe = max(lo_m + 0.002, 0.60 * tm0)
-    hi_probe = min(hi_m - 0.005, 1.45 * tm0 + 0.010)
+    # Fast 2-point mean-preserving directional probe before running Nelder-Mead: keeps
+    # (tau_m_up + tau_m_down)/2 == tm0 so fast motors stay in the constant-lag valley
+    # instead of climbing the total-lag wall. Symmetric plants still fail in 2 evals (~5 ms).
+    delta_p = max(0.004, 0.35 * tm0)
+    lo_probe = max(lo_m + 0.001, tm0 - delta_p)
+    hi_probe = min(hi_m - 0.005, 2.0 * tm0 - lo_probe)
     probes = [(lo_probe, hi_probe), (hi_probe, lo_probe)]
     probe_scores = [(eval_asym(td0, su, sd)[0], su, sd) for su, sd in probes]
     best_probe_cost, best_su, best_sd = min(probe_scores, key=lambda item: item[0])
@@ -2328,17 +2330,39 @@ def _solve_axis_with_cross(
     gamma = (v_inv_vy[:, :, 0] - np.einsum("bvi,bi->bv", v_inv_vx, beta))  # (B, nv)
     c0, c1 = beta[:, 0], beta[:, 1]
     eff_arr, damp_arr = c0, -c1
-    cross_arr = gamma[:, 1] if use_same else gamma[:, 0]
-    same_arr = gamma[:, 0] if use_same else np.zeros(n_batch, dtype=np.float64)
-
-    # Full-fit SSR (row 0)
+    # Full-fit unconstrained SSR (row 0) for apples-to-apples cross-term variance gating
     b0 = beta[0]
     ssr0 = float(p_yy[0] - 2.0 * np.dot(p_xy[0], b0) + b0 @ p_xx[0] @ b0)
+
+    # When unconstrained damping is negative, grade.py rejects it as unphysical and export /
+    # validation evaluates the axis with damp = 0. Re-solve (eff, speed, speed_cross, trim)
+    # with damp = 0 using the same IV/OLS estimator so they are consistent with the exported
+    # model while keeping damp_arr negative for grading diagnostics.
+    zero_damp = bool(math.isfinite(float(damp_arr[0])) and float(damp_arr[0]) < 0.0)
+    if zero_damp:
+        if use_iv:
+            z_inv_zx0 = _solve_m(p_zz, p_zx[:, :, 0:1])[:, :, 0]  # (B, k)
+            num = np.sum(p_zy * z_inv_zx0, axis=1)
+            den = np.sum(p_zx[:, :, 0] * z_inv_zx0, axis=1)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                c0_z = np.where(np.abs(den) > 1e-18, num / den, c0)
+        else:
+            den = p_xx[:, 0, 0]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                c0_z = np.where(np.abs(den) > 1e-18, p_xy[:, 0] / den, c0)
+        gamma = v_inv_vy[:, :, 0] - v_inv_vx[:, :, 0] * c0_z[:, None]
+        eff_arr = c0_z
+        c0_tr, c1_tr = float(c0_z[0]), 0.0
+    else:
+        c0_tr, c1_tr = float(c0[0]), float(c1[0])
+
+    cross_arr = gamma[:, 1] if use_same else gamma[:, 0]
+    same_arr = gamma[:, 0] if use_same else np.zeros(n_batch, dtype=np.float64)
 
     # Per-flight trims (full fit, row 0)
     trims0: dict[int, float] = {}
     for fi, mu in flight_means:
-        tr = mu[2] - c0[0] * mu[0] - c1[0] * mu[1]
+        tr = mu[2] - c0_tr * mu[0] - c1_tr * mu[1]
         if use_same:
             tr -= same_arr[0] * mu[3] + cross_arr[0] * mu[4]
         else:
@@ -2516,6 +2540,10 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                    if evidence is None else evidence.weights)  # the ones its shares are of
         draws, cut = _bootstrap(p, x_star, free, weights, linear,
                                 None if evidence is None else evidence.shares)
+        if motor_asym and tau_m_up is not None and tau_m_down is not None and "tau_m" in draws:
+            draws["tau_m"] = np.asarray(draws["tau_m"], dtype=np.float64) + 0.5 * (
+                tau_m_down - tau_m_up
+            )
         if p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
         saved_draws = {k: np.asarray(v, dtype=np.float64) for k, v in draws.items()}

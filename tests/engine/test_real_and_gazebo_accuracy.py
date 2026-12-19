@@ -7,8 +7,10 @@ import math
 
 import numpy as np
 import pytest
+from scipy.signal import sosfilt, sosfilt_zi
 
 from spectra_flight.engine.analyzers.base import AnalysisContext
+from spectra_flight.engine.analyzers.drag import fixed_wing as fw_drag
 from spectra_flight.engine.analyzers.model import fit as fit_mod
 from spectra_flight.engine.analyzers.model.fixed_wing import fit_fw_model, fw_model_samples
 from spectra_flight.engine.analyzers.model.output_error import (
@@ -19,6 +21,7 @@ from spectra_flight.engine.analyzers.model.samples import _gz_esc_normalized
 from spectra_flight.engine.benchmark import _synth_flight
 from spectra_flight.engine.dynamics import MulticopterDynamics
 from spectra_flight.engine.export.physical import Physical
+from spectra_flight.engine.filters import lowpass as causal_lowpass
 from spectra_flight.engine.model_file import (
     COEFFICIENTS,
     Coefficient,
@@ -274,3 +277,156 @@ def test_fw_legacy_actuator_controls_0_fallback():
     assert fw_fit.axes["roll"].ctrl_val == pytest.approx(0.08, rel=0.12)
     assert fw_fit.axes["pitch"].ctrl_val == pytest.approx(0.05, rel=0.12)
     assert fw_fit.axes["yaw"].ctrl_val == pytest.approx(0.03, rel=0.12)
+
+
+def test_fw_single_channel_aileron_and_matched_dgyro_filter():
+    """PX4 CA_SV_CS*_TYPE=15 (single-channel aileron) maps to roll, and causal IMU_DGYRO_CUTOFF
+    matched filtering prevents fast fixed-wing roll derivatives from flipping sign."""
+    fs = 100.0
+    n = 3000
+    t = np.arange(n, dtype=np.float64) / fs
+    dt = 1.0 / fs
+    v = np.full(n, 10.0, dtype=np.float64)
+    qbar = 0.5 * 1.225 * v * v
+    ail = 0.25 * np.sin(2.0 * math.pi * 0.7 * t) + 0.15 * np.sin(2.0 * math.pi * 1.9 * t)
+    ele = 0.15 * np.cos(2.0 * math.pi * 0.5 * t)
+    rud = 0.12 * np.sin(2.0 * math.pi * 0.4 * t)
+
+    # Fast aircraft roll time constant (~40 ms): L_da = 1.4, L_p = 3.5 (damp ~ 21 1/s)
+    p = np.zeros(n)
+    pdot_true = np.zeros(n)
+    for k in range(n - 1):
+        pdot_true[k] = qbar[k] * (1.4 * ail[k] - 3.5 * p[k] / v[k])
+        p[k + 1] = p[k] + pdot_true[k] * dt
+    pdot_true[-1] = pdot_true[-2]
+
+    # PX4 filters xyz_derivative causally with IMU_DGYRO_CUTOFF = 20 Hz
+    sos_dg = causal_lowpass(20.0, fs)
+    assert sos_dg is not None
+    pdot_px4, _ = sosfilt(sos_dg, pdot_true, zi=sosfilt_zi(sos_dg) * pdot_true[0])
+    z = np.zeros(n)
+
+    topics = {
+        ("actuator_servos", 0): {
+            "timestamp": t,
+            "control[0]": ail,
+            "control[1]": ele,
+            "control[2]": rud,
+        },
+        ("airspeed_validated", 0): {"timestamp": t, "true_airspeed_m_s": v},
+        ("vehicle_angular_velocity", 0): {
+            "timestamp": t,
+            "xyz[0]": p,
+            "xyz[1]": z,
+            "xyz[2]": z,
+            "xyz_derivative[0]": pdot_px4,
+            "xyz_derivative[1]": z,
+            "xyz_derivative[2]": z,
+        },
+    }
+    log = FlightLog(
+        path=None,
+        duration_s=float(t[-1]),
+        start_time_utc=None,
+        topics=topics,
+        logged_topics=list(topics),
+        params={
+            "SYS_AUTOSTART": 10041.0,
+            "IMU_DGYRO_CUTOFF": 20.0,
+            "CA_SV_CS0_TYPE": 15.0,  # single-channel aileron
+            "CA_SV_CS1_TYPE": 3.0,   # elevator
+            "CA_SV_CS2_TYPE": 4.0,   # rudder
+        },
+        default_params={},
+        changed_params=[],
+        messages=[],
+        info={},
+        dropouts=[],
+    )
+    ctx = AnalysisContext(
+        log=log,
+        vehicle=VehicleInfo(
+            vehicle_class="fixed_wing",
+            is_vtol=False,
+            airframe_id=10041,
+            rotor_count=1,
+            rotor_positions_m=[],
+            firmware="v1.18.0",
+            hardware="PX4_SITL",
+            sys_name="PX4",
+            source="test",
+        ),
+        segments=FlightSegments(
+            armed=[Segment("armed", "armed", 0.0, float(t[-1]))],
+            in_air=[Segment("in_air", "in_air", 0.5, float(t[-1]) - 0.5)],
+            modes=[],
+        ),
+        vehicle_data=None,
+    )
+    samples = fw_model_samples(ctx)
+    assert samples.dgyro_cutoff_hz == pytest.approx(20.0)
+    assert np.all(np.isfinite(samples.surfaces[:, 0]))
+    assert np.std(samples.surfaces[:, 0]) > 0.15
+
+    fw_fit = fit_fw_model([samples], None)
+    assert fw_fit.axes["roll"].ctrl_val == pytest.approx(1.4, rel=0.10)
+    assert fw_fit.axes["roll"].damp_val == pytest.approx(3.5, rel=0.10)
+
+
+def test_fw_drag_glide_handles_nan_stopped_motors():
+    """PX4 v1.14+ logs NaN in actuator_motors when a motor is stopped during an unpowered glide;
+    drag/fixed_wing must treat in-span NaNs as 0.0 rather than bridging powered throttle across."""
+    fs = 20.0
+    n = 800  # 40 s flight
+    t = np.arange(n, dtype=np.float64) / fs
+    v = np.where(t < 20.0, 12.0, 16.0)
+    vz = np.where(t < 20.0, 1.0, 1.5)  # positive down = sinking cleanly
+    # Powered before 5 s and after 35 s; motor stopped (NaN) during 5..35 s glides
+    thr = np.where((t >= 5.0) & (t <= 35.0), np.nan, 0.85)
+    alt = 100.0 - np.cumsum(vz) / fs
+    q0 = np.ones(n)
+    z = np.zeros(n)
+    topics = {
+        ("airspeed_validated", 0): {"timestamp": t, "true_airspeed_m_s": v},
+        ("vehicle_local_position", 0): {"timestamp": t, "vz": vz, "z": -alt},
+        ("vehicle_attitude", 0): {"timestamp": t, "q[0]": q0, "q[1]": z, "q[2]": z, "q[3]": z},
+        ("actuator_motors", 0): {"timestamp": t, "control[0]": thr},
+    }
+    log = FlightLog(
+        path=None,
+        duration_s=float(t[-1]),
+        start_time_utc=None,
+        topics=topics,
+        logged_topics=list(topics),
+        params={"SYS_AUTOSTART": 10041.0},
+        default_params={},
+        changed_params=[],
+        messages=[],
+        info={},
+        dropouts=[],
+    )
+    ctx = AnalysisContext(
+        log=log,
+        vehicle=VehicleInfo(
+            vehicle_class="fixed_wing",
+            is_vtol=False,
+            airframe_id=10041,
+            rotor_count=1,
+            rotor_positions_m=[],
+            firmware="v1.18.0",
+            hardware="PX4_SITL",
+            sys_name="PX4",
+            source="test",
+        ),
+        segments=FlightSegments(
+            armed=[Segment("armed", "armed", 0.0, float(t[-1]))],
+            in_air=[Segment("in_air", "in_air", 1.0, float(t[-1]) - 1.0)],
+            modes=[],
+        ),
+        vehicle_data=None,
+    )
+    glides = fw_drag._extract_glides(ctx)
+    assert isinstance(glides, fw_drag.GlideSamples)
+    assert not glides.powered
+    assert glides.duration_s >= 20.0
+    assert float(glides.v_e.max() - glides.v_e.min()) >= 3.5

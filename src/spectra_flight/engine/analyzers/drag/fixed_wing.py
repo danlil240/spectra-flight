@@ -237,7 +237,25 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
         base_ok &= in_att & np.isfinite(bank_deg) & (bank_deg <= BANK_MAX_DEG)
 
     # Check all normalized actuator_motors channels (supports multi-motor fixed-wings, gliders,
-    # and quadplane VTOL pushers mapped above index 3).
+    # and quadplane VTOL pushers mapped above index 3). PX4 logs NaN on actuator_motors.control[i]
+    # whenever a motor is stopped / disarmed (e.g. during unpowered glides or inactive VTOL phase);
+    # map NaN samples inside the active topic span to 0.0 instead of interpolating across them.
+    def _interp_motor(t_grid: np.ndarray, m_sig: Signal) -> np.ndarray:
+        ts = np.asarray(m_sig.t, dtype=np.float64)
+        ys = np.asarray(m_sig.y, dtype=np.float64)
+        ok_t = np.isfinite(ts)
+        if np.sum(ok_t) < 2:
+            return np.full(len(t_grid), np.nan)
+        ts, ys = ts[ok_t], ys[ok_t]
+        order_m = np.argsort(ts, kind="stable")
+        ts, ys = ts[order_m], ys[order_m]
+        keep_m = np.append(ts[1:] != ts[:-1], True)
+        ts, ys = ts[keep_m], ys[keep_m]
+        y_clean = np.where(np.isfinite(ys), ys, 0.0)
+        out_m = np.interp(t_grid, ts, y_clean)
+        out_m[(t_grid < ts[0]) | (t_grid > ts[-1])] = np.nan
+        return out_m
+
     motor_sigs = [
         m for i in range(12)
         if (m := sig(ctx, f"motors.output{i}")) is not None
@@ -247,11 +265,11 @@ def _extract_glides(ctx: AnalysisContext) -> GlideSamples | str:
     thr_max_mat: np.ndarray | None = None
     thr_primary: np.ndarray | None = None
     if motor_sigs:
-        cols = [_interp_finite(t, m) for m in motor_sigs]
+        cols = [_interp_motor(t, m) for m in motor_sigs]
         mat = np.stack(cols, axis=1)
         all_nan = np.all(np.isnan(mat), axis=1)
-        with np.errstate(all="ignore"):
-            thr_max_mat = np.nanmax(mat, axis=1)
+        safe_mat = np.where(np.isnan(mat), -np.inf, mat)
+        thr_max_mat = np.max(safe_mat, axis=1)
         thr_max_mat[all_nan] = np.nan
         # Pick the most active channel inside in_air as primary throttle (e.g. quadplane pusher).
         in_air_mat = mat[in_air]
