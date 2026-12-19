@@ -210,8 +210,10 @@ p.mixer = [
 p.damping = {_mrow(phys.damping)};
 
 % Speed stability: the moment of the air flowing across the rotors [N*m per m/s],
-% roll by the body y and pitch by the body x air velocity
+% roll by the body y and pitch by the body x air velocity, plus optional cross-axis
+% rolling moment (roll by body x, pitch by body y)
 p.speed_moment = {_mrow(phys.speed_moment)};
+p.speed_moment_cross = {_mrow(phys.speed_moment_cross)};
 
 % Aerodynamic drag (PX4 EKF2 blended body drag + rotor momentum drag + vertical drag)
 p.drag = struct();
@@ -230,7 +232,13 @@ p.px4 = struct('thr_mdl_fac', {_mnum(flown_fac)});
 """
 
 
-def _mc_dynamics_m(name: str, n_rotors: int) -> str:
+def _mc_dynamics_m(name: str, n_rotors: int, has_speed_cross: bool = False) -> str:
+    tau_speed_line = (
+        "tau_speed = [p.speed_moment(1) * uy + p.speed_moment_cross(1) * ux; "
+        "p.speed_moment(2) * ux + p.speed_moment_cross(2) * uy; 0.0];"
+        if has_speed_cross
+        else "tau_speed = [p.speed_moment(1) * uy; p.speed_moment(2) * ux; 0.0];"
+    )
     return f"""function [xdot, accel_body, omega_dot] = {name}_dynamics(x, u, wind_ned, rho, p)
 %#codegen
 % {name.upper()}_DYNAMICS  6-DOF rigid-body multicopter dynamics (NED / body FRD).
@@ -313,7 +321,7 @@ qdot = 0.5 * [-qx*wx - qy*wy - qz*wz;
                qw*wz + qx*wy - qy*wx] + 10.0 * (1.0 - (q.' * q)) * q;
 
 % Rigid-body rotational dynamics
-tau_speed = [p.speed_moment(1) * uy; p.speed_moment(2) * ux; 0.0];
+{tau_speed_line}
 tau_total = tau_rot + tau_speed - p.damping(:) .* omega;
 omega_dot = p.I_inv * (tau_total - cross(omega, p.I * omega));
 
@@ -476,7 +484,9 @@ build_{name}_simulink
 """
     files = {
         f"{name}_params.m": _mc_params_m(name, phys, c_volt, flown_fac),
-        f"{name}_dynamics.m": _mc_dynamics_m(name, n),
+        f"{name}_dynamics.m": _mc_dynamics_m(
+            name, n, any(v != 0.0 for v in phys.speed_moment_cross)
+        ),
         f"build_{name}_simulink.m": _build_simulink_m(name, 13 + n, n, trim_init),
         f"simulate_{name}.m": _mc_simulate_m(name, n),
         "README.md": readme,
@@ -809,6 +819,7 @@ p.hover.mixer = [
 ];
 p.hover.damping = {_mrow(h.damping)};
 p.hover.speed_moment = {_mrow(h.speed_moment)};
+p.hover.speed_moment_cross = {_mrow(h.speed_moment_cross)};
 p.hover.drag = struct('bcoef_x', {_mnum(bx)}, 'bcoef_y', {_mnum(by)}, ...
     'k_x', {_mnum(kx)}, 'k_y', {_mnum(ky)}, 'mcoef', {_mnum(mcoef)}, 'mu_z', {_mnum(mu_z)});
 p.hover.voltage_exponent = {_mnum(c_volt)};
@@ -898,7 +909,8 @@ F_hover = [0.0; 0.0; -wrench(1)];
 
 v_air_mc = R.' * (vel_ned - wind_ned(:));
 ux = v_air_mc(1); uy = v_air_mc(2); uz = v_air_mc(3);
-tau_speed_mc = [p.hover.speed_moment(1) * uy; p.hover.speed_moment(2) * ux; 0.0];
+tau_speed_mc = [p.hover.speed_moment(1) * uy + p.hover.speed_moment_cross(1) * ux; ...
+                p.hover.speed_moment(2) * ux + p.hover.speed_moment_cross(2) * uy; 0.0];
 tau_hover = wrench(2:4) + (1.0 - blend) * (tau_speed_mc - p.hover.damping(:) .* omega);
 v_norm = sqrt(ux*ux + uy*uy + uz*uz);
 v_xy = sqrt(ux*ux + uy*uy);
@@ -1073,7 +1085,8 @@ for i = 1:{n_rotors}
 
     tau_q_i = -si * (p.hover.kappa * ti) * e_rotor;
     tau_flap_i = (ni / max({n_rotors}, 1)) * ...
-        [p.hover.speed_moment(1) * v_perp(2); p.hover.speed_moment(2) * v_perp(1); 0.0];
+        [p.hover.speed_moment(1) * v_perp(2) + p.hover.speed_moment_cross(1) * v_perp(1); ...
+         p.hover.speed_moment(2) * v_perp(1) + p.hover.speed_moment_cross(2) * v_perp(2); 0.0];
     tau_rotors = tau_rotors + cross(ri, f_i) + tau_q_i + tau_flap_i;
 end
 

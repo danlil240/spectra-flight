@@ -145,6 +145,9 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
             "valid": np.array([1, 1], np.int8),
         }, ("vehicle_attitude_setpoint", 0): {
             "timestamp": t2, "yaw_sp_move_rate": np.array([0.0, 0.1]),
+        }, ("actuator_controls_0", 0): {
+            "timestamp": t2,
+            "control[0]": f2, "control[1]": f2, "control[2]": f2, "control[3]": f2,
         }})
     from tests.synth_fw import fixed_wing_flight_log
     from tests.synth_vtol import vtol_flight_log

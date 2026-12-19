@@ -556,27 +556,69 @@ def _extract_validation_metrics(
     return out
 
 
-def run_sitl_benchmarks(sitl_dir: Path) -> list[BenchmarkCase]:
-    """Run SIH and Gazebo fit + hold-out validation benchmarks from `sitl_dir`."""
-    cases: list[BenchmarkCase] = []
-    if not sitl_dir.is_dir():
-        return cases
+def _default_gz_vehicle_file() -> Path | None:
+    """Locate the repository's Gazebo x500 vehicle file when running from a source checkout."""
+    root = Path(__file__).resolve().parents[3]
+    candidate = root / "examples" / "sitl-gate" / "vehicles" / "gz-x500.yaml"
+    return candidate if candidate.is_file() else None
 
-    pairs = [
-        ("sitl:sih_stock", sitl_dir / "model-stock", sitl_dir / "stock-1"),
-        ("sitl:gazebo_x500", sitl_dir / "gz-model-2", sitl_dir / "gz-stock-1"),
-    ]
-    for name, train_dir, test_dir in pairs:
-        train_log = _first_ulg(train_dir)
-        test_log = _first_ulg(test_dir)
-        if train_log is None or test_log is None:
-            continue
-        model, _ = build_model([train_log], None)
-        metrics = _extract_validation_metrics(model, [test_log])
-        lag = model.coefficients["lag_total"].value
-        metrics["lag_total_ms"] = None if lag is None else 1000.0 * float(lag)
-        cases.append(BenchmarkCase(name, "sitl", metrics, [f"train={train_log.name}",
-                                                           f"test={test_log.name}"]))
+
+def run_sitl_benchmarks(
+    sitl_dir: Path,
+    *,
+    fw_logs_dir: Path | None = None,
+    gz_vehicle_file: Path | None = None,
+) -> list[BenchmarkCase]:
+    """Run SIH, Gazebo, and optional fixed-wing SITL fit + hold-out validation benchmarks."""
+    cases: list[BenchmarkCase] = []
+    if sitl_dir.is_dir():
+        gz_vpath = gz_vehicle_file if gz_vehicle_file is not None else _default_gz_vehicle_file()
+        gz_vdata = (
+            load_vehicle_file(gz_vpath)
+            if (gz_vpath is not None and gz_vpath.is_file())
+            else None
+        )
+        pairs = [
+            ("sitl:sih_stock", sitl_dir / "model-stock", sitl_dir / "stock-1", None, None),
+            (
+                "sitl:gazebo_x500",
+                sitl_dir / "gz-model-2",
+                sitl_dir / "gz-stock-1",
+                gz_vdata,
+                gz_vpath,
+            ),
+        ]
+        for name, train_dir, test_dir, vdata, vpath in pairs:
+            train_log = _first_ulg(train_dir)
+            test_log = _first_ulg(test_dir)
+            if train_log is None or test_log is None:
+                continue
+            model, _ = build_model([train_log], vdata)
+            metrics = _extract_validation_metrics(model, [test_log], vehicle_data=vdata)
+            lag = model.coefficients["lag_total"].value
+            metrics["lag_total_ms"] = None if lag is None else 1000.0 * float(lag)
+            notes = [f"train={train_log.name}", f"test={test_log.name}"]
+            if vpath is not None:
+                notes.append(f"vehicle={vpath.name}")
+            cases.append(BenchmarkCase(name, "sitl", metrics, notes))
+
+    if fw_logs_dir is not None and fw_logs_dir.is_dir():
+        fw_log = fw_logs_dir / "standardplane_model.ulg"
+        if fw_log.is_file():
+            # 56 s in-air flight (3 x 20 s blocks): holdout_every=2 holds out the middle 20 s
+            # block while keeping the roll/pitch excitations in train.
+            model_fw, _ = build_model([fw_log], None, holdout_every=2)
+            metrics_fw = _extract_validation_metrics(model_fw, [fw_log])
+            metrics_fw.pop("thrust_bias_strict_pct", None)
+            metrics_fw.pop("thrust_bias_conditional_pct", None)
+            cases.append(
+                BenchmarkCase(
+                    "sitl:fw_standardplane",
+                    "sitl",
+                    metrics_fw,
+                    [f"log={fw_log.name}", "holdout_every=2"],
+                )
+            )
     return cases
 
 
@@ -663,6 +705,8 @@ def run_benchmarks(
     sitl_dir: Path | None = None,
     public_logs_dir: Path | None = None,
     eschmann_dir: Path | None = None,
+    fw_logs_dir: Path | None = None,
+    gz_vehicle_file: Path | None = None,
 ) -> BenchmarkResult:
     """Execute requested benchmark suites and return a versioned BenchmarkResult."""
     cases: list[BenchmarkCase] = []
@@ -675,8 +719,12 @@ def run_benchmarks(
         summary.update(syn_summary)
         ran_suites.append("synthetic")
 
-    if "sitl" in suites and sitl_dir is not None:
-        sitl_cases = run_sitl_benchmarks(Path(sitl_dir))
+    if "sitl" in suites and (sitl_dir is not None or fw_logs_dir is not None):
+        sitl_cases = run_sitl_benchmarks(
+            Path(sitl_dir) if sitl_dir is not None else Path("__none__"),
+            fw_logs_dir=None if fw_logs_dir is None else Path(fw_logs_dir),
+            gz_vehicle_file=None if gz_vehicle_file is None else Path(gz_vehicle_file),
+        )
         if sitl_cases:
             cases.extend(sitl_cases)
             ran_suites.append("sitl")

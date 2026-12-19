@@ -1,8 +1,8 @@
 {
   "format": "spectra-flight-benchmark",
   "version": 1,
-  "engine_version": "0.2.3",
-  "created": "2026-12-18T09:46:02Z",
+  "engine_version": "0.3.0",
+  "created": "2026-12-19T19:58:07Z",
   "git_commit": "unknown",
   "suites": [
     "synthetic",
@@ -19,7 +19,7 @@
     "thrust_bias_pct": -0.010594127872824243,
     "motor_lag_error_ms": -0.009449376100451046,
     "damping_bias_pct": -0.685367089877345,
-    "ci_coverage_pct": 80.35714285714286
+    "ci_coverage_pct": 85.71428571428571
   },
   "cases": [
     {
@@ -62,7 +62,7 @@
       "metrics": {
         "damping_bias_pct": -0.685367089877345,
         "motor_lag_error_ms": -0.09792226557972517,
-        "ci_coverage_pct": 80.35714285714286,
+        "ci_coverage_pct": 85.71428571428571,
         "n_seeds": 8.0
       },
       "notes": []
@@ -71,10 +71,10 @@
       "name": "synthetic:multiflight_quiet_excited",
       "suite": "synthetic",
       "metrics": {
-        "motor_lag_error_ms": -0.009449376100451046,
-        "motor_lag_shift_ms": 0.0,
-        "r2_x": 0.9848558969469788,
-        "r2_y": 0.9823228484604168
+        "motor_lag_error_ms": -0.015665560606364926,
+        "motor_lag_shift_ms": -0.00621618450591388,
+        "r2_x": 0.9848547951939306,
+        "r2_y": 0.9823254513613424
       },
       "notes": []
     },
@@ -111,27 +111,28 @@
       "name": "sitl:gazebo_x500",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 152.87818067949922,
-        "pitch_error_strict_pct": 132.4027008119232,
-        "yaw_error_strict_pct": 9.370100257435439,
-        "thrust_bias_strict_pct": -10.147884450603557,
-        "roll_error_conditional_pct": 136.15234015090152,
-        "pitch_error_conditional_pct": 106.55025161143364,
-        "yaw_error_conditional_pct": 9.272551279941514,
-        "thrust_bias_conditional_pct": -10.147884455023705,
-        "lag_total_ms": 23.5208
+        "roll_error_strict_pct": 28.223331896373804,
+        "pitch_error_strict_pct": 44.67230119520321,
+        "yaw_error_strict_pct": 6.763974992570838,
+        "thrust_bias_strict_pct": 0.023983670011276718,
+        "roll_error_conditional_pct": 27.250881470258843,
+        "pitch_error_conditional_pct": 37.26391627289251,
+        "yaw_error_conditional_pct": 6.753438717893101,
+        "thrust_bias_conditional_pct": 0.0239836655867304,
+        "lag_total_ms": 24.2044
       },
       "notes": [
         "train=flight.ulg",
-        "test=flight.ulg"
+        "test=flight.ulg",
+        "vehicle=gz-x500.yaml"
       ]
     },
     {
       "name": "real:eschmann_all4",
       "suite": "real",
       "metrics": {
-        "lag_total_ms": 40.0473,
-        "tau_m_ms": null
+        "lag_total_ms": 42.4261,
+        "tau_m_ms": 19.4893
       },
       "notes": [
         "logs=4"
@@ -141,14 +142,14 @@
       "name": "real:eschmann_holdout_65",
       "suite": "real",
       "metrics": {
-        "roll_error_strict_pct": 132.1448914295057,
-        "pitch_error_strict_pct": 95.25177897220118,
-        "yaw_error_strict_pct": 105.61129144317994,
-        "thrust_bias_strict_pct": 10.358154291094676,
-        "roll_error_conditional_pct": 75.89475246299236,
-        "pitch_error_conditional_pct": 56.31473247090756,
-        "yaw_error_conditional_pct": 102.86049829155463,
-        "thrust_bias_conditional_pct": 10.358154291094676
+        "roll_error_strict_pct": 128.30355931051366,
+        "pitch_error_strict_pct": 94.32243246640823,
+        "yaw_error_strict_pct": 101.20588183627382,
+        "thrust_bias_strict_pct": 1.4295414624449077,
+        "roll_error_conditional_pct": 75.36100966002809,
+        "pitch_error_conditional_pct": 55.24535280311097,
+        "yaw_error_conditional_pct": 98.63455545188718,
+        "thrust_bias_conditional_pct": 1.4295414624449077
       },
       "notes": [
         "test=log_65_2024-1-8-16-40-52.ulg"

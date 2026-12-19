@@ -121,6 +121,7 @@ FW_UNITS: dict[str, str] = {
 FW_CANONICALS = tuple(dict.fromkeys((
     *fw_drag.CANONICALS,
     *(f"servos.output{i}" for i in range(8)),
+    *(f"controls.{name}" for name in ("roll", "pitch", "yaw", "throttle")),
     *(f"rate.{axis}.measured" for axis in topic_map.AXES),
     *(f"angular_accel.{axis}" for axis in "xyz"),
     "specific_force.x",
@@ -310,7 +311,18 @@ def _extract_surfaces(ctx: AnalysisContext, t: np.ndarray) -> tuple[np.ndarray, 
         if s is not None and len(s.t) >= 2 and np.isfinite(s.y).any():
             avail[i] = _interp_finite(t, s)
     if not avail:
-        return np.full((len(t), 3), np.nan), "no actuator_servos channels"
+        # Legacy PX4 (v1.11-v1.13) fallback: actuator_controls_0 (roll, pitch, yaw in [-1, 1])
+        legacy = [sig(ctx, f"controls.{ax}") for ax in ("roll", "pitch", "yaw")]
+        if any(s is not None and len(s.t) >= 2 and np.isfinite(s.y).any() for s in legacy):
+            nan_col = np.full(len(t), np.nan)
+            cols = [
+                _interp_finite(t, s)
+                if (s is not None and len(s.t) >= 2 and np.isfinite(s.y).any())
+                else nan_col.copy()
+                for s in legacy
+            ]
+            return np.column_stack(cols), "mapped from actuator_controls_0 (legacy PX4)"
+        return np.full((len(t), 3), np.nan), "no actuator_servos or actuator_controls_0 channels"
 
     # Check PX4 control-allocation surface types
     by_type: dict[int, list[int]] = {}
@@ -447,7 +459,9 @@ def fw_model_samples(
 
     surfaces, surf_note = _extract_surfaces(ctx, t)
     if not np.any(np.isfinite(surfaces)):
-        raise NotApplicable("the log has no actuator_servos control surface outputs")
+        raise NotApplicable(
+            "the log has no actuator_servos or actuator_controls_0 control surface outputs"
+        )
 
     # Resolve ambient horizontal wind via shared air_velocity module for air-relative alpha & beta
     wind_est = resolve_wind(ctx, explicit_wind_ne=wind_ne, allow_drag_fit=False)
@@ -489,6 +503,8 @@ def fw_model_samples(
     ay_b = _opt_sig("specific_force.y")
     az_b = _opt_sig("specific_force.z")
     throttle = _opt_sig("motors.output0")
+    if throttle is None:
+        throttle = _opt_sig("controls.throttle")
 
     # Keep only samples with valid airspeed >= MIN_AIRSPEED_M_S and finite rates/ang_accel
     valid = (

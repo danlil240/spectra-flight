@@ -42,6 +42,8 @@ class Physical:
     # Optional asymmetric motor spin-up / spin-down time constants (s); None when symmetric
     lag_up_s: float | None = None
     lag_down_s: float | None = None
+    # Optional cross-axis speed stability [N m per m/s]: roll by body x, pitch by body y
+    speed_moment_cross: tuple[float, float] = (0.0, 0.0)
 
 
 def worst_grade(grades: list[str]) -> str:
@@ -230,6 +232,20 @@ def physical(model: ModelFile, mass_kg: float | None = None
                                  f"{key}, inertia_{axis}{axis}",
                                  worst_grade([co[key].grade, inertia_grade])))
 
+    moment_cross = [0.0, 0.0]
+    for i, (key, axis) in enumerate((("speed_x_vx", "x"), ("speed_y_vy", "y"))):
+        if key not in co:
+            continue
+        value = det(key)
+        if not value or co[key].grade == "none":
+            continue
+        used.append(key)
+        moment_cross[i] = value * inertia[i]
+        inertia_grade = next(e.grade for e in exported if e.name == f"inertia_{axis}{axis}")
+        exported.append(Exported(f"speed_moment_cross_{axis}", moment_cross[i], "N m/(m/s)",
+                                 f"{key}, inertia_{axis}{axis}",
+                                 worst_grade([co[key].grade, inertia_grade])))
+
     # drag
     drag = {name: det(name) for name in ("mcoef", "mu_z", "bcoef_x", "bcoef_y")}
     units = {"mcoef": "1/s", "mu_z": "1/s", "bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2"}
@@ -276,7 +292,7 @@ def physical(model: ModelFile, mass_kg: float | None = None
     phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
                     (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
                     (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]),
-                    lag_up, lag_down)
+                    lag_up, lag_down, (moment_cross[0], moment_cross[1]))
     return phys, exported, notes
 
 

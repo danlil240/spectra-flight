@@ -171,6 +171,10 @@ def _build() -> dict[str, list[str]]:
     table["tecs.pitch_integ"] = ["tecs_status.pitch_integ"]
     for i in range(8):
         table[f"servos.output{i}"] = [f"actuator_servos.control[{i}]"]
+    # Legacy PX4 (v1.11-v1.13, pre-control-allocation) normalized control group 0:
+    # roll/aileron [-1, 1], pitch/elevator [-1, 1], yaw/rudder [-1, 1], throttle [0, 1].
+    for i, name in enumerate(("roll", "pitch", "yaw", "throttle")):
+        table[f"controls.{name}"] = [f"actuator_controls_0.control[{i}]"]
 
     for i in range(3):
         table[f"imu.accel_clipping{i}"] = [f"vehicle_imu_status.accel_clipping[{i}]"]

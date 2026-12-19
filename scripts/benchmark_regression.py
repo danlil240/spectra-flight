@@ -61,6 +61,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--eschmann-dir", type=Path, default=None, help="Directory with Eschmann 2024 .ulg logs"
     )
+    parser.add_argument(
+        "--fw-logs-dir",
+        type=Path,
+        default=None,
+        help="Directory with fixed-wing .ulg logs (e.g. ETH standardplane_model.ulg)",
+    )
+    parser.add_argument(
+        "--gz-vehicle-file",
+        type=Path,
+        default=None,
+        help=(
+            "Optional vehicle YAML for sitl:gazebo_x500 "
+            "(defaults to examples/sitl-gate/vehicles/gz-x500.yaml when present)"
+        ),
+    )
     parser.add_argument("--out", type=Path, default=None, help="Output JSON path")
     parser.add_argument("--markdown", type=Path, default=None, help="Output Markdown summary path")
     parser.add_argument(
@@ -80,6 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         sitl_dir=args.sitl_dir,
         public_logs_dir=args.public_logs_dir,
         eschmann_dir=args.eschmann_dir,
+        fw_logs_dir=args.fw_logs_dir,
+        gz_vehicle_file=args.gz_vehicle_file,
     )
 
     if args.out is not None:

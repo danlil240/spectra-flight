@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -120,6 +120,47 @@ def within(s: ModelSamples, spans: Sequence[tuple[float, float]]) -> ModelSample
 def without(s: ModelSamples, spans: Sequence[tuple[float, float]]) -> ModelSamples:
     """The samples with t0 <= t < t1 for no span."""
     return _pick(s, ~_in_spans(s.t, spans))
+
+
+def _gz_esc_normalized(
+    um: np.ndarray,
+    motor_indices: Sequence[int],
+    params: Mapping[str, float],
+) -> np.ndarray:
+    """Convert Gazebo ESC commands into true fractional rotor speed ``omega / omega_max``.
+
+    PX4's ``GZMixingInterfaceESC`` maps normalized motor command ``c in [0, 1]`` linearly onto
+    ``[SIM_GZ_EC_MINk, SIM_GZ_EC_MAXk]`` rad/s when ``SIM_GZ_EN == 1``. Flights logged with a
+    non-zero idle floor (e.g. default ``SIM_GZ_EC_MIN = 150``, ``MAX = 1000``) therefore command
+    higher rotor speed at a given ``c`` than flights logged with ``SIM_GZ_EC_MIN = 0``. Rescaling
+    ``c -> (MIN + (MAX - MIN) * c) / MAX`` restores consistent fractional rotor speed across logs
+    and is an exact identity when ``SIM_GZ_EN != 1`` or ``SIM_GZ_EC_MIN == 0``.
+    """
+    if float(params.get("SIM_GZ_EN", 0.0)) != 1.0:
+        return um
+    func_to_ch: dict[int, int] = {}
+    for ch in range(1, 13):
+        fn = params.get(f"SIM_GZ_EC_FUNC{ch}")
+        if fn is not None and math.isfinite(float(fn)):
+            func_to_ch[int(round(float(fn)))] = ch
+    out: np.ndarray | None = None
+    for col, m_idx in enumerate(motor_indices):
+        ch = func_to_ch.get(101 + int(m_idx))
+        if ch is None:
+            continue
+        ec_min = float(params.get(f"SIM_GZ_EC_MIN{ch}", 0.0))
+        ec_max = float(params.get(f"SIM_GZ_EC_MAX{ch}", 0.0))
+        if (
+            math.isfinite(ec_min)
+            and math.isfinite(ec_max)
+            and ec_max > 0.0
+            and 0.0 < ec_min < ec_max
+        ):
+            if out is None:
+                out = um.copy()
+            frac_min = ec_min / ec_max
+            out[:, col] = frac_min + (1.0 - frac_min) * um[:, col]
+    return um if out is None else out
 
 
 def esc_command(u: np.ndarray, thr_mdl_fac: float) -> np.ndarray:
@@ -218,8 +259,9 @@ def model_samples(
     tm = np.asarray(motors[0].t, dtype=np.float64)
     params = log.params
     thr_mdl_fac = float(params.get("THR_MDL_FAC", 0.0))
-    um = esc_command(np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1),
-                     thr_mdl_fac)
+    um_raw = esc_command(np.stack([np.asarray(m.y, dtype=np.float64) for m in motors], axis=1),
+                         thr_mdl_fac)
+    um = _gz_esc_normalized(um_raw, motor_indices, params)
     if len(tm) < 2:
         raise NotApplicable("actuator_motors holds too few samples")
 
@@ -264,7 +306,7 @@ def model_samples(
     keep &= np.isfinite(u).all(axis=1)  # a NaN command drops the samples it touches
     for a, b in _gaps(tm):  # (a hole in t_av holds no sample of its own)
         keep &= ~((t_av > a) & (t_av < b))
-    for a, b in saturated_spans(tm, um):
+    for a, b in saturated_spans(tm, um_raw):
         keep &= ~((t_av >= a) & (t_av < b))
 
     tf, yf = _finite(force_s)

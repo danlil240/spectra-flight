@@ -382,6 +382,18 @@ def refine_output_error(
     for ax in active_speed:
         add_param(f"speed_{ax}", float(vals0[f"speed_{ax}"]), -10.0, 10.0)
 
+    # Cross-axis speed stability (held at Level-1 estimate when active)
+    sx_vx = (
+        float(initial_fit.speed_x_vx)
+        if initial_fit.speed_x_vx is not None and math.isfinite(initial_fit.speed_x_vx)
+        else 0.0
+    )
+    sy_vy = (
+        float(initial_fit.speed_y_vy)
+        if initial_fit.speed_y_vy is not None and math.isfinite(initial_fit.speed_y_vy)
+        else 0.0
+    )
+
     # Optional rigid-body Euler cross-coupling
     if cfg.include_coupling:
         for ax in _AXIS_SUFFIX:
@@ -389,11 +401,19 @@ def refine_output_error(
             c0 = float(vals0.get(ck, 0.0))
             add_param(ck, c0 if math.isfinite(c0) else 0.0, -1.0, 1.0)
 
-    # Per-flight rotational trims (for flights appearing in segments)
+    # Per-flight rotational trims: only optimize axes where the flight has non-zero Level-1 weight
+    # (otherwise an unexcited gated-out axis has zero gradient and can drift arbitrarily).
     seg_flights = sorted({seg.flight_idx for seg in segments})
+    flight_axis_active: dict[int, np.ndarray] = {}
+    for seg in segments:
+        if seg.flight_idx not in flight_axis_active:
+            flight_axis_active[seg.flight_idx] = seg.axis_weight > 0.0
+        else:
+            flight_axis_active[seg.flight_idx] |= seg.axis_weight > 0.0
     for fi in seg_flights:
         for ax_i, ax in enumerate(_AXIS_SUFFIX):
-            add_param(f"trim_{fi}_{ax}", float(trims0[fi][ax_i]), -20.0, 20.0)
+            if flight_axis_active[fi][ax_i]:
+                add_param(f"trim_{fi}_{ax}", float(trims0[fi][ax_i]), -20.0, 20.0)
 
     idx_of = {name: i for i, name in enumerate(names)}
 
@@ -451,14 +471,23 @@ def refine_output_error(
             torques = f_m @ seg.mix_rot.T  # (m, 3)
 
             tr = np.array(
-                [theta[idx_of[f"trim_{seg.flight_idx}_{ax}"]] for ax in _AXIS_SUFFIX],
+                [
+                    theta[idx_of[f"trim_{seg.flight_idx}_{ax}"]]
+                    if f"trim_{seg.flight_idx}_{ax}" in idx_of
+                    else float(trims0[seg.flight_idx][ax_i])
+                    for ax_i, ax in enumerate(_AXIS_SUFFIX)
+                ],
                 dtype=np.float64,
             )
             drive = torques * eff[None, :] + tr[None, :]
             if sx != 0.0:
                 drive[:, 0] += sx * seg.v_xy[:, 1]
+            if sx_vx != 0.0:
+                drive[:, 0] += sx_vx * seg.v_xy[:, 0]
             if sy != 0.0:
                 drive[:, 1] += sy * seg.v_xy[:, 0]
+            if sy_vy != 0.0:
+                drive[:, 1] += sy_vy * seg.v_xy[:, 1]
 
             k0 = seg.start_idx
             t_sc = seg.t[k0:]
@@ -530,7 +559,12 @@ def refine_output_error(
     out_trims = [t.copy() for t in trims0]
     for fi in seg_flights:
         out_trims[fi] = np.array(
-            [float(x_opt[idx_of[f"trim_{fi}_{ax}"]]) for ax in _AXIS_SUFFIX],
+            [
+                float(x_opt[idx_of[f"trim_{fi}_{ax}"]])
+                if f"trim_{fi}_{ax}" in idx_of
+                else float(trims0[fi][ax_i])
+                for ax_i, ax in enumerate(_AXIS_SUFFIX)
+            ],
             dtype=np.float64,
         )
 
@@ -703,6 +737,10 @@ def apply_refinement(
     predict_values = dict(values)
     if fit.motor_asymmetric and tau_m_up is not None and tau_m_down is not None:
         predict_values["tau_m_up"], predict_values["tau_m_down"] = tau_m_up, tau_m_down
+    if fit.speed_x_vx is not None:
+        predict_values["speed_x_vx"] = fit.speed_x_vx
+    if fit.speed_y_vy is not None:
+        predict_values["speed_y_vy"] = fit.speed_y_vy
     r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
 
     return dataclasses.replace(

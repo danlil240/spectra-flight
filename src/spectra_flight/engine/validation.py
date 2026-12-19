@@ -1758,8 +1758,7 @@ def score_log(
     given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)},
              **({"mu_z": 0.0} if _no_mu_z(values) else {})}
     if strict:
-        for axis in ("x", "y"):
-            key = f"speed_{axis}"
+        for key in ("speed_x", "speed_y", "speed_x_vx", "speed_y_vy"):
             coeff = model.coefficients.get(key)
             if coeff is not None and coeff.grade == "none" and "kept" not in (coeff.note or ""):
                 given[key] = 0.0
@@ -1884,7 +1883,8 @@ def _scope_note(scope: str, spans: list[tuple[float, float]], terms: str, n_wind
 def _coefficient_values(model: ModelFile) -> dict[str, float]:
     out = {key: (math.nan if model.coefficients[key].value is None
                  else float(model.coefficients[key].value)) for key in KEYS}
-    for opt in ("tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z"):
+    for opt in ("tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
+                "speed_x_vx", "speed_y_vy"):
         c = model.coefficients.get(opt)
         if c is not None and c.value is not None:
             out[opt] = float(c.value)

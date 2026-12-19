@@ -126,6 +126,7 @@ COEFFICIENTS = (
 # Optional multicopter / VTOL coefficients supported in version 3 (omitted when absent)
 OPTIONAL_COEFFICIENTS = (
     "tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
+    "speed_x_vx", "speed_y_vy",
 )
 # The coefficients an older file does not have (a multicopter's and a VTOL's) -> their unit
 SINCE_VERSION_3 = {"speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)"}

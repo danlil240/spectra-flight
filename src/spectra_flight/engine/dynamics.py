@@ -111,6 +111,9 @@ class MulticopterDynamics:
     mcoef: float  # 1/s
     mu_z: float  # 1/s
     voltage_exponent: float = 0.0
+    speed_moment_cross: np.ndarray = field(
+        default_factory=lambda: np.zeros(2, dtype=np.float64)
+    )
 
     @classmethod
     def from_physical(cls, phys: Physical, voltage_exponent: float = 0.0) -> MulticopterDynamics:
@@ -138,6 +141,7 @@ class MulticopterDynamics:
             mcoef=0.0 if phys.mcoef is None else float(phys.mcoef),
             mu_z=0.0 if phys.mu_z is None else float(phys.mu_z),
             voltage_exponent=float(voltage_exponent),
+            speed_moment_cross=np.array(phys.speed_moment_cross, dtype=np.float64),
         )
 
     @property
@@ -241,7 +245,11 @@ class MulticopterDynamics:
         # Quaternion kinematics & Euler rigid-body rotational dynamics
         qdot = _quat_dot(qn, omega)
         tau_speed = np.array(
-            [float(self.speed_moment[0]) * uy, float(self.speed_moment[1]) * ux, 0.0],
+            [
+                float(self.speed_moment[0]) * uy + float(self.speed_moment_cross[0]) * ux,
+                float(self.speed_moment[1]) * ux + float(self.speed_moment_cross[1]) * uy,
+                0.0,
+            ],
             dtype=np.float64,
         )
         tau_total = tau_rot + tau_speed - self.damping * omega
@@ -743,8 +751,10 @@ class VTOLDynamics:
                 / max(n_r, 1)
                 * np.array(
                     [
-                        float(self.hover.speed_moment[0]) * float(v_perp[1]),
-                        float(self.hover.speed_moment[1]) * float(v_perp[0]),
+                        float(self.hover.speed_moment[0]) * float(v_perp[1])
+                        + float(self.hover.speed_moment_cross[0]) * float(v_perp[0]),
+                        float(self.hover.speed_moment[1]) * float(v_perp[0])
+                        + float(self.hover.speed_moment_cross[1]) * float(v_perp[1]),
                         0.0,
                     ],
                     dtype=np.float64,
@@ -1081,7 +1091,13 @@ class VTOLDynamics:
         v_air_mc = r_bn.T @ (vel_ned - w_ned)
         ux, uy, uz = float(v_air_mc[0]), float(v_air_mc[1]), float(v_air_mc[2])
         tau_speed_mc = np.array(
-            [float(self.hover.speed_moment[0]) * uy, float(self.hover.speed_moment[1]) * ux, 0.0],
+            [
+                float(self.hover.speed_moment[0]) * uy
+                + float(self.hover.speed_moment_cross[0]) * ux,
+                float(self.hover.speed_moment[1]) * ux
+                + float(self.hover.speed_moment_cross[1]) * uy,
+                0.0,
+            ],
             dtype=np.float64,
         )
         tau_hover = wrench[1:4] + (1.0 - blend) * (tau_speed_mc - self.hover.damping * omega)

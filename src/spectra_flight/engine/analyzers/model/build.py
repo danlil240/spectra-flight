@@ -351,6 +351,34 @@ def _coefficients(fit: ModelFit, grades: dict[str, CoefficientGrade], data: Vehi
             float(fit.tau_m_down), "s", asym_grade, asym_src, None,
             "asymmetric motor spin-down time constant",
         )
+    for key, val, ch, desc in (
+        ("speed_x_vx", fit.speed_x_vx, "x",
+         "roll moment per forward airspeed (rotor rolling moment)"),
+        ("speed_y_vy", fit.speed_y_vy, "y",
+         "pitch moment per sideways airspeed (rotor rolling moment)"),
+    ):
+        if val is not None and math.isfinite(val):
+            ci = fit.speed_cross_intervals.get(key)
+            ci_valid = ci is not None and all(math.isfinite(x) for x in ci) and ci[1] > ci[0]
+            half = (ci[1] - ci[0]) / (2.0 * abs(val)) if (ci_valid and val != 0.0) else math.inf
+            ch_r2 = fit.r2.get(ch, math.nan)
+            g_cross = "none"
+            if ci_valid and ci[0] * ci[1] > 0.0:
+                if half <= 0.10 and (not math.isfinite(ch_r2) or ch_r2 >= 0.8):
+                    g_cross = "A"
+                elif half <= 0.25 and (not math.isfinite(ch_r2) or ch_r2 >= 0.6):
+                    g_cross = "B"
+                elif half <= 0.50:
+                    g_cross = "C"
+            if g_cross in ("A", "B", "C"):
+                note_cross = fit.notes.get(key, "")
+                if note_cross and g_cross != "C":
+                    g_cross = "C"
+                ordered[key] = Coefficient(
+                    float(val), "rad/s^2/(m/s)", g_cross, "identified",
+                    ci if ci_valid else None,
+                    f"{desc}; {note_cross}" if note_cross else desc,
+                )
     ordered.update(_drag_coefficients(flights))
     return {name: _rounded(c) for name, c in ordered.items()}
 
