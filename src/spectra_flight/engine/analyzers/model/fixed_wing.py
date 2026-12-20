@@ -60,6 +60,15 @@ MAX_ALPHA_VIF = 15.0  # refuse optional terms if collinear with base regressors
 MIN_TERM_SN = 1.25  # |val| / half_width > 1.25 on top of non-zero 90% CI
 MIN_SAMPLES_AXIS = 40
 
+# Closed-loop instrumental variables (2SLS on delayed rate setpoints, mirroring multicopter fit.py)
+INSTRUMENTS = True  # False forces plain OLS on every axis
+IV_DELAYS_S = (0.04, 0.08, 0.12)  # s; shorter than MC (0.10-0.20) for faster FW rate poles
+IV_BOOTSTRAP_DRAWS = 200  # block-sum 2SLS bootstrap draws for stable 5th/95th percentiles
+IV_MIN_F = 20.0  # Cragg-Donald F (above Stock-Yogo 5% maximal relative bias critical value ~15.7)
+IV_MIN_RHO2 = 0.04  # minimum canonical correlation rho^2 (blocks unexcited long flights)
+MIN_SETPOINT_STD = 0.03  # rad/s minimum rate setpoint excitation to enable IV
+NO_SETPOINTS_NOTE = "closed-loop bias possible: no rate setpoints to use as instruments"
+
 FW_NOT_MODELLED = (
     "propwash over control surfaces",
     "nonlinear stall and post-stall aerodynamics",
@@ -124,6 +133,7 @@ FW_CANONICALS = tuple(dict.fromkeys((
     *(f"servos.output{i}" for i in range(8)),
     *(f"controls.{name}" for name in ("roll", "pitch", "yaw", "throttle")),
     *(f"rate.{axis}.measured" for axis in topic_map.AXES),
+    *(f"rate.{axis}.setpoint" for axis in topic_map.AXES),
     *(f"angular_accel.{axis}" for axis in "xyz"),
     "specific_force.x",
     "specific_force.y",
@@ -175,6 +185,8 @@ class FWModelSamples:
     # IMU_DGYRO_CUTOFF [Hz] when ang_accel came from PX4's causally filtered xyz_derivative;
     # None when ang_accel came from np.gradient or the log carries no cutoff parameter.
     dgyro_cutoff_hz: float | None = None
+    # Held rate setpoints [p_sp, q_sp, r_sp] rad/s on `t` for closed-loop IV, or None.
+    rate_sp: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -204,6 +216,12 @@ class FWAxisFit:
     zero_val: float | None = None
     zero_ci: tuple[float, float] | None = None
     zero_reason: str = ""
+    method: str = "ols"  # "instruments" | "ols"
+    method_note: str = ""
+    first_stage_f: float | None = None
+    first_stage_rho2: float | None = None
+    r2_iv: float | None = None
+    r2_rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -299,6 +317,22 @@ def _interp_finite(t: np.ndarray, s: Signal) -> np.ndarray:
     out = np.interp(t, ts, ys)
     out[(t < ts[0]) | (t > ts[-1])] = np.nan
     return out
+
+
+def _held_finite(t: np.ndarray, s: Signal) -> np.ndarray:
+    """Zero-order hold of finite sorted samples of `s` onto `t` (clamped at edges)."""
+    ts = np.asarray(s.t, dtype=np.float64)
+    ys = np.asarray(s.y, dtype=np.float64)
+    ok = np.isfinite(ts) & np.isfinite(ys)
+    if np.sum(ok) < 2:
+        return np.full(len(t), np.nan)
+    ts, ys = ts[ok], ys[ok]
+    order = np.argsort(ts, kind="stable")
+    ts, ys = ts[order], ys[order]
+    keep = np.append(ts[1:] != ts[:-1], True)
+    ts, ys = ts[keep], ys[keep]
+    idx = np.searchsorted(ts, t, side="right") - 1
+    return ys[np.maximum(idx, 0)]
 
 
 def _lowpass(y: np.ndarray, fs: float, cutoff: float = FILTER_CUTOFF_HZ) -> np.ndarray:
@@ -517,6 +551,15 @@ def fw_model_samples(
     if throttle is None:
         throttle = _opt_sig("controls.throttle")
 
+    # Optional rate setpoints (vehicle_rates_setpoint, held between samples) for closed-loop IV
+    sp_sigs = [sig(ctx, f"rate.{ax}.setpoint") for ax in topic_map.AXES]
+    rate_sp: np.ndarray | None = None
+    if all(s is not None and len(s.t) >= 20 for s in sp_sigs):
+        sp_cols = [_held_finite(t, s) for s in sp_sigs]  # type: ignore[arg-type]
+        sp_mat = np.column_stack(sp_cols)
+        if np.sum(np.all(np.isfinite(sp_mat), axis=1)) >= MIN_SAMPLES_AXIS:
+            rate_sp = sp_mat
+
     # Keep only samples with valid airspeed >= MIN_AIRSPEED_M_S and finite rates/ang_accel
     valid = (
         np.isfinite(v_tas) & (v_tas >= MIN_AIRSPEED_M_S)
@@ -575,6 +618,7 @@ def fw_model_samples(
         wind_source=wind_est.source,
         wind_ne=wind_est.wind_ne,
         dgyro_cutoff_hz=dgyro_cutoff_hz,
+        rate_sp=None if rate_sp is None else rate_sp[sel],
     )
 
 
@@ -594,6 +638,7 @@ def _slice_fw(samples: FWModelSamples, mask: np.ndarray) -> FWModelSamples:
             throttle=None if samples.throttle is None else empty,
             wind_source=samples.wind_source, wind_ne=samples.wind_ne,
             dgyro_cutoff_hz=samples.dgyro_cutoff_hz,
+            rate_sp=None if samples.rate_sp is None else np.zeros((0, 3)),
         )
     # Re-index stretches wherever time jumps or original stretch id changes
     idx = np.flatnonzero(mask)
@@ -619,6 +664,7 @@ def _slice_fw(samples: FWModelSamples, mask: np.ndarray) -> FWModelSamples:
         throttle=None if samples.throttle is None else samples.throttle[idx],
         wind_source=samples.wind_source, wind_ne=samples.wind_ne,
         dgyro_cutoff_hz=samples.dgyro_cutoff_hz,
+        rate_sp=None if samples.rate_sp is None else samples.rate_sp[idx],
     )
 
 
@@ -694,14 +740,63 @@ def _cand_raw_col(
     return samples.qbar * s, np.isfinite(s) & (np.abs(s) < MAX_SERVO_ABS)
 
 
+def _solve_m(m: np.ndarray, rhs: np.ndarray) -> np.ndarray:
+    """Solve `m x = rhs`, falling back to pseudo-inverse when ill-conditioned."""
+    try:
+        return np.linalg.solve(m, rhs)
+    except np.linalg.LinAlgError:
+        return np.linalg.pinv(m) @ rhs
+
+
+def _partial_out(mat: np.ndarray, basis_cols: np.ndarray) -> np.ndarray:
+    """Project columns of `mat` orthogonal to the column space of `basis_cols`."""
+    if basis_cols.size == 0 or basis_cols.shape[1] == 0:
+        return mat
+    q, _ = np.linalg.qr(basis_cols, mode="reduced")
+    return mat - q @ (q.T @ mat)
+
+
+def _axis_iv_block(
+    ts: np.ndarray,
+    qbar: np.ndarray,
+    v_tas: np.ndarray,
+    sp_col: np.ndarray,
+    dgyro_sos: np.ndarray | None,
+    rate_hz: float,
+    delays: Sequence[float] | None = None,
+) -> np.ndarray:
+    """Build delayed, qbar/V-scaled, matched-filtered setpoint instruments and derivatives."""
+    use_delays = IV_DELAYS_S if delays is None else delays
+    cols: list[np.ndarray] = []
+    for delay in use_delays:
+        sp_d = np.interp(ts - delay, ts, sp_col)
+        scaled = qbar * sp_d / v_tas
+        if dgyro_sos is not None:
+            zi = sosfilt_zi(dgyro_sos) * float(scaled[0])
+            scaled, _ = sosfilt(dgyro_sos, scaled, zi=zi)
+        sp_f = _lowpass(scaled, rate_hz)
+        dsp_f = np.gradient(sp_f, ts)
+        cols.extend((sp_f, dsp_f))
+    return np.column_stack(cols)
+
+
 def _filtered_axis_arrays(
     samples: FWModelSamples,
     ax_idx: int,
     extra_specs: Sequence[_AxisCandSpec] = (),
+    *,
+    include_iv: bool = False,
 ) -> tuple[
-    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, np.ndarray]
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[str, np.ndarray],
+    np.ndarray | None,
+    dict[str, np.ndarray],
 ] | None:
-    """Return filtered (t, y_acc, q_delta, q_rate_v, qbar, extra_cols) over valid stretches."""
+    """Return filtered (t, y_acc, q_delta, q_rate_v, qbar, extra_cols, z_sp, z_other)."""
     surf = samples.surfaces[:, ax_idx]
     ok = np.isfinite(surf) & (np.abs(surf) < MAX_SERVO_ABS)
     raw_extras: list[tuple[str, np.ndarray]] = []
@@ -712,9 +807,20 @@ def _filtered_axis_arrays(
         ok &= mask
         raw_extras.append((sp.key, col))
 
+    use_iv = include_iv and samples.rate_sp is not None
+    if use_iv:
+        assert samples.rate_sp is not None
+        ok &= np.isfinite(samples.rate_sp[:, ax_idx])
+        for sp in extra_specs:
+            if sp.kind == "rate" and sp.src_idx is not None:
+                ok &= np.isfinite(samples.rate_sp[:, sp.src_idx])
+
     dgyro_sos = causal_lowpass(samples.dgyro_cutoff_hz, samples.rate_hz)
     t_list, y_list, qd_list, qw_list, q_list = [], [], [], [], []
     ex_lists: dict[str, list[np.ndarray]] = {k: [] for k, _ in raw_extras}
+    z_sp_list: list[np.ndarray] = []
+    rate_extras = [sp for sp in extra_specs if sp.kind == "rate" and sp.src_idx is not None]
+    z_other_lists: dict[str, list[np.ndarray]] = {sp.key: [] for sp in rate_extras}
     for sid in np.unique(samples.stretch):
         m = (samples.stretch == sid) & ok
         idx = np.flatnonzero(m)
@@ -728,9 +834,10 @@ def _filtered_axis_arrays(
             if float(ts[-1] - ts[0]) < MIN_STRETCH_S:
                 continue
             qbar = samples.qbar[sub]
+            v_tas = samples.v_tas[sub]
             y = samples.ang_accel[sub, ax_idx]
             qd = qbar * surf[sub]
-            qw = -qbar * (samples.rates[sub, ax_idx] / samples.v_tas[sub])
+            qw = -qbar * (samples.rates[sub, ax_idx] / v_tas)
             reg_cols = [qd, qw, qbar, *(col[sub] for _, col in raw_extras)]
             if dgyro_sos is not None:
                 reg_mat = np.column_stack(reg_cols)
@@ -750,6 +857,18 @@ def _filtered_axis_arrays(
             q_list.append(mat[keep, 3])
             for j, (key, _) in enumerate(raw_extras):
                 ex_lists[key].append(mat[keep, 4 + j])
+            if use_iv:
+                assert samples.rate_sp is not None
+                z_sp_list.append(
+                    _axis_iv_block(ts, qbar, v_tas, samples.rate_sp[sub, ax_idx],
+                                   dgyro_sos, samples.rate_hz)[keep]
+                )
+                for sp in rate_extras:
+                    assert sp.src_idx is not None
+                    z_other_lists[sp.key].append(
+                        _axis_iv_block(ts, qbar, v_tas, samples.rate_sp[sub, sp.src_idx],
+                                       dgyro_sos, samples.rate_hz)[keep]
+                    )
     if not t_list:
         return None
     return (
@@ -759,6 +878,8 @@ def _filtered_axis_arrays(
         np.concatenate(qw_list),
         np.concatenate(q_list),
         {k: np.concatenate(v) for k, v in ex_lists.items()},
+        np.vstack(z_sp_list) if use_iv else None,
+        {k: np.vstack(v) for k, v in z_other_lists.items()} if use_iv else {},
     )
 
 
@@ -928,6 +1049,262 @@ def _check_axis_cand_excitation(
     return True, ""
 
 
+def _two_stage_solve(
+    zz: np.ndarray, zx: np.ndarray, zy: np.ndarray
+) -> tuple[np.ndarray, float]:
+    """2SLS normal-equation solve returning `(coef, residual_projected_ss)`."""
+    solved = _solve_m(zz, np.column_stack([zx, zy]))
+    p_x = solved[:, :-1]
+    p_y = solved[:, -1]
+    gram = zx.T @ p_x
+    rhs = zx.T @ p_y
+    beta = _solve_m(gram, rhs)
+    q_res = float(zy @ p_y - rhs @ beta)
+    return beta, max(0.0, q_res)
+
+
+def _first_stage_stats(
+    x_endog: np.ndarray,
+    z_inst: np.ndarray,
+    x_exog: np.ndarray,
+    n_eff: float,
+) -> tuple[float, float]:
+    """Cragg-Donald `(F, rho^2)` of `x_endog` on `z_inst` after partialling out `x_exog`."""
+    xp = _partial_out(x_endog, x_exog)
+    zp = _partial_out(z_inst, x_exog)
+    k = zp.shape[1]
+    if k <= 0 or xp.shape[1] <= 0 or n_eff <= k + 1.0:
+        return 0.0, 0.0
+    sxx = xp.T @ xp
+    zz = zp.T @ zp
+    zx = zp.T @ xp
+    try:
+        px = zx.T @ _solve_m(zz, zx)
+        eigs = np.linalg.eigvals(_solve_m(sxx, px)).real
+        rho2 = float(np.min(eigs))
+    except np.linalg.LinAlgError:
+        return 0.0, 0.0
+    if not math.isfinite(rho2):
+        return 0.0, 0.0
+    rho2 = min(max(rho2, 0.0), 1.0 - 1e-12)
+    f_stat = (n_eff - k - 1.0) / k * rho2 / (1.0 - rho2)
+    return float(f_stat), float(rho2)
+
+
+def _block_bootstrap_iv(
+    X: np.ndarray,
+    Z: np.ndarray,
+    y: np.ndarray,
+    block_keys: np.ndarray,
+    n_params: int,
+) -> list[tuple[float, float] | None]:
+    """Fast block-sum 2SLS bootstrap returning 90% percentile intervals."""
+    uniq = np.unique(block_keys)
+    n_blk = len(uniq)
+    if n_blk < 6:
+        return [None] * n_params
+    p = X.shape[1]
+    k = Z.shape[1]
+    zz_blk = np.empty((n_blk, k, k), dtype=np.float64)
+    zx_blk = np.empty((n_blk, k, p), dtype=np.float64)
+    zy_blk = np.empty((n_blk, k), dtype=np.float64)
+    for bi, bk in enumerate(uniq):
+        m = block_keys == bk
+        zb = Z[m]
+        zz_blk[bi] = zb.T @ zb
+        zx_blk[bi] = zb.T @ X[m]
+        zy_blk[bi] = zb.T @ y[m]
+    rng = np.random.default_rng(0)
+    draws = np.full((IV_BOOTSTRAP_DRAWS, n_params), np.nan)
+    for d_i in range(IV_BOOTSTRAP_DRAWS):
+        counts = np.bincount(rng.integers(0, n_blk, size=n_blk), minlength=n_blk).astype(
+            np.float64
+        )
+        zz = np.tensordot(counts, zz_blk, axes=1)
+        zx = np.tensordot(counts, zx_blk, axes=1)
+        zy = np.tensordot(counts, zy_blk, axes=1)
+        try:
+            c, _ = _two_stage_solve(zz, zx, zy)
+        except np.linalg.LinAlgError:
+            continue
+        if np.all(np.isfinite(c[:n_params])):
+            draws[d_i] = c[:n_params]
+    out: list[tuple[float, float] | None] = []
+    for j in range(n_params):
+        col = draws[:, j]
+        col = col[np.isfinite(col)]
+        if len(col) < 10:
+            out.append(None)
+        else:
+            out.append((float(np.percentile(col, 5.0)), float(np.percentile(col, 95.0))))
+    return out
+
+
+def _fit_gated_regression_iv(
+    X_base: np.ndarray,
+    Z_sp: np.ndarray,
+    X_trim: np.ndarray,
+    y: np.ndarray,
+    blocks: np.ndarray,
+    candidates: Sequence[_TermCandidate],
+    cand_instruments: Mapping[str, np.ndarray],
+    *,
+    min_sn: float = MIN_TERM_SN,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    float,
+    float,
+    list[tuple[float, float] | None],
+    list[str],
+    dict[str, str],
+]:
+    """2SLS version of `_fit_gated_regression`: `cand_instruments` maps endogenous extras to their
+    excluded instruments; absent keys are treated as exogenous (their own instruments)."""
+    n_base = X_base.shape[1]
+    X_cur = X_base
+    active: list[_TermCandidate] = []
+    reasons: dict[str, str] = {}
+    for cand in candidates:
+        if not cand.excited:
+            reasons[cand.key] = cand.reason
+            continue
+        vif = _alpha_vif(cand.col, X_cur)
+        if vif >= MAX_ALPHA_VIF:
+            reasons[cand.key] = (
+                f"{cand.key} is collinear with active regressors "
+                f"(VIF {vif:.1f} >= {MAX_ALPHA_VIF:g})"
+            )
+            continue
+        active.append(cand)
+        X_cur = np.column_stack([X_cur, cand.col])
+
+    while True:
+        X_cur = np.column_stack([X_base, *(c.col for c in active)]) if active else X_base
+        z_cols = [Z_sp, X_trim]
+        for c in active:
+            if c.key in cand_instruments:
+                z_cols.append(cand_instruments[c.key])
+            else:
+                z_cols.append(c.col[:, None])
+        Z_cur = np.column_stack(z_cols)
+        coef, _ = _two_stage_solve(Z_cur.T @ Z_cur, Z_cur.T @ X_cur, Z_cur.T @ y)
+        pred = X_cur @ coef
+        ss_res = float(np.sum((y - pred) ** 2))
+        ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+        r2_acc = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+        # Projected-instrument R^2 with per-flight trims partialled out
+        exog_cols = [c.col[:, None] for c in active if c.key not in cand_instruments]
+        other_z_cols = [cand_instruments[c.key] for c in active if c.key in cand_instruments]
+        z_non_trim = np.column_stack([Z_sp, *other_z_cols, *exog_cols])
+        zp = _partial_out(z_non_trim, X_trim)
+        yp = _partial_out(y[:, None], X_trim)[:, 0]
+        res_p = _partial_out((y - pred)[:, None], X_trim)[:, 0]
+        zz_p = zp.T @ zp
+        zy_p = zp.T @ yp
+        zr_p = zp.T @ res_p
+        q_tot = float(zy_p @ _solve_m(zz_p, zy_p))
+        q_res = float(zr_p @ _solve_m(zz_p, zr_p))
+        r2_iv = 1.0 - q_res / q_tot if q_tot > 1e-12 else 0.0
+
+        cis = _block_bootstrap_iv(X_cur, Z_cur, y, blocks, X_cur.shape[1])
+        if not active:
+            return coef, pred, r2_acc, r2_iv, cis, [], reasons
+
+        worst_idx: int | None = None
+        worst_score = math.inf
+        worst_reason = ""
+        for j, cand in enumerate(active):
+            col_i = n_base + j
+            val = float(coef[col_i])
+            ci = cis[col_i]
+            if ci is None or not (math.isfinite(ci[0]) and math.isfinite(ci[1])):
+                score = 0.0
+                why = f"{cand.key} has too few independent time blocks for a CI"
+            elif ci[0] <= 0.0 <= ci[1]:
+                score = 0.25
+                why = f"{cand.key} 90% interval [{ci[0]:.3g}, {ci[1]:.3g}] crosses zero"
+            else:
+                hw = 0.5 * (ci[1] - ci[0])
+                sn = abs(val) / max(hw, 1e-12)
+                if sn < min_sn:
+                    score = sn
+                    why = f"{cand.key} signal-to-uncertainty too weak (S/N {sn:.2f} < {min_sn:g})"
+                else:
+                    continue
+            if score < worst_score:
+                worst_score = score
+                worst_idx = j
+                worst_reason = why
+
+        if worst_idx is None:
+            return coef, pred, r2_acc, r2_iv, cis, [c.key for c in active], reasons
+        dropped = active.pop(worst_idx)
+        reasons[dropped.key] = worst_reason
+
+
+def _axis_rate_r2(
+    flights: Sequence[FWModelSamples],
+    valid_parts: Sequence[tuple[int, tuple]],
+    axis: str,
+    ax_idx: int,
+    ctrl_key: str,
+    damp_key: str,
+    ctrl_val: float,
+    damp_val: float,
+    trims_full: Sequence[float],
+    kept_keys: Sequence[str],
+    coef: np.ndarray,
+    n_base: int,
+) -> float | None:
+    """1 s exact-exponential rate-integration R^2 = 1 - ||w - w_hat||^2 / ||w - w0||^2."""
+    ch = {"roll": "x", "pitch": "y", "yaw": "yaw"}[axis]
+    vals: dict[str, float | None] = {ctrl_key: float(ctrl_val), damp_key: float(damp_val)}
+    for j, key in enumerate(kept_keys):
+        vals[key] = float(coef[n_base + j])
+    err2 = 0.0
+    ref2 = 0.0
+    for fi, _ in valid_parts:
+        f = flights[fi]
+        if len(f.t) < 20 or not math.isfinite(trims_full[fi]):
+            continue
+        q_ref = 0.5 * RHO_SEA_LEVEL * (f.v_ref ** 2)
+        tr_rad: list[float | None] = [0.0, 0.0, 0.0]
+        tr_rad[ax_idx] = float(trims_full[fi]) * q_ref
+        try:
+            pred = predict_fw(f, vals, v_ref=f.v_ref, trim_rad_s2=tr_rad)
+        except ValueError:
+            continue
+        if ch not in pred.rate:
+            continue
+        t, st = pred.t, pred.stretch
+        drv, dmp, rat = pred.drive[ch], pred.damp_rate[ch], pred.rate[ch]
+        for sid in np.unique(st):
+            idx = np.flatnonzero(st == sid)
+            if len(idx) < 10:
+                continue
+            dt_s = float(np.median(np.diff(t[idx]))) if len(idx) > 1 else 0.01
+            win = max(5, int(round(1.0 / dt_s)))
+            for j in range(0, len(idx) - win, win):
+                sl = idx[j:j + win]
+                wc = float(rat[sl[0]])
+                w_sim = np.empty(win, dtype=np.float64)
+                for k_i in range(win):
+                    w_sim[k_i] = wc
+                    d = float(dmp[sl[k_i]])
+                    u = float(drv[sl[k_i]])
+                    if d > 1e-6:
+                        e = math.exp(-d * dt_s)
+                        wc = wc * e + (u / d) * (1.0 - e)
+                    else:
+                        wc = wc + u * dt_s
+                err2 += float(np.sum((rat[sl] - w_sim) ** 2))
+                ref2 += float(np.sum((rat[sl] - rat[sl[0]]) ** 2))
+    if ref2 <= 1e-12:
+        return None
+    return 1.0 - err2 / ref2
+
+
 def _fit_axis(
     flights: Sequence[FWModelSamples],
     axis: str,
@@ -936,7 +1313,7 @@ def _fit_axis(
     damp_key: str,
     alpha_key: str | None = None,
 ) -> tuple[FWAxisFit, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
-    """Fit one rotational axis jointly across `flights` with gated extended derivatives."""
+    """Fit one rotational axis jointly across `flights` with closed-loop IV and gated terms."""
     extra_specs = _AXIS_EXTRA_SPECS.get(axis, ())
     spec_by_key = {sp.key: sp for sp in extra_specs}
 
@@ -968,8 +1345,28 @@ def _fit_axis(
         )
         return empty_fit, None
 
-    def _run_with_specs(active_specs: Sequence[_AxisCandSpec]):
-        per_f = [(fi, _filtered_axis_arrays(f, ax_idx, active_specs))
+    # Determine whether rate-setpoint IV is eligible across all flights
+    can_try_iv = False
+    iv_fallback_note = ""
+    if INSTRUMENTS:
+        if all(f.rate_sp is not None for f in flights):
+            sp_vals = np.concatenate([
+                f.rate_sp[np.isfinite(f.rate_sp[:, ax_idx]), ax_idx]
+                for f in flights if f.rate_sp is not None
+            ])
+            sp_std = float(np.std(sp_vals)) if len(sp_vals) >= 10 else 0.0
+            if sp_std >= MIN_SETPOINT_STD:
+                can_try_iv = True
+            else:
+                iv_fallback_note = (
+                    f"rate setpoint excitation too low for IV (std {sp_std:.3f} < "
+                    f"{MIN_SETPOINT_STD}); OLS used"
+                )
+        else:
+            iv_fallback_note = NO_SETPOINTS_NOTE
+
+    def _run_with_specs(active_specs: Sequence[_AxisCandSpec], *, use_iv: bool):
+        per_f = [(fi, _filtered_axis_arrays(f, ax_idx, active_specs, include_iv=use_iv))
                  for fi, f in enumerate(flights)]
         valid_parts = [(fi, p) for fi, p in per_f if p is not None]
         if not valid_parts:
@@ -995,9 +1392,71 @@ def _fit_axis(
             _TermCandidate(sp.key, np.concatenate([p[5][sp.key] for _, p in valid_parts]), True, "")
             for sp in active_specs
         ]
-        coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
-            X_base, y_all, blocks, cands
-        )
+
+        method = "ols"
+        method_note = iv_fallback_note
+        f_stat: float | None = None
+        rho2_val: float | None = None
+        r2_iv: float | None = None
+        if use_iv:
+            z_sp_all = np.vstack([p[6] for _, p in valid_parts if p[6] is not None])
+            if len(z_sp_all) == n_total:
+                cand_inst = {
+                    sp.key: np.vstack([p[7][sp.key] for _, p in valid_parts])
+                    for sp in active_specs
+                    if sp.kind == "rate" and sp.key in valid_parts[0][1][7]
+                }
+                # Effective independent sample count at the fit low-pass bandwidth
+                n_eff = sum(
+                    2.0 * FILTER_CUTOFF_HZ * (len(p[0]) / flights[fi].rate_hz)
+                    for fi, p in valid_parts
+                )
+                # Check first-stage strength on endogenous regressors after partialling out
+                # per-flight trims and exogenous extra terms.
+                exog_cols = [c.col[:, None] for c in cands if c.key not in cand_inst]
+                x_exog = np.column_stack([trim_cols, *exog_cols]) if exog_cols else trim_cols
+                f_base, rho2_base = _first_stage_stats(
+                    np.column_stack([qd_all, qw_all]), z_sp_all, x_exog, n_eff
+                )
+                if f_base >= IV_MIN_F and rho2_base >= IV_MIN_RHO2:
+                    # Also verify cross-rate endogenous terms do not collapse joint F
+                    if cand_inst:
+                        endog_cols = [qd_all, qw_all, *(c.col for c in cands if c.key in cand_inst)]
+                        z_joint = np.column_stack([z_sp_all, *cand_inst.values()])
+                        f_j, rho2_j = _first_stage_stats(
+                            np.column_stack(endog_cols), z_joint, x_exog, n_eff
+                        )
+                        if f_j < IV_MIN_F or rho2_j < IV_MIN_RHO2:
+                            # Signal caller to drop cross-rate endogenous extras and retry IV
+                            return (
+                                "drop_endog", list(cand_inst.keys()), f_j, rho2_j,
+                            )
+                        f_stat, rho2_val = f_j, rho2_j
+                    else:
+                        f_stat, rho2_val = f_base, rho2_base
+                    coef, pred, r2, r2_iv, cis, kept_keys, gate_reasons = _fit_gated_regression_iv(
+                        X_base, z_sp_all, trim_cols, y_all, blocks, cands, cand_inst
+                    )
+                    method = "instruments"
+                    method_note = ""
+                else:
+                    method_note = (
+                        f"weak rate-setpoint instruments (F={f_base:.1f} < {IV_MIN_F:g}, "
+                        f"rho²={rho2_base:.3f}); OLS used"
+                    )
+                    f_stat, rho2_val = f_base, rho2_base
+                    coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
+                        X_base, y_all, blocks, cands
+                    )
+            else:
+                coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
+                    X_base, y_all, blocks, cands
+                )
+        else:
+            coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
+                X_base, y_all, blocks, cands
+            )
+
         trims_full = [math.nan] * len(flights)
         for col_i, (fi, _) in enumerate(valid_parts):
             trims_full[fi] = float(coef[2 + col_i])
@@ -1007,28 +1466,44 @@ def _fit_axis(
         )
         return (
             coef, r2, cis, kept_keys, gate_reasons, n_total, valid_parts,
-            trims_full, plot_tuple,
+            trims_full, plot_tuple, method, method_note, f_stat, rho2_val, r2_iv,
         )
 
+    def _run_iv_or_ols(active_specs: Sequence[_AxisCandSpec]):
+        if not can_try_iv:
+            return _run_with_specs(active_specs, use_iv=False)
+        out = _run_with_specs(active_specs, use_iv=True)
+        if isinstance(out, tuple) and len(out) == 4 and out[0] == "drop_endog":
+            _, drop_keys, f_j, rho2_j = out
+            for dk in drop_keys:
+                extra_reasons[dk] = (
+                    f"{dk} weakened IV first-stage strength (F={f_j:.1f}, rho²={rho2_j:.3f})"
+                )
+            trimmed = [sp for sp in active_specs if sp.key not in drop_keys]
+            out = _run_with_specs(trimmed, use_iv=True)
+            if isinstance(out, tuple) and len(out) == 4 and out[0] == "drop_endog":
+                return _run_with_specs(trimmed, use_iv=False)
+        return out
+
     feasible_specs = [sp for sp in extra_specs if cand_exc[sp.key][0]]
-    res = _run_with_specs(feasible_specs) if feasible_specs else None
+    res = _run_iv_or_ols(feasible_specs) if feasible_specs else None
     if feasible_specs and res is None:
         for sp in feasible_specs:
             extra_reasons.setdefault(sp.key, "too few valid samples with extended signals")
         feasible_specs = []
-        res = _run_with_specs(())
+        res = _run_iv_or_ols(())
     elif res is not None:
         _, _, _, kept_keys, gate_reasons, *_ = res
         extra_reasons.update(gate_reasons)
         # Re-extract with only kept candidates so dropped candidates never shrink sample count
         if set(kept_keys) != {sp.key for sp in feasible_specs}:
             kept_specs = [spec_by_key[k] for k in kept_keys]
-            res2 = _run_with_specs(kept_specs)
+            res2 = _run_iv_or_ols(kept_specs)
             if res2 is not None:
                 res = res2
                 feasible_specs = kept_specs
     else:
-        res = _run_with_specs(())
+        res = _run_iv_or_ols(())
 
     if res is None:
         empty_fit = FWAxisFit(
@@ -1041,7 +1516,10 @@ def _fit_axis(
         )
         return empty_fit, None
 
-    coef, r2, cis, kept_keys, gate_reasons, n_total, valid_parts, trims, plot_tuple = res
+    (
+        coef, r2, cis, kept_keys, gate_reasons, n_total, valid_parts, trims, plot_tuple,
+        method, method_note, f_stat, rho2_val, r2_iv,
+    ) = res
     extra_reasons.update(gate_reasons)
     n_base = 2 + len(valid_parts)
     ctrl_val = float(coef[0])
@@ -1089,6 +1567,13 @@ def _fit_axis(
             else:
                 zero_reason = "pitch trim varied across flights"
 
+    r2_rate: float | None = None
+    if method == "instruments":
+        r2_rate = _axis_rate_r2(
+            flights, valid_parts, axis, ax_idx, ctrl_key, damp_key,
+            ctrl_val, damp_val, trims, kept_keys, coef, n_base,
+        )
+
     return FWAxisFit(
         axis=axis, ctrl_key=ctrl_key, damp_key=damp_key, alpha_key=alpha_key,
         ctrl_val=ctrl_val, ctrl_ci=cis[0], damp_val=damp_val, damp_ci=cis[1],
@@ -1097,6 +1582,9 @@ def _fit_axis(
         alpha_std=alpha_std, alpha_used=use_alpha, alpha_reason=alpha_reason, skip_reason="",
         extra_vals=extra_vals, extra_cis=extra_cis, extra_reasons=extra_reasons,
         zero_val=zero_val, zero_ci=zero_ci, zero_reason=zero_reason,
+        method=method, method_note=method_note,
+        first_stage_f=f_stat, first_stage_rho2=rho2_val,
+        r2_iv=r2_iv, r2_rate=r2_rate,
     ), plot_tuple
 
 
@@ -1417,6 +1905,16 @@ def _grade_term(
     return FWGrade("none", f"{label} uncertainty too wide (±{100 * rel_hw:.0f}%, R²={r2:.2f})")
 
 
+def _axis_grade_r2(af: FWAxisFit) -> float:
+    """Goodness-of-fit R^2 for grading: for 2SLS IV axes use min(R^2_iv, R^2_rate) because
+    gyro noise times unbiased high damping can drive raw acceleration R^2 negative."""
+    if af.method == "instruments":
+        parts = [v for v in (af.r2_iv, af.r2_rate) if v is not None and math.isfinite(v)]
+        if parts:
+            return min(parts)
+    return af.r2
+
+
 def grade_fw_fit(fit: FWModelFit) -> dict[str, FWGrade]:
     out: dict[str, FWGrade] = {}
     for name, af in fit.axes.items():
@@ -1432,14 +1930,15 @@ def grade_fw_fit(fit: FWModelFit) -> dict[str, FWGrade]:
             if name == "pitch":
                 out["cm_0"] = FWGrade("none", af.skip_reason)
             continue
-        out[af.ctrl_key] = _grade_term(af.ctrl_val, af.ctrl_ci, af.r2, label=af.ctrl_key)
+        grade_r2 = _axis_grade_r2(af)
+        out[af.ctrl_key] = _grade_term(af.ctrl_val, af.ctrl_ci, grade_r2, label=af.ctrl_key)
         out[af.damp_key] = _grade_term(
-            af.damp_val, af.damp_ci, af.r2, require_positive=True, label=af.damp_key
+            af.damp_val, af.damp_ci, grade_r2, require_positive=True, label=af.damp_key
         )
         if af.alpha_key:
             if af.alpha_used:
                 out[af.alpha_key] = _grade_term(
-                    af.alpha_val, af.alpha_ci, af.r2, label=af.alpha_key
+                    af.alpha_val, af.alpha_ci, grade_r2, label=af.alpha_key
                 )
             else:
                 out[af.alpha_key] = FWGrade(
@@ -1454,12 +1953,12 @@ def grade_fw_fit(fit: FWModelFit) -> dict[str, FWGrade]:
                 continue
             val = extra_vals.get(sp.key)
             if val is not None:
-                out[sp.key] = _grade_term(val, extra_cis.get(sp.key), af.r2, label=sp.key)
+                out[sp.key] = _grade_term(val, extra_cis.get(sp.key), grade_r2, label=sp.key)
             else:
                 out[sp.key] = FWGrade("none", extra_reasons.get(sp.key) or "not determined")
         if name == "pitch":
             if af.zero_val is not None:
-                out["cm_0"] = _grade_term(af.zero_val, af.zero_ci, af.r2, label="cm_0")
+                out["cm_0"] = _grade_term(af.zero_val, af.zero_ci, grade_r2, label="cm_0")
             else:
                 out["cm_0"] = FWGrade("none", af.zero_reason or "not determined")
 
@@ -1809,7 +2308,12 @@ def fw_coefficients(
         ):
             g = grades[key]
             if g.grade in ("A", "B", "C") and math.isfinite(val):
-                co[key] = Coefficient(float(val), FW_UNITS[key], g.grade, "identified", ci)
+                iv_note = (
+                    f"fitted by instrumental variables (F={af.first_stage_f:.1f})"
+                    if af.method == "instruments" and af.first_stage_f is not None
+                    else af.method_note
+                )
+                co[key] = Coefficient(float(val), FW_UNITS[key], g.grade, "identified", ci, iv_note)
             else:
                 co[key] = _not_det(key, g.note or "not determined")
         if af.alpha_key:
@@ -2040,7 +2544,20 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
                     f"pitch stability M_alpha {c_a.value:.4g} {c_a.unit} (grade {c_a.grade})"
                 )
                 out.measures["model.fw.pitch_alpha"] = c_a.value
-        parts.append(f"R² = {af.r2:.2f} ({samples.surface_map_note}; wind: {samples.wind_source})")
+        if af.method == "instruments" and af.first_stage_f is not None:
+            r2_bits = f"R²_iv = {af.r2_iv:.2f}" if af.r2_iv is not None else f"R² = {af.r2:.2f}"
+            if af.r2_rate is not None:
+                r2_bits += f", R²_rate = {af.r2_rate:.2f}"
+            parts.append(
+                f"{r2_bits} (IV F={af.first_stage_f:.1f}; {samples.surface_map_note}; "
+                f"wind: {samples.wind_source})"
+            )
+        else:
+            note_tail = f"; {af.method_note}" if af.method_note else ""
+            parts.append(
+                f"R² = {af.r2:.2f} ({samples.surface_map_note}; wind: {samples.wind_source}"
+                f"{note_tail})"
+            )
         out.findings.append(Finding(
             f"model.fw.{name}", "model", "info", f"Fixed-wing {name} model",
             "; ".join(parts) + ".", c_eff.value, FW_UNITS[af.ctrl_key],
