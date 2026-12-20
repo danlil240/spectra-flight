@@ -430,6 +430,14 @@ def fw_model_samples(
     tas_s = sig(ctx, "air.true_airspeed")
     ias_s = sig(ctx, "air.indicated_airspeed")
     if tas_s is None and ias_s is None:
+        has_topic = any(
+            tname in ("airspeed_validated", "airspeed") for tname, _ in ctx.log.logged_topics
+        )
+        if has_topic:
+            raise NotApplicable(
+                "airspeed topic (airspeed_validated / airspeed) contains no finite airspeed "
+                "readings (pitot disabled or uncalibrated)"
+            )
         raise NotApplicable("the log has no airspeed sensor (airspeed_validated or airspeed)")
 
     rate_sigs = [sig(ctx, f"rate.{ax}.measured") for ax in topic_map.AXES]
@@ -1440,9 +1448,17 @@ def _fit_axis(
                     method = "instruments"
                     method_note = ""
                 else:
+                    checks: list[str] = []
+                    if f_base < IV_MIN_F:
+                        checks.append(f"F={f_base:.1f} < {IV_MIN_F:g}")
+                    else:
+                        checks.append(f"F={f_base:.1f}")
+                    if rho2_base < IV_MIN_RHO2:
+                        checks.append(f"rho²={rho2_base:.3f} < {IV_MIN_RHO2:g}")
+                    else:
+                        checks.append(f"rho²={rho2_base:.3f}")
                     method_note = (
-                        f"weak rate-setpoint instruments (F={f_base:.1f} < {IV_MIN_F:g}, "
-                        f"rho²={rho2_base:.3f}); OLS used"
+                        f"weak rate-setpoint instruments ({', '.join(checks)}); OLS used"
                     )
                     f_stat, rho2_val = f_base, rho2_base
                     coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(

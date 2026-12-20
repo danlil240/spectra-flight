@@ -186,6 +186,52 @@ def test_fw_iv_fallback_without_or_with_constant_or_weak_setpoints(monkeypatch):
     for ax in ("roll", "pitch", "yaw"):
         assert fit_weak.axes[ax].method == "ols"
         assert "weak rate-setpoint instruments" in fit_weak.axes[ax].method_note
+        assert "< 1e+09" in fit_weak.axes[ax].method_note
+
+    # Failing only rho^2 must NOT claim F failed
+    monkeypatch.setattr(fw, "IV_MIN_F", 1.0)
+    monkeypatch.setattr(fw, "IV_MIN_RHO2", 0.9999)
+    fit_rho = fw.fit_fw_model([s_with_sp], None)
+    for ax in ("roll", "pitch", "yaw"):
+        note = fit_rho.axes[ax].method_note
+        assert fit_rho.axes[ax].method == "ols"
+        assert "< 1" not in note
+        assert "rho²=" in note and "< 0.9999" in note
+
+
+def test_fw_samples_distinguishes_all_nan_airspeed_topic():
+    """An airspeed_validated topic containing only NaNs produces a clear N/A message."""
+    from spectra_flight.engine.analyzers.base import AnalysisContext, NotApplicable
+    from spectra_flight.engine.results import Segment
+    from spectra_flight.engine.segments import FlightSegments
+    from spectra_flight.engine.signals import FlightLog
+    from spectra_flight.engine.vehicle import VehicleInfo
+
+    t = np.linspace(0.0, 20.0, 100)
+    topics = {
+        ("airspeed_validated", 0): {
+            "timestamp": t,
+            "true_airspeed_m_s": np.full(len(t), np.nan),
+            "indicated_airspeed_m_s": np.full(len(t), np.nan),
+        }
+    }
+    log = FlightLog(
+        path=None, duration_s=20.0, start_time_utc=None, topics=topics,
+        logged_topics=list(topics), params={}, default_params={}, changed_params=[],
+        messages=[], info={}, dropouts=[],
+    )
+    ctx = AnalysisContext(
+        log=log,
+        vehicle=VehicleInfo("fixed_wing", False, 13100, 0, [], "v1.17.0", "CUAV_NORA", "PX4", "t"),
+        segments=FlightSegments(
+            armed=[Segment("armed", "armed", 0.0, 20.0)],
+            in_air=[Segment("in_air", "in_air", 1.0, 19.0)],
+            modes=[],
+        ),
+        vehicle_data=None,
+    )
+    with pytest.raises(NotApplicable, match="no finite airspeed readings"):
+        fw.fw_model_samples(ctx)
 
 
 def test_fw_grade_uses_iv_and_rate_r2_not_negative_raw_accel_r2():
