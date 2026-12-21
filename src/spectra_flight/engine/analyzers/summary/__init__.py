@@ -17,6 +17,7 @@ from .health import (
     WINDOW_HALF_S,
     _abnormal_end,
     _changed_params,
+    _esc_health,
 )
 
 __all__ = [
@@ -38,6 +39,16 @@ CANONICALS = (
     "imu.accel_vibration_metric", *_CLIP_AXES,
     "gps.fix_type", "gps.satellites", "gps.eph",
     "rc.signal_lost", "link.gcs_lost", "status.failsafe", *_RESET_COUNTERS.values(),
+    *(f"motors.output{i}" for i in range(12)),
+    "esc.count", "esc.online_flags", "esc.armed_flags",
+    *(f"esc.rpm{i}" for i in range(12)),
+    *(f"esc.voltage{i}" for i in range(12)),
+    *(f"esc.current{i}" for i in range(12)),
+    *(f"esc.temperature{i}" for i in range(12)),
+    *(f"esc.error_count{i}" for i in range(12)),
+    *(f"esc.failures{i}" for i in range(12)),
+    *(f"esc.actuator_function{i}" for i in range(12)),
+    *(f"esc.timestamp{i}" for i in range(12)),
 )
 
 
@@ -58,10 +69,12 @@ def run(ctx: AnalysisContext) -> AnalyzerOutput:
         out.findings.extend(result.findings)
         out.plots.extend(result.plots)
         out.measures.update(result.measures)
-    for optional in (_changed_params, _abnormal_end):  # nothing to report is not a missing check
+    for optional in (_changed_params, _abnormal_end, _esc_health):
         result = optional(ctx, air)
         if result is not None:
             out.findings.extend(result.findings)
+            out.plots.extend(result.plots)
+            out.measures.update(result.measures)
     overview = _overview(ctx, out.derived)
     if overview is not None:
         out.plots.append(overview)
@@ -99,6 +112,10 @@ MEASURES = tuple(
         MeasureInfo("summary.data_link_lost_s", "s",
                     "Time without the ground station link in the air"),
         MeasureInfo("summary.dropout_total_s", "s", "Time lost to logging dropouts"),
+        MeasureInfo("summary.esc_dropout_s", "s",
+                    "Worst-ESC telemetry or zero-RPM-while-commanded dropout time in the air"),
+        MeasureInfo("summary.esc_rpm_tracking_error_pct", "%",
+                    "Worst-ESC RPM tracking RMS error as % of median flying RPM"),
         MeasureInfo("summary.vtol_hover_time_s", "s", "VTOL time spent in hover (multicopter)"),
         MeasureInfo("summary.vtol_transition_time_s", "s", "VTOL time spent in transitions"),
         MeasureInfo("summary.vtol_cruise_time_s", "s", "VTOL time spent in cruise (fixed-wing)"),

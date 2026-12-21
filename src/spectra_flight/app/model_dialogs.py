@@ -244,7 +244,7 @@ class ModelIdentifyDialog(QDialog):
         self.refine_oe_check = QCheckBox(
             "Level-2 output-error trajectory refinement (--refine-oe)"
         )
-        self.refine_oe_check.setChecked(False)
+        self.refine_oe_check.setChecked(True)
         form.addRow("Refinement", self.refine_oe_check)
 
         self.use_in_window = QCheckBox("Load this model in the main window after fitting")
@@ -312,7 +312,7 @@ class ModelIdentifyDialog(QDialog):
             vehicle_data = load_vehicle_file(vehicle_text) if vehicle_text else None
             if mass_kg is not None:
                 vehicle_data = with_mass(vehicle_data, mass_kg)
-            extra_kw = {"refine_oe": True} if refine_oe else {}
+            extra_kw = {} if refine_oe else {"refine_oe": False}
             model, warnings = build_model(
                 logs,
                 vehicle_data,

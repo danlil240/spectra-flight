@@ -113,6 +113,22 @@ def test_firmware_unparseable_falls_back_to_ver_sw():
     assert info.firmware == "abc123"
 
 
+def test_fixed_wing_params_override_stale_rotary_status():
+    """PX4 fixed-wing log with CA_AIRFRAME=1, is_vtol=0, and 1 pusher motor must classify as
+    fixed_wing even when vehicle_status.vehicle_type stayed at 1."""
+    log = _with_params(
+        quad_hover_log(vehicle_type=1, is_vtol=False),
+        CA_AIRFRAME=1.0,
+        MAV_TYPE=1.0,
+        CA_ROTOR_COUNT=1.0,
+        SYS_AUTOSTART=2100.0,
+    )
+    info = detect_vehicle(log)
+    assert info.vehicle_class == "fixed_wing"
+    assert info.is_vtol is False
+    assert info.source == "param:CA_AIRFRAME"
+
+
 def test_required_topics_come_from_the_topic_map():
     assert {"vehicle_status", "actuator_motors"} <= vehicle.REQUIRED_TOPICS
 

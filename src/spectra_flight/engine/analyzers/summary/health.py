@@ -312,6 +312,239 @@ def _abnormal_end(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
     )])
 
 
+def _esc_health(ctx: AnalysisContext, air: list[_Span]) -> _Check | None:
+    """ESC telemetry dropouts, hardware failures, and RPM-tracking health check.
+
+    Optional: returns None when ``esc_status`` is absent or no ESC spun in flight, so logs
+    without ESC telemetry do not report it as a missing check.
+    """
+    if not air:
+        return None
+    from ..model.esc_motor import identify_motor_from_log
+    from ..model.samples import MAX_ROTORS, _rate_hz, esc_channel_series, esc_slot_map
+
+    log = ctx.log
+    slot_map = esc_slot_map(log)
+    if not slot_map:
+        return None
+    slots = sorted(set(slot_map.values()))
+    motor_for_slot = {slot: m for m, slot in slot_map.items()}
+
+    # Trim 0.5 s from takeoff/landing edges of spans > 2 s to ignore normal spin-up/spin-down
+    trimmed = [(t0 + 0.5, t1 - 0.5) if (t1 - t0) > 2.0 else (t0, t1) for t0, t1 in air]
+
+    rpm_sigs: dict[int, Signal] = {}
+    spun_in_air = False
+    for s in slots:
+        sig = topic_map.get(log, f"esc.rpm{s}")
+        if sig is None or len(sig.t) < 2:
+            continue
+        rpm_sigs[s] = sig
+        y = np.asarray(sig.y, dtype=np.float64)
+        in_air = _labels(sig.t, air) >= 0
+        if in_air.any() and np.isfinite(y[in_air]).any() and float(np.nanmax(y[in_air])) > 100.0:
+            spun_in_air = True
+    if not spun_in_air:
+        return None
+
+    has_norm_motors = (
+        (ref0 := topic_map.resolve(log, "motors.output0")) is not None
+        and parse_ref(ref0)[1] == "actuator_motors"
+    )
+    online_sig = topic_map.get(log, "esc.online_flags")
+    online_arr = (
+        np.asarray(online_sig.y, dtype=np.int64)
+        if online_sig is not None and len(online_sig.y) >= 2
+        else None
+    )
+
+    per_slot_drop_s: dict[int, float] = {}
+    first_drop_t: float | None = None
+    failure_slots: list[int] = []
+    err_increments: dict[int, int] = {}
+    max_temp_c: float | None = None
+    max_curr_a: float | None = None
+    min_volt_v: float | None = None
+    refs: list[str] = []
+
+    for s in sorted(rpm_sigs):
+        sig = rpm_sigs[s]
+        refs.append(sig.name)
+        t_raw = np.asarray(sig.t, dtype=np.float64)
+        rpm_raw = np.asarray(sig.y, dtype=np.float64)
+        drop_s = 0.0
+
+        # 1. Telemetry freshness gaps inside trimmed flight
+        fresh = esc_channel_series(log, "esc.rpm", s)
+        if fresh is not None:
+            tu, _, _ = fresh
+            in_t = _labels(tu, trimmed) >= 0
+            tu_air = tu[in_t]
+            if len(tu_air) >= 2:
+                med_dt = float(np.median(np.diff(tu_air)))
+                gap_thr = max(0.5, 5.0 * med_dt)
+                dt_u = np.diff(tu)
+                within_trim = _within(_labels(tu, trimmed))
+                big = (dt_u > gap_thr) & within_trim
+                if big.any():
+                    drop_s += float(dt_u[big].sum())
+                    t_hit = float(tu[:-1][big][0])
+                    if first_drop_t is None or t_hit < first_drop_t:
+                        first_drop_t = t_hit
+
+        # 2. Online flag drop in flight
+        if online_arr is not None and len(online_arr) == len(t_raw):
+            offline = ((online_arr[:-1] >> s) & 1) == 0
+            hit_off = offline & _within(_labels(t_raw, trimmed))
+            if hit_off.any():
+                drop_s += float(np.diff(t_raw)[hit_off].sum())
+                t_hit = float(t_raw[:-1][hit_off][0])
+                if first_drop_t is None or t_hit < first_drop_t:
+                    first_drop_t = t_hit
+
+        # 3. Zero/negative RPM while actively commanded (> 15%) in flight
+        m_idx = motor_for_slot.get(s)
+        if has_norm_motors and m_idx is not None:
+            msig = topic_map.get(log, f"motors.output{m_idx}")
+            if msig is not None and len(msig.t) >= 2:
+                cmd = np.interp(
+                    t_raw, np.asarray(msig.t, dtype=np.float64),
+                    np.asarray(msig.y, dtype=np.float64),
+                    left=np.nan, right=np.nan,
+                )
+                zero_cmd = (
+                    np.isfinite(cmd[:-1])
+                    & (cmd[:-1] > 0.15)
+                    & (~np.isfinite(rpm_raw[:-1]) | (rpm_raw[:-1] <= 0.0))
+                    & _within(_labels(t_raw, trimmed))
+                )
+                if zero_cmd.any():
+                    drop_s += float(np.diff(t_raw)[zero_cmd].sum())
+                    t_hit = float(t_raw[:-1][zero_cmd][0])
+                    if first_drop_t is None or t_hit < first_drop_t:
+                        first_drop_t = t_hit
+
+        per_slot_drop_s[s] = drop_s
+
+        # Hardware failure bitmask and error counter increments in flight
+        fail_sig = topic_map.get(log, f"esc.failures{s}")
+        if fail_sig is not None and len(fail_sig.t) == len(t_raw):
+            f_arr = np.asarray(fail_sig.y, dtype=np.int64)
+            if (f_arr[_labels(t_raw, air) >= 0] != 0).any():
+                failure_slots.append(s)
+        err_sig = topic_map.get(log, f"esc.error_count{s}")
+        if err_sig is not None and len(err_sig.t) == len(t_raw):
+            e_arr = np.asarray(err_sig.y, dtype=np.int64)
+            de = np.diff(e_arr)
+            inc = (de > 0) & _within(_labels(t_raw, air))
+            if inc.any():
+                err_increments[s] = int(de[inc].sum())
+
+        # Optional ESC temperature / current / voltage peaks in flight
+        in_air_mask = _labels(t_raw, air) >= 0
+        for prefix, kind in (("esc.temperature", "temp"), ("esc.current", "curr"),
+                             ("esc.voltage", "volt")):
+            esig = topic_map.get(log, f"{prefix}{s}")
+            if esig is None or len(esig.t) != len(t_raw):
+                continue
+            vals = np.asarray(esig.y, dtype=np.float64)[in_air_mask]
+            fin = vals[np.isfinite(vals) & (vals > 0.0)]
+            if len(fin) == 0:
+                continue
+            if kind == "temp":
+                pk = float(np.max(fin))
+                max_temp_c = pk if max_temp_c is None else max(max_temp_c, pk)
+            elif kind == "curr":
+                pk = float(np.max(fin))
+                max_curr_a = pk if max_curr_a is None else max(max_curr_a, pk)
+            elif kind == "volt":
+                lo = float(np.min(fin))
+                min_volt_v = lo if min_volt_v is None else min(min_volt_v, lo)
+
+    worst_slot = max(per_slot_drop_s, key=lambda s: (per_slot_drop_s[s], -s))
+    worst_drop_s = float(per_slot_drop_s[worst_slot])
+    window = _around(ctx, first_drop_t) if first_drop_t is not None else _hull(ctx)
+
+    fid_drop = "summary.esc_dropouts"
+    n_escs = len(rpm_sigs)
+    sample_hz = _rate_hz(np.asarray(rpm_sigs[worst_slot].t, dtype=np.float64))
+    parts: list[str] = []
+    if worst_drop_s > 0.0 and first_drop_t is not None:
+        affected = [f"ESC {s}" for s, d in sorted(per_slot_drop_s.items()) if d > 0.0]
+        parts.append(
+            f"ESC telemetry or RPM dropouts lasted up to {worst_drop_s:.2f} s in flight "
+            f"(worst: ESC {worst_slot}, affected: {', '.join(affected)}, first at "
+            f"{first_drop_t:.1f} s)."
+        )
+    else:
+        parts.append(
+            f"All {n_escs} ESCs reported continuous RPM in flight ({sample_hz:.0f} Hz topic rate) "
+            "with no telemetry dropouts."
+        )
+    if failure_slots:
+        parts.append(f"Hardware failure flags set on ESC {', '.join(map(str, failure_slots))}.")
+    if err_increments:
+        err_txt = ", ".join(f"ESC {s} (+{c})" for s, c in sorted(err_increments.items()))
+        parts.append(f"ESC error counters incremented in flight: {err_txt}.")
+    telem: list[str] = []
+    if max_temp_c is not None:
+        telem.append(f"peak temperature {max_temp_c:.1f} °C")
+    if max_curr_a is not None:
+        telem.append(f"peak phase/bus current {max_curr_a:.1f} A")
+    if min_volt_v is not None:
+        telem.append(f"min ESC voltage {min_volt_v:.2f} V")
+    if telem:
+        parts.append("ESC telemetry: " + ", ".join(telem) + ".")
+
+    level_drop = "warning" if failure_slots else "info"
+    findings: list[Finding] = [
+        Finding(
+            fid_drop, "summary", level_drop, "ESC telemetry dropouts", " ".join(parts),
+            worst_drop_s, "s", None, None, window, refs[:MAX_ROTORS], f"{fid_drop}.plot",
+            measures={"summary.esc_dropout_s": 1.0},
+        )
+    ]
+    plots: list[PlotSpec] = [
+        _plot(fid_drop, "ESC rotor speed", "Rotor speed [RPM]", refs[:MAX_ROTORS], window)
+    ]
+    measures: dict[str, float] = {"summary.esc_dropout_s": worst_drop_s}
+
+    # Check 2: ESC RPM-tracking against commanded motor output
+    if has_norm_motors:
+        em = identify_motor_from_log(ctx, bootstrap=0)
+        if em is not None and any(math.isfinite(e) for e in em.per_motor_error_pct):
+            finite_errs = [
+                (idx, err) for idx, err in enumerate(em.per_motor_error_pct)
+                if math.isfinite(err)
+            ]
+            worst_m, worst_err_pct = max(finite_errs, key=lambda kv: kv[1])
+            worst_rms_rpm = em.per_motor_rms_rpm[worst_m]
+            fid_trk = "summary.esc_rpm_tracking"
+            lag_txt = (
+                f"delay {em.tau_d * 1000.0:.1f} ms, spin-up {em.tau_m_up * 1000.0:.1f} ms / "
+                f"spin-down {em.tau_m_down * 1000.0:.1f} ms"
+                if em.asymmetric
+                else f"delay {em.tau_d * 1000.0:.1f} ms, lag {em.tau_m * 1000.0:.1f} ms"
+            )
+            detail_trk = (
+                f"Worst ESC RPM tracking error was {worst_err_pct:.1f} % of median flying RPM "
+                f"(motor {worst_m}: {worst_rms_rpm:.0f} RPM RMS; fleet R² {em.r2:.3f}, "
+                f"{lag_txt})."
+            )
+            hull = _hull(ctx)
+            findings.append(
+                Finding(
+                    fid_trk, "summary", "info", "ESC RPM tracking", detail_trk,
+                    float(worst_err_pct), "%", None, None, hull, refs[:MAX_ROTORS],
+                    f"{fid_drop}.plot",
+                    measures={"summary.esc_rpm_tracking_error_pct": 1.0},
+                )
+            )
+            measures["summary.esc_rpm_tracking_error_pct"] = float(worst_err_pct)
+
+    return _Check(findings, plots, measures)
+
+
 # (what is missing when the check returns None, the check, whether it needs a flight)
 _CHECKS: list[tuple[str, Callable[[AnalysisContext, list[_Span]], _Check | None], bool]] = [
     ("accelerometer vibration", _vibration, True),

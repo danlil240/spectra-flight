@@ -1060,6 +1060,8 @@ def _score_fw_log(
     scored = fw_model.within_fw(samples, spans) if spans is not None else samples
     values = {k: (None if model.coefficients[k].value is None
                   else float(model.coefficients[k].value)) for k in _FW_ROT_KEYS}
+    if "servo_lag" in model.coefficients and model.coefficients["servo_lag"].value is not None:
+        values["servo_lag"] = float(model.coefficients["servo_lag"].value)
     file_trim = (entry.get("trim_rad_s2") if entry is not None else None) or (None, None, None)
     v_ref_entry = entry.get("v_ref") if entry is not None else None
     v_ref_used, v_ref_value, v_ref_source, v_ref_refitted = _fw_v_ref(
@@ -1420,6 +1422,11 @@ def _score_vtol_log(
                         else float(model.coefficients[k].value))
                     for k in _FW_ROT_KEYS
                 }
+                if (
+                    "servo_lag" in model.coefficients
+                    and model.coefficients["servo_lag"].value is not None
+                ):
+                    fw_vals["servo_lag"] = float(model.coefficients["servo_lag"].value)
                 fw_file_trim = (
                     (entry.get("fw_trim_rad_s2") if entry is not None else None)
                     or (None, None, None)

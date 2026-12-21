@@ -63,6 +63,20 @@ def _build() -> dict[str, list[str]]:
             f"actuator_outputs.output[{i}]",
         ]
 
+    # ESC telemetry (EscStatus.msg / EscReport.msg, PX4 1.14+).
+    table["esc.count"] = ["esc_status.esc_count"]
+    table["esc.online_flags"] = ["esc_status.esc_online_flags"]
+    table["esc.armed_flags"] = ["esc_status.esc_armed_flags"]
+    for i in range(12):
+        table[f"esc.rpm{i}"] = [f"esc_status.esc[{i}].esc_rpm"]
+        table[f"esc.voltage{i}"] = [f"esc_status.esc[{i}].esc_voltage"]
+        table[f"esc.current{i}"] = [f"esc_status.esc[{i}].esc_current"]
+        table[f"esc.temperature{i}"] = [f"esc_status.esc[{i}].esc_temperature"]
+        table[f"esc.error_count{i}"] = [f"esc_status.esc[{i}].esc_errorcount"]
+        table[f"esc.failures{i}"] = [f"esc_status.esc[{i}].failures"]
+        table[f"esc.actuator_function{i}"] = [f"esc_status.esc[{i}].actuator_function"]
+        table[f"esc.timestamp{i}"] = [f"esc_status.esc[{i}].timestamp"]
+
     # Rate controller integrators (unitless, limited by MC_{RR,PR,YR}_INT_LIM) and the torque
     # the control allocator could not deliver (normalised, -1..1).
     for i, axis in enumerate(AXES):

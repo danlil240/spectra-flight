@@ -39,6 +39,14 @@ checks:
     measure: summary.dropout_total_s
     max: 0.5
     level: warning
+  - name: ESC telemetry dropouts
+    measure: summary.esc_dropout_s
+    max: 0.5
+    level: warning
+  - name: ESC RPM tracking
+    measure: summary.esc_rpm_tracking_error_pct
+    max: 15.0
+    level: warning
 
   # Whole-flight command checks.
   - name: Flight commands accepted

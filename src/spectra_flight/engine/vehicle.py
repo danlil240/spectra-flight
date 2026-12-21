@@ -161,6 +161,17 @@ def detect_vehicle(log: FlightLog) -> VehicleInfo:
     decided = _status_class(log) or _param_class(log) or ("unknown", False, "unknown")
     vehicle_class, is_vtol, source = decided
     count = _rotor_count(log)
+    # Guard against PX4 fixed-wing logs whose vehicle_status.vehicle_type stayed at 1 (rotary)
+    # despite CA_AIRFRAME=1 (fixed-wing), is_vtol=0, and <=2 rotors (cannot be a multicopter).
+    if (
+        vehicle_class == "multicopter"
+        and not is_vtol
+        and source == "vehicle_status.vehicle_type"
+        and "CA_AIRFRAME" in log.params
+        and int(log.params["CA_AIRFRAME"]) == 1
+        and (count is None or count <= 2)
+    ):
+        vehicle_class, is_vtol, source = "fixed_wing", False, "param:CA_AIRFRAME"
     autostart = log.params.get("SYS_AUTOSTART")
     return VehicleInfo(
         vehicle_class=vehicle_class,

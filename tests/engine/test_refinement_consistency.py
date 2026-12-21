@@ -173,6 +173,22 @@ def test_unconverged_or_worse_refinement_is_not_taken(refined_pair):
     assert any("did not lower" in w for w in warnings)
 
 
+def test_refinement_that_collapses_rotational_r2_is_not_taken(refined_pair):
+    """Over-damping that lowers shooting cost while destroying a valid rotational channel's
+    acceleration R² (< 0.15) must be rejected so the Level-1 fit is kept."""
+    flight, fit0, res = refined_pair
+    assert fit0.r2["y"] >= 0.15
+    overdamped = dataclasses.replace(
+        res,
+        values={**res.values, "damp_y": 20.0},
+        cost_after=0.5 * res.cost_before,
+        converged=True,
+    )
+    kept, warnings = apply_refinement(fit0, overdamped, [flight])
+    assert kept is fit0
+    assert any("degraded rotational" in w for w in warnings)
+
+
 @pytest.mark.slow
 def test_refined_interval_coverage_is_not_overconfident():
     """Over seeded flights, the refined 90 % intervals hold the truth at least 75 % of the time

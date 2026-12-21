@@ -55,6 +55,8 @@ from ... import vehicle as vehicle_module
 from ...model_file import (
     COEFFICIENTS,
     FW_COEFFICIENTS,
+    FW_OPTIONAL_COEFFICIENTS,
+    OPTIONAL_COEFFICIENTS,
     VTOL_COEFFICIENTS,
     Coefficient,
     ModelFile,
@@ -969,6 +971,26 @@ def _vtol_geometry_dict(
     return geom_out
 
 
+def _maybe_refine_oe(fit: ModelFit, flights: Sequence[_Flight], warnings: list[str]) -> ModelFit:
+    """Apply Level-2 output-error refinement on command-based multicopter/hover fits.
+
+    Skipped on `esc_rpm` fits (which regress directly against measured rotor speeds in
+    normalized `omega^2` units rather than lagged commands)."""
+    if fit.regressor_source == "esc_rpm":
+        return fit
+    from .output_error import OutputErrorConfig, apply_refinement, refine_output_error
+
+    pairs = [(f.samples, f.geometry) for f in flights]
+    try:
+        oe = refine_output_error(pairs, fit, config=OutputErrorConfig(use_fit_priors=True))
+    except ValueError as err:
+        warnings.append(f"output-error refinement skipped: {err}")
+        return fit
+    refined, why = apply_refinement(fit, oe, pairs)
+    warnings += why
+    return refined
+
+
 def _build_vtol_model(
     first_flight: _VTOLFlight,
     rest: Sequence[Path],
@@ -977,6 +999,8 @@ def _build_vtol_model(
     vehicle_data: VehicleData | None,
     holdout_every: int | None,
     report: Callable[[str, float], None],
+    *,
+    refine_oe: bool = True,
 ) -> tuple[ModelFile, list[str]]:
     total_logs = 1 + len(rest)
     loaded: list[_VTOLFlight] = [first_flight]
@@ -1081,6 +1105,8 @@ def _build_vtol_model(
                 str(hover_flights[0].path) if len(hover_flights) == 1 else "hover logs together",
             )
             hover_fit = _without_setpoints(hover_fit, hover_flights)
+            if refine_oe:
+                hover_fit = _maybe_refine_oe(hover_fit, hover_flights, warnings)
             hover_grades = grade_fit(hover_fit)
             for hf, own in zip(hover_flights if alone_h else (), alone_h, strict=True):
                 warnings += disagreements(hf.path, hover_fit, hover_grades, own, grade_fit(own))
@@ -1194,6 +1220,9 @@ def _build_vtol_model(
     # --- 3. Assemble unified VTOL coefficients, flights, and excitation ---
     combined = {**mc_co, **fw_co}
     co = {k: combined[k] for k in VTOL_COEFFICIENTS}
+    for opt_k in (*OPTIONAL_COEFFICIENTS, *FW_OPTIONAL_COEFFICIENTS):
+        if opt_k in combined and opt_k not in co:
+            co[opt_k] = combined[opt_k]
 
     mass = vehicle_data.mass_kg if vehicle_data is not None else None
     mass_src = None if mass is None else (vehicle_data.mass_source or "file")
@@ -1271,7 +1300,7 @@ def _build_vtol_model(
 def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
                 progress: Callable[[str, float], None] | None = None, *,
                 holdout_every: int | None = None, holdout_logs: Sequence[Path] = (),
-                refine_oe: bool = False,
+                refine_oe: bool = True,
                 ) -> tuple[ModelFile, list[str]]:
     """The model fitted to all the logs together, and its warnings. Supports both multicopter
     and fixed-wing logs (all logs in one call must share the same vehicle class). One mass
@@ -1324,7 +1353,8 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     if first_ctx.vehicle.vehicle_class == "vtol":
         first_vtol = _load_vtol(first_path, first_digest, first_log, first_ctx, vehicle_data)
         return _build_vtol_model(
-            first_vtol, everything[1:], held_flag, topics, vehicle_data, holdout_every, report
+            first_vtol, everything[1:], held_flag, topics, vehicle_data, holdout_every, report,
+            refine_oe=refine_oe,
         )
 
     loaded: list[_Flight] = [_load(
@@ -1373,16 +1403,7 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     fit = _fit(flights, str(paths[0]) if len(paths) == 1 else "the logs together")
     fit = _without_setpoints(fit, flights)
     if refine_oe:
-        from .output_error import OutputErrorConfig, apply_refinement, refine_output_error
-
-        pairs = [(f.samples, f.geometry) for f in flights]
-        try:
-            oe = refine_output_error(pairs, fit, config=OutputErrorConfig(use_fit_priors=True))
-        except ValueError as err:
-            warnings.append(f"output-error refinement skipped: {err}")
-        else:
-            fit, why = apply_refinement(fit, oe, pairs)
-            warnings += why
+        fit = _maybe_refine_oe(fit, flights, warnings)
     grades = grade_fit(fit)
     geometry = flights[0].geometry
     for f, own in zip(flights if alone else (), alone, strict=True):

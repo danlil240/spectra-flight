@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfilt_zi, sosfiltfilt
@@ -68,6 +68,11 @@ IV_MIN_F = 20.0  # Cragg-Donald F (above Stock-Yogo 5% maximal relative bias cri
 IV_MIN_RHO2 = 0.04  # minimum canonical correlation rho^2 (blocks unexcited long flights)
 MIN_SETPOINT_STD = 0.03  # rad/s minimum rate setpoint excitation to enable IV
 NO_SETPOINTS_NOTE = "closed-loop bias possible: no rate setpoints to use as instruments"
+
+# First-order control-surface servo lag identification (tau_s * d(delta)/dt = delta_cmd - delta)
+SERVO_LAG_GRID_S = (0.0, 0.010, 0.020, 0.030, 0.045, 0.060, 0.080)
+SERVO_LAG_MIN_GAIN = 0.03  # minimum summed rotational R^2 improvement to adopt tau_servo > 0
+SERVO_LAG_MIN_RATE_HZ = 40.0  # minimum sample rate to search servo lag
 
 FW_NOT_MODELLED = (
     "propwash over control surfaces",
@@ -126,6 +131,7 @@ FW_UNITS: dict[str, str] = {
     "inertia_xx": "kg m^2",
     "inertia_yy": "kg m^2",
     "inertia_zz": "kg m^2",
+    "servo_lag": "s",
 }
 
 FW_CANONICALS = tuple(dict.fromkeys((
@@ -279,6 +285,7 @@ class FWModelFit:
     side: FWSideFit | None = None
     drag_beta: FWDragBetaFit | None = None
     wind_source: str = "ground_velocity"
+    servo_lag_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1313,6 +1320,34 @@ def _axis_rate_r2(
     return 1.0 - err2 / ref2
 
 
+def _lag_surfaces(samples: FWModelSamples, tau_s: float) -> FWModelSamples:
+    """Apply an exact first-order servo lag `tau_s` [s] to `samples.surfaces` per stretch."""
+    if tau_s <= 1e-6 or len(samples.t) == 0:
+        return samples
+    surf = samples.surfaces.copy()
+    dt = 1.0 / max(float(samples.rate_hz), 1.0)
+    alpha = math.exp(-dt / float(tau_s))
+    one_m = 1.0 - alpha
+    for sid in np.unique(samples.stretch):
+        idx = np.flatnonzero(samples.stretch == sid)
+        if len(idx) < 2:
+            continue
+        for c in range(surf.shape[1]):
+            col = surf[idx, c]
+            if not np.any(np.isfinite(col)):
+                continue
+            y = col.copy()
+            for k in range(1, len(y)):
+                prev_y = y[k - 1]
+                prev_u = col[k - 1]
+                if math.isfinite(prev_y) and math.isfinite(prev_u):
+                    y[k] = alpha * prev_y + one_m * prev_u
+                elif math.isfinite(col[k]):
+                    y[k] = col[k]
+            surf[idx, c] = y
+    return replace(samples, surfaces=surf)
+
+
 def _fit_axis(
     flights: Sequence[FWModelSamples],
     axis: str,
@@ -1320,6 +1355,8 @@ def _fit_axis(
     ctrl_key: str,
     damp_key: str,
     alpha_key: str | None = None,
+    *,
+    fast: bool = False,
 ) -> tuple[FWAxisFit, tuple[np.ndarray, np.ndarray, np.ndarray] | None]:
     """Fit one rotational axis jointly across `flights` with closed-loop IV and gated terms."""
     extra_specs = _AXIS_EXTRA_SPECS.get(axis, ())
@@ -1442,9 +1479,45 @@ def _fit_axis(
                         f_stat, rho2_val = f_j, rho2_j
                     else:
                         f_stat, rho2_val = f_base, rho2_base
-                    coef, pred, r2, r2_iv, cis, kept_keys, gate_reasons = _fit_gated_regression_iv(
-                        X_base, z_sp_all, trim_cols, y_all, blocks, cands, cand_inst
-                    )
+                    if fast:
+                        X_cur = (
+                            np.column_stack([X_base, *(c.col for c in cands)])
+                            if cands else X_base
+                        )
+                        z_cols = [z_sp_all, trim_cols]
+                        for c in cands:
+                            if c.key in cand_inst:
+                                z_cols.append(cand_inst[c.key])
+                            else:
+                                z_cols.append(c.col[:, None])
+                        Z_cur = np.column_stack(z_cols)
+                        coef, _ = _two_stage_solve(
+                            Z_cur.T @ Z_cur, Z_cur.T @ X_cur, Z_cur.T @ y_all
+                        )
+                        pred = X_cur @ coef
+                        ss_tot = float(np.sum((y_all - np.mean(y_all)) ** 2))
+                        ss_res = float(np.sum((y_all - pred) ** 2))
+                        r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+                        other_z = [cand_inst[c.key] for c in cands if c.key in cand_inst]
+                        z_nt = np.column_stack([z_sp_all, *other_z, *exog_cols])
+                        zp = _partial_out(z_nt, trim_cols)
+                        yp = _partial_out(y_all[:, None], trim_cols)[:, 0]
+                        rp = _partial_out((y_all - pred)[:, None], trim_cols)[:, 0]
+                        zz_p = zp.T @ zp
+                        zy_p = zp.T @ yp
+                        zr_p = zp.T @ rp
+                        q_tot = float(zy_p @ _solve_m(zz_p, zy_p))
+                        q_res = float(zr_p @ _solve_m(zz_p, zr_p))
+                        r2_iv = 1.0 - q_res / q_tot if q_tot > 1e-12 else 0.0
+                        cis = [None] * X_cur.shape[1]
+                        kept_keys = [c.key for c in cands]
+                        gate_reasons = {}
+                    else:
+                        (
+                            coef, pred, r2, r2_iv, cis, kept_keys, gate_reasons,
+                        ) = _fit_gated_regression_iv(
+                            X_base, z_sp_all, trim_cols, y_all, blocks, cands, cand_inst
+                        )
                     method = "instruments"
                     method_note = ""
                 else:
@@ -1461,17 +1534,58 @@ def _fit_axis(
                         f"weak rate-setpoint instruments ({', '.join(checks)}); OLS used"
                     )
                     f_stat, rho2_val = f_base, rho2_base
+                    if fast:
+                        X_cur = (
+                            np.column_stack([X_base, *(c.col for c in cands)])
+                            if cands else X_base
+                        )
+                        coef, _, _, _ = np.linalg.lstsq(X_cur, y_all, rcond=None)
+                        pred = X_cur @ coef
+                        ss_tot = float(np.sum((y_all - np.mean(y_all)) ** 2))
+                        ss_res = float(np.sum((y_all - pred) ** 2))
+                        r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+                        cis = [None] * X_cur.shape[1]
+                        kept_keys = [c.key for c in cands]
+                        gate_reasons = {}
+                    else:
+                        coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
+                            X_base, y_all, blocks, cands
+                        )
+            else:
+                if fast:
+                    X_cur = (
+                        np.column_stack([X_base, *(c.col for c in cands)])
+                        if cands else X_base
+                    )
+                    coef, _, _, _ = np.linalg.lstsq(X_cur, y_all, rcond=None)
+                    pred = X_cur @ coef
+                    ss_tot = float(np.sum((y_all - np.mean(y_all)) ** 2))
+                    ss_res = float(np.sum((y_all - pred) ** 2))
+                    r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-12 else 0.0
+                    cis = [None] * X_cur.shape[1]
+                    kept_keys = [c.key for c in cands]
+                    gate_reasons = {}
+                else:
                     coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
                         X_base, y_all, blocks, cands
                     )
+        else:
+            if fast:
+                X_cur = (
+                    np.column_stack([X_base, *(c.col for c in cands)])
+                    if cands else X_base
+                )
+                coef, _, _, _ = np.linalg.lstsq(X_cur, y_all, rcond=None)
+                pred = X_cur @ coef
+                ss_tot = float(np.sum((y_all - np.mean(y_all)) ** 2))
+                r2 = 1.0 - float(np.sum((y_all - pred) ** 2)) / ss_tot if ss_tot > 1e-12 else 0.0
+                cis = [None] * X_cur.shape[1]
+                kept_keys = [c.key for c in cands]
+                gate_reasons = {}
             else:
                 coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
                     X_base, y_all, blocks, cands
                 )
-        else:
-            coef, pred, r2, cis, kept_keys, gate_reasons = _fit_gated_regression(
-                X_base, y_all, blocks, cands
-            )
 
         trims_full = [math.nan] * len(flights)
         for col_i, (fi, _) in enumerate(valid_parts):
@@ -1501,7 +1615,9 @@ def _fit_axis(
                 return _run_with_specs(trimmed, use_iv=False)
         return out
 
-    feasible_specs = [sp for sp in extra_specs if cand_exc[sp.key][0]]
+    feasible_specs = (
+        [sp for sp in extra_specs if (not fast or sp.key == alpha_key) and cand_exc[sp.key][0]]
+    )
     res = _run_iv_or_ols(feasible_specs) if feasible_specs else None
     if feasible_specs and res is None:
         for sp in feasible_specs:
@@ -1851,10 +1967,78 @@ def _fit_cd_beta(flights: Sequence[FWModelSamples], data: VehicleData | None) ->
     return FWDragBetaFit(float(coef[2]), cis[2], r2, len(cd_all), "")
 
 
-def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = None) -> FWModelFit:
+def _identify_servo_lag(flights: Sequence[FWModelSamples]) -> float:
+    """Identify first-order control-surface servo lag `tau_s` [s] jointly across rotational axes.
+
+    Returns 0.0 unless a positive lag meaningfully improves the rotational fit without regressing
+    already well-explained axes (protecting zero-lag simulators and low-rate logs).
+    """
+    if not any(f.rate_hz >= SERVO_LAG_MIN_RATE_HZ for f in flights):
+        return 0.0
+    specs = (
+        ("roll", 0, "roll_ctrl_eff", "roll_damp", None),
+        ("pitch", 1, "pitch_ctrl_eff", "pitch_damp", "pitch_alpha"),
+        ("yaw", 2, "yaw_ctrl_eff", "yaw_damp", None),
+    )
+
+    def _eval_tau(tau_s: float) -> tuple[float, dict[str, float]]:
+        lagged = [_lag_surfaces(f, tau_s) for f in flights] if tau_s > 1e-6 else flights
+        ax_scores: dict[str, float] = {}
+        total = 0.0
+        for name, idx, ck, dk, ak in specs:
+            af, _ = _fit_axis(lagged, name, idx, ck, dk, ak, fast=True)
+            if af.skip_reason or not math.isfinite(af.damp_val) or af.damp_val <= 0.0:
+                ax_scores[name] = 0.0
+                continue
+            sc = _axis_grade_r2(af)
+            if not math.isfinite(sc):
+                sc = 0.0
+            sc_clip = min(max(sc, -0.5), 1.0)
+            ax_scores[name] = sc_clip
+            total += sc_clip
+        return total, ax_scores
+
+    scores_map: dict[float, tuple[float, dict[str, float]]] = {}
+    for tau_s in SERVO_LAG_GRID_S:
+        scores_map[tau_s] = _eval_tau(tau_s)
+
+    base_total, base_axes = scores_map[0.0]
+    best_tau = max(scores_map, key=lambda t: scores_map[t][0])
+
+    # Local +-5 ms refinement around the winning grid point
+    if best_tau > 0.0:
+        for delta in (-0.005, 0.005):
+            cand = round(best_tau + delta, 4)
+            if 0.0 < cand <= 0.10 and cand not in scores_map:
+                scores_map[cand] = _eval_tau(cand)
+        best_tau = max(scores_map, key=lambda t: scores_map[t][0])
+
+    if best_tau <= 0.0:
+        return 0.0
+    best_total, best_axes = scores_map[best_tau]
+    if best_total - base_total < SERVO_LAG_MIN_GAIN:
+        return 0.0
+    if max(best_axes.values(), default=0.0) < 0.25:
+        return 0.0
+    for ax, sc0 in base_axes.items():
+        if sc0 >= 0.40 and best_axes.get(ax, 0.0) < sc0 - 0.05:
+            return 0.0
+    return float(best_tau)
+
+
+def fit_fw_model(
+    flights: Sequence[FWModelSamples],
+    data: VehicleData | None = None,
+    *,
+    fit_servo_lag: bool = True,
+) -> FWModelFit:
     """Fit fixed-wing 6-component aero derivatives jointly across `flights`."""
     if not flights:
         raise ValueError("no fixed-wing flights to fit")
+    servo_lag_s = _identify_servo_lag(flights) if fit_servo_lag else 0.0
+    fit_flights = (
+        [_lag_surfaces(f, servo_lag_s) for f in flights] if servo_lag_s > 1e-6 else flights
+    )
     specs = (
         ("roll", 0, "roll_ctrl_eff", "roll_damp", None),
         ("pitch", 1, "pitch_ctrl_eff", "pitch_damp", "pitch_alpha"),
@@ -1866,7 +2050,7 @@ def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = N
     plot_pred: dict[str, np.ndarray] = {}
     ch_map = {"roll": "x", "pitch": "y", "yaw": "yaw"}
     for name, idx, ck, dk, ak in specs:
-        af, plot_tuple = _fit_axis(flights, name, idx, ck, dk, ak)
+        af, plot_tuple = _fit_axis(fit_flights, name, idx, ck, dk, ak)
         axes[name] = af
         if plot_tuple is not None:
             pt, pm, pp = plot_tuple
@@ -1875,7 +2059,7 @@ def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = N
             plot_meas[ch] = pm
             plot_pred[ch] = pp
 
-    v_refs = [float(f.v_ref) for f in flights]
+    v_refs = [float(f.v_ref) for f in fit_flights]
     trims_rad_s2: list[list[float | None]] = []
     for fi, v_ref in enumerate(v_refs):
         q_ref = 0.5 * RHO_SEA_LEVEL * (v_ref ** 2)
@@ -1885,13 +2069,14 @@ def fit_fw_model(flights: Sequence[FWModelSamples], data: VehicleData | None = N
             row.append(float(tp * q_ref) if math.isfinite(tp) else None)
         trims_rad_s2.append(row)
 
-    lift = _fit_lift(flights, data)
-    side = _fit_sideforce(flights, data)
-    drag_beta = _fit_cd_beta(flights, data)
+    lift = _fit_lift(fit_flights, data)
+    side = _fit_sideforce(fit_flights, data)
+    drag_beta = _fit_cd_beta(fit_flights, data)
     return FWModelFit(
         axes=axes, lift=lift, v_refs=v_refs, trims_rad_s2=trims_rad_s2,
         plot_t=plot_t, plot_measured=plot_meas, plot_predicted=plot_pred,
-        side=side, drag_beta=drag_beta, wind_source=flights[0].wind_source,
+        side=side, drag_beta=drag_beta, wind_source=fit_flights[0].wind_source,
+        servo_lag_s=servo_lag_s,
     )
 
 
@@ -2048,6 +2233,10 @@ def predict_fw(
     """Predict filtered fixed-wing angular acceleration and Level-2 rate integration inputs."""
     if len(samples.t) == 0:
         raise ValueError("no fixed-wing samples to predict")
+
+    raw_lag = values.get("servo_lag")
+    if raw_lag is not None and math.isfinite(float(raw_lag)) and float(raw_lag) > 1e-6:
+        samples = _lag_surfaces(samples, float(raw_lag))
 
     v_ref_used = float(v_ref) if (v_ref is not None and v_ref > 0) else float(samples.v_ref)
     q_ref = 0.5 * RHO_SEA_LEVEL * (v_ref_used ** 2)
@@ -2472,7 +2661,19 @@ def fw_coefficients(
     derive_dimless("cn_da", "yaw_aileron", "inertia_zz",
                    lambda v, izz, s, b, _c: v * izz / (s * b), need_geom)
 
-    return {k: co[k] for k in FW_COEFFICIENTS}
+    out = {k: co[k] for k in FW_COEFFICIENTS}
+    if fit.servo_lag_s > 1e-6:
+        rot_grades = [
+            co[k].grade for k in ("roll_ctrl_eff", "pitch_ctrl_eff", "yaw_ctrl_eff")
+            if co[k].grade in ("A", "B", "C")
+        ]
+        if rot_grades:
+            best_g = min(rot_grades, key=lambda g: ("A", "B", "C").index(g))
+            out["servo_lag"] = Coefficient(
+                float(fit.servo_lag_s), FW_UNITS["servo_lag"], best_g, "identified", None,
+                "first-order control-surface actuator lag",
+            )
+    return out
 
 
 def fw_results_block(co: Mapping[str, Coefficient]) -> dict[str, dict]:

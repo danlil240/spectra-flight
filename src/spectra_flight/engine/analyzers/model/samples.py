@@ -38,6 +38,8 @@ from ..base import AnalysisContext, NotApplicable
 from ..drag.samples import EDGE_TRIM_S, _quaternion_at, min_height, stacked
 
 MIN_DYNAMIC_RATE_HZ = 100.0
+MIN_ESC_RPM_RATE_HZ = 50.0  # minimum per-motor ESC RPM rate for RPM-driven thrust/torque fits
+RPM_TO_RAD_S = 2.0 * math.pi / 60.0
 GAP_S = 0.1  # floor of the gap threshold: a longer gap in a topic splits a stretch
 GAP_PERIODS = 2.5  # a topic's gap threshold is at least this many of its sample periods
 SATURATION_S = 0.05  # a motor pinned at 0 or 1 for longer than this drops its samples
@@ -72,6 +74,14 @@ class ModelSamples:
     # (n, 2) m/s, body x and y air velocity, as w_z; None for a VTOL, whose wing and tail give
     # moments with the speed that are not the rotors'
     v_xy: np.ndarray | None = None
+    # Optional ESC telemetry (esc_status), interpolated onto t in rotor order; None when absent
+    # or not reported (e.g. bidirectional DShot leaves voltage/current/temperature at 0).
+    esc_rpm: np.ndarray | None = None  # (n, N) RPM
+    esc_voltage: np.ndarray | None = None  # (n, N) V
+    esc_current: np.ndarray | None = None  # (n, N) A
+    esc_temperature: np.ndarray | None = None  # (n, N) degC
+    esc_rate_hz: float = 0.0  # minimum per-motor ESC RPM update rate (Hz); 0 when absent
+    esc_topic_rate_hz: float = 0.0  # esc_status topic publication rate (Hz); 0 when absent
 
 
 def holdout_spans(
@@ -101,7 +111,8 @@ def _pick(s: ModelSamples, keep: np.ndarray) -> ModelSamples:
     new = np.concatenate([[True], (np.diff(index) > 1) | (np.diff(s.stretch[index]) != 0)])[
         : len(index)]
     pick = {name: None if getattr(s, name) is None else getattr(s, name)[keep]
-            for name in ("t", "u", "w", "wdot", "f_z", "w_z", "voltage", "w_sp", "v_xy")}
+            for name in ("t", "u", "w", "wdot", "f_z", "w_z", "voltage", "w_sp", "v_xy",
+                         "esc_rpm", "esc_voltage", "esc_current", "esc_temperature")}
     return dataclasses.replace(s, **pick, stretch=(np.cumsum(new) - 1).astype(np.int64))
 
 
@@ -230,6 +241,156 @@ def saturated_spans(t: np.ndarray, u: np.ndarray) -> list[tuple[float, float]]:
     return out
 
 
+def esc_slot_map(log, motor_indices: Sequence[int] | None = None) -> dict[int, int]:
+    """Map PX4 motor index (0..11) -> esc_status.esc[slot] index.
+
+    Uses ``esc[slot].actuator_function`` (PX4 OutputFunction 101..112 -> motors 0..11) when
+    logged so permuted DShot/CAN wiring aligns with ``actuator_motors.control[m]``, falling
+    back to direct slot index ``m = slot`` when ``actuator_function`` is absent or 0.
+    """
+    count_sig = topic_map.get(log, "esc.count")
+    max_slots = MAX_ROTORS
+    if count_sig is not None and len(count_sig.y):
+        vals = np.asarray(count_sig.y, dtype=np.float64)
+        fin = vals[np.isfinite(vals) & (vals > 0)]
+        if len(fin):
+            max_slots = min(MAX_ROTORS, int(round(float(np.max(fin)))))
+
+    explicit: dict[int, int] = {}
+    fallback_slots: list[int] = []
+    for slot in range(max_slots):
+        if topic_map.resolve(log, f"esc.rpm{slot}") is None:
+            continue
+        af_sig = topic_map.get(log, f"esc.actuator_function{slot}")
+        mapped = False
+        if af_sig is not None and len(af_sig.y):
+            af = np.asarray(af_sig.y, dtype=np.float64)
+            valid = af[np.isfinite(af) & (af >= 101.0) & (af <= 100.0 + MAX_ROTORS)]
+            if len(valid):
+                m_idx = int(round(float(np.median(valid)))) - 101
+                if 0 <= m_idx < MAX_ROTORS and m_idx not in explicit:
+                    explicit[m_idx] = slot
+                    mapped = True
+        if not mapped:
+            fallback_slots.append(slot)
+
+    mapping = dict(explicit)
+    for slot in fallback_slots:
+        if slot not in mapping:
+            mapping[slot] = slot
+    if motor_indices is not None:
+        return {int(m): mapping[int(m)] for m in motor_indices if int(m) in mapping}
+    return mapping
+
+
+def esc_channel_series(
+    log, canonical_prefix: str, slot: int,
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    """Extract fresh ``(t_s, values, topic_rate_hz)`` for ``esc_status.esc[slot]``.
+
+    When ``esc[slot].timestamp`` is logged and varies, retains only rows where that ESC
+    published a new packet (avoiding DroneCAN round-robin zero-order-hold staircasing) while
+    keeping ``t_s`` on ``esc_status.timestamp``'s log-relative seconds clock.
+    """
+    s = topic_map.get(log, f"{canonical_prefix}{slot}")
+    if s is None or len(s.t) < 2:
+        return None
+    t_raw = np.asarray(s.t, dtype=np.float64)
+    y_raw = np.asarray(s.y, dtype=np.float64)
+    topic_hz = _rate_hz(t_raw)
+    ok = np.isfinite(t_raw) & np.isfinite(y_raw)
+
+    ts_sig = topic_map.get(log, f"esc.timestamp{slot}")
+    if ts_sig is not None and len(ts_sig.y) == len(t_raw):
+        ts_i = np.asarray(ts_sig.y, dtype=np.float64)
+        valid_ts = np.isfinite(ts_i) & (ts_i > 0.0)
+        if int(valid_ts.sum()) >= 2:
+            changed = np.concatenate([[True], np.diff(ts_i) != 0.0])
+            fresh = ok & valid_ts & changed
+            if int(fresh.sum()) >= 2:
+                ok = fresh
+
+    t_u, y_u = t_raw[ok], y_raw[ok]
+    if len(t_u) < 2:
+        return None
+    inc = np.concatenate([[True], np.diff(t_u) > 0.0])
+    t_u, y_u = t_u[inc], y_u[inc]
+    if len(t_u) < 2:
+        return None
+    return t_u, y_u, topic_hz
+
+
+def _rate_in_window(t_u: np.ndarray, t0: float, t1: float) -> float:
+    in_win = (t_u >= t0 - 0.5) & (t_u <= t1 + 0.5)
+    t_sel = t_u[in_win] if int(in_win.sum()) >= 2 else t_u
+    return _rate_hz(t_sel)
+
+
+def _ingest_esc_telemetry(
+    log, motor_indices: Sequence[int], t: np.ndarray,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    float,
+    float,
+]:
+    """Interpolate ESC RPM (and optional V/I/T) onto kept times ``t`` in ``motor_indices`` order."""
+    if len(t) == 0 or not motor_indices:
+        return None, None, None, None, 0.0, 0.0
+    slots = esc_slot_map(log, motor_indices)
+    if len(slots) != len(motor_indices):
+        return None, None, None, None, 0.0, 0.0
+
+    t0, t1 = float(t[0]), float(t[-1])
+    rpm_cols: list[np.ndarray] = []
+    per_motor_rates: list[float] = []
+    topic_rates: list[float] = []
+    for m in motor_indices:
+        got = esc_channel_series(log, "esc.rpm", slots[int(m)])
+        if got is None:
+            return None, None, None, None, 0.0, 0.0
+        tu, yu, thz = got
+        # Require the ESC stream to actually span the kept flight window
+        if tu[0] > t1 or tu[-1] < t0:
+            return None, None, None, None, 0.0, 0.0
+        interp = np.interp(t, tu, yu, left=np.nan, right=np.nan)
+        # Mark large ESC telemetry gaps (> max(0.5 s, 5 * period)) as NaN
+        rate_i = _rate_in_window(tu, t0, t1)
+        gap_thr = max(0.5, 5.0 / rate_i) if rate_i > 0.0 else 0.5
+        for gi in np.nonzero(np.diff(tu) > gap_thr)[0]:
+            interp[(t > tu[gi]) & (t < tu[gi + 1])] = np.nan
+        rpm_cols.append(interp)
+        per_motor_rates.append(rate_i)
+        topic_rates.append(thz)
+
+    esc_rpm = np.stack(rpm_cols, axis=1)
+    if not np.isfinite(esc_rpm).any() or float(np.nanmax(esc_rpm)) <= 0.0:
+        return None, None, None, None, 0.0, 0.0
+
+    def _optional_matrix(prefix: str) -> np.ndarray | None:
+        cols: list[np.ndarray] = []
+        for m in motor_indices:
+            got = esc_channel_series(log, prefix, slots[int(m)])
+            if got is None:
+                return None
+            tu, yu, _ = got
+            cols.append(np.interp(t, tu, yu, left=np.nan, right=np.nan))
+        mat = np.stack(cols, axis=1)
+        fin = mat[np.isfinite(mat)]
+        if len(fin) == 0 or float(np.max(np.abs(fin))) <= 0.0:
+            return None
+        return mat
+
+    esc_v = _optional_matrix("esc.voltage")
+    esc_i = _optional_matrix("esc.current")
+    esc_temp = _optional_matrix("esc.temperature")
+    esc_rate_hz = float(min(per_motor_rates)) if per_motor_rates else 0.0
+    esc_topic_rate_hz = float(max(topic_rates)) if topic_rates else 0.0
+    return esc_rpm, esc_v, esc_i, esc_temp, esc_rate_hz, esc_topic_rate_hz
+
+
 def model_samples(
     ctx: AnalysisContext, wind_ne: tuple[float, float] | np.ndarray | None = None
 ) -> ModelSamples:
@@ -351,6 +512,10 @@ def model_samples(
         picked = ye[ok & inside]
         hover = float(np.median(picked)) if len(picked) else None
 
+    esc_rpm, esc_v, esc_i, esc_temp, esc_rate_hz, esc_topic_rate_hz = _ingest_esc_telemetry(
+        log, motor_indices, t
+    )
+
     return ModelSamples(
         t=t,
         u=u[keep],
@@ -370,4 +535,10 @@ def model_samples(
         hover_thrust=hover,
         w_sp=w_sp,
         v_xy=None if ctx.vehicle.vtol_type is not None else v_body[:, :2],
+        esc_rpm=esc_rpm,
+        esc_voltage=esc_v,
+        esc_current=esc_i,
+        esc_temperature=esc_temp,
+        esc_rate_hz=esc_rate_hz,
+        esc_topic_rate_hz=esc_topic_rate_hz,
     )

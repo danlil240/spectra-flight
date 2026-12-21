@@ -359,8 +359,9 @@ def _build_parser() -> argparse.ArgumentParser:
         "it need not be among the LOGs)",
     )
     fit.add_argument(
-        "--refine-oe", action="store_true",
-        help="run Level-2 multiple-shooting output-error refinement after Level-1 identification",
+        "--refine-oe", action=argparse.BooleanOptionalAction, default=True,
+        help="run Level-2 multiple-shooting output-error refinement after Level-1 identification "
+             "(default: enabled; use --no-refine-oe for Level-1 only)",
     )
     fit.add_argument(
         "--quiet", action="store_true",
@@ -782,7 +783,7 @@ def _model(args: argparse.Namespace) -> int:
             vehicle_data = with_mass(vehicle_data, args.mass_kg)
         model, warnings = build_model(
             args.logs, vehicle_data, progress, holdout_every=args.holdout_every,
-            holdout_logs=args.holdout_log, refine_oe=bool(getattr(args, "refine_oe", False)))
+            holdout_logs=args.holdout_log, refine_oe=bool(getattr(args, "refine_oe", True)))
         args.out.parent.mkdir(parents=True, exist_ok=True)
         write_model_file(model, args.out)
     except (OSError, VehicleFileError, ModelBuildError) as exc:

@@ -105,9 +105,12 @@ from scipy.signal import lfilter, lfilter_zi, sosfilt, sosfilt_zi
 
 from ...filters import lowpass, prepare_zero_phase, zero_phase, zero_phase_prepared
 from ...rotors import RotorGeometry
-from .samples import ModelSamples
+from .esc_motor import QUAD_MIN_SPAN, EscMotorId, identify_motor_from_rpm
+from .samples import MIN_ESC_RPM_RATE_HZ, RPM_TO_RAD_S, ModelSamples
 
 FIT_BAND_HZ = 8.0  # Hz, the common zero-phase low-pass on measurement and prediction
+MIN_ESC_RPM_R2 = 0.70  # minimum direct u -> omega R^2 to activate omega^2 regressors
+MIN_ESC_RPM_LAG_S = 0.003  # s; reject <3 ms un-lagged command-echo esc_status (e.g. Gazebo bridge)
 BLOCK_S = 2.0  # s, the bootstrap's block length
 BOOTSTRAP = 200  # resamples
 A_MIN_SPAN = 0.4  # summed command span per rotor needed to fit the thrust curve's a
@@ -249,6 +252,10 @@ class ModelFit:
     speed_x_vx: float | None = None
     speed_y_vy: float | None = None
     speed_cross_intervals: dict[str, tuple[float, float]] = field(default_factory=dict)
+    # regressor source: "command" (u through motor lag & thrust curve) or "esc_rpm" (omega^2)
+    regressor_source: str = "command"
+    # direct motor identification from esc_status RPM when esc_rpm was logged
+    esc_motor: EscMotorId | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -536,7 +543,7 @@ class _Flight:
 
     def __init__(self, s: ModelSamples, g: RotorGeometry, block_offset: int,
                  fit_rate_hz: float = FIT_RATE_HZ, instruments: bool = False,
-                 v_ref: float | None = None):
+                 v_ref: float | None = None, rpm_omega_max: float | None = None):
         if s.u.shape[1] != g.count:
             raise ValueError(f"{s.u.shape[1]} motor commands for {g.count} rotors")
         # The fit runs on every `step`-th sample of the stretches of at least MIN_STRETCH_S: the
@@ -551,15 +558,34 @@ class _Flight:
             if sos is not None:
                 step = min(step, max(1, int(fs_log / (_CUTOFF_MARGIN * hz))))
         full = [(i0, i1) for i0, i1 in _pieces(s.stretch) if s.t[i1 - 1] - s.t[i0] >= MIN_STRETCH_S]
-        takes, means = [], []
+        use_rpm = (
+            rpm_omega_max is not None
+            and math.isfinite(rpm_omega_max)
+            and rpm_omega_max > 0.0
+            and s.esc_rpm is not None
+            and s.esc_rpm.shape == s.u.shape
+        )
+        g_rpm_full = (
+            (np.maximum(s.esc_rpm, 0.0) * (RPM_TO_RAD_S / float(rpm_omega_max))) ** 2
+            if use_rpm
+            else None
+        )
+        takes, means, rpm_means = [], [], []
         for i0, i1 in full:
             at = np.arange(i0, i1, step)
             counts = np.diff(np.append(at, i1))[:, None]
             takes.append(at)
             means.append(np.add.reduceat(s.u[i0:i1], at - i0, axis=0) / counts)
+            if g_rpm_full is not None:
+                rpm_means.append(np.add.reduceat(g_rpm_full[i0:i1], at - i0, axis=0) / counts)
         keep = np.concatenate(takes) if takes else np.zeros(0, dtype=np.int64)
         self.t = s.t[keep]
         self.u = np.concatenate(means) if means else s.u[keep]
+        self.g_rpm: np.ndarray | None = (
+            (np.concatenate(rpm_means) if rpm_means else g_rpm_full[keep])
+            if g_rpm_full is not None
+            else None
+        )
         self.stretch = s.stretch[keep]
         self.pieces = _pieces(self.stretch)
         self.n = len(self.t)
@@ -713,7 +739,15 @@ class _Flight:
 
     def _compute_rows(self, tau_d: float, tau_m: float, c: float,
                       tau_m_down: float | None = None) -> np.ndarray:
-        """Compute effective commands and populate ``self._ub_buf`` & ``self._rows_buf``."""
+        """Compute effective commands (or normalized omega^2 in RPM mode) and populate
+        ``self._ub_buf`` & ``self._rows_buf``."""
+        if self.g_rpm is not None:
+            np.copyto(self._ub_buf, self.g_rpm)
+            np.matmul(self._mix_T, self.g_rpm.T, out=self._a_buf)
+            rows = self._rows_buf
+            rows[0] = rows[1] = self._a_buf[0]
+            rows[2:5] = rows[5:8] = self._a_buf[1:]
+            return rows
         ub = self._ub_buf
         for i0, i1, ts, us, dt_p, even_p, dt0_p in self._piece_meta:
             x = _interp_delayed(us, ts, tau_d, even=even_p, dt0=dt0_p) if tau_d > 0.0 else us
@@ -1135,12 +1169,18 @@ def _flight_channel_weights(flights: Sequence[_Flight], thr_mdl_fac: float = 0.0
 
 class _Problem:
     def __init__(self, flights: Sequence[tuple[ModelSamples, RotorGeometry]],
-                 fit_rate_hz: float = FIT_RATE_HZ):
+                 fit_rate_hz: float = FIT_RATE_HZ,
+                 esc_motor: EscMotorId | None = None,
+                 rpm_mode: bool = False):
         self.flights: list[_Flight] = []
+        self.esc_motor = esc_motor
+        self.rpm_mode = bool(rpm_mode and esc_motor is not None and esc_motor.omega_max_rad_s > 0.0)
+        rpm_om = esc_motor.omega_max_rad_s if self.rpm_mode and esc_motor is not None else None
         offset = 0
         for s, g in flights:
             f = _Flight(s, g, offset, fit_rate_hz, bool(INSTRUMENTS and s.dynamic
-                                                        and s.w_sp is not None))
+                                                        and s.w_sp is not None),
+                        rpm_omega_max=rpm_om)
             if f.n == 0:
                 raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to fit")
             self.flights.append(f)
@@ -1666,12 +1706,44 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
 
 def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
               bootstrap: int = BOOTSTRAP, seed: int = 0,
-              fit_rate_hz: float = FIT_RATE_HZ) -> ModelFit:
+              fit_rate_hz: float = FIT_RATE_HZ,
+              use_rpm: bool | None = None) -> ModelFit:
     """The model fitted jointly to the flights' samples, with block-bootstrap intervals.
-    `fit_rate_hz` is the floor of the rate the fit runs at (see FIT_RATE_HZ)."""
+    `fit_rate_hz` is the floor of the rate the fit runs at (see FIT_RATE_HZ).
+
+    When ``use_rpm`` is None (default), automatically identifies motor dynamics directly from
+    ``esc_status`` RPM and switches to RPM-driven (``omega^2``) thrust/torque regressors when
+    every flight logs finite ``>= 50 Hz`` per-motor RPM with direct ``u -> omega`` R² >= 0.70.
+    Pass ``use_rpm=False`` to force command-driven regressors, or ``use_rpm=True`` to require
+    RPM-driven regressors.
+    """
     if not flights:
         raise ValueError("no flights to fit")
-    p = _Problem(flights, fit_rate_hz)
+    esc_motor: EscMotorId | None = None
+    if use_rpm is not False and all(s.esc_rpm is not None for s, _ in flights):
+        esc_motor = identify_motor_from_rpm(
+            [s for s, _ in flights], bootstrap=bootstrap, seed=seed
+        )
+    rpm_ready = (
+        esc_motor is not None
+        and esc_motor.r2 >= MIN_ESC_RPM_R2
+        and esc_motor.omega_max_rad_s > 0.0
+        and (use_rpm is True or esc_motor.lag_total >= MIN_ESC_RPM_LAG_S)
+        and all(
+            s.esc_rpm is not None
+            and s.esc_rate_hz >= MIN_ESC_RPM_RATE_HZ
+            and np.isfinite(s.esc_rpm).all()
+            and float(np.mean(s.esc_rpm > 0.0)) >= 0.98
+            for s, _ in flights
+        )
+    )
+    if use_rpm is True and not rpm_ready:
+        raise ValueError(
+            "RPM-driven fit requested, but flights lack >= 50 Hz finite esc_status RPM "
+            "with a valid u -> omega fit"
+        )
+    rpm_mode = rpm_ready if use_rpm is None else bool(use_rpm)
+    p = _Problem(flights, fit_rate_hz, esc_motor=esc_motor, rpm_mode=rpm_mode)
     thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
     run = (thr_mdl_fac, bootstrap, seed, fit_rate_hz)
     if bootstrap <= 0 or not any(p.speed):
@@ -1840,40 +1912,69 @@ class _Setup:
 def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
     """The set-up for the speed stabilities of `p.speed`; sets `p.iv`."""
     held: dict[str, str] = {}
-    x0 = np.array([0.0, 0.0, thr_mdl_fac, 0.0])
-    free: list[int] = []
-
-    if p.rotational:
-        free += [0, 1]
-        held.update(p.speed_held)
-    else:
-        rate = min(f.rate for f in p.flights)
-        reason = (f"not determined: logged at {rate:.0f} Hz; log with the high-rate or "
-                  "system-identification profile (SDLOG_PROFILE bit 4 or 3)")
-        held.update(dict.fromkeys((*ROTATIONAL, *SPEED, "tau_d", "tau_m", "lag_total"), reason))
-
-    per_flight_spans = [_span(f.command_sum / f.mix.shape[0]) for f in p.flights]
-    pooled_span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
-    span = max(pooled_span, *per_flight_spans)
-    if span >= A_MIN_SPAN:
-        free.append(_A)
-    else:
-        held["a"] = (f"not determined, held at the autopilot's value (THR_MDL_FAC "
-                     f"{thr_mdl_fac:g}): the summed command spans {span:.2f} of its range per "
-                     f"rotor (1st to 99th percentile), {A_MIN_SPAN:.2f} needed; fly vertical "
-                     "steps")
-
-    ratios = [f.v_ratio for f in p.flights if f.v_ratio is not None]
-    if not ratios:
-        held["c"] = "not determined: the log has no battery voltage"
-    else:
-        v_span = max(_span(np.concatenate(ratios)), *(_span(r) for r in ratios))
-        if v_span >= V_MIN_SPAN:
-            free.append(3)
+    if p.rpm_mode and p.esc_motor is not None:
+        em = p.esc_motor
+        c_val = 2.0 * em.voltage_exp if em.voltage_fitted else 0.0
+        x0 = np.array([em.tau_d, em.tau_m, em.a_rpm, c_val], dtype=np.float64)
+        free: list[int] = []
+        if p.rotational:
+            held.update(p.speed_held)
         else:
-            held["c"] = (f"not determined: the battery voltage did not change (spans "
-                         f"{v_span:.1%}, {V_MIN_SPAN:.0%} needed)")
-    free.sort()
+            rate = min(f.rate for f in p.flights)
+            reason = (f"not determined: logged at {rate:.0f} Hz; log with the high-rate or "
+                      "system-identification profile (SDLOG_PROFILE bit 4 or 3)")
+            held.update(dict.fromkeys((*ROTATIONAL, *SPEED), reason))
+        per_flight_spans = [_span(f.command_sum / f.mix.shape[0]) for f in p.flights]
+        pooled_span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
+        span = max(pooled_span, *per_flight_spans)
+        if span < QUAD_MIN_SPAN or em.r2 < 0.85:
+            held["a"] = (
+                f"not determined from RPM curve (span {span:.2f}, {QUAD_MIN_SPAN:.2f} needed; "
+                f"RPM R² {em.r2:.2f}); fly vertical steps"
+            )
+        if not em.voltage_fitted:
+            ratios = [f.v_ratio for f in p.flights if f.v_ratio is not None]
+            if not ratios:
+                held["c"] = "not determined: the log has no battery voltage"
+            else:
+                v_span = max(_span(np.concatenate(ratios)), *(_span(r) for r in ratios))
+                held["c"] = (f"not determined: the battery voltage did not change (spans "
+                             f"{v_span:.1%}, {V_MIN_SPAN:.0%} needed)")
+    else:
+        x0 = np.array([0.0, 0.0, thr_mdl_fac, 0.0])
+        free = []
+
+        if p.rotational:
+            free += [0, 1]
+            held.update(p.speed_held)
+        else:
+            rate = min(f.rate for f in p.flights)
+            reason = (f"not determined: logged at {rate:.0f} Hz; log with the high-rate or "
+                      "system-identification profile (SDLOG_PROFILE bit 4 or 3)")
+            held.update(dict.fromkeys((*ROTATIONAL, *SPEED, "tau_d", "tau_m", "lag_total"), reason))
+
+        per_flight_spans = [_span(f.command_sum / f.mix.shape[0]) for f in p.flights]
+        pooled_span = _span(np.concatenate([f.command_sum / f.mix.shape[0] for f in p.flights]))
+        span = max(pooled_span, *per_flight_spans)
+        if span >= A_MIN_SPAN:
+            free.append(_A)
+        else:
+            held["a"] = (f"not determined, held at the autopilot's value (THR_MDL_FAC "
+                         f"{thr_mdl_fac:g}): the summed command spans {span:.2f} of its range per "
+                         f"rotor (1st to 99th percentile), {A_MIN_SPAN:.2f} needed; fly vertical "
+                         "steps")
+
+        ratios = [f.v_ratio for f in p.flights if f.v_ratio is not None]
+        if not ratios:
+            held["c"] = "not determined: the log has no battery voltage"
+        else:
+            v_span = max(_span(np.concatenate(ratios)), *(_span(r) for r in ratios))
+            if v_span >= V_MIN_SPAN:
+                free.append(3)
+            else:
+                held["c"] = (f"not determined: the battery voltage did not change (spans "
+                             f"{v_span:.1%}, {V_MIN_SPAN:.0%} needed)")
+        free.sort()
 
     # closed-loop bias: each rotational axis by instrumental variables when its instruments
     # are strong enough, else least squares with a note on what it touches
@@ -1912,7 +2013,7 @@ def _set_up(p: _Problem, thr_mdl_fac: float) -> _Setup:
                 if p.speed[axis]:
                     bias_notes[f"speed_{name}"] = why
         p.iv = tuple(iv)
-        if not all(p.iv) and INSTRUMENTS:
+        if not all(p.iv) and INSTRUMENTS and not p.rpm_mode:
             lag_why = NO_SETPOINTS if not any(p.instrumented_axes) else (
                 "closed-loop bias possible: the lag is shared with an axis fitted without "
                 "instruments")
@@ -2510,13 +2611,32 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
     free, held, bias_notes = setup.free, setup.held, setup.bias_notes
     method, first_stage = setup.method, setup.first_stage
 
-    if x_star is None:
-        x_star = _outer_fit(p, setup.x0, free)
-    tau_d_per_flight, x_star, lag_diag = _fit_per_log_delay(p, x_star, free)
-    if tau_d_per_flight is not None:
-        p.tau_d_offsets = [td_i - float(x_star[0]) for td_i in tau_d_per_flight]
-    tau_m_up, tau_m_down, x_star = _fit_asymmetric_motor(p, x_star, free)
-    motor_asym = tau_m_up is not None and tau_m_down is not None
+    if p.rpm_mode and p.esc_motor is not None:
+        em = p.esc_motor
+        x_star = setup.x0.copy()
+        tau_d_per_flight = None
+        tau_m_up = em.tau_m_up if em.asymmetric else None
+        tau_m_down = em.tau_m_down if em.asymmetric else None
+        motor_asym = em.asymmetric
+        lag_diag = {
+            "source": "esc_rpm",
+            "esc_r2": em.r2,
+            "esc_rms_rpm": em.rms_rpm,
+            "omega_max_rad_s": em.omega_max_rad_s,
+            "asymmetric": em.asymmetric,
+            "split_resolved": em.lag_split,
+            "split_reason": (
+                None if em.lag_split else "RPM bootstrap intervals wider than split threshold"
+            ),
+        }
+    else:
+        if x_star is None:
+            x_star = _outer_fit(p, setup.x0, free)
+        tau_d_per_flight, x_star, lag_diag = _fit_per_log_delay(p, x_star, free)
+        if tau_d_per_flight is not None:
+            p.tau_d_offsets = [td_i - float(x_star[0]) for td_i in tau_d_per_flight]
+        tau_m_up, tau_m_down, x_star = _fit_asymmetric_motor(p, x_star, free)
+        motor_asym = tau_m_up is not None and tau_m_down is not None
     sol = p.shared([_combine(t, x_star[_A]) for t in p.totals(x_star)], p.fixed_total,
                    None if evidence is None else evidence.share)
     linear = ["thrust_per_kg", "mu_z", *((*ROTATIONAL, *SPEED) if p.rotational else ())]
@@ -2524,7 +2644,7 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
     values.update(zip(_OUTER, (float(v) for v in x_star), strict=True))
     if motor_asym and tau_m_up is not None and tau_m_down is not None:
         values["tau_m"] = 0.5 * (tau_m_up + tau_m_down)
-    if not p.rotational:
+    if not p.rotational and not p.rpm_mode:
         values["tau_d"] = values["tau_m"] = math.nan
     values["lag_total"] = values["tau_d"] + values["tau_m"]
     values.update({k: float(sol[k]) for k in linear})
@@ -2544,7 +2664,15 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
             draws["tau_m"] = np.asarray(draws["tau_m"], dtype=np.float64) + 0.5 * (
                 tau_m_down - tau_m_up
             )
-        if p.rotational:
+        if p.rpm_mode and p.esc_motor is not None:
+            em = p.esc_motor
+            for k_src, k_dst in (("tau_d", "tau_d"), ("tau_m", "tau_m"),
+                                 ("lag_total", "lag_total"), ("a_rpm", "a"), ("c", "c")):
+                if k_dst in held:
+                    continue
+                if k_src in em.bootstrap_draws:
+                    draws[k_dst] = np.asarray(em.bootstrap_draws[k_src], dtype=np.float64)
+        elif p.rotational:
             draws["lag_total"] = draws["tau_d"] + draws["tau_m"]
         saved_draws = {k: np.asarray(v, dtype=np.float64) for k, v in draws.items()}
         for key, column in draws.items():
@@ -2585,27 +2713,30 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                           "this interval may be too narrow")
     at_bound = _at_bound(values, intervals, free, p.rotational) if bootstrap > 0 else {}
     # without resamples there is no evidence for the split; also check constant-sum ridge curvature
-    width_split = bootstrap > 0 and p.rotational and all(
-        intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
-    if p.rotational:
-        ridge_ok, ridge_dj, ridge_info = _ridge_separable(p, x_star)
-        split = bool(width_split and ridge_ok)
-        lag_diag.update({
-            "ridge_delta_cost_5ms": ridge_dj,
-            "ridge_info_5ms": ridge_info,
-            "ridge_separable": bool(ridge_ok),
-            "split_resolved": split,
-            "split_reason": (
-                None if split else (
-                    "no bootstrap intervals" if bootstrap <= 0 else (
-                        "bootstrap intervals wider than split threshold" if not width_split
-                        else "flat cost ridge along constant tau_d + tau_m"
-                    )
-                )
-            ),
-        })
+    if p.rpm_mode and p.esc_motor is not None:
+        split = bool(bootstrap > 0 and p.esc_motor.lag_split)
     else:
-        split = False
+        width_split = bootstrap > 0 and p.rotational and all(
+            intervals[k][1] - intervals[k][0] < LAG_SPLIT_MS / 1000.0 for k in ("tau_d", "tau_m"))
+        if p.rotational:
+            ridge_ok, ridge_dj, ridge_info = _ridge_separable(p, x_star)
+            split = bool(width_split and ridge_ok)
+            lag_diag.update({
+                "ridge_delta_cost_5ms": ridge_dj,
+                "ridge_info_5ms": ridge_info,
+                "ridge_separable": bool(ridge_ok),
+                "split_resolved": split,
+                "split_reason": (
+                    None if split else (
+                        "no bootstrap intervals" if bootstrap <= 0 else (
+                            "bootstrap intervals wider than split threshold" if not width_split
+                            else "flat cost ridge along constant tau_d + tau_m"
+                        )
+                    )
+                ),
+            })
+        else:
+            split = False
 
     r2 = dict.fromkeys(CHANNELS, math.nan)
     rms = dict.fromkeys(CHANNELS, math.nan)
@@ -2654,7 +2785,9 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
                     lag_diagnostics=lag_diag, bootstrap_draws=saved_draws,
                     tau_m_up=tau_m_up, tau_m_down=tau_m_down, motor_asymmetric=motor_asym,
                     speed_x_vx=speed_x_vx, speed_y_vy=speed_y_vy,
-                    speed_cross_intervals=speed_cross_intervals)
+                    speed_cross_intervals=speed_cross_intervals,
+                    regressor_source="esc_rpm" if p.rpm_mode else "command",
+                    esc_motor=p.esc_motor)
 
 
 def _at_bound(values: dict[str, float], intervals: dict[str, tuple[float, float]],
@@ -2674,12 +2807,13 @@ def _at_bound(values: dict[str, float], intervals: dict[str, tuple[float, float]
 
 
 def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, float],
-                       fit_rate_hz: float = FIT_RATE_HZ
+                       fit_rate_hz: float = FIT_RATE_HZ,
+                       rpm_omega_max: float | None = None
                        ) -> tuple[np.ndarray, np.ndarray | None]:
     """One flight's kept samples as the fit saw them, at the fitted coefficients: the summed
     command per rotor (n,), and the filtered torque regressors of roll, pitch and yaw
     (3, n) (None when the flight is not dynamic): what grade.excitation measures."""
-    f = _Flight(s, g, 0, fit_rate_hz)
+    f = _Flight(s, g, 0, fit_rate_hz, rpm_omega_max=rpm_omega_max)
     if f.n == 0:
         return np.zeros(0), None
     per_rotor = f.command_sum / f.mix.shape[0]
@@ -2693,7 +2827,8 @@ def excitation_signals(s: ModelSamples, g: RotorGeometry, values: dict[str, floa
 
 def predict(s: ModelSamples, g: RotorGeometry, values: Mapping[str, float],
             trim: Sequence[float] | None = None, v_ref: float | None = None,
-            fit_rate_hz: float = FIT_RATE_HZ) -> Prediction:
+            fit_rate_hz: float = FIT_RATE_HZ,
+            rpm_omega_max: float | None = None) -> Prediction:
     """One flight's measured and predicted channels at the coefficients `values` (KEYS), on
     the fit's time base and through its filters (what ModelFit.curves holds for its first
     flight). A nan or missing coefficient of a channel leaves that channel out, but a speed
@@ -2701,7 +2836,7 @@ def predict(s: ModelSamples, g: RotorGeometry, values: Mapping[str, float],
     tau_m nan are 0 and lag_total, when finite, the lag (delay and lag as one first-order
     lag); a nan `a` is the samples' THR_MDL_FAC, a nan `c` 0. `trim` None: zeros. `v_ref`
     None: the samples' median voltage over the kept samples, as the fit takes it."""
-    f = _Flight(s, g, 0, fit_rate_hz, v_ref=v_ref)
+    f = _Flight(s, g, 0, fit_rate_hz, v_ref=v_ref, rpm_omega_max=rpm_omega_max)
     if f.n == 0:
         raise ValueError(f"no stretch of at least {MIN_STRETCH_S:g} s to predict")
     return _prediction(f, values, trim, float(s.thr_mdl_fac))

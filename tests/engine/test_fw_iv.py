@@ -255,3 +255,50 @@ def test_fw_grade_uses_iv_and_rate_r2_not_negative_raw_accel_r2():
     fit_bad = dataclasses.replace(fit_good, axes={"roll": af_bad})
     assert fw.grade_fw_fit(fit_good)["roll_ctrl_eff"].grade == "A"
     assert fw.grade_fw_fit(fit_bad)["roll_ctrl_eff"].grade == "none"
+
+
+def test_fw_servo_lag_identification_and_zero_lag_preservation():
+    """fit_fw_model recovers a true 30 ms control-surface servo lag and keeps 0.0 when lag is 0."""
+    s0, truth = _closed_loop_fw_samples(with_setpoints=False, seed=11)
+    fit0 = fw.fit_fw_model([s0], None)
+    assert fit0.servo_lag_s == 0.0
+
+    dt = 1.0 / s0.rate_hz
+    tau_true = 0.030
+    alpha_l = math.exp(-dt / tau_true)
+    u_cmd = s0.surfaces.copy()
+    delta = u_cmd.copy()
+    for k in range(1, len(delta)):
+        delta[k] = alpha_l * delta[k - 1] + (1.0 - alpha_l) * u_cmd[k - 1]
+    qbar = s0.qbar
+    v = s0.v_tas
+    ang_accel = np.column_stack([
+        qbar * (truth["roll_ctrl_eff"] * delta[:, 0] - truth["roll_damp"] * s0.rates[:, 0] / v),
+        qbar * (
+            truth["pitch_ctrl_eff"] * delta[:, 1]
+            - truth["pitch_damp"] * s0.rates[:, 1] / v
+            + truth["pitch_alpha"] * s0.alpha
+        ),
+        qbar * (truth["yaw_ctrl_eff"] * delta[:, 2] - truth["yaw_damp"] * s0.rates[:, 2] / v),
+    ])
+    s_lag = dataclasses.replace(s0, surfaces=u_cmd, ang_accel=ang_accel)
+    fit_lag = fw.fit_fw_model([s_lag], None)
+    assert fit_lag.servo_lag_s == pytest.approx(tau_true, abs=0.010)
+    assert fit_lag.axes["roll"].ctrl_val == pytest.approx(truth["roll_ctrl_eff"], rel=0.10)
+    assert fit_lag.axes["pitch"].ctrl_val == pytest.approx(truth["pitch_ctrl_eff"], rel=0.10)
+
+    vals = {
+        "roll_ctrl_eff": fit_lag.axes["roll"].ctrl_val,
+        "roll_damp": fit_lag.axes["roll"].damp_val,
+        "pitch_ctrl_eff": fit_lag.axes["pitch"].ctrl_val,
+        "pitch_damp": fit_lag.axes["pitch"].damp_val,
+        "pitch_alpha": fit_lag.axes["pitch"].alpha_val,
+        "yaw_ctrl_eff": fit_lag.axes["yaw"].ctrl_val,
+        "yaw_damp": fit_lag.axes["yaw"].damp_val,
+        "servo_lag": fit_lag.servo_lag_s,
+    }
+    p_lag = fw.predict_fw(s_lag, vals)
+    p_nolag = fw.predict_fw(s_lag, {k: v for k, v in vals.items() if k != "servo_lag"})
+    rms_lag = float(np.sqrt(np.mean((p_lag.predicted["x"] - p_lag.measured["x"]) ** 2)))
+    rms_nolag = float(np.sqrt(np.mean((p_nolag.predicted["x"] - p_nolag.measured["x"]) ** 2)))
+    assert rms_lag < 0.35 * rms_nolag

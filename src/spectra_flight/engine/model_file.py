@@ -128,6 +128,8 @@ OPTIONAL_COEFFICIENTS = (
     "tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
     "speed_x_vx", "speed_y_vy",
 )
+# Optional fixed-wing / VTOL-cruise coefficients supported in version 3 (omitted when absent)
+FW_OPTIONAL_COEFFICIENTS = ("servo_lag",)
 # The coefficients an older file does not have (a multicopter's and a VTOL's) -> their unit
 SINCE_VERSION_3 = {"speed_x": "rad/s^2/(m/s)", "speed_y": "rad/s^2/(m/s)"}
 # Every coefficient of a fixed-wing model file (version 2 on): glide/drag polar, lift curve,
@@ -653,9 +655,17 @@ def _parse(data: Any, where: str) -> ModelFile:
                                             None, _EXTENDED_AERO_NOTE)
                           for name in absent})
             expected_coeffs = tuple(name for name in expected_coeffs if name not in older)
-    optional_coeffs = (
-        OPTIONAL_COEFFICIENTS if version >= 3 and model_type in ("multicopter", "vtol") else ()
-    )
+    if version >= 3:
+        if model_type == "multicopter":
+            optional_coeffs: tuple[str, ...] = OPTIONAL_COEFFICIENTS
+        elif model_type == "fixed_wing":
+            optional_coeffs = FW_OPTIONAL_COEFFICIENTS
+        elif model_type == "vtol":
+            optional_coeffs = (*OPTIONAL_COEFFICIENTS, *FW_OPTIONAL_COEFFICIENTS)
+        else:
+            optional_coeffs = ()
+    else:
+        optional_coeffs = ()
     names = [str(name) for name in coefficients]
     for name in expected_coeffs:
         if name not in names:

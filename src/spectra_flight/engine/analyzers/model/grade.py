@@ -76,6 +76,12 @@ def _none(key: str, why: str) -> CoefficientGrade:
 
 
 def _r2(fit: ModelFit, key: str) -> float:
+    if (
+        key in ("tau_d", "tau_m", "lag_total")
+        and fit.regressor_source == "esc_rpm"
+        and fit.esc_motor is not None
+    ):
+        return fit.esc_motor.r2
     if key in _CHANNEL:
         return fit.r2.get(_CHANNEL[key], math.nan)
     # the lag: the weakest rotational channel (the thrust balance alone when none was fitted)
@@ -231,8 +237,15 @@ def excitation(fit: ModelFit, flights: Sequence[tuple[ModelSamples, RotorGeometr
     regressor, rad/s^2) over the RMS of the axis's filtered angular-acceleration residual at the
     optimum; the signals of all flights are pooled. nan where not computable."""
     commands, torque = [], []
+    rpm_om = (
+        fit.esc_motor.omega_max_rad_s
+        if fit.regressor_source == "esc_rpm" and fit.esc_motor is not None
+        else None
+    )
     for s, geometry in flights:
-        per_rotor, reg = excitation_signals(s, geometry, fit.values, fit.fit_rate_hz)
+        per_rotor, reg = excitation_signals(
+            s, geometry, fit.values, fit.fit_rate_hz, rpm_omega_max=rpm_om
+        )
         commands.append(per_rotor)
         if reg is not None:
             torque.append(reg)

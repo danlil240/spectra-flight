@@ -138,6 +138,22 @@ def test_every_canonical_name_resolves_on_the_synthetic_log():
                 for i in range(3)},
         },
         ("sensors_status_imu", 0): {"timestamp": t2, "accel_inconsistency_m_s_s[0]": f2},
+        ("esc_status", 0): {
+            "timestamp": t2,
+            "esc_count": np.array([12, 12], np.uint8),
+            "esc_online_flags": np.array([4095, 4095], np.uint16),
+            "esc_armed_flags": np.array([4095, 4095], np.uint16),
+            **{f"esc[{i}].esc_rpm": np.array([5000, 5000], np.int32) for i in range(12)},
+            **{f"esc[{i}].esc_voltage": np.array([22.0, 22.0]) for i in range(12)},
+            **{f"esc[{i}].esc_current": np.array([5.0, 5.0]) for i in range(12)},
+            **{f"esc[{i}].esc_temperature": np.array([35.0, 35.0]) for i in range(12)},
+            **{f"esc[{i}].esc_errorcount": np.array([0, 0], np.uint32) for i in range(12)},
+            **{f"esc[{i}].failures": np.array([0, 0], np.uint16) for i in range(12)},
+            **{f"esc[{i}].actuator_function": np.array([101 + i, 101 + i], np.uint8)
+               for i in range(12)},
+            **{f"esc[{i}].timestamp": np.array([1_000_000, 2_000_000], np.uint64)
+               for i in range(12)},
+        },
     }
     hover = dataclasses.replace(log, topics={**log.topics, **crash_topics,
         ("hover_thrust_estimate", 0): {

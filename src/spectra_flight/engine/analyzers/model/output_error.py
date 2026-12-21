@@ -743,6 +743,29 @@ def apply_refinement(
         predict_values["speed_y_vy"] = fit.speed_y_vy
     r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
 
+    # Guard against over-damping collapse on quiet/weakly-excited logs: OE can lower integrated
+    # rate RMS toward ||0 - w|| by pushing damping to its upper bound, which destroys acceleration
+    # R^2. Reject the refinement whenever a previously valid rotational channel drops below the
+    # minimum gradeable R^2 threshold.
+    from .grade import GRADE_C_MIN_R2_ROTATIONAL
+
+    degraded = [
+        ch
+        for ch in ("x", "y", "yaw")
+        if math.isfinite(fit.r2.get(ch, math.nan))
+        and fit.r2[ch] >= GRADE_C_MIN_R2_ROTATIONAL
+        and (
+            not math.isfinite(r2.get(ch, math.nan))
+            or r2[ch] < GRADE_C_MIN_R2_ROTATIONAL
+        )
+    ]
+    if degraded:
+        names = ", ".join(degraded)
+        return fit, [
+            f"output-error refinement not used: it degraded rotational R² on {names} "
+            f"below {GRADE_C_MIN_R2_ROTATIONAL:.2f} (the Level-1 fit is kept)"
+        ]
+
     return dataclasses.replace(
         fit, values=values, intervals=intervals, notes=notes, bootstrap_draws=draws,
         at_bound=at_bound, trims=trims, r2=r2, residual_rms=rms,

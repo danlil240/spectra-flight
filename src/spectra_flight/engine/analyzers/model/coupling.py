@@ -31,6 +31,8 @@ from .samples import ModelSamples
 COUPLING_KEYS = ("coupling_x", "coupling_y", "coupling_z")
 COUPLING_MIN_RMS = 0.25  # rad^2/s^2 RMS of (qr, pr, pq) required to attempt identification
 COUPLING_MIN_Z = 2.0  # |C_i| / SE(C_i) significance threshold
+COUPLING_MIN_DR2 = 0.002  # minimum rotational R^2 gain required to activate coupling
+COUPLING_MAX_UNCONSTRAINED = 1.5  # reject |C_i| > 1.5 as confounded (physical rigid body <= 1)
 
 
 @dataclass(frozen=True)
@@ -300,9 +302,10 @@ def identify_coupling(
         z_stat = abs(c_est) / max(c_se, 1e-9)
         is_active = (
             math.isfinite(c_est)
+            and abs(c_est) <= COUPLING_MAX_UNCONSTRAINED
             and z_stat >= COUPLING_MIN_Z
             and math.isfinite(r2_1)
-            and r2_1 > r2_0
+            and (r2_1 - r2_0) >= COUPLING_MIN_DR2
         )
         active_map[key] = is_active
         r2_after[ch_name] = r2_1 if is_active else r2_0

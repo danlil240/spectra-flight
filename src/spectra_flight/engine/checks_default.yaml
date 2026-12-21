@@ -53,6 +53,17 @@ checks:
     max: 0.5
     level: warning
 
+  # ESC telemetry / zero-RPM-while-commanded dropouts and RPM tracking (only checked when
+  # esc_status is logged).
+  - name: ESC telemetry dropouts
+    measure: summary.esc_dropout_s
+    max: 0.5
+    level: warning
+  - name: ESC RPM tracking
+    measure: summary.esc_rpm_tracking_error_pct
+    max: 15.0
+    level: warning
+
   # Rate tracking: the RMS error over the allowed error, which is the larger of 0.15 rad/s and
   # 25 % of the setpoint's RMS, so a flight that commands more is allowed more.
   - name: Roll rate tracking

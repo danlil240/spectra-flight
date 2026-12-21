@@ -78,6 +78,13 @@ LIMITS = {"THR_MDL_FAC": (0.0, 1.0), "MPC_THR_HOVER": (0.1, 0.8)}
 
 CANONICALS = tuple(dict.fromkeys((
     *(f"motors.output{i}" for i in range(MAX_ROTORS)),
+    "esc.count",
+    *(f"esc.rpm{i}" for i in range(MAX_ROTORS)),
+    *(f"esc.voltage{i}" for i in range(MAX_ROTORS)),
+    *(f"esc.current{i}" for i in range(MAX_ROTORS)),
+    *(f"esc.temperature{i}" for i in range(MAX_ROTORS)),
+    *(f"esc.actuator_function{i}" for i in range(MAX_ROTORS)),
+    *(f"esc.timestamp{i}" for i in range(MAX_ROTORS)),
     *(f"rate.{axis}.measured" for axis in topic_map.AXES),
     *(f"rate.{axis}.setpoint" for axis in topic_map.AXES),
     *(f"angular_accel.{axis}" for axis in "xyz"),
@@ -227,6 +234,10 @@ def limited(s: ModelSamples, max_s: float | None = None
         w_z=s.w_z[idx], voltage=None if s.voltage is None else s.voltage[idx],
         w_sp=None if s.w_sp is None else s.w_sp[idx],
         v_xy=None if s.v_xy is None else s.v_xy[idx],
+        esc_rpm=None if s.esc_rpm is None else s.esc_rpm[idx],
+        esc_voltage=None if s.esc_voltage is None else s.esc_voltage[idx],
+        esc_current=None if s.esc_current is None else s.esc_current[idx],
+        esc_temperature=None if s.esc_temperature is None else s.esc_temperature[idx],
         stretch=(np.cumsum(new) - 1).astype(np.int64),
     )
     return kept, len(idx) / rate, total
@@ -313,6 +324,10 @@ def _thrust(ctx: AnalysisContext, fit: ModelFit, grades: dict[str, CoefficientGr
     if math.isfinite(exc["thrust"]):
         parts.append(f"the summed command spanned {exc['thrust']:.2f} of its range per rotor "
                      "(1st to 99th percentile)")
+    if fit.regressor_source == "esc_rpm":
+        parts.append(
+            "thrust and torque regressors used measured esc_status rotor speed squared (ω²)"
+        )
     if ctx.fit == "fast":
         most = (f", on the {fitted_s:.0f} s with the most motor activity of the {total_s:.0f} s "
                 "usable" if fitted_s < total_s else "")
@@ -338,7 +353,24 @@ def _motor(fit: ModelFit, grades: dict[str, CoefficientGrade], out: AnalyzerOutp
                 out.measures[name] = fit.values[key]
     else:
         parts.append(f"not split into delay and lag: {LAG_SPLIT_REASON}")
-    if not any(_ok(grades[f"eff_{axis}"]) for axis in "xyz"):
+    if fit.motor_asymmetric and fit.tau_m_up is not None and fit.tau_m_down is not None:
+        out.measures["model.motor_tau_up_s"] = fit.tau_m_up
+        out.measures["model.motor_tau_down_s"] = fit.tau_m_down
+        parts.append(
+            f"asymmetric lag: spin-up {fit.tau_m_up * 1000.0:.1f} ms, "
+            f"spin-down {fit.tau_m_down * 1000.0:.1f} ms"
+        )
+    if fit.esc_motor is not None:
+        em = fit.esc_motor
+        out.measures["model.esc_rpm_r2"] = em.r2
+        out.measures["model.omega_max_rad_s"] = em.omega_max_rad_s
+        if fit.regressor_source == "esc_rpm":
+            parts.append(
+                f"identified directly from esc_status RPM ({em.esc_rate_hz:.0f} Hz, "
+                f"u→ω R² {em.r2:.3f}, RMS {em.rms_rpm:.0f} RPM, "
+                f"ω_max {em.omega_max_rad_s:.0f} rad/s)"
+            )
+    if not any(_ok(grades[f"eff_{axis}"]) for axis in "xyz") and fit.regressor_source != "esc_rpm":
         parts.append("the lag comes from the vertical steps only (the thrust channel): roll, "
                      "pitch and yaw were not excited enough to fix it")
     return _sentences(parts), value
@@ -728,7 +760,14 @@ MEASURES = (
     _flight("model.thrust_curve_a", "", "Thrust curve shape a in f(u) = (1 - a) u + a u^2"),
     _flight("model.lag_total_s", "s", "Motor delay plus lag"),
     _flight("model.motor_tau_s", "s", "Motor lag time constant (when the flight splits it)"),
+    _flight("model.motor_tau_up_s", "s", "Motor spin-up time constant (when asymmetric)"),
+    _flight("model.motor_tau_down_s", "s", "Motor spin-down time constant (when asymmetric)"),
     _flight("model.delay_s", "s", "Motor command delay (when the flight splits it)"),
+    _flight("model.esc_rpm_r2", "", "Direct ESC RPM model R^2 (u -> omega)"),
+    _flight(
+        "model.omega_max_rad_s", "rad/s",
+        "Estimated full-command rotor angular speed at V_ref",
+    ),
     _flight("model.roll_effectiveness", "rad/s^2/m", "Roll control effectiveness, T_max/I_xx"),
     _flight("model.pitch_effectiveness", "rad/s^2/m",
             "Pitch control effectiveness, T_max/I_yy"),

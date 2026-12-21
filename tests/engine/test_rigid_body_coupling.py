@@ -183,3 +183,13 @@ def test_single_axis_flight_leaves_coupling_inactive():
     res = identify_coupling([(s, g)], fit)
     assert not any(res.active.values()), res
     assert all(v == 0.0 for v in res.values.values())
+
+
+def test_coupling_rejects_unphysical_or_negligible_dr2_confounders():
+    """An unphysical (>1.5) or negligible-dR^2 cross-term must not activate."""
+    s, g, _ = _coupled_synth_flight(seed=3, inertia=(0.030, 0.030, 0.030), simultaneous=True)
+    # Equal principal inertias => true C_x == C_y == C_z == 0.0 despite huge qr, pr, pq
+    fit = fit_model([(s, g)], bootstrap=20, seed=0)
+    res = identify_coupling([(s, g)], fit, enforce_physical=True)
+    assert not any(res.active.values()), res
+    assert all(v == 0.0 for v in res.values.values())
