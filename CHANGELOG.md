@@ -5,6 +5,56 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-21
+
+### Added
+- **ESC RPM telemetry ingestion, direct motor ID, and health checks (M6.3):**
+  - Reads `>= 50 Hz` `esc_status` per-motor RPM, voltage, current, and temperature using
+    `actuator_function` slot mapping and per-ESC fresh timestamp extraction (`esc_motor.py`).
+  - Directly identifies transport delay `tau_d`, asymmetric motor lag (`tau_m_up`, `tau_m_down`),
+    and the `u -> omega` curve, with `omega^2` thrust/torque regressors in `fit.py`, a
+    `MIN_ESC_RPM_LAG_S = 3 ms` guard rejecting un-lagged simulator command-echoes (e.g., Gazebo
+    `gz_bridge`), and `summary.esc_dropouts` / `summary.esc_rpm_tracking` health checks.
+- **Closed-loop 2SLS rate-setpoint IV and gated `servo_lag` for fixed-wing & VTOL cruise:**
+  - Added Cragg-Donald-gated two-stage least squares IV with block-sum bootstrap and
+    `min(R²_iv, R²_rate)` grading to `fixed_wing.py`, improving `sitl:fw_sih` roll hold-out error
+    from `19.62% / 15.75%` (C/C) to `16.23% / 11.17%` (A/A) and identifying pitch across both
+    `sitl:fw_sih` and `sitl:vtol_sih`.
+  - Added gated first-order `servo_lag` identification (`FW_OPTIONAL_COEFFICIENTS = ("servo_lag",)`),
+    applied in `predict_fw` and persisted in model files.
+- **Gated angular-momentum rotor spin-up yaw inertia (M4.5):**
+  - Identifies optional `yaw_inertia` ($J_r \omega_{\max} / I_{zz}$, `rad/s`) via a gated yaw-only
+    output-error probe integrated without differentiation ($h = r - k_{\text{spin}} M_{\text{spin}}$),
+    wired end-to-end through `ModelFile`, `validation.py`, `Physical`, `dynamics.py`, and MATLAB
+    exports (GNU Octave `< 1e-11` exact).
+  - Cuts `sitl:gazebo_x500` strict 1 s yaw hold-out error from `8.45%` to `3.24%` (`2.80%`
+    conditional), stays silent on zero-inertia `sitl:sih_stock` (`5.20%`), and improves real
+    quadrotor yaw accuracy (`eschmann_holdout_65`, `mc_sysid`, and excited yaw `R²: 0.37 -> 0.87`).
+
+### Changed
+- **Default `R²`-guarded Level-2 output-error refinement:** enabled by default (`refine_oe=True`,
+  `use_fit_priors=True`, `--refine-oe` / `--no-refine-oe` CLI, checked by default in the GUI;
+  skipped on `esc_rpm` fits), with an acceleration `R²` collapse guard that keeps the Level-1 fit
+  if a valid rotational channel drops below `0.15`. Cuts `sitl:gazebo_x500` strict pitch error from
+  `34.68%` to `18.5%`, `real:eschmann_holdout_65` from `128.3 / 94.3 / 101.2%` to
+  `70.5 / 53.4 / 92.9%`, and `real:mc_sysid` from `65.8 / 85.5 / 90.7%` to `33.9 / 46.6 / 82.6%`.
+- **Faster output-error refinement (`3.7–17.4×` speedup):** decimates high-rate shooting segments
+  to `max_rate_hz=100.0` with step-averaged motor commands, 2nd-order exponential midpoint
+  integration, `(tau_d, tau_m_up, tau_m_down)` torque caching, and per-axis damping factor caching.
+
+### Fixed
+- **Multicopter & Gazebo accuracy:** normalized `SIM_GZ_EC_MIN` motor floor, added gated
+  cross-axis speed stability (`speed_x_vx`, `speed_y_vy`), mean-preserving asymmetric motor lag
+  probing, `damp=0` consistency refit when unconstrained damping is negative, hover-retaining `z`
+  weights, yaw-only exclusion in per-log delay search, zero-weight trim preservation in OE, and
+  tightened rigid-body coupling gates (`COUPLING_MIN_DR2`, `COUPLING_MAX_UNCONSTRAINED`).
+- **Fixed-wing & PX4 compatibility:** added PX4 v1.12 `actuator_controls_0` fallback,
+  `CA_SV_CS*_TYPE=15` single-channel aileron mapping, causal `IMU_DGYRO_CUTOFF` matched filtering,
+  `NaN` stopped-motor glide detection, fixed-wing airframe classification guard (`CA_AIRFRAME=1` /
+  `is_vtol=0` overriding stale `vehicle_type=1`), and cleaner IV weak-instrument / all-NaN airspeed
+  diagnostics.
+- **CI Octave job:** install `pytest` without `pytest-qt` in the headless GNU Octave workflow.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

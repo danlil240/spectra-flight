@@ -17,7 +17,7 @@ headlessly via `spectra-flight` for automated regression gates.
 
 ---
 
-## What it does (0.3.0 — multicopters, fixed-wing & VTOL)
+## What it does (0.3.1 — multicopters, fixed-wing & VTOL)
 
 - **Interactive Qt 6 + Spectra desktop app** (`spectra-flight-app`):
   - **Findings panel & linked Spectra plots:** findings grouped by job (failures first); clicking
@@ -161,7 +161,7 @@ For tuning and model identification, set `SDLOG_PROFILE` to `17` (default + high
 
 ## Current status & known limits
 
-`0.3.0` delivers a full unified 6-DOF dynamics, identification, validation, trim/stability,
+`0.3.1` delivers a full unified 6-DOF dynamics, identification, validation, trim/stability,
 pre-flight assembly, and simulator export suite across multicopters, fixed-wing aircraft, and
 VTOLs—with every workflow available in both the Qt 6 desktop app and the headless CLI:
 
