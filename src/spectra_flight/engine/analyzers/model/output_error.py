@@ -28,7 +28,15 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from ...rotors import RotorGeometry
-from .fit import BOUNDS, CHANNELS, ModelFit, _pieces, effective_command, predict
+from .fit import (
+    BOUNDS,
+    CHANNELS,
+    ModelFit,
+    _interp_delayed,
+    _lag_asymmetric,
+    _pieces,
+    predict,
+)
 from .samples import ModelSamples
 
 _AXES = ("roll", "pitch", "yaw")
@@ -43,6 +51,7 @@ class OutputErrorConfig:
     segment_s: float = 3.0
     stride_s: float = 2.5
     max_segments: int = 24
+    max_rate_hz: float | None = 100.0
     include_coupling: bool = False
     include_asymmetric_lag: bool = False
     use_fit_priors: bool = False
@@ -126,6 +135,42 @@ def _select(candidates: list[_Segment], max_segments: int) -> list[_Segment]:
     return [candidates[i] for i in chosen]
 
 
+def _decimate_segment(seg: _Segment, step: int) -> _Segment:
+    """Decimate a shooting segment by integer factor `step`, aligning `start_idx` onto the
+    decimated grid and bin-averaging motor commands over each step (matching `fit.py`'s
+    step-averaged ZOH lag discretization so phase lag is preserved)."""
+    if step <= 1:
+        return seg
+    m = len(seg.t)
+    offset = seg.start_idx % step
+    at = np.arange(offset, m, step, dtype=np.int64)
+    new_start = (seg.start_idx - offset) // step
+    if len(at) - new_start < 15:
+        return seg
+    counts = np.diff(np.append(at, m))[:, None]
+    u_dec = np.add.reduceat(seg.u, at, axis=0) / counts
+    return _Segment(
+        flight_idx=seg.flight_idx,
+        t=np.ascontiguousarray(seg.t[at]),
+        u=np.ascontiguousarray(u_dec),
+        stretch=np.zeros(len(at), dtype=np.int64),
+        w=np.ascontiguousarray(seg.w[at]),
+        v_xy=np.ascontiguousarray(seg.v_xy[at]),
+        v_ratio=None if seg.v_ratio is None else np.ascontiguousarray(seg.v_ratio[at]),
+        mix_rot=seg.mix_rot,
+        start_idx=new_start,
+        axis_energy=seg.axis_energy,
+        axis_weight=seg.axis_weight,
+    )
+
+
+def _decimation_step(rate_hz: float, max_rate_hz: float | None) -> int:
+    """Largest integer stride keeping effective rate at or above `max_rate_hz` (1% jitter)."""
+    if max_rate_hz is None or max_rate_hz <= 0.0 or rate_hz <= 0.0:
+        return 1
+    return max(1, int(1.01 * rate_hz / max_rate_hz))
+
+
 def _build_segments(
     flights: Sequence[tuple[ModelSamples, RotorGeometry]],
     v_refs: Sequence[float | None],
@@ -139,6 +184,7 @@ def _build_segments(
     from the flights weighted on it."""
     candidates: list[_Segment] = []
     weights = _axis_weights(flight_weights, len(flights))
+    steps = [_decimation_step(float(s.rate_hz), cfg.max_rate_hz) for s, _ in flights]
     for fi, (s, g) in enumerate(flights):
         if not s.dynamic or len(s.t) < 20:
             continue
@@ -191,36 +237,57 @@ def _build_segments(
 
     if not candidates:
         raise ValueError("no dynamic segments long enough for output-error refinement")
-    return _select(candidates, cfg.max_segments)
+    selected = _select(candidates, cfg.max_segments)
+    return [_decimate_segment(seg, steps[seg.flight_idx]) for seg in selected]
 
 
 def _integrate_decoupled(
-    w0: np.ndarray, drive: np.ndarray, t: np.ndarray, damp: np.ndarray
+    w0: np.ndarray,
+    drive: np.ndarray,
+    t: np.ndarray,
+    damp: np.ndarray,
+    *,
+    dt_pre: np.ndarray | None = None,
+    damp_cache: dict[tuple[int, float], tuple[np.ndarray, np.ndarray] | None] | None = None,
 ) -> np.ndarray:
-    """Exact per-step exponential integration of decoupled 3-axis rate ODE (m, 3)."""
-    dt = np.diff(t)
+    """2nd-order exponential midpoint integration of decoupled 3-axis rate ODE (m, 3)."""
+    dt = np.diff(t) if dt_pre is None else dt_pre
     m = len(t)
     out = np.empty((m, 3), dtype=np.float64)
     out[0] = w0
+    x_mid = 0.5 * (drive[:-1] + drive[1:])
     for ax in range(3):
         d = float(damp[ax])
-        x = drive[:-1, ax]
+        x = x_mid[:, ax]
         if abs(d) < 1e-9:
             out[1:, ax] = float(w0[ax]) + np.cumsum(x * dt)
+            continue
+        factors: tuple[np.ndarray, np.ndarray] | None
+        key = (ax, d)
+        if damp_cache is not None and key in damp_cache:
+            factors = damp_cache[key]
         else:
             big_d = np.cumsum(d * dt)
-            gain = x * (1.0 - np.exp(-d * dt)) / d
-            # Guard against overflow in exp(big_d) for large d*T
             if float(np.max(np.abs(big_d))) < 50.0:
-                out[1:, ax] = np.exp(-big_d) * (
-                    float(w0[ax]) + np.cumsum(gain * np.exp(big_d))
-                )
+                exp_neg = np.exp(-big_d)
+                coeff = ((1.0 - np.exp(-d * dt)) / d) * (1.0 / exp_neg)
+                factors = (exp_neg, coeff)
             else:
-                e_arr = np.exp(-d * dt)
-                wk = float(w0[ax])
-                for k in range(m - 1):
-                    wk = wk * float(e_arr[k]) + float(gain[k])
-                    out[k + 1, ax] = wk
+                factors = None
+            if damp_cache is not None:
+                if len(damp_cache) >= 24:
+                    damp_cache.clear()
+                damp_cache[key] = factors
+        if factors is not None:
+            exp_neg, coeff = factors
+            out[1:, ax] = exp_neg * (float(w0[ax]) + np.cumsum(x * coeff))
+        else:
+            e_arr = np.exp(-d * dt)
+            gain = x * (1.0 - e_arr) / d
+            wk = float(w0[ax])
+            for k in range(m - 1):
+                wk = wk * float(e_arr[k]) + float(gain[k])
+                out[k + 1, ax] = wk
     return out
 
 
@@ -230,10 +297,12 @@ def _integrate_coupled(
     t: np.ndarray,
     damp: np.ndarray,
     coup: np.ndarray,
+    *,
+    dt_list: list[float] | None = None,
 ) -> np.ndarray:
     """RK2 midpoint integration of coupled Euler rotational dynamics (m, 3)."""
     m = len(t)
-    dt = np.diff(t).tolist()
+    dt = np.diff(t).tolist() if dt_list is None else dt_list
     dx, dy, dz = float(damp[0]), float(damp[1]), float(damp[2])
     cx, cy, cz = float(coup[0]), float(coup[1]), float(coup[2])
     u0 = drive[:, 0].tolist()
@@ -440,75 +509,190 @@ def refine_output_error(
         if k in idx_of and math.isfinite(mu) and math.isfinite(sd) and sd > 0.0
     ]
 
+    # Precompute invariant per-segment metadata outside the solver loop
+    @dataclass(frozen=True)
+    class _PrepSegment:
+        t: np.ndarray
+        u: np.ndarray
+        dt_full: np.ndarray
+        even: bool
+        dt0: float
+        k0: int
+        mix_rot_T: np.ndarray
+        v_scale_sc: np.ndarray | None
+        t_sc: np.ndarray
+        dt_sc: np.ndarray
+        dt_sc_list: list[float] | None
+        w_sc: np.ndarray
+        v_xy_sc: np.ndarray
+        scale: np.ndarray
+        axis_weight: np.ndarray
+        trim_idx: tuple[int | None, int | None, int | None]
+        trim_fallback: tuple[float, float, float]
+        res_start: int
+        res_end: int
+        damp_cache: dict[tuple[int, float], tuple[np.ndarray, np.ndarray] | None]
+
+    prep: list[_PrepSegment] = []
+    res_offset = 0
+    for seg, scale in zip(segments, col_scale, strict=True):
+        dt_full = np.diff(seg.t)
+        even = bool(len(dt_full) > 0 and np.ptp(dt_full) <= 1e-9 * dt_full[0])
+        dt0 = float(dt_full[0]) if len(dt_full) > 0 else 0.0
+        k0 = seg.start_idx
+        t_sc = seg.t[k0:]
+        dt_sc = dt_full[k0:]
+        w_sc = seg.w[k0:]
+        v_scale_sc = (
+            seg.v_ratio[k0:, None] ** c_val
+            if (seg.v_ratio is not None and c_val != 0.0)
+            else None
+        )
+        n_seg_res = w_sc.size
+        t_indices = (
+            idx_of.get(f"trim_{seg.flight_idx}_x"),
+            idx_of.get(f"trim_{seg.flight_idx}_y"),
+            idx_of.get(f"trim_{seg.flight_idx}_z"),
+        )
+        t_fb = (
+            float(trims0[seg.flight_idx][0]),
+            float(trims0[seg.flight_idx][1]),
+            float(trims0[seg.flight_idx][2]),
+        )
+        prep.append(
+            _PrepSegment(
+                t=seg.t,
+                u=seg.u,
+                dt_full=dt_full,
+                even=even,
+                dt0=dt0,
+                k0=k0,
+                mix_rot_T=np.ascontiguousarray(seg.mix_rot.T),
+                v_scale_sc=v_scale_sc,
+                t_sc=t_sc,
+                dt_sc=dt_sc,
+                dt_sc_list=dt_sc.tolist() if cfg.include_coupling else None,
+                w_sc=w_sc,
+                v_xy_sc=seg.v_xy[k0:],
+                scale=scale,
+                axis_weight=seg.axis_weight,
+                trim_idx=t_indices,
+                trim_fallback=t_fb,
+                res_start=res_offset,
+                res_end=res_offset + n_seg_res,
+                damp_cache={},
+            )
+        )
+        res_offset += n_seg_res
+
+    total_res_len = res_offset + len(prior_entries)
+    i_td = idx_of["tau_d"]
+    i_tu = idx_of.get("tau_m_up") if cfg.include_asymmetric_lag else idx_of.get("tau_m")
+    i_tdn = idx_of.get("tau_m_down") if cfg.include_asymmetric_lag else None
+    i_eff = (idx_of["eff_x"], idx_of["eff_y"], idx_of["eff_z"])
+    i_damp = (idx_of["damp_x"], idx_of["damp_y"], idx_of["damp_z"])
+    i_sx = idx_of.get("speed_x")
+    i_sy = idx_of.get("speed_y")
+    i_coup = (
+        (idx_of["coupling_x"], idx_of["coupling_y"], idx_of["coupling_z"])
+        if cfg.include_coupling
+        else None
+    )
+
+    # Cache (tau_d, tau_m_up, tau_m_down) -> per-segment scored torque arrays so Jacobian FD
+    # perturbations of non-motor parameters (eff, damp, speed, coupling, trims) reuse torques.
+    motor_cache: dict[tuple[float, float, float | None], list[np.ndarray]] = {}
+
     def simulate_errors(theta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        td = float(theta[idx_of["tau_d"]])
+        td = float(theta[i_td])
         if held_asym is not None:
             tu, tdn = held_asym
         elif cfg.include_asymmetric_lag:
-            tu = float(theta[idx_of["tau_m_up"]])
-            tdn: float | None = float(theta[idx_of["tau_m_down"]])
+            assert i_tu is not None and i_tdn is not None
+            tu = float(theta[i_tu])
+            tdn: float | None = float(theta[i_tdn])
         else:
-            tu = float(theta[idx_of["tau_m"]])
+            assert i_tu is not None
+            tu = float(theta[i_tu])
             tdn = None
 
-        eff = np.array([theta[idx_of[f"eff_{ax}"]] for ax in _AXIS_SUFFIX], dtype=np.float64)
-        damp = np.array([theta[idx_of[f"damp_{ax}"]] for ax in _AXIS_SUFFIX], dtype=np.float64)
-        sx = float(theta[idx_of["speed_x"]]) if "speed_x" in idx_of else 0.0
-        sy = float(theta[idx_of["speed_y"]]) if "speed_y" in idx_of else 0.0
+        motor_key = (td, tu, tdn)
+        cached_torques = motor_cache.get(motor_key)
+        if cached_torques is None:
+            cached_torques = []
+            for p in prep:
+                x = (
+                    _interp_delayed(p.u, p.t, td, even=p.even, dt0=p.dt0)
+                    if td > 0.0
+                    else p.u
+                )
+                ub_sc = _lag_asymmetric(
+                    x, p.t, tu, tdn, dt_pre=p.dt_full, even_pre=p.even
+                )[p.k0 :]
+                f_m = (1.0 - a_val) * ub_sc + a_val * ub_sc * ub_sc
+                if p.v_scale_sc is not None:
+                    f_m = f_m * p.v_scale_sc
+                cached_torques.append(f_m @ p.mix_rot_T)
+            if len(motor_cache) >= 4:
+                motor_cache.clear()
+            motor_cache[motor_key] = cached_torques
+
+        eff = np.array(
+            [theta[i_eff[0]], theta[i_eff[1]], theta[i_eff[2]]], dtype=np.float64
+        )
+        damp = np.array(
+            [theta[i_damp[0]], theta[i_damp[1]], theta[i_damp[2]]], dtype=np.float64
+        )
+        sx = float(theta[i_sx]) if i_sx is not None else 0.0
+        sy = float(theta[i_sy]) if i_sy is not None else 0.0
         coup = (
-            np.array([theta[idx_of[f"coupling_{ax}"]] for ax in _AXIS_SUFFIX], dtype=np.float64)
-            if cfg.include_coupling
+            np.array(
+                [theta[i_coup[0]], theta[i_coup[1]], theta[i_coup[2]]], dtype=np.float64
+            )
+            if i_coup is not None
             else None
         )
 
-        err_list = []
+        out_res = np.empty(total_res_len, dtype=np.float64)
         raw_sq = np.zeros(3, dtype=np.float64)
-        for seg, scale in zip(segments, col_scale, strict=True):
-            ub = effective_command(seg.u, seg.t, seg.stretch, td, tu, tdn)
-            f_m = (1.0 - a_val) * ub + a_val * ub * ub
-            if seg.v_ratio is not None and c_val != 0.0:
-                f_m = f_m * (seg.v_ratio[:, None] ** c_val)
-            torques = f_m @ seg.mix_rot.T  # (m, 3)
-
-            tr = np.array(
-                [
-                    theta[idx_of[f"trim_{seg.flight_idx}_{ax}"]]
-                    if f"trim_{seg.flight_idx}_{ax}" in idx_of
-                    else float(trims0[seg.flight_idx][ax_i])
-                    for ax_i, ax in enumerate(_AXIS_SUFFIX)
-                ],
-                dtype=np.float64,
-            )
-            drive = torques * eff[None, :] + tr[None, :]
+        for p, torques in zip(prep, cached_torques, strict=True):
+            ti0, ti1, ti2 = p.trim_idx
+            fb0, fb1, fb2 = p.trim_fallback
+            drive = torques * eff
+            drive[:, 0] += float(theta[ti0]) if ti0 is not None else fb0
+            drive[:, 1] += float(theta[ti1]) if ti1 is not None else fb1
+            drive[:, 2] += float(theta[ti2]) if ti2 is not None else fb2
             if sx != 0.0:
-                drive[:, 0] += sx * seg.v_xy[:, 1]
+                drive[:, 0] += sx * p.v_xy_sc[:, 1]
             if sx_vx != 0.0:
-                drive[:, 0] += sx_vx * seg.v_xy[:, 0]
+                drive[:, 0] += sx_vx * p.v_xy_sc[:, 0]
             if sy != 0.0:
-                drive[:, 1] += sy * seg.v_xy[:, 0]
+                drive[:, 1] += sy * p.v_xy_sc[:, 0]
             if sy_vy != 0.0:
-                drive[:, 1] += sy_vy * seg.v_xy[:, 1]
+                drive[:, 1] += sy_vy * p.v_xy_sc[:, 1]
 
-            k0 = seg.start_idx
-            t_sc = seg.t[k0:]
-            d_sc = drive[k0:]
-            w_sc = seg.w[k0:]
             if coup is not None:
-                w_hat = _integrate_coupled(w_sc[0], d_sc, t_sc, damp, coup)
+                w_hat = _integrate_coupled(
+                    p.w_sc[0], drive, p.t_sc, damp, coup, dt_list=p.dt_sc_list
+                )
             else:
-                w_hat = _integrate_decoupled(w_sc[0], d_sc, t_sc, damp)
-            err = w_hat - w_sc
-            raw_sq += seg.axis_weight * np.sum(err * err, axis=0)
-            err_list.append((err * scale[None, :]).ravel())
+                w_hat = _integrate_decoupled(
+                    p.w_sc[0],
+                    drive,
+                    p.t_sc,
+                    damp,
+                    dt_pre=p.dt_sc,
+                    damp_cache=p.damp_cache,
+                )
+            err = w_hat - p.w_sc
+            raw_sq += p.axis_weight * np.sum(err * err, axis=0)
+            out_res[p.res_start : p.res_end] = (err * p.scale).ravel()
 
         if prior_entries:
-            p_res = np.array(
-                [(float(theta[idx]) - mu) / sd for idx, mu, sd in prior_entries],
-                dtype=np.float64,
-            )
-            err_list.append(p_res)
+            for j, (idx, mu, sd) in enumerate(prior_entries):
+                out_res[res_offset + j] = (float(theta[idx]) - mu) / sd
 
-        return np.concatenate(err_list), raw_sq
+        return out_res, raw_sq
 
     x0 = np.array(theta0, dtype=np.float64)
     r0, sq0 = simulate_errors(x0)

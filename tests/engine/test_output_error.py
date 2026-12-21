@@ -93,3 +93,43 @@ def test_output_error_prior_regularizes_unexcited_axis():
     )
     assert res.values["eff_z"] == pytest.approx(prior_eff_z, abs=1.5)
     assert res.values["damp_z"] == pytest.approx(0.45, abs=0.15)
+
+
+def test_output_error_decimation_preserves_lag_and_dynamics_at_high_rate():
+    """Decimating high-rate (600 Hz) shooting segments to ~100 Hz preserves effectiveness,
+    damping, and total motor lag without introducing discretization phase bias."""
+    s, g, truth = _synth_flight(
+        seed=5, duration_s=80.0, rate_hz=600.0, wdot_noise=8.0, tau_d=0.012, tau_m=0.038
+    )
+    fit0 = fit_model([(s, g)], bootstrap=0, seed=0)
+
+    perturbed_vals = dict(fit0.values)
+    perturbed_vals["eff_x"] = truth["eff_x"] * 0.85
+    perturbed_vals["damp_x"] = truth["damp_x"] * 0.60
+    perturbed_vals["tau_m"] = truth["tau_m"] + 0.015
+    perturbed_vals["lag_total"] = perturbed_vals["tau_d"] + perturbed_vals["tau_m"]
+    fit_bad = dataclasses.replace(fit0, values=perturbed_vals)
+
+    res_full = refine_output_error(
+        [(s, g)],
+        fit_bad,
+        config=OutputErrorConfig(
+            segment_s=3.0, stride_s=3.0, max_segments=16, max_rate_hz=None, max_nfev=60
+        ),
+    )
+    res_dec = refine_output_error(
+        [(s, g)],
+        fit_bad,
+        config=OutputErrorConfig(
+            segment_s=3.0, stride_s=3.0, max_segments=16, max_rate_hz=100.0, max_nfev=60
+        ),
+    )
+
+    assert res_full.converged and res_dec.converged
+    for key in ("eff_x", "eff_y", "damp_x", "damp_y"):
+        assert res_dec.values[key] == pytest.approx(res_full.values[key], rel=0.03), key
+    assert res_dec.values["lag_total"] == pytest.approx(
+        res_full.values["lag_total"], abs=0.0015
+    )
+    assert res_dec.values["lag_total"] == pytest.approx(truth["lag_total"], abs=0.004)
+    assert res_dec.values["damp_x"] == pytest.approx(truth["damp_x"], rel=0.10)
