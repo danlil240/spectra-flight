@@ -44,6 +44,8 @@ class Physical:
     lag_down_s: float | None = None
     # Optional cross-axis speed stability [N m per m/s]: roll by body x, pitch by body y
     speed_moment_cross: tuple[float, float] = (0.0, 0.0)
+    # Optional rotor spin-up inertial yaw reaction k_spin = J_r * omega_max / I_zz [rad/s]
+    yaw_inertia: float = 0.0
 
 
 def worst_grade(grades: list[str]) -> str:
@@ -246,6 +248,15 @@ def physical(model: ModelFile, mass_kg: float | None = None
                                  f"{key}, inertia_{axis}{axis}",
                                  worst_grade([co[key].grade, inertia_grade])))
 
+    yaw_inertia = 0.0
+    if "yaw_inertia" in co:
+        yi_val = det("yaw_inertia")
+        if yi_val is not None and _positive(yi_val) and co["yaw_inertia"].grade != "none":
+            used.append("yaw_inertia")
+            yaw_inertia = float(yi_val)
+            exported.append(Exported("yaw_inertia", yaw_inertia, "rad/s", "yaw_inertia",
+                                     grade_of("yaw_inertia")))
+
     # drag
     drag = {name: det(name) for name in ("mcoef", "mu_z", "bcoef_x", "bcoef_y")}
     units = {"mcoef": "1/s", "mu_z": "1/s", "bcoef_x": "kg/m^2", "bcoef_y": "kg/m^2"}
@@ -292,7 +303,7 @@ def physical(model: ModelFile, mass_kg: float | None = None
     phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
                     (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
                     (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]),
-                    lag_up, lag_down, (moment_cross[0], moment_cross[1]))
+                    lag_up, lag_down, (moment_cross[0], moment_cross[1]), yaw_inertia)
     return phys, exported, notes
 
 

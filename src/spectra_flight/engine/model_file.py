@@ -126,7 +126,7 @@ COEFFICIENTS = (
 # Optional multicopter / VTOL coefficients supported in version 3 (omitted when absent)
 OPTIONAL_COEFFICIENTS = (
     "tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
-    "speed_x_vx", "speed_y_vy",
+    "speed_x_vx", "speed_y_vy", "yaw_inertia",
 )
 # Optional fixed-wing / VTOL-cruise coefficients supported in version 3 (omitted when absent)
 FW_OPTIONAL_COEFFICIENTS = ("servo_lag",)

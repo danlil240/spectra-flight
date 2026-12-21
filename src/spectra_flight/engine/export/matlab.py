@@ -191,6 +191,7 @@ p.kappa = {_mnum(phys.kappa_m)};      % rotor reaction torque per thrust [N*m/N]
 p.lag_s = {_mnum(phys.lag_s)};        % first-order motor lag time constant [s]
 p.tau_m_up = {_mnum(lag_up)};     % motor spin-up time constant [s]
 p.tau_m_down = {_mnum(lag_dn)};   % motor spin-down time constant [s]
+p.yaw_inertia = {_mnum(phys.yaw_inertia)};  % rotor spin-up yaw inertia J_r*omega_max/I_zz [rad/s]
 p.u_hover = {_mnum(u_hover)};         % equilibrium hover ESC command [0..1]
 
 p.rotors = struct();
@@ -294,6 +295,9 @@ T_r = p.t_max * f_r;
 wrench = p.mixer * T_r;
 T_tot = wrench(1);
 tau_rot = wrench(2:4);
+if p.yaw_inertia ~= 0.0
+    tau_rot(3) = tau_rot(3) + p.I(3, 3) * p.yaw_inertia * (p.rotors.spin * u_mot_dot);
+end
 
 % Airspeed & PX4 EKF2 blended drag in body FRD
 v_air = R.' * (vel_ned - wind_ned(:));
@@ -809,6 +813,7 @@ p.hover.kappa = {_mnum(h.kappa_m)};
 p.hover.lag_s = {_mnum(h.lag_s)};
 p.hover.tau_m_up = {_mnum(lag_up)};
 p.hover.tau_m_down = {_mnum(lag_dn)};
+p.hover.yaw_inertia = {_mnum(h.yaw_inertia)};
 p.hover.u_hover = {_mnum(u_hover)};
 p.hover.rotors = struct('x', {_mrow(xs)}, 'y', {_mrow(ys)}, 'spin', {_mrow(spins)});
 p.hover.mixer = [
@@ -912,6 +917,10 @@ ux = v_air_mc(1); uy = v_air_mc(2); uz = v_air_mc(3);
 tau_speed_mc = [p.hover.speed_moment(1) * uy + p.hover.speed_moment_cross(1) * ux; ...
                 p.hover.speed_moment(2) * ux + p.hover.speed_moment_cross(2) * uy; 0.0];
 tau_hover = wrench(2:4) + (1.0 - blend) * (tau_speed_mc - p.hover.damping(:) .* omega);
+if p.hover.yaw_inertia ~= 0.0
+    tau_hover(3) = tau_hover(3) ...
+        + p.I(3, 3) * p.hover.yaw_inertia * (p.hover.rotors.spin * u_mot_dot);
+end
 v_norm = sqrt(ux*ux + uy*uy + uz*uz);
 v_xy = sqrt(ux*ux + uy*uy);
 if v_xy > 1e-6
@@ -1083,7 +1092,7 @@ for i = 1:{n_rotors}
     f_i = f_th_i + h_i;
     F_rotors = F_rotors + f_i;
 
-    tau_q_i = -si * (p.hover.kappa * ti) * e_rotor;
+    tau_q_i = -si * (p.hover.kappa * ti + p.I(3, 3) * p.hover.yaw_inertia * u_mot_dot(i)) * e_rotor;
     tau_flap_i = (ni / max({n_rotors}, 1)) * ...
         [p.hover.speed_moment(1) * v_perp(2) + p.hover.speed_moment_cross(1) * v_perp(1); ...
          p.hover.speed_moment(2) * v_perp(1) + p.hover.speed_moment_cross(2) * v_perp(2); 0.0];

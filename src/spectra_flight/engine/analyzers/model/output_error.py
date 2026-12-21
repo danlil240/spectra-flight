@@ -25,7 +25,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, nnls
 
 from ...rotors import RotorGeometry
 from .fit import (
@@ -43,6 +43,16 @@ _AXES = ("roll", "pitch", "yaw")
 _AXIS_SUFFIX = ("x", "y", "z")
 _PREROLL_S = 0.35
 
+# Gated angular-momentum rotor spin-up yaw inertia probe:
+#   dr/dt + damp_z * r = eff_z * M_z + yaw_inertia * d(M_spin)/dt + trim_z
+# integrated without differentiation via h = r - yaw_inertia * M_spin, M_spin = sum(spin_i * ub_i).
+YAW_INERTIA_SEGMENT_S = 2.0
+YAW_INERTIA_STRIDE_S = 1.5
+YAW_INERTIA_MAX_SEGMENTS = 32
+YAW_INERTIA_MIN = 0.02  # rad/s floor (rejects tiny noise artifacts)
+YAW_INERTIA_MIN_COST_DROP = 0.08  # require >= 8% reduction in yaw trajectory cost
+YAW_INERTIA_MIN_SNR = 2.0  # require k_spin >= 2 * SE (95% above zero)
+
 
 @dataclass(frozen=True)
 class OutputErrorConfig:
@@ -55,6 +65,7 @@ class OutputErrorConfig:
     include_coupling: bool = False
     include_asymmetric_lag: bool = False
     use_fit_priors: bool = False
+    include_yaw_inertia: bool = False
     loss: str = "linear"  # "linear" | "soft_l1" | "huber"
     max_nfev: int = 80
 
@@ -289,6 +300,278 @@ def _integrate_decoupled(
                 wk = wk * float(e_arr[k]) + float(gain[k])
                 out[k + 1, ax] = wk
     return out
+
+
+def _integrate_yaw_spin(
+    r0: float,
+    drive: np.ndarray,
+    dt: np.ndarray,
+    damp: float,
+    m_spin: np.ndarray | None = None,
+    k_spin: float = 0.0,
+) -> np.ndarray:
+    """Exact angular-momentum exponential midpoint integration of:
+        dr/dt + damp * r = drive + k_spin * d(m_spin)/dt
+    via h = r - k_spin * m_spin => dh/dt + damp * h = drive - damp * k_spin * m_spin."""
+    m = len(drive)
+    if m_spin is not None and k_spin != 0.0:
+        h0 = float(r0) - k_spin * float(m_spin[0])
+        rhs = drive - damp * k_spin * m_spin
+    else:
+        h0 = float(r0)
+        rhs = drive
+    xm = 0.5 * (rhs[:-1] + rhs[1:])
+    h = np.empty(m, dtype=np.float64)
+    h[0] = h0
+    if abs(damp) < 1e-9:
+        h[1:] = h0 + np.cumsum(xm * dt)
+    else:
+        big_d = np.cumsum(damp * dt)
+        if float(np.max(np.abs(big_d))) < 50.0:
+            exp_neg = np.exp(-big_d)
+            coeff = ((1.0 - np.exp(-damp * dt)) / damp) * (1.0 / exp_neg)
+            h[1:] = exp_neg * (h0 + np.cumsum(xm * coeff))
+        else:
+            e_arr = np.exp(-damp * dt)
+            gain = xm * (1.0 - e_arr) / damp
+            hk = h0
+            for k in range(m - 1):
+                hk = hk * float(e_arr[k]) + float(gain[k])
+                h[k + 1] = hk
+    if m_spin is not None and k_spin != 0.0:
+        return h + k_spin * m_spin
+    return h
+
+
+def _probe_yaw_inertia(
+    flights: Sequence[tuple[ModelSamples, RotorGeometry]],
+    initial_fit: ModelFit,
+    out_values: Mapping[str, float],
+    out_trims: Sequence[np.ndarray],
+    held_asym: tuple[float, float] | None,
+    cfg: OutputErrorConfig,
+    a_val: float,
+    c_val: float,
+) -> tuple[float, float, float, dict[int, float], dict[str, float]] | None:
+    """Gated yaw-only OE probe for rotor spin-up inertial reaction `yaw_inertia` (rad/s).
+
+    Holds `(tau_d, tau_m_up, tau_m_down)` at the joint OE optimum so roll, pitch, thrust, and
+    motor lag are untouched. Returns `(eff_z, damp_z, yaw_inertia, trims_z_by_flight, stds)`
+    when the inertial term is positive, statistically resolved, and lowers yaw trajectory cost
+    by at least `YAW_INERTIA_MIN_COST_DROP`; otherwise None.
+    """
+    weights = _axis_weights(initial_fit.flight_weights, len(flights))
+    steps = [_decimation_step(float(s.rate_hz), cfg.max_rate_hz) for s, _ in flights]
+
+    td = float(out_values.get("tau_d", 0.01))
+    if held_asym is not None:
+        tu, tdn = held_asym
+    elif cfg.include_asymmetric_lag:
+        tu = float(out_values.get("tau_m_up", out_values.get("tau_m", 0.03)))
+        tdn: float | None = float(out_values.get("tau_m_down", out_values.get("tau_m", 0.03)))
+    else:
+        tu = float(out_values.get("tau_m", 0.03))
+        tdn = None
+
+    raw_cands: list[tuple[float, _Segment]] = []
+    for fi, (s, g) in enumerate(flights):
+        aw = weights[fi]
+        if not s.dynamic or len(s.t) < 20 or aw[2] <= 0.0:
+            continue
+        mix_rot = np.vstack([-g.y, g.x, g.spin])
+        v_ref = initial_fit.v_ref[fi] if fi < len(initial_fit.v_ref) else None
+        if v_ref is None and s.voltage is not None and len(s.voltage):
+            v_ref = float(np.median(s.voltage))
+        v_ratio_all = (
+            np.asarray(s.voltage, dtype=np.float64) / v_ref
+            if (s.voltage is not None and v_ref is not None and v_ref > 0.0)
+            else None
+        )
+        v_xy_zeros = np.zeros((len(s.t), 2), dtype=np.float64)
+        for i0, i1 in _pieces(np.asarray(s.stretch)):
+            ts = s.t[i0:i1]
+            if len(ts) < 20 or float(ts[-1] - ts[0]) < YAW_INERTIA_SEGMENT_S + _PREROLL_S:
+                continue
+            t_cur = float(ts[0]) + _PREROLL_S
+            while t_cur + YAW_INERTIA_SEGMENT_S <= float(ts[-1]) + 1e-6:
+                k_pre = int(np.searchsorted(ts, t_cur - _PREROLL_S))
+                k0 = int(np.searchsorted(ts, t_cur))
+                k1 = int(np.searchsorted(ts, t_cur + YAW_INERTIA_SEGMENT_S))
+                if k1 - k0 >= 15:
+                    r_win = s.w[i0 + k0 : i0 + k1, 2]
+                    energy_z = float(np.var(r_win)) * float(aw[2])
+                    if energy_z > 1e-6:
+                        sl = slice(i0 + k_pre, i0 + k1)
+                        raw_cands.append(
+                            (
+                                energy_z,
+                                _Segment(
+                                    flight_idx=fi,
+                                    t=np.asarray(s.t[sl], dtype=np.float64),
+                                    u=np.asarray(s.u[sl], dtype=np.float64),
+                                    stretch=np.zeros(k1 - k_pre, dtype=np.int64),
+                                    w=np.asarray(s.w[sl], dtype=np.float64),
+                                    v_xy=v_xy_zeros[sl],
+                                    v_ratio=None if v_ratio_all is None else v_ratio_all[sl],
+                                    mix_rot=mix_rot,
+                                    start_idx=k0 - k_pre,
+                                    axis_energy=np.array([0.0, 0.0, energy_z], dtype=np.float64),
+                                    axis_weight=aw.copy(),
+                                ),
+                            )
+                        )
+                t_cur += YAW_INERTIA_STRIDE_S
+
+    if len(raw_cands) < 4:
+        return None
+    raw_cands.sort(key=lambda item: -item[0])
+    chosen = [
+        _decimate_segment(seg, steps[seg.flight_idx])
+        for _, seg in raw_cands[:YAW_INERTIA_MAX_SEGMENTS]
+    ]
+
+    # Precompute fixed motor signals mz and m_spin = sum(spin_i * ub_i) once for all segments
+    seg_data: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]] = []
+    tot_pts = 0.0
+    ref_sq = 0.0
+    xs_nnls: list[np.ndarray] = []
+    ys_nnls: list[np.ndarray] = []
+    for seg in chosen:
+        dt_full = np.diff(seg.t)
+        if len(dt_full) == 0:
+            continue
+        even = bool(np.ptp(dt_full) <= 1e-9 * dt_full[0])
+        dt0 = float(dt_full[0])
+        x = _interp_delayed(seg.u, seg.t, td, even=even, dt0=dt0) if td > 0.0 else seg.u
+        ub_sc = _lag_asymmetric(x, seg.t, tu, tdn, dt_pre=dt_full, even_pre=even)[seg.start_idx :]
+        f_m = (1.0 - a_val) * ub_sc + a_val * ub_sc * ub_sc
+        if seg.v_ratio is not None and c_val != 0.0:
+            f_m = f_m * (seg.v_ratio[seg.start_idx :, None] ** c_val)
+        spin = seg.mix_rot[2]
+        mz_sc = f_m @ spin
+        m_spin_sc = ub_sc @ spin
+        t_sc = seg.t[seg.start_idx :]
+        dt_sc = dt_full[seg.start_idx :]
+        r_sc = seg.w[seg.start_idx :, 2]
+        wz = float(seg.axis_weight[2])
+        tot_pts += wz * len(r_sc)
+        diff0 = r_sc - r_sc[0]
+        ref_sq += wz * float(np.dot(diff0, diff0))
+        seg_data.append((seg.flight_idx, dt_sc, r_sc, mz_sc, m_spin_sc, wz))
+        if len(r_sc) >= 10:
+            rdot_s = np.gradient(r_sc, t_sc)
+            dm_s = np.gradient(m_spin_sc, t_sc)
+            x_s = np.column_stack([mz_sc, dm_s, -r_sc])
+            xs_nnls.append(x_s - x_s.mean(axis=0, keepdims=True))
+            ys_nnls.append(rdot_s - rdot_s.mean())
+
+    if len(seg_data) < 4 or ref_sq <= 1e-6 or tot_pts <= 0.0:
+        return None
+
+    r_scale = math.sqrt(max(ref_sq / tot_pts, 1e-4))
+    scales = [math.sqrt(wz / tot_pts) / r_scale for _, _, _, _, _, wz in seg_data]
+    fids = sorted({fi for fi, *_ in seg_data})
+    fmap = {fi: idx for idx, fi in enumerate(fids)}
+    n_f = len(fids)
+
+    eff0 = max(float(out_values.get("eff_z", 1.0)), 0.05)
+    damp0 = max(float(out_values.get("damp_z", 0.3)), 0.0)
+    trims_init = [
+        min(
+            max(
+                float(out_trims[fi][2])
+                if fi < len(out_trims) and math.isfinite(out_trims[fi][2])
+                else 0.0,
+                -19.9,
+            ),
+            19.9,
+        )
+        for fi in fids
+    ]
+    eff_hi = max(5.0 * abs(eff0), 1e3)
+
+    # 1. Baseline yaw-only OE (k_spin = 0) on the same 2 s segments
+    x0_base = np.array([min(eff0, eff_hi - 1e-4), min(damp0, 19.9), *trims_init], dtype=np.float64)
+    lo_base = np.array([0.0, 0.0, *[-20.0] * n_f], dtype=np.float64)
+    hi_base = np.array([eff_hi, 20.0, *[20.0] * n_f], dtype=np.float64)
+
+    def res_base(x: np.ndarray) -> np.ndarray:
+        eff_v, damp_v = float(x[0]), float(x[1])
+        parts = []
+        for (fi, dt_sc, r_sc, mz_sc, _, _), sc in zip(seg_data, scales, strict=True):
+            tr = float(x[2 + fmap[fi]])
+            rhat = _integrate_yaw_spin(float(r_sc[0]), eff_v * mz_sc + tr, dt_sc, damp_v)
+            parts.append((rhat - r_sc) * sc)
+        return np.concatenate(parts)
+
+    sol0 = least_squares(
+        res_base, x0_base, bounds=(lo_base, hi_base), method="trf", x_scale="jac", max_nfev=60
+    )
+    c0 = float(sol0.cost)
+    if not math.isfinite(c0) or c0 <= 1e-12:
+        return None
+
+    # 2. Seed k_spin via NNLS on segment gradients, then run angular-momentum yaw OE
+    k_init = 0.1
+    e_init = float(sol0.x[0])
+    d_init = float(sol0.x[1])
+    if xs_nnls:
+        b_nnls, _ = nnls(np.vstack(xs_nnls), np.concatenate(ys_nnls))
+        if b_nnls[1] > YAW_INERTIA_MIN:
+            e_init = min(max(float(b_nnls[0]), 0.05), eff_hi - 1e-4)
+            k_init = min(max(float(b_nnls[1]), YAW_INERTIA_MIN), 49.0)
+            d_init = min(max(float(b_nnls[2]), 0.0), 19.9)
+
+    x0_spin = np.array([e_init, d_init, k_init, *sol0.x[2:]], dtype=np.float64)
+    lo_spin = np.array([0.0, 0.0, 0.0, *[-20.0] * n_f], dtype=np.float64)
+    hi_spin = np.array([eff_hi, 20.0, 50.0, *[20.0] * n_f], dtype=np.float64)
+
+    def res_spin(x: np.ndarray) -> np.ndarray:
+        eff_v, damp_v, k_v = float(x[0]), float(x[1]), float(x[2])
+        parts = []
+        for (fi, dt_sc, r_sc, mz_sc, m_spin_sc, _), sc in zip(seg_data, scales, strict=True):
+            tr = float(x[3 + fmap[fi]])
+            rhat = _integrate_yaw_spin(
+                float(r_sc[0]), eff_v * mz_sc + tr, dt_sc, damp_v, m_spin_sc, k_v
+            )
+            parts.append((rhat - r_sc) * sc)
+        return np.concatenate(parts)
+
+    sol1 = least_squares(
+        res_spin, x0_spin, bounds=(lo_spin, hi_spin), method="trf", x_scale="jac", max_nfev=80
+    )
+    if not sol1.success:
+        return None
+    c1 = float(sol1.cost)
+    k_opt = float(sol1.x[2])
+    if k_opt < YAW_INERTIA_MIN or c1 > (1.0 - YAW_INERTIA_MIN_COST_DROP) * c0:
+        return None
+
+    # Gauss-Newton SE for significance gate
+    jac = sol1.jac
+    n_res, n_par = jac.shape
+    dof = max(n_res - n_par, 1)
+    r_opt = sol1.fun
+    s2 = float(np.dot(r_opt, r_opt)) / dof
+    try:
+        cov = np.linalg.pinv(jac.T @ jac) * s2
+        se_eff = math.sqrt(max(float(cov[0, 0]), 1e-18))
+        se_damp = math.sqrt(max(float(cov[1, 1]), 1e-18))
+        se_k = math.sqrt(max(float(cov[2, 2]), 1e-18))
+    except np.linalg.LinAlgError:
+        return None
+
+    if not math.isfinite(se_k) or k_opt < YAW_INERTIA_MIN_SNR * se_k:
+        return None
+
+    trims_out = {fi: float(sol1.x[3 + fmap[fi]]) for fi in fids}
+    return (
+        float(sol1.x[0]),
+        float(sol1.x[1]),
+        k_opt,
+        trims_out,
+        {"eff_z": se_eff, "damp_z": se_damp, "yaw_inertia": se_k},
+    )
 
 
 def _integrate_coupled(
@@ -752,6 +1035,21 @@ def refine_output_error(
             dtype=np.float64,
         )
 
+    # Optional gated yaw-only probe for rotor spin-up inertial reaction (yaw_inertia)
+    if cfg.include_yaw_inertia and not cfg.include_coupling and sol.success and cost1 < cost0:
+        yi_res = _probe_yaw_inertia(
+            flights, initial_fit, out_values, out_trims, held_asym, cfg, a_val, c_val
+        )
+        if yi_res is not None:
+            eff_z_yi, damp_z_yi, k_spin_yi, trims_z_yi, stds_yi = yi_res
+            out_values["eff_z"] = eff_z_yi
+            out_values["damp_z"] = damp_z_yi
+            out_values["yaw_inertia"] = k_spin_yi
+            param_std.update(stds_yi)
+            for fi, tr_z in trims_z_yi.items():
+                if fi < len(out_trims):
+                    out_trims[fi][2] = tr_z
+
     init_rms = {
         ax: math.sqrt(float(sq0[i]) / max(float(axis_pts[i]), 1.0))
         for i, ax in enumerate(_AXES)
@@ -925,7 +1223,50 @@ def apply_refinement(
         predict_values["speed_x_vx"] = fit.speed_x_vx
     if fit.speed_y_vy is not None:
         predict_values["speed_y_vy"] = fit.speed_y_vy
+    yaw_inertia: float | None = None
+    yaw_inertia_interval: tuple[float, float] | None = None
+    yi_raw = oe.values.get("yaw_inertia", math.nan)
+    if math.isfinite(yi_raw) and yi_raw > 0.0:
+        yaw_inertia = float(yi_raw)
+        predict_values["yaw_inertia"] = yaw_inertia
+        se_yi = float(oe.param_std.get("yaw_inertia", math.nan))
+        if math.isfinite(se_yi) and se_yi > 0.0:
+            yaw_inertia_interval = (
+                max(0.0, yaw_inertia - _Z90 * se_yi),
+                yaw_inertia + _Z90 * se_yi,
+            )
+        else:
+            yaw_inertia_interval = (yaw_inertia, yaw_inertia)
     r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
+
+    # When yaw_inertia explains a substantial share of Level-1's yaw acceleration residual,
+    # Level-1's bootstrap half-widths for eff_z/damp_z were inflated by the unmodeled spin-up
+    # residual; scale their carried Level-1 half-widths by the yaw RMS reduction (floored at
+    # 0.35 and still bounded below by the Gauss-Newton 90% half-width) so valid post-inertia
+    # damp_z is not spuriously dropped to grade "none".
+    rms_yaw_before = fit.residual_rms.get("yaw", math.nan)
+    rms_yaw_after = rms.get("yaw", math.nan)
+    if (
+        yaw_inertia is not None
+        and math.isfinite(rms_yaw_before)
+        and math.isfinite(rms_yaw_after)
+        and rms_yaw_before > 0.0
+        and rms_yaw_after < rms_yaw_before
+    ):
+        yaw_rms_scale = max(rms_yaw_after / rms_yaw_before, 0.35)
+        for key in ("eff_z", "damp_z"):
+            if key not in refined:
+                continue
+            lo1, hi1 = fit.intervals.get(key, (math.nan, math.nan))
+            if not (math.isfinite(lo1) and math.isfinite(hi1)) or hi1 <= lo1:
+                continue
+            new, before = values[key], old[key]
+            gn = _Z90 * std.get(key, math.nan) if math.isfinite(std.get(key, math.nan)) else 0.0
+            out_lo = new - max((before - lo1) * yaw_rms_scale, gn)
+            out_hi = new + max((hi1 - before) * yaw_rms_scale, gn)
+            if key in BOUNDS:
+                out_lo, out_hi = max(out_lo, BOUNDS[key][0]), min(out_hi, BOUNDS[key][1])
+            intervals[key] = (out_lo, out_hi)
 
     # Guard against over-damping collapse on quiet/weakly-excited logs: OE can lower integrated
     # rate RMS toward ||0 - w|| by pushing damping to its upper bound, which destroys acceleration
@@ -955,4 +1296,5 @@ def apply_refinement(
         at_bound=at_bound, trims=trims, r2=r2, residual_rms=rms,
         curves=curves or fit.curves, tau_d_per_flight=tau_d_per_flight,
         tau_m_up=tau_m_up, tau_m_down=tau_m_down,
+        yaw_inertia=yaw_inertia, yaw_inertia_interval=yaw_inertia_interval,
     ), []

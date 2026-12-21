@@ -273,6 +273,21 @@ def _integrated(rate0: float, drive: np.ndarray, t: np.ndarray, damping: float) 
     return np.exp(-big_d) * (rate0 + np.concatenate([[0.0], np.cumsum(gain * np.exp(big_d[1:]))]))
 
 
+def _integrated_with_spin(
+    rate0: float,
+    drive: np.ndarray,
+    t: np.ndarray,
+    damping: float,
+    yaw_spin: np.ndarray,
+    yaw_inertia: float,
+) -> np.ndarray:
+    """Exact angular-momentum integration of dr/dt + d*r = drive + yaw_inertia * d(yaw_spin)/dt
+    via h = r - yaw_inertia * yaw_spin."""
+    h0 = rate0 - yaw_inertia * float(yaw_spin[0])
+    rhs = drive - damping * yaw_inertia * yaw_spin
+    return _integrated(h0, rhs, t, damping) + yaw_inertia * yaw_spin
+
+
 def _integrated_tv(rate0: float, drive: np.ndarray, t: np.ndarray,
                    damp_rate: np.ndarray) -> np.ndarray:
     """Exact per-step exponential integration for time-varying non-negative damping d[k] (1/s)."""
@@ -389,6 +404,10 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
             accel_err[axis] = np.array([_rms(error[k0:k1]) for k0, k1, _ in bounds])
 
     rate_err, rate_end_err, rate_ref = {}, {}, {}
+    yaw_inertia = _value(values, "yaw_inertia")
+    use_yaw_spin = (
+        math.isfinite(yaw_inertia) and yaw_inertia != 0.0 and p.yaw_spin is not None
+    )
     for i, axis in enumerate(_ROTATIONAL):
         if axis in skip:  # (an axis not skipped has the drive and the rate: _not_scored)
             continue
@@ -398,7 +417,14 @@ def score_prediction(p: Prediction, flow: Flow, values: Mapping[str, float],
         errs, ends, refs = np.empty(w), np.empty(w), np.empty(w)
         for j, (k0, k1, _) in enumerate(bounds):
             rate = p.rate[i, k0:k1]
-            error = _integrated(float(rate[0]), drive[k0:k1], p.t[k0:k1], damping) - rate
+            if axis == "yaw" and use_yaw_spin and p.yaw_spin is not None:
+                pred_r = _integrated_with_spin(
+                    float(rate[0]), drive[k0:k1], p.t[k0:k1], damping,
+                    p.yaw_spin[k0:k1], yaw_inertia,
+                )
+            else:
+                pred_r = _integrated(float(rate[0]), drive[k0:k1], p.t[k0:k1], damping)
+            error = pred_r - rate
             errs[j], ends[j], refs[j] = _rms(error), error[-1], _rms(rate - rate[0])
         rate_err[axis], rate_end_err[axis], rate_ref[axis] = errs, ends, refs
 
@@ -564,6 +590,10 @@ def _horizon_errors(p: Prediction, values: Mapping[str, float],
         return out
     t, stretch = p.t, p.stretch
     pieces = _pieces(stretch)
+    yaw_inertia = _value(values, "yaw_inertia")
+    use_yaw_spin = (
+        math.isfinite(yaw_inertia) and yaw_inertia != 0.0 and p.yaw_spin is not None
+    )
     for i, axis in enumerate(_ROTATIONAL):
         drive = p.drive[i]
         if not np.all(np.isfinite(drive)):
@@ -587,7 +617,13 @@ def _horizon_errors(p: Prediction, values: Mapping[str, float],
                     k1 = i0 + int(np.searchsorted(ts, t_start + horizon, side="right"))
                     if k1 - k0 >= 2:
                         w_meas = p.rate[i, k0:k1]
-                        w_hat = _integrated(float(w_meas[0]), drive[k0:k1] + tr, t[k0:k1], damp)
+                        if axis == "yaw" and use_yaw_spin and p.yaw_spin is not None:
+                            w_hat = _integrated_with_spin(
+                                float(w_meas[0]), drive[k0:k1] + tr, t[k0:k1], damp,
+                                p.yaw_spin[k0:k1], yaw_inertia,
+                            )
+                        else:
+                            w_hat = _integrated(float(w_meas[0]), drive[k0:k1] + tr, t[k0:k1], damp)
                         diff = w_hat - w_meas
                         ref = w_meas - w_meas[0]
                         sq_err += float(np.mean(diff * diff))
@@ -1765,7 +1801,7 @@ def score_log(
     given = {**values, **{f"damp_{_AXIS_KEY[axis]}": 0.0 for axis in _undamped(values)},
              **({"mu_z": 0.0} if _no_mu_z(values) else {})}
     if strict:
-        for key in ("speed_x", "speed_y", "speed_x_vx", "speed_y_vy"):
+        for key in ("speed_x", "speed_y", "speed_x_vx", "speed_y_vy", "yaw_inertia"):
             coeff = model.coefficients.get(key)
             if coeff is not None and coeff.grade == "none" and "kept" not in (coeff.note or ""):
                 given[key] = 0.0
@@ -1826,13 +1862,18 @@ def score_log(
     flow = _flow(ctx, samples, p.t, wind_ne=flow_wind)
     rate_hz = min(samples.rate_hz, samples.motor_rate_hz)
     trim_num = [0.0 if v is None else v for v in trim]
+    score_values = (
+        {**values, "yaw_inertia": given["yaw_inertia"]}
+        if "yaw_inertia" in given
+        else values
+    )
     windows, axes, regimes = score_prediction(
-        p, flow, values, in_sample=in_sample,
+        p, flow, score_values, in_sample=in_sample,
         trim=trim_num, rate_hz=rate_hz, why=why)
     axes["drag"] = drag_score
     for scores in regimes.values():
         scores["drag"] = regime_drag
-    horizons = _horizon_errors(p, values, trim_num)
+    horizons = _horizon_errors(p, score_values, trim_num)
 
     if spans is None:
         spans = _stretch_spans(scored) if len(scored.t) else []
@@ -1891,7 +1932,7 @@ def _coefficient_values(model: ModelFile) -> dict[str, float]:
     out = {key: (math.nan if model.coefficients[key].value is None
                  else float(model.coefficients[key].value)) for key in KEYS}
     for opt in ("tau_m_up", "tau_m_down", "coupling_x", "coupling_y", "coupling_z",
-                "speed_x_vx", "speed_y_vy"):
+                "speed_x_vx", "speed_y_vy", "yaw_inertia"):
         c = model.coefficients.get(opt)
         if c is not None and c.value is not None:
             out[opt] = float(c.value)

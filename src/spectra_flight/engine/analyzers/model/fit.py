@@ -256,6 +256,9 @@ class ModelFit:
     regressor_source: str = "command"
     # direct motor identification from esc_status RPM when esc_rpm was logged
     esc_motor: EscMotorId | None = None
+    # optional rotor spin-up inertial yaw reaction k_spin = J_r * omega_max / I_zz (rad/s)
+    yaw_inertia: float | None = None
+    yaw_inertia_interval: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -276,6 +279,8 @@ class Prediction:
     drive: np.ndarray | None
     rate: np.ndarray | None  # (3, n) rad/s, measured, through the same zero-phase low-pass
     command_sum: np.ndarray  # (n,) summed effective command per rotor (unfiltered)
+    # (n,) sum_i spin_i * ub_i through zero-phase FIT_BAND_HZ (for exact angular-momentum yaw)
+    yaw_spin: np.ndarray | None = None
 
 
 # --- the effective command --------------------------------------------------------------------
@@ -2873,9 +2878,21 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
     if math.isfinite(thrust) and math.isfinite(mu_z):
         measured["z"], predicted["z"] = f.f_z, -thrust * reg[0] - mu_z * f.w_z
     ub, rows = f.commands(tau_d, tau_m, c, tau_m_down)
-    drive = rate = None
+    drive = rate = yaw_spin = None
     if f.dynamic:
         torque = zero_phase(f.band, (1.0 - a) * rows[2:5] + a * rows[5:8], f.pieces)
+        m_spin_raw = ub @ f.mix[:, 3]
+        yaw_spin = zero_phase(f.band, m_spin_raw[None, :], f.pieces)[0]
+        yaw_inertia = _value(values, "yaw_inertia")
+        yaw_spin_dot: np.ndarray | None = None
+        if math.isfinite(yaw_inertia) and yaw_inertia != 0.0:
+            m_spin_acc = zero_phase(
+                f.band, _causal(f.dgyro, m_spin_raw[None, :], f.pieces), f.pieces
+            )[0]
+            yaw_spin_dot = np.zeros(f.n, dtype=np.float64)
+            for i0, i1 in f.pieces:
+                if i1 - i0 >= 2:
+                    yaw_spin_dot[i0:i1] = np.gradient(m_spin_acc[i0:i1], f.t[i0:i1])
         drive = np.full((3, f.n), math.nan)
         for i, (ch, axis) in enumerate((("x", "x"), ("y", "y"), ("yaw", "z"))):
             eff, damp = _value(values, f"eff_{axis}"), _value(values, f"damp_{axis}")
@@ -2896,7 +2913,9 @@ def _prediction(f: _Flight, values: Mapping[str, float], trim: Sequence[float] |
                                  + coup * f.w_cross[i] + trim[i])
                 if i < 2 and speed_cross != 0.0:
                     predicted[ch] = predicted[ch] + speed_cross * f.v[1 - i]
+                if i == 2 and yaw_spin_dot is not None:
+                    predicted[ch] = predicted[ch] + yaw_inertia * yaw_spin_dot
         rate = f.w_band
     return Prediction(t=f.t, stretch=f.stretch, dynamic=f.dynamic, measured=measured,
                       predicted=predicted, drive=drive, rate=rate,
-                      command_sum=ub.sum(axis=1) / ub.shape[1])
+                      command_sum=ub.sum(axis=1) / ub.shape[1], yaw_spin=yaw_spin)

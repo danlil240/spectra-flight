@@ -114,6 +114,7 @@ class MulticopterDynamics:
     speed_moment_cross: np.ndarray = field(
         default_factory=lambda: np.zeros(2, dtype=np.float64)
     )
+    yaw_inertia: float = 0.0
 
     @classmethod
     def from_physical(cls, phys: Physical, voltage_exponent: float = 0.0) -> MulticopterDynamics:
@@ -142,6 +143,7 @@ class MulticopterDynamics:
             mu_z=0.0 if phys.mu_z is None else float(phys.mu_z),
             voltage_exponent=float(voltage_exponent),
             speed_moment_cross=np.array(phys.speed_moment_cross, dtype=np.float64),
+            yaw_inertia=float(phys.yaw_inertia),
         )
 
     @property
@@ -219,7 +221,13 @@ class MulticopterDynamics:
         t_r = self.t_max_n * f_r
         wrench = self.mixer @ t_r
         t_tot = float(wrench[0])
-        tau_rot = wrench[1:4]
+        tau_rot = wrench[1:4].copy()
+        if self.yaw_inertia != 0.0:
+            tau_rot[2] += (
+                float(self.inertia[2])
+                * self.yaw_inertia
+                * float(np.dot(self.rotors_spin, u_mot_dot))
+            )
 
         # Air-relative velocity & PX4 EKF2 blended drag
         v_air = r_bn.T @ (vel_ned - w_ned)
@@ -744,7 +752,12 @@ class VTOLDynamics:
             f_rotors += f_i
 
             # Reaction torque: at chi=0 (e=[0,0,-1]), -si*kappa*T*e = [0,0,+si*kappa*T]
-            tau_q_i = -si * (self.hover.kappa_m * ti) * e_rotor
+            q_inert_i = (
+                float(self.hover.inertia[2]) * self.hover.yaw_inertia * float(u_mot_dot[i])
+                if self.hover.yaw_inertia != 0.0
+                else 0.0
+            )
+            tau_q_i = -si * (self.hover.kappa_m * ti + q_inert_i) * e_rotor
             # Rotor blade-flapping speed moment in disk plane (scales with active rotor speed)
             tau_flap_i = (
                 n_i
@@ -1101,6 +1114,13 @@ class VTOLDynamics:
             dtype=np.float64,
         )
         tau_hover = wrench[1:4] + (1.0 - blend) * (tau_speed_mc - self.hover.damping * omega)
+        if self.hover.yaw_inertia != 0.0:
+            tau_hover = tau_hover.copy()
+            tau_hover[2] += (
+                float(self.hover.inertia[2])
+                * self.hover.yaw_inertia
+                * float(np.dot(self.hover.rotors_spin, u_mot_dot))
+            )
 
         v_norm = math.sqrt(ux * ux + uy * uy + uz * uz)
         v_xy = math.hypot(ux, uy)
@@ -1296,6 +1316,7 @@ def check_matlab_consistency(model: ModelFile, mass_kg: float | None = None) -> 
             ("p.kappa", dyn.kappa_m),
             ("p.tau_m_up", dyn.tau_m_up),
             ("p.tau_m_down", dyn.tau_m_down),
+            ("p.yaw_inertia", dyn.yaw_inertia),
             ("p.u_hover", dyn.hover_esc()),
         ]
         for key, expected in checks:

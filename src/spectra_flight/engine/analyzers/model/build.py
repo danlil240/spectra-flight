@@ -381,6 +381,38 @@ def _coefficients(fit: ModelFit, grades: dict[str, CoefficientGrade], data: Vehi
                     ci if ci_valid else None,
                     f"{desc}; {note_cross}" if note_cross else desc,
                 )
+    if fit.yaw_inertia is not None and math.isfinite(fit.yaw_inertia) and fit.yaw_inertia > 0.0:
+        eff_z_grade = ordered["eff_z"].grade if "eff_z" in ordered else "none"
+        if eff_z_grade in ("A", "B", "C"):
+            ci_yi = fit.yaw_inertia_interval
+            ci_valid = (
+                ci_yi is not None
+                and all(math.isfinite(x) for x in ci_yi)
+                and ci_yi[1] > ci_yi[0]
+            )
+            half = (
+                (ci_yi[1] - ci_yi[0]) / (2.0 * abs(fit.yaw_inertia))
+                if ci_valid
+                else math.inf
+            )
+            yaw_r2 = fit.r2.get("yaw", math.nan)
+            g_yi = "C"
+            if ci_valid and ci_yi[0] > 0.0:
+                if half <= 0.10 and (not math.isfinite(yaw_r2) or yaw_r2 >= 0.8):
+                    g_yi = "A"
+                elif half <= 0.25 and (not math.isfinite(yaw_r2) or yaw_r2 >= 0.6):
+                    g_yi = "B"
+                elif half <= 0.50:
+                    g_yi = "C"
+            # Never grade above eff_z (e.g., caps at C when yaw used OLS without setpoints)
+            rank = {"A": 0, "B": 1, "C": 2}
+            if rank[eff_z_grade] > rank[g_yi]:
+                g_yi = eff_z_grade
+            ordered["yaw_inertia"] = Coefficient(
+                float(fit.yaw_inertia), "rad/s", g_yi, "identified",
+                ci_yi if ci_valid else None,
+                "rotor spin-up inertial yaw reaction (J_r * omega_max / I_zz)",
+            )
     ordered.update(_drag_coefficients(flights))
     return {name: _rounded(c) for name, c in ordered.items()}
 
@@ -982,7 +1014,11 @@ def _maybe_refine_oe(fit: ModelFit, flights: Sequence[_Flight], warnings: list[s
 
     pairs = [(f.samples, f.geometry) for f in flights]
     try:
-        oe = refine_output_error(pairs, fit, config=OutputErrorConfig(use_fit_priors=True))
+        oe = refine_output_error(
+            pairs,
+            fit,
+            config=OutputErrorConfig(use_fit_priors=True, include_yaw_inertia=True),
+        )
     except ValueError as err:
         warnings.append(f"output-error refinement skipped: {err}")
         return fit
