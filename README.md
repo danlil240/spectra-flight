@@ -30,14 +30,16 @@ headlessly via `spectra-flight` for automated regression gates.
     (`Checks`, `Vehicle`, `Model`), HTML report export (**File → Export HTML report**), two-log
     flight comparison (**Tools → Compare two flights**), guided Vehicle & Propulsion editor
     (toolbar **Vehicle** / **File → Edit vehicle file**), pre-flight model assembly (**Tools →
-    Assemble pre-flight model**), physical model identification with optional Level-2 OE
-    refinement, conditional/strict multi-log validation, trim & stability analysis (**Tools →
+    Assemble pre-flight model**), physical model identification with `R²`-guarded Level-2 OE
+    refinement (on by default), conditional/strict multi-log validation, trim & stability analysis (**Tools →
     Trim & stability analysis**), simulator export (**Tools → Export model to simulator**,
     including component-based VTOL MATLAB export), and closed-loop replay planning & comparison
     (**Tools → Replay plan / Compare replay**).
 - **Flight summary & health** *(all PX4 vehicles)*: duration, distance, max speed/altitude/
-  tilt, airspeed & stall margin, battery use across packs, vibration, accelerometer clipping,
-  estimator resets, GPS quality, RC/data-link losses, dropouts, and changed parameters.
+  tilt, airspeed & stall margin, battery use across packs, `esc_status` telemetry dropout and
+  RPM-tracking health checks (`summary.esc_dropouts`, `summary.esc_rpm_tracking`), vibration,
+  accelerometer clipping, estimator resets, GPS quality, RC/data-link losses, dropouts, and
+  changed parameters.
 - **PID & TECS tuning** *(multicopters, fixed-wing & VTOL)*: tracking error across rate,
   attitude, velocity, position, and fixed-wing TECS loops; stick-instrumented closed-loop
   step responses; gyro/motor oscillation peaks; saturation; pre-/post-filter gyro noise
@@ -58,14 +60,17 @@ headlessly via `spectra-flight` for automated regression gates.
   solver with live KPI preview, honest provenance into `model.yaml` & exports, and offline APC
   `.dat` / RCbenchmark-Tyto CSV importers.
 - **Physical vehicle model, stability, validation & export**: assembles pre-flight models from
-  hardware specs (`spectra-flight preflight`); identifies multicopter, fixed-wing (including
-  6-component aero derivatives), and unified VTOL models with 90 % block-bootstrap intervals and
-  optional Level-2 output-error refinement (`--refine-oe`); computes equilibrium trim, linearized
-  `(A, B)` state-space matrices, and eigenmodes (`spectra-flight stability`); scores held-out
-  flights in conditional or strict frozen-parameter mode (`--mode strict`, multi-horizon 1–10 s);
-  exports to **PX4 SIH**, **Gazebo** (with fixed-wing tail stiffness), and **MATLAB / Simulink**
-  (with `p.linear` A/B matrices, component-based VTOL dynamics, and GNU Octave `< 1e-9` CI
-  verification) alongside provenance manifests; and renders standalone offline **HTML reports**.
+  hardware specs (`spectra-flight preflight`); identifies multicopter (including direct `>= 50 Hz`
+  `esc_status` RPM motor ID / $\omega^2$ regressors and gated rotor spin-up `yaw_inertia`),
+  fixed-wing (with Cragg–Donald-gated closed-loop 2SLS IV, gated `servo_lag`, and 6-component
+  aero derivatives), and unified VTOL models with 90 % block-bootstrap intervals and `R²`-guarded
+  Level-2 output-error refinement enabled by default (`--no-refine-oe` to opt out); computes
+  equilibrium trim, linearized `(A, B)` state-space matrices, and eigenmodes (`spectra-flight
+  stability`); scores held-out flights in conditional or strict frozen-parameter mode (`--mode
+  strict`, multi-horizon 1–10 s); exports to **PX4 SIH**, **Gazebo** (with fixed-wing tail
+  stiffness), and **MATLAB / Simulink** (with `p.linear` A/B matrices, component-based VTOL
+  dynamics, and GNU Octave `< 1e-9` CI verification) alongside provenance manifests; and renders
+  standalone offline **HTML reports**.
 
 ---
 
@@ -107,10 +112,10 @@ Inside the app:
   regressions, measure deltas, and changed PX4 parameters, with one-click HTML/JSON export.
 - **Assemble, identify, analyze, validate & export a vehicle model:** **Tools → Assemble
   pre-flight model...** (before first flight), **Tools → Identify vehicle model...** (with
-  optional Level-2 `--refine-oe`), **Tools → Validate model...** (`conditional` or `strict` mode
-  with optional NED wind), **Tools → Trim & stability analysis...** (equilibrium trim, modes,
-  and rank), and **Tools → Export model to simulator...** (PX4 SIH, Gazebo, or MATLAB / Simulink
-  including component-based VTOL dynamics).
+  `R²`-guarded Level-2 OE enabled by default), **Tools → Validate model...** (`conditional` or
+  `strict` mode with optional NED wind), **Tools → Trim & stability analysis...** (equilibrium
+  trim, modes, and rank), and **Tools → Export model to simulator...** (PX4 SIH, Gazebo, or
+  MATLAB / Simulink including component-based VTOL dynamics).
 - **Closed-loop replay:** **Tools → Create replay plan...** and **Tools → Compare real vs
   simulated replay...**.
 
@@ -125,8 +130,8 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html
 # Compare two flights and fail CI on any check regression
 spectra-flight diff baseline.ulg candidate.ulg --fail-on-regression --html diff.html
 
-# Identify (with optional Level-2 OE refinement), check trim/stability, validate strictly, and export
-spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --refine-oe --out quad.model.yaml
+# Identify (Level-2 OE refinement on by default; pass --no-refine-oe to skip), check trim/stability, validate strictly, and export
+spectra-flight model flight.ulg --vehicle quad.yaml --holdout-every 5 --out quad.model.yaml
 spectra-flight stability quad.model.yaml
 spectra-flight validate quad.model.yaml flight.ulg other_flight.ulg --vehicle quad.yaml --mode strict
 spectra-flight export quad.model.yaml --to matlab --out export-quad-matlab/

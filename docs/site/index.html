@@ -724,7 +724,7 @@
         <path d="M8.8 26.4L20.8 9.6L31.2 13.6L22.4 17.6L29.6 28L21.6 23.2L13.6 29.6Z" fill="url(#sfGrad)"/>
       </svg>
       <span>spectra-flight</span>
-      <span class="ver-pill">v0.3.0</span>
+      <span class="ver-pill">v0.3.1</span>
     </a>
 
     <div class="search-wrap">
@@ -915,7 +915,7 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html</code></pre></div>
       </section>
 
       <!-- ── FLIGHT SUMMARY ───────────────────────────────────────────── -->
-      <section class="doc-section" id="summary" data-search="flight summary health duration distance speed altitude tilt battery voltage vibration clipping estimator reset gps rc loss dropouts parameters">
+      <section class="doc-section" id="summary" data-search="flight summary health duration distance speed altitude tilt battery voltage vibration clipping estimator reset gps rc loss dropouts esc_status esc_dropouts esc_rpm_tracking parameters">
         <div class="section-head">
           <div class="section-icon" style="color:var(--emerald-text);background:var(--emerald-bg);border-color:var(--emerald-border);">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
@@ -929,8 +929,8 @@ spectra-flight analyze flight.ulg --checks checks.yaml --html</code></pre></div>
             <p>Vehicle class, firmware, hardware, airframe ID, total &amp; in-air duration, distance flown, max speed (ground &amp; airspeed), max altitude above takeoff, max tilt, and fixed-wing stall margin.</p>
           </div>
           <div class="card accent-top-emerald">
-            <div class="card-title">Power &amp; Avionics Health</div>
-            <p>Multi-pack battery usage &amp; minimum voltage under load, peak IMU vibration metric, accelerometer clipping counts, EKF2 estimator resets, and GPS fix type, satellite count &amp; horizontal accuracy (EPH).</p>
+            <div class="card-title">Power, ESC &amp; Avionics Health</div>
+            <p>Multi-pack battery usage &amp; minimum voltage under load, <code>esc_status</code> telemetry dropout &amp; RPM-tracking health checks (<code>summary.esc_dropouts</code>, <code>summary.esc_rpm_tracking</code>), peak IMU vibration, accelerometer clipping counts, EKF2 estimator resets, and GPS fix quality (EPH).</p>
           </div>
           <div class="card accent-top-cyan">
             <div class="card-title">Links, Logging &amp; Params</div>
@@ -1109,7 +1109,7 @@ checks:
       </section>
 
       <!-- ── VEHICLE MODEL, VALIDATION, EXPORT & REPLAY ───────────────── -->
-      <section class="doc-section" id="model" data-search="vehicle data file form mass override preflight model identification closed-loop instrumental variables refine-oe output error bootstrap trim stability linearization eigenmodes holdout strict validation wind export sih gazebo matlab simulink octave component vtol manifest replay plan compare airspeed advance_curve">
+      <section class="doc-section" id="model" data-search="vehicle data file form mass override preflight model identification closed-loop instrumental variables 2sls esc_status esc_rpm yaw_inertia servo_lag refine-oe no-refine-oe output error bootstrap trim stability linearization eigenmodes holdout strict validation wind export sih gazebo matlab simulink octave component vtol manifest replay plan compare airspeed advance_curve">
         <div class="section-head">
           <div class="section-icon">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
@@ -1131,7 +1131,7 @@ checks:
           </div>
           <div class="card">
             <div class="card-title">3. Identify Vehicle Model &amp; Level-2 OE</div>
-            <p><strong>Tools → Identify vehicle model...</strong> fits multicopter, fixed-wing (including 6-component lateral/longitudinal derivatives), or unified VTOL models across logs with closed-loop IV estimation, asymmetric motor lag, cross-coupling, observability checks, 90% block-bootstrap intervals, optional multiple-shooting Level-2 refinement (<code>--refine-oe</code>), and explicit <code>not_determined</code> reporting.</p>
+            <p><strong>Tools → Identify vehicle model...</strong> fits multicopter, fixed-wing (with Cragg–Donald-gated closed-loop 2SLS IV, gated <code>servo_lag</code>, and 6-component aero derivatives), or unified VTOL models across logs—with direct <code>&ge;50 Hz</code> <code>esc_status</code> RPM motor ID &amp; <code>&omega;&sup2;</code> regressors, asymmetric motor lag, cross-coupling, gated rotor spin-up <code>yaw_inertia</code>, observability checks, 90% block-bootstrap intervals, and <code>R&sup2;</code>-guarded Level-2 output-error refinement enabled by default (<code>--no-refine-oe</code> to opt out).</p>
           </div>
           <div class="card">
             <div class="card-title">4. Trim, Linearization &amp; Stability</div>
@@ -1196,7 +1196,7 @@ checks:
               <tr><td><code>spectra-flight crash LOG [--model M]</code></td><td>Focused crash onset backtracking, ranked suspects, and per-rotor counterfactuals</td></tr>
               <tr><td><code>spectra-flight measures [LOG]</code></td><td>List all catalogue check measures (and measured values when a log is given)</td></tr>
               <tr><td><code>spectra-flight preflight VEHICLE.yaml --out M.model.yaml [--mass-kg KG]</code></td><td>Assemble a pre-flight vehicle model from hardware specs &amp; catalog before first flight</td></tr>
-              <tr><td><code>spectra-flight model LOG... --vehicle V [--refine-oe] --out M.model.yaml</code></td><td>Identify a physical multicopter, fixed-wing, or VTOL model (optional Level-2 OE refinement)</td></tr>
+              <tr><td><code>spectra-flight model LOG... --vehicle V [--no-refine-oe] --out M.model.yaml</code></td><td>Identify a physical multicopter, fixed-wing, or VTOL model (<code>R&sup2;</code>-guarded Level-2 OE on by default)</td></tr>
               <tr><td><code>spectra-flight validate MODEL LOG... [--mode conditional|strict] [--wind N,E]</code></td><td>Score a model file on held-out spans or unseen flights (with multi-horizon errors)</td></tr>
               <tr><td><code>spectra-flight stability MODEL [--airspeed V] [--wind N,E[,D]] [--out F.json]</code></td><td>Solve equilibrium trim, linearized <code>(A, B)</code> matrices, controllability rank &amp; eigenmodes</td></tr>
               <tr><td><code>spectra-flight export MODEL --to sih|gazebo|matlab [--vtol-model blended|component] --out DIR</code></td><td>Export a model with provenance manifest (and GNU Octave-verified MATLAB dynamics)</td></tr>

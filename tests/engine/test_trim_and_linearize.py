@@ -446,3 +446,32 @@ def test_stability_cli_multicopter_and_fixed_wing(tmp_path, capsys):
     kinds = {m["kind"] for m in fw_payload["modes"]}
     assert "short_period" in kinds
     assert "dutch_roll" in kinds
+
+
+@pytest.mark.parametrize("vehicle", ("fixed_wing", "multicopter", "vtol"))
+def test_core_matrices_keep_the_control_paths_through_actuator_states(vehicle):
+    """With servo or motor states the inputs reach the body only through those states. The core
+    matrices reduce them to their steady-state gain, so they match the lag-free vehicle."""
+    if vehicle == "fixed_wing":
+        lag_free, airspeed = _fw_aircraft(lateral=True), 18.0
+        lagged = replace(lag_free, tau_servo=0.05)
+    elif vehicle == "multicopter":
+        lagged, airspeed = _mc_realistic(), 0.0
+        lag_free = replace(lagged, tau_m_up=0.0, tau_m_down=0.0)
+    else:
+        base, airspeed = _vtol("standard"), 0.0
+        lagged = replace(base, cruise=replace(base.cruise, tau_servo=0.05))
+        lag_free = replace(base, hover=replace(base.hover, tau_m_up=0.0, tau_m_down=0.0))
+
+    def core(dyn):
+        trim = solve_trim(dyn, airspeed=airspeed)
+        lin = linearize_reduced(dyn, trim.x, trim.u)
+        return lin.A_core, lin.B_core
+
+    a_lag, b_lag = core(lagged)
+    a_free, b_free = core(lag_free)
+    assert a_lag.shape == (9, 9)
+    assert np.linalg.norm(b_free) > 1.0
+    assert np.allclose(a_lag, a_free, atol=1e-4)
+    assert np.allclose(b_lag, b_free, atol=1e-4 * np.linalg.norm(b_free))
+    assert check_controllability(a_lag, b_lag).is_controllable

@@ -194,6 +194,10 @@ def _trim_residual_state(
     x[10:13] = omega
     if n_rotors > 0:
         x[13 : 13 + n_rotors] = np.clip(u[:n_rotors], 0.0, 1.0)
+    if isinstance(dyn, FixedWingDynamics) and dyn.has_servo_states:
+        x[13:16] = np.clip(u[0:3], -1.0, 1.0)
+    elif isinstance(dyn, VTOLDynamics) and dyn.has_servo_states:
+        x[13 + n_rotors : 16 + n_rotors] = np.clip(u[n_rotors : n_rotors + 3], -1.0, 1.0)
 
     _, accel_body, omega_dot = dyn.derivatives(
         x, u, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
@@ -680,7 +684,12 @@ def solve_trim(
 
 @dataclass(frozen=True)
 class LinearizedSystem:
-    """Reduced state-space model ``dx_dot = A dx + B du`` without quaternion norm artifacts."""
+    """Reduced state-space model ``dx_dot = A dx + B du`` without quaternion norm artifacts.
+
+    ``A_core`` / ``B_core`` hold the 9 body states ``[v_b, dtheta, omega]`` with the actuator
+    states (motor and servo lags) reduced to their steady-state gain, so the inputs keep their
+    path to the body. ``A`` / ``A_body`` keep the lags as states.
+    """
 
     A: np.ndarray
     B: np.ndarray
@@ -705,17 +714,36 @@ class LinearizedSystem:
 
 def _reduced_names(dyn: VehicleDynamics) -> tuple[tuple[str, ...], tuple[str, ...]]:
     base_states = ["pN", "pE", "pD", "u_b", "v_b", "w_b", "dphi", "dtheta", "dpsi", "p", "q", "r"]
-    n_r = max(0, dyn.state_dim - 13)
-    mot_states = [f"u_mot_{i}" for i in range(n_r)]
     if isinstance(dyn, MulticopterDynamics):
-        inputs = [f"u_mc_{i}" for i in range(n_r)]
+        extra_states = [f"u_mot_{i}" for i in range(dyn.n_rotors)]
+        inputs = [f"u_mc_{i}" for i in range(dyn.n_rotors)]
     elif isinstance(dyn, FixedWingDynamics):
+        extra_states = ["delta_a", "delta_e", "delta_r"] if dyn.has_servo_states else []
         inputs = ["da", "de", "dr", "thr"]
     elif isinstance(dyn, VTOLDynamics):
+        n_r = dyn.hover.n_rotors
+        extra_states = [f"u_mot_{i}" for i in range(n_r)] + (
+            ["delta_a", "delta_e", "delta_r"] if dyn.has_servo_states else []
+        )
         inputs = [f"u_mc_{i}" for i in range(n_r)] + ["da", "de", "dr", "thr_p", "tilt"]
     else:
+        n_extra = max(0, dyn.state_dim - 13)
+        extra_states = [f"u_mot_{i}" for i in range(n_extra)]
         inputs = [f"u_{i}" for i in range(dyn.input_dim)]
-    return tuple(base_states + mot_states), tuple(inputs)
+    return tuple(base_states + extra_states), tuple(inputs)
+
+
+def _core_matrices(a_mat: np.ndarray, b_mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Body core ``(A, B)`` with the actuator states at steady state (``x_act_dot = 0``)."""
+    core, act = slice(3, 12), slice(12, None)
+    a_core, b_core = a_mat[core, core], b_mat[core, :]
+    if a_mat.shape[0] > 12:
+        # An actuator without lag has an all-zero row and column here; pinv leaves it out, and
+        # its input already acts on the body directly.
+        gain = a_mat[core, act] @ np.linalg.pinv(a_mat[act, act])
+        a_core = a_core - gain @ a_mat[act, core]
+        b_core = b_core - gain @ b_mat[act, :]
+    return a_core, b_core
 
 
 def linearize_reduced(
@@ -795,13 +823,14 @@ def linearize_reduced(
         b_mat[:, j] = (fp - fm) / (2.0 * h)
 
     s_names, u_names = _reduced_names(dyn)
+    a_core, b_core = _core_matrices(a_mat, b_mat)
     return LinearizedSystem(
         A=a_mat,
         B=b_mat,
         A_body=a_mat[3:, 3:],
         B_body=b_mat[3:, :],
-        A_core=a_mat[3:12, 3:12],
-        B_core=b_mat[3:12, :],
+        A_core=a_core,
+        B_core=b_core,
         state_names=s_names,
         input_names=u_names,
         x_trim=x0.copy(),

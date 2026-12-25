@@ -1,8 +1,8 @@
 {
   "format": "spectra-flight-benchmark",
   "version": 1,
-  "engine_version": "0.3.0",
-  "created": "2026-12-21T18:18:50Z",
+  "engine_version": "0.3.1",
+  "created": "2026-12-25T11:34:41Z",
   "git_commit": "unknown",
   "suites": [
     "synthetic",
@@ -19,7 +19,7 @@
     "thrust_bias_pct": -0.010594127872824243,
     "motor_lag_error_ms": -0.009449376100451046,
     "damping_bias_pct": -0.685367089877345,
-    "ci_coverage_pct": 85.71428571428571
+    "ci_coverage_pct": 80.35714285714286
   },
   "cases": [
     {
@@ -62,7 +62,7 @@
       "metrics": {
         "damping_bias_pct": -0.685367089877345,
         "motor_lag_error_ms": -0.09792226557972517,
-        "ci_coverage_pct": 85.71428571428571,
+        "ci_coverage_pct": 80.35714285714286,
         "n_seeds": 8.0
       },
       "notes": []
@@ -92,14 +92,14 @@
       "name": "sitl:sih_stock",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 14.610471400130582,
-        "pitch_error_strict_pct": 8.28203746551238,
-        "yaw_error_strict_pct": 5.197827106996825,
-        "thrust_bias_strict_pct": 1.853002356053249,
-        "roll_error_conditional_pct": 14.62348820466764,
-        "pitch_error_conditional_pct": 8.283409591414896,
-        "yaw_error_conditional_pct": 5.196566028833676,
-        "thrust_bias_conditional_pct": 1.8176269256234687,
+        "roll_error_strict_pct": 14.42363427565729,
+        "pitch_error_strict_pct": 8.21007156688171,
+        "yaw_error_strict_pct": 5.195112333885745,
+        "thrust_bias_strict_pct": 1.8530072531695583,
+        "roll_error_conditional_pct": 14.437134747677838,
+        "pitch_error_conditional_pct": 8.211863572476181,
+        "yaw_error_conditional_pct": 5.193845479776931,
+        "thrust_bias_conditional_pct": 1.8176318227397787,
         "lag_total_ms": 50.1447
       },
       "notes": [
@@ -111,15 +111,15 @@
       "name": "sitl:gazebo_x500",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 20.459825950207282,
-        "pitch_error_strict_pct": 18.518339569722553,
-        "yaw_error_strict_pct": 3.237471164754558,
-        "thrust_bias_strict_pct": 0.011682848634312992,
-        "roll_error_conditional_pct": 19.7970798372868,
-        "pitch_error_conditional_pct": 17.39315753875718,
-        "yaw_error_conditional_pct": 2.802577335191009,
-        "thrust_bias_conditional_pct": 0.011682844210310536,
-        "lag_total_ms": 24.494
+        "roll_error_strict_pct": 20.45994687362892,
+        "pitch_error_strict_pct": 18.518655583394256,
+        "yaw_error_strict_pct": 3.237453596055595,
+        "thrust_bias_strict_pct": 0.011721020029450505,
+        "roll_error_conditional_pct": 19.79713978204602,
+        "pitch_error_conditional_pct": 17.393347475599498,
+        "yaw_error_conditional_pct": 2.802542488807351,
+        "thrust_bias_conditional_pct": 0.011721015479204216,
+        "lag_total_ms": 24.4939
       },
       "notes": [
         "train=flight.ulg",
@@ -147,8 +147,8 @@
       "name": "sitl:fw_sih",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 16.22826156565159,
-        "pitch_error_strict_pct": 93.949681717424,
+        "roll_error_strict_pct": 11.182400387133928,
+        "pitch_error_strict_pct": 60.3014080452854,
         "yaw_error_strict_pct": null,
         "roll_error_conditional_pct": 11.167746581557175,
         "pitch_error_conditional_pct": 59.893159940937956,
@@ -163,14 +163,14 @@
       "name": "sitl:vtol_sih",
       "suite": "sitl",
       "metrics": {
-        "roll_error_strict_pct": 64.67671647461373,
-        "pitch_error_strict_pct": 166.4645479604504,
+        "roll_error_strict_pct": 15.505319057218452,
+        "pitch_error_strict_pct": 50.732747550660505,
         "yaw_error_strict_pct": null,
-        "thrust_bias_strict_pct": -29.622841747127403,
-        "roll_error_conditional_pct": 15.110934668017,
+        "thrust_bias_strict_pct": -8.09197099255972,
+        "roll_error_conditional_pct": 15.049004845670822,
         "pitch_error_conditional_pct": 50.6322327207326,
         "yaw_error_conditional_pct": null,
-        "thrust_bias_conditional_pct": -29.622841747127403
+        "thrust_bias_conditional_pct": -8.09197099255972
       },
       "notes": [
         "train=sih-vtol-train.ulg",
@@ -181,8 +181,8 @@
       "name": "real:eschmann_all4",
       "suite": "real",
       "metrics": {
-        "lag_total_ms": 42.7012,
-        "tau_m_ms": 19.6203
+        "lag_total_ms": 43.2885,
+        "tau_m_ms": 20.2072
       },
       "notes": [
         "logs=4"
@@ -192,14 +192,14 @@
       "name": "real:eschmann_holdout_65",
       "suite": "real",
       "metrics": {
-        "roll_error_strict_pct": 70.45872763206228,
-        "pitch_error_strict_pct": 53.410322478909855,
-        "yaw_error_strict_pct": 92.93270268472536,
-        "thrust_bias_strict_pct": 1.4303617744929398,
-        "roll_error_conditional_pct": 55.77769791136441,
-        "pitch_error_conditional_pct": 45.003571468230945,
-        "yaw_error_conditional_pct": 90.48041083123601,
-        "thrust_bias_conditional_pct": 1.4303617744929398
+        "roll_error_strict_pct": 83.09808164955365,
+        "pitch_error_strict_pct": 61.12974010994201,
+        "yaw_error_strict_pct": 92.83891360896777,
+        "thrust_bias_strict_pct": 1.4148172151011933,
+        "roll_error_conditional_pct": 57.041643009848165,
+        "pitch_error_conditional_pct": 42.24968345592786,
+        "yaw_error_conditional_pct": 90.38791457158769,
+        "thrust_bias_conditional_pct": 1.4148172151011933
       },
       "notes": [
         "test=log_65_2024-1-8-16-40-52.ulg"

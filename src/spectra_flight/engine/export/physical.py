@@ -46,6 +46,9 @@ class Physical:
     speed_moment_cross: tuple[float, float] = (0.0, 0.0)
     # Optional rotor spin-up inertial yaw reaction k_spin = J_r * omega_max / I_zz [rad/s]
     yaw_inertia: float = 0.0
+    # Optional split pure transport delay tau_d (s) and pure motor lag tau_m (s)
+    tau_d_s: float = 0.0
+    tau_m_s: float | None = None
 
 
 def worst_grade(grades: list[str]) -> str:
@@ -186,12 +189,32 @@ def physical(model: ModelFile, mass_kg: float | None = None
 
     lag = float(req["lag_total"].value)
     exported.append(Exported("lag", lag, "s", "lag_total", grade_of("lag_total")))
+    tau_d_raw = det("tau_d")
+    tau_m_raw = det("tau_m")
+    tau_d_s = float(tau_d_raw) if tau_d_raw is not None and _positive(tau_d_raw) else 0.0
+    tau_m_s: float | None = None
+    if tau_d_s > 0.0:
+        used.append("tau_d")
+        exported.append(Exported("tau_d", tau_d_s, "s", "tau_d", grade_of("tau_d")))
+        if tau_m_raw is not None and math.isfinite(tau_m_raw) and tau_m_raw >= 0.0:
+            tau_m_s = float(tau_m_raw)
+            used.append("tau_m")
+            exported.append(Exported("tau_m", tau_m_s, "s", "tau_m", grade_of("tau_m")))
+        else:
+            tau_m_s = max(0.0, lag - tau_d_s)
     tau_up_v, tau_dn_v = det("tau_m_up"), det("tau_m_down")
     lag_up = float(tau_up_v) if tau_up_v is not None and _positive(tau_up_v) else None
     lag_down = float(tau_dn_v) if tau_dn_v is not None and _positive(tau_dn_v) else None
     if lag_up is not None and lag_down is not None:
         exported.append(Exported("lag_up", lag_up, "s", "tau_m_up", grade_of("tau_m_up")))
         exported.append(Exported("lag_down", lag_down, "s", "tau_m_down", grade_of("tau_m_down")))
+        if tau_d_s <= 0.0:
+            implied_td = lag - 0.5 * (lag_up + lag_down)
+            if implied_td > 1e-4:
+                tau_d_s = implied_td
+                exported.append(Exported("tau_d", tau_d_s, "s",
+                                         "lag_total, tau_m_up, tau_m_down",
+                                         grade_of("lag_total", "tau_m_up", "tau_m_down")))
 
     # rotational damping d_i * I_i: 0 where d_i is not determined
     damping: list[float] = []
@@ -303,7 +326,8 @@ def physical(model: ModelFile, mass_kg: float | None = None
     phys = Physical(m, t_max, rotors, (inertia[0], inertia[1], inertia[2]), kappa, lag,
                     (damping[0], damping[1], damping[2]), drag["mcoef"], drag["mu_z"],
                     (drag["bcoef_x"], drag["bcoef_y"]), a_value, flown, (moment[0], moment[1]),
-                    lag_up, lag_down, (moment_cross[0], moment_cross[1]), yaw_inertia)
+                    lag_up, lag_down, (moment_cross[0], moment_cross[1]), yaw_inertia,
+                    tau_d_s, tau_m_s)
     return phys, exported, notes
 
 

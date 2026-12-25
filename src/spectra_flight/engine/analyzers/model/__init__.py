@@ -50,6 +50,7 @@ from ...vehicle_file import VehicleData
 from ..base import AnalysisContext, Analyzer, AnalyzerOutput, MeasureInfo, NotApplicable
 from .fit import FIT_RATE_HZ, KEYS, ModelFit, fit_model
 from .grade import (
+    INERTIA_CURVE_HELD_REASON,
     LAG_SPLIT_REASON,
     NEGATIVE_EFFECTIVENESS,
     CoefficientGrade,
@@ -380,7 +381,7 @@ def identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass:
                        geometry, kappa: float | None) -> dict[str, tuple[float | None, str]]:
     """grade.inertia, kept only where the thrust per kg and the axis's effectiveness are
     graded A, B or C; an identified one carries the effectiveness's caveat (fit.notes), as it
-    follows from it."""
+    follows from it, and says so when the thrust curve it rests on is assumed."""
     out = inertia(fit, mass, geometry, kappa)
     for axis in "xyz":
         value, why = out[axis * 2]
@@ -390,8 +391,10 @@ def identified_inertia(fit: ModelFit, grades: dict[str, CoefficientGrade], mass:
             out[axis * 2] = (None, "thrust per kg is not determined")
         elif not _ok(grades[f"eff_{axis}"]):
             out[axis * 2] = (None, f"eff_{axis} is not determined")
-        elif fit.notes.get(f"eff_{axis}"):
-            out[axis * 2] = (value, f"{why}; {fit.notes[f'eff_{axis}']}")
+        else:
+            caveats = [fit.notes.get(f"eff_{axis}"),
+                       INERTIA_CURVE_HELD_REASON if "a" in fit.held else None]
+            out[axis * 2] = (value, "; ".join([why, *(c for c in caveats if c)]))
     return out
 
 
@@ -496,8 +499,11 @@ def _inertia_check(identified: dict, measured: dict, window) -> Finding | None:
     detail = ("The inertia that follows from the control effectiveness against the vehicle "
               "file's inertia_kg_m2: " + "; ".join(parts) + ".")
     if warn:
-        detail += (f" Over {INERTIA_WARN_PCT:g} % apart: the effectiveness, the rotor positions, "
-                   "torque_to_thrust_m, the mass or the measured inertia is off.")
+        curve = any(INERTIA_CURVE_HELD_REASON in identified[ii][1] for ii in measured)
+        detail += (f" Over {INERTIA_WARN_PCT:g} % apart: "
+                   f"{'the assumed thrust curve (a is held, not fitted), ' if curve else ''}"
+                   "the effectiveness, the rotor positions, torque_to_thrust_m, the mass or the "
+                   "measured inertia is off.")
     return Finding("model.inertia_check", "model", "warning" if warn else "info",
                    "Inertia cross-check", detail, worst, "%", None, None, window, [])
 
@@ -584,10 +590,21 @@ def coefficient_block(data: VehicleData | None, fit: ModelFit,
     flights fitted), `identified` and `measured` the inertia (identified_inertia,
     measured_inertia)."""
     block: dict[str, dict] = {}
+    keep_unsplit_lag = (
+        not fit.lag_split
+        and _ok(grades["lag_total"])
+        and math.isfinite(fit.values.get("tau_d", math.nan))
+        and math.isfinite(fit.values.get("tau_m", math.nan))
+        and fit.values["tau_d"] >= 0.0
+        and fit.values["tau_m"] > 0.002
+    )
     for key in KEYS:
         g, why = grades[key], _reason(fit, grades, key)
         if key in fit.held:
             block[key] = _entry(fit.values[key], None, "none", "held", UNITS[key], why)
+        elif key in ("tau_d", "tau_m") and keep_unsplit_lag:
+            kept_note = f"kept alongside lag_total: {why}" if why else "kept alongside lag_total"
+            block[key] = _entry(fit.values[key], None, "none", "held", UNITS[key], kept_note)
         elif not _ok(g) or not math.isfinite(fit.values[key]):
             block[key] = _entry(None, None, "none", "not_determined", UNITS[key], why)
         else:

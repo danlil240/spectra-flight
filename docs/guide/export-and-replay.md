@@ -85,7 +85,8 @@ mixed with a nominal mass.
   instead of using fixed placeholder slopes, recording the exact mapping in `MANIFEST.md`.
 - *Dropped (multicopter):* rotational damping (no term in `MulticopterMotorModel`), speed-squared
   drag and body-z drag (`rotorDragCoefficient` represents `mcoef` across the rotor plane only),
-  separate spin-up/spin-down times, transport delay as a delay, voltage effect, speed stability
+  separate spin-up/spin-down times when the model has one lag, transport delay as a delay (it is
+  added to `timeConstantUp` and `timeConstantDown`), voltage effect, speed stability
   (no coefficient for it in the motor model), and thrust curve beyond `THR_MDL_FAC` (Gazebo idle
   speed taken as `0`). Assumes `maxRotVelocity` 1000 rad/s.
 
@@ -109,9 +110,19 @@ mixed with a nominal mass.
 - **GNU Octave verification:** every exported MATLAB dynamics script and `p.linear` Jacobian is
   cross-checked against Python `dynamics.py` in CI (`pytest -m octave`) to `< 1e-9` absolute
   agreement.
-- *Dropped:* pure transport delay folded into first-order `lag_s`, battery discharge/voltage
-  sag dynamics (exponent `c` is exported in `p`), and fixed-wing post-stall nonlinearity in
-  linear-aero fixed-wing mode.
+- **Transport delay and servo lag:** when the model holds a delay `tau_d`, the export writes
+  `p.tau_d`, the dynamics keep the pure motor lag, and `build_<name>_simulink.m` wires a
+  Transport Delay block on the motor commands (for VTOL `p.hover.tau_d`, on the lift rotors only;
+  surface, pusher and tilt commands are not delayed). A direct `ode45` call to `<name>_dynamics.m`
+  expects an input that is already delayed by `p.tau_d`. `p.linear.A` and `p.linear.B` hold the
+  motor lag without the delay, so add `tau_d` as an input delay in loop analysis. A model with
+  asymmetric lag and no split in the file takes `tau_d = lag_total - (tau_m_up + tau_m_down) / 2`.
+  When a fixed-wing or VTOL cruise model holds `servo_lag > 0`, the dynamics add three
+  first-order surface states (`p.servo_lag_s`, 16 states for fixed-wing), and the linear model
+  includes them.
+- *Dropped:* battery discharge/voltage sag dynamics (exponent `c` is exported in `p`), servo
+  rate limits and deadband, and fixed-wing post-stall nonlinearity in linear-aero fixed-wing
+  mode. Without a `tau_d` in the model, the whole `lag_total` is one first-order `lag_s`.
 
 ### Example SIH export output
 

@@ -29,6 +29,12 @@ LAG_SPLIT_REASON = "the flight fixes the total, not the split; sharp doublets wo
 THRUST_CURVE_HELD_REASON = (
     "the thrust curve a is held (not fitted); thrust_per_kg depends on the assumed curve"
 )
+# (thrust_per_kg and eff_* are slopes of the curve at different commands, so its error does not
+# cancel in their ratio: 25 % low on the Crazyflie 2.0 with a at 0 for the bench's 0.56)
+INERTIA_CURVE_HELD_REASON = (
+    "the thrust curve a is held (not fitted): the inertia depends on the assumed curve and can "
+    "be 25 % or more off when that is wrong; fly vertical steps to fit it"
+)
 NO_INTERVALS = "no intervals (bootstrap off)"
 NEGATIVE_DAMPING = "negative damping is not physical"
 NEGATIVE_DRAG = "a negative body z drag is not physical"

@@ -70,6 +70,7 @@ class FWPhysical:
     cn_beta: float = 0.0
     cn_p: float = 0.0
     cn_da: float = 0.0
+    servo_lag_s: float = 0.0
 
 
 def _positive(value: float) -> bool:
@@ -328,6 +329,15 @@ def fw_physical(
     cn_p_val = _opt_rot("cn_p", "yaw_roll_rate", inertia[2], span, "1/rad", is_rate=True)
     cn_da_val = _opt_rot("cn_da", "yaw_aileron", inertia[2], span, "")
 
+    servo_lag_val = 0.0
+    if "servo_lag" in co:
+        sl_v = det("servo_lag")
+        if sl_v is not None and _positive(sl_v) and co["servo_lag"].grade != "none":
+            servo_lag_val = float(sl_v)
+            used.append("servo_lag")
+            exported.append(Exported("servo_lag", servo_lag_val, "s", "servo_lag",
+                                     grade_of("servo_lag")))
+
     # Flag any grade-C coefficients that went into the export
     grade_c = [k for k in dict.fromkeys(used) if k in co and co[k].grade == "C"]
     if grade_c:
@@ -350,6 +360,7 @@ def fw_physical(
             cy_beta=cy_beta_val, cy_p=cy_p_val, cy_r=cy_r_val, cy_dr=cy_dr_val,
             cl_beta=cl_beta_val, cl_r=cl_r_val, cl_dr=cl_dr_val,
             cn_beta=cn_beta_val, cn_p=cn_p_val, cn_da=cn_da_val,
+            servo_lag_s=servo_lag_val,
         ),
         exported,
         notes,

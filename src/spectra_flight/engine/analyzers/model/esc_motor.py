@@ -302,6 +302,84 @@ def _solve_curve(
     return coef, ssr, ub_list
 
 
+def _solve_nnls_2x2_batch(
+    s11: np.ndarray,
+    s12: np.ndarray,
+    s22: np.ndarray,
+    s1y: np.ndarray,
+    s2y: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Closed-form non-negative least squares for ``c1 * u + c2 * u^2 ≈ y`` (``c1, c2 >= 0``)."""
+    det = s11 * s22 - s12 * s12
+    safe_det = np.where(np.abs(det) > 1e-18, det, 1.0)
+    c1_u = np.where(np.abs(det) > 1e-18, (s22 * s1y - s12 * s2y) / safe_det, -1.0)
+    c2_u = np.where(np.abs(det) > 1e-18, (s11 * s2y - s12 * s1y) / safe_det, -1.0)
+    valid_u = (c1_u >= 0.0) & (c2_u >= 0.0) & np.isfinite(c1_u) & np.isfinite(c2_u)
+
+    # Boundary candidates: (c1, 0) and (0, c2)
+    c1_b1 = np.where(s11 > 1e-18, np.maximum(s1y / np.where(s11 > 1e-18, s11, 1.0), 0.0), 0.0)
+    c2_b2 = np.where(s22 > 1e-18, np.maximum(s2y / np.where(s22 > 1e-18, s22, 1.0), 0.0), 0.0)
+
+    # Objective delta (c^T A c - 2 c^T b) for each boundary candidate
+    q_b1 = s11 * c1_b1 * c1_b1 - 2.0 * s1y * c1_b1
+    q_b2 = s22 * c2_b2 * c2_b2 - 2.0 * s2y * c2_b2
+    pick_b1 = q_b1 <= q_b2
+    c1_b = np.where(pick_b1, c1_b1, 0.0)
+    c2_b = np.where(pick_b1, 0.0, c2_b2)
+
+    return np.where(valid_u, c1_u, c1_b), np.where(valid_u, c2_u, c2_b)
+
+
+def _solve_thrust_curve_omega2(
+    flights: Sequence[_EscFlight],
+    ub_list: Sequence[np.ndarray],
+    gamma_v: float,
+) -> tuple[float, float, float]:
+    """Fit ``(omega / s_v)^2 ≈ c1 * ub + c2 * ub^2`` with ``c1, c2 >= 0``.
+
+    Returns ``(omega_max_rad_s, a_rpm, ssr_in_omega_units)`` where
+    ``omega_max = sqrt(c1 + c2)`` and ``a_rpm = c2 / (c1 + c2) in [0, 1]``.
+    Matches the normalized thrust regressor ``(omega / omega_max)^2`` directly to the
+    command curve ``(1 - a) u + a u^2`` without concave-parabola extrapolation bias at ``u = 1``.
+    """
+    s11 = s12 = s22 = s1y = s2y = 0.0
+    for f, ub in zip(flights, ub_list, strict=True):
+        sv = (
+            np.exp(gamma_v * f.log_v)[:, None]
+            if (f.log_v is not None and gamma_v != 0.0)
+            else 1.0
+        )
+        om2 = (f.omega / sv) ** 2
+        u1 = ub.ravel()
+        u2 = u1 * u1
+        y = om2.ravel()
+        s11 += float(np.dot(u1, u1))
+        s12 += float(np.dot(u1, u2))
+        s22 += float(np.dot(u2, u2))
+        s1y += float(np.dot(u1, y))
+        s2y += float(np.dot(u2, y))
+    c1_arr, c2_arr = _solve_nnls_2x2_batch(
+        np.array([s11]), np.array([s12]), np.array([s22]), np.array([s1y]), np.array([s2y])
+    )
+    c1, c2 = float(c1_arr[0]), float(c2_arr[0])
+    c_sum = c1 + c2
+    if not math.isfinite(c_sum) or c_sum <= 1e-12:
+        return 0.0, 0.0, math.inf
+    om_max = math.sqrt(c_sum)
+    a_val = float(np.clip(c2 / c_sum, 0.0, 1.0))
+    ssr_om = 0.0
+    for f, ub in zip(flights, ub_list, strict=True):
+        sv = (
+            np.exp(gamma_v * f.log_v)[:, None]
+            if (f.log_v is not None and gamma_v != 0.0)
+            else 1.0
+        )
+        om_pred = sv * np.sqrt(np.maximum(c1 * ub + c2 * ub * ub, 0.0))
+        res = f.omega - om_pred
+        ssr_om += float(np.sum(res * res))
+    return om_max, a_val, ssr_om
+
+
 def _block_stats_at(
     flights: Sequence[_EscFlight],
     tau_d: float,
@@ -310,12 +388,15 @@ def _block_stats_at(
     gamma_v: float,
     degree: int,
     n_blocks: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Per-block sufficient statistics ``(X^T X, X^T y, y^T y)`` summed over all rotors."""
+    *,
+    need_omega2: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Per-block sufficient statistics ``(X^T X, X^T y, y^T y[, omega2_stats])`` over rotors."""
     m = degree + 1
     b_xtx = np.zeros((n_blocks, m, m), dtype=np.float64)
     b_xty = np.zeros((n_blocks, m), dtype=np.float64)
     b_yy = np.zeros(n_blocks, dtype=np.float64)
+    b_om2 = np.zeros((n_blocks, 5), dtype=np.float64) if need_omega2 else None
     for f in flights:
         ub = _eval_ub(f, tau_d, tau_up, tau_down)
         sv = (
@@ -368,7 +449,15 @@ def _block_stats_at(
             b_xtx[ids, 1, 2] = b_xtx[ids, 2, 1] = r_u3
             b_xtx[ids, 2, 2] = r_u4
             b_xty[ids, 2] = np.add.reduceat(sy2, st)
-    return b_xtx, b_xty, b_yy
+        if b_om2 is not None:
+            om2 = (f.omega / sv) ** 2 if sv is not None else (f.omega * f.omega)
+            ub2 = ub * ub
+            b_om2[ids, 0] = np.add.reduceat(ub2.sum(axis=1), st)
+            b_om2[ids, 1] = np.add.reduceat((ub2 * ub).sum(axis=1), st)
+            b_om2[ids, 2] = np.add.reduceat((ub2 * ub2).sum(axis=1), st)
+            b_om2[ids, 3] = np.add.reduceat((ub * om2).sum(axis=1), st)
+            b_om2[ids, 4] = np.add.reduceat((ub2 * om2).sum(axis=1), st)
+    return b_xtx, b_xty, b_yy, b_om2
 
 
 def _quad_monotone_ok(coef: np.ndarray) -> bool:
@@ -423,6 +512,9 @@ def _bootstrap_esc(
     u_hi: float,
     bootstrap: int,
     seed: int,
+    use_omega2_curve: bool = False,
+    om_max_pt: float | None = None,
+    a_rpm_pt: float | None = None,
 ) -> tuple[dict[str, tuple[float, float]], dict[str, np.ndarray]]:
     """Fast local quadratic-stencil block bootstrap for direct RPM motor parameters."""
     from .fit import _basis, _quadratic_minimum, _solve_m
@@ -492,8 +584,9 @@ def _bootstrap_esc(
             tu_p = float(pt[1])
             tdn_p = float(pt[2]) if asymmetric else None
             gv_p = float(pt[-1]) if fit_voltage else gamma_v
-            b_xtx, b_xty, b_yy = _block_stats_at(
-                flights, td_p, tu_p, tdn_p, gv_p, degree, n_blocks
+            b_xtx, b_xty, b_yy, b_om2 = _block_stats_at(
+                flights, td_p, tu_p, tdn_p, gv_p, degree, n_blocks,
+                need_omega2=use_omega2_curve,
             )
             w_xtx = np.einsum("rb,bij->rij", w, b_xtx)
             w_xty = np.einsum("rb,bi->ri", w, b_xty)
@@ -505,8 +598,17 @@ def _bootstrap_esc(
                 1e-300,
             )
             costs[:, idx_p] = np.log(ssr_r)
-            om_max_grid.append(np.sum(coef_r, axis=1))
-            a_grid.append(np.array([_equivalent_a(c, u_lo, u_hi) for c in coef_r]))
+            if use_omega2_curve and b_om2 is not None:
+                w_om2 = w @ b_om2
+                c1_r, c2_r = _solve_nnls_2x2_batch(
+                    w_om2[:, 0], w_om2[:, 1], w_om2[:, 2], w_om2[:, 3], w_om2[:, 4]
+                )
+                csum_r = np.maximum(c1_r + c2_r, 1e-12)
+                om_max_grid.append(np.sqrt(csum_r))
+                a_grid.append(np.clip(c2_r / csum_r, 0.0, 1.0))
+            else:
+                om_max_grid.append(np.sum(coef_r, axis=1))
+                a_grid.append(np.array([_equivalent_a(c, u_lo, u_hi) for c in coef_r]))
 
         pinv = np.linalg.pinv(_basis(s_coords))
         lo_b = (lower - center) / step
@@ -556,6 +658,10 @@ def _bootstrap_esc(
         "voltage_exp": gamma_v,
         "c": 2.0 * gamma_v,
     }
+    if om_max_pt is not None and math.isfinite(om_max_pt):
+        point_vals["omega_max_rad_s"] = om_max_pt
+    if a_rpm_pt is not None and math.isfinite(a_rpm_pt):
+        point_vals["a_rpm"] = a_rpm_pt
     intervals: dict[str, tuple[float, float]] = {}
     for k, arr in draws.items():
         fin = arr[np.isfinite(arr)]
@@ -806,10 +912,22 @@ def _identify_from_flights(
         per_rms_rpm.append(rms_rpm_j)
         per_err_pct.append(err_pct_j)
 
+    om_max = float(np.sum(coef_opt))
+    a_rpm = _equivalent_a(coef_opt, u_lo, u_hi)
+    use_omega2_curve = False
+    if u_span >= QUAD_MIN_SPAN:
+        om_sq, a_sq, ssr_om_sq = _solve_thrust_curve_omega2(flights, ub_list, gamma_v)
+        concave_quad = degree == 2 and float(coef_opt[2]) < 0.0
+        if om_sq > 0.0 and (concave_quad or ssr_om_sq <= 1.25 * ssr_opt):
+            om_max = om_sq
+            a_rpm = a_sq
+            use_omega2_curve = True
+
     n_blocks = int(flights[-1].block_ids[-1]) + 1
     intervals, draws = _bootstrap_esc(
         flights, n_blocks, td_opt, tu_opt, tdn_opt, asymmetric, gamma_v, fit_voltage, degree,
         u_lo, u_hi, bootstrap, seed,
+        use_omega2_curve=use_omega2_curve, om_max_pt=om_max, a_rpm_pt=a_rpm,
     )
     tau_m_eff = 0.5 * (tu_opt + tdn_opt) if asymmetric else tu_opt
     lag_split = False
@@ -820,8 +938,6 @@ def _identify_from_flights(
 
     r2_all = 1.0 - ssr_opt / sst
     rms_rad_s = math.sqrt(ssr_opt / max(om_all.size, 1))
-    om_max = float(np.sum(coef_opt))
-    a_rpm = _equivalent_a(coef_opt, u_lo, u_hi)
 
     return EscMotorId(
         tau_d=td_opt,

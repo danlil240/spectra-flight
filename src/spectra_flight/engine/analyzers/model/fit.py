@@ -65,6 +65,13 @@ effective samples) reaches IV_MIN_F; otherwise least squares, with a note on the
 coefficients and the shared lag (graded no better than C). INSTRUMENTS False forces least
 squares everywhere, with no note.
 
+With an axis fitted without instruments that bias reaches the shared lag, and reads it short. The
+thrust channel is in no rate loop: where it alone fixes the total tau_d + tau_m (THRUST_LAG_*),
+the total is held at its value, in each resample at that resample's, and all the channels place
+only the split (_anchor_lag). That is done only when the lag all of them would fit is below the
+thrust's interval; the total's interval is then widened to hold both, with a note. The other
+coefficients' bias stays, and so does its note.
+
 The body velocity is a regressor and its own instrument: it is the motion's integral, which the
 gyro's noise hardly reaches. Its part is taken out of every other signal first (partialled out,
 after the per-flight means), which leaves the two regressors, the instruments and the first-stage
@@ -116,6 +123,17 @@ BOOTSTRAP = 200  # resamples
 A_MIN_SPAN = 0.4  # summed command span per rotor needed to fit the thrust curve's a
 V_MIN_SPAN = 0.02  # voltage span, a fraction of V_ref, needed to fit c
 LAG_SPLIT_MS = 10.0  # tau_d and tau_m are split when both intervals are narrower than this
+# the thrust channel alone fixes the total lag when its 90 % interval is narrower than this and
+# it explains this much of the vertical acceleration (_anchor_lag; what it leaves out biases its
+# lag too: 64 ms for 48 at R^2 0.55 on a SIH flight without vertical steps)
+THRUST_LAG_MAX_WIDTH_S = 0.010
+THRUST_LAG_MIN_R2 = 0.8
+# below this motor lag the thrust's resamples hardly move off the optimum and its interval says
+# nothing: 0.4 ms wide on the Eschmann logs, where refitting each resample gives 9 to 12 ms
+THRUST_LAG_MIN_TAU_M_S = 0.002
+THRUST_LAG_MIN_GAP_S = 0.001  # and is held to when all the channels fit one this much shorter
+THRUST_LAG_RESAMPLES = 60
+_ANCHOR = 1e5  # the cost per s^2 of a total lag off the thrust channel's: 0.1 for 1 ms
 # Multi-flight per-channel excitation gating: exclude a flight from channel c when its single-flight
 # explained acceleration variance is below this share of the best flight's (when the best flight
 # explains the axis). A closed-loop unexcited flight can have high spurious R^2 from feedback noise
@@ -176,6 +194,9 @@ _COSTLY = ("left out of the fit and held at 0: with the {value:.2g} rad/s^2 per 
 _ALONE = ("fitted without the speed stability, which these flights cannot tell from it: with it, "
           "{lo:.2g} to {hi:.2g} 1/s")
 NO_SETPOINTS = "closed-loop bias possible: no setpoints to use as instruments"
+THRUST_LAG_NOTE = ("taken from the thrust channel ({thrust:.1f} ms), which is in no rate loop; "
+                   "fitted with roll, pitch and yaw it is {joint:.1f} ms, and the interval holds "
+                   "both")
 # an outer parameter at the same bound in the fit and in every resample
 AT_BOUND = ("at its bound ({bound:g}) in the fit and in every resample: the flights put it at or "
             "beyond the limit, so its interval has no width")
@@ -1207,6 +1228,11 @@ class _Problem:
         )
         self.instrumented = any(self.instrumented_axes)
         self.iv = (False, False, False)  # the axes solved by two-stage least squares
+        # the total lag tau_d + tau_m is held at, and the thrust channel's outer optimum it
+        # comes from (None: fitted, _anchor_lag)
+        self.thrust_lag: float | None = None
+        self.thrust_x: np.ndarray | None = None
+        self.joint_lag: float | None = None  # the total lag all the channels fit without that
         # Optional per-flight delay offsets relative to x[0] (None: shared tau_d)
         self.tau_d_offsets: list[float] | None = None
         # Optional asymmetric spin-down offset tau_m_down - tau_m_up (None: symmetric)
@@ -1483,13 +1509,18 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
     """The outer point minimising the cost over the free dimensions of x0: a profiled out
     exactly, the others by Nelder-Mead from a coarse grid's best, or from the best of `near`
     (optima of nearly the same problem) when that is better. The simplex is as wide from there: the
-    cost has kinks in tau_d, and a fifth of it stayed at the one it started from."""
+    cost has kinks in tau_d, and a fifth of it stayed at the one it started from. With the total
+    lag held (`p.thrust_lag`) tau_d is what tau_m leaves of it, and not searched."""
     fit_a = _A in free
-    heavy = [i for i in free if i != _A]
+    total = p.thrust_lag if 0 in free and 1 in free else None
+    heavy = [i for i in free if i != _A and not (i == 0 and total is not None)]
 
     def point(z: np.ndarray) -> np.ndarray:
         x = x0.copy()
         x[heavy] = z * scale
+        if total is not None:
+            x[1] = min(max(x[1], total - BOUNDS["tau_d"][1]), total)
+            x[0] = total - x[1]
         x = _clip(x)
         if fit_a:
             x[_A] = p.best_a(x)
@@ -1511,6 +1542,7 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
         value = cost(z)
         if value < best_cost:
             best, best_cost = z, value
+    grid_best = best
     steps = np.array([0.5 * (_GRID[_OUTER[i]][1] - _GRID[_OUTER[i]][0]) for i in heavy]) / scale
     from_near = False
     for x in near:
@@ -1522,6 +1554,17 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
         "initial_simplex": simplex, "xatol": _XATOL, "fatol": _FATOL,
         "maxiter": 300 * len(heavy)})
     z_opt, c_opt = np.clip(np.asarray(res.x), lo_z, hi_z), float(res.fun)
+    # When a warm start from `near` (e.g. a no-speed fit trapped at tau_m = 0) beat the
+    # unoptimized coarse grid, also optimize from the coarse-grid basin if it sits elsewhere
+    # and keep the strictly lower-cost minimum so `near` can never trap the search.
+    if from_near and grid_best is not None and float(np.linalg.norm(best - grid_best)) > 0.25:
+        grid_simplex = np.clip(np.vstack([grid_best, grid_best + np.diag(steps)]), lo_z, hi_z)
+        res_g = minimize(cost, grid_best, method="Nelder-Mead", bounds=bounds, options={
+            "initial_simplex": grid_simplex, "xatol": _XATOL, "fatol": _FATOL,
+            "maxiter": 300 * len(heavy)})
+        if float(res_g.fun) < c_opt:
+            z_opt, c_opt = np.clip(np.asarray(res_g.x), lo_z, hi_z), float(res_g.fun)
+            from_near = False
     # Boundary-escape polish: if Nelder-Mead ended at or inside the flat zone near a bound
     # (e.g. tau_m near 0 where exp(-dt / tau_m) is flat), restart once with an inward simplex.
     # For (tau_d, tau_m), step along the constant-lag diagonal so the new vertex stays in the
@@ -1624,11 +1667,13 @@ def _quadratic_minimum(coef: np.ndarray, d: int, lo: np.ndarray, hi: np.ndarray
 
 
 def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.ndarray,
-               keys: list[str], share: np.ndarray | None = None
+               keys: list[str], share: np.ndarray | None = None,
+               total: np.ndarray | None = None
                ) -> tuple[dict[str, np.ndarray], dict[str, tuple[bool, bool]]]:
     """(count,) draws of the free outer parameters and the linear coefficients `keys`, one
     per resample; and the outer parameters whose resample optima the search's reach cut short
-    (more than _AT_REACH of them on the low side, on the high side)."""
+    (more than _AT_REACH of them on the low side, on the high side). `total`: the total lag
+    each resample holds (_thrust_lag_draws)."""
     d = len(free)
     if d == 0:
         parts, fixed = p.weighted(x_star, weights)
@@ -1657,6 +1702,8 @@ def _bootstrap(p: _Problem, x_star: np.ndarray, free: list[int], weights: np.nda
             parts, fixed = sums[key]
             sols.append(p.shared([_combine(q, x[_A]) for q in parts], fixed, share))
         costs = np.stack([p.cost(sol) for sol in sols], axis=1)  # (count, m)
+        if total is not None:
+            costs = costs + _ANCHOR * (xs[:, 0] + xs[:, 1] - total[:, None]) ** 2
         pinv = np.linalg.pinv(_basis(s))  # (q, m)
         # within the bounds and one step beyond the stencil, in steps from the center
         lo_b, hi_b = (lower - x_star[free]) / step, (upper - x_star[free]) / step
@@ -1750,6 +1797,7 @@ def fit_model(flights: Sequence[tuple[ModelSamples, RotorGeometry]], *,
     rpm_mode = rpm_ready if use_rpm is None else bool(use_rpm)
     p = _Problem(flights, fit_rate_hz, esc_motor=esc_motor, rpm_mode=rpm_mode)
     thr_mdl_fac = float(flights[0][0].thr_mdl_fac)
+    _anchor_lag(p, thr_mdl_fac)
     run = (thr_mdl_fac, bootstrap, seed, fit_rate_hz)
     if bootstrap <= 0 or not any(p.speed):
         return _fit_at(p, *run, None, None)
@@ -1777,6 +1825,65 @@ def _damping_stands(fit: ModelFit, axis: int) -> bool:
     key = f"damp_{'xyz'[axis]}"
     lo, hi = fit.intervals[key]
     return lo > 0.0 and (hi - lo) / 2.0 <= SPEED_MAX_HALF_WIDTH * fit.values[key]
+
+
+def _anchor_lag(p: _Problem, thr_mdl_fac: float) -> None:
+    """Set `p.thrust_lag` (with `thrust_x` and `joint_lag`): the total lag of the thrust channel
+    alone, when a rotational axis is fitted without instruments, the thrust fixes it within
+    THRUST_LAG_MAX_WIDTH_S at an R^2 of THRUST_LAG_MIN_R2 with a motor lag above
+    THRUST_LAG_MIN_TAU_M_S, and all the channels together fit a lag below its interval,
+    THRUST_LAG_MIN_GAP_S or more short; else None. The fit then holds tau_d + tau_m there, and
+    all the channels place only its split, which the thrust says little about.
+
+    Least squares reads those axes' lag short: the rate loop feeds the gyro's noise and what the
+    model leaves out back into the commands. The vertical acceleration is in no rate loop. A
+    thrust lag below the joint one is no sign of that: a motor slower down than up reads so (46 ms
+    for the mean of 30 up and 60 down, with 10 of delay), and the joint fit finds its two lags."""
+    p.thrust_lag = p.thrust_x = p.joint_lag = None
+    if p.rpm_mode or not p.rotational:
+        return
+    setup = _set_up(p, thr_mdl_fac)
+    if all(p.iv):
+        return
+    x = _thrust_optimum(p, setup)
+    if x[1] <= THRUST_LAG_MIN_TAU_M_S:
+        return
+    sol = p.solve(x)
+    if not float(sol["ssr_z"]) <= (1.0 - THRUST_LAG_MIN_R2) * float(sol["sst_z"]):
+        return
+    total = _thrust_lag_draws(p, x, setup.free, _resample_weights(
+        p, THRUST_LAG_RESAMPLES, np.random.default_rng(0)))
+    lo, hi = np.percentile(total, INTERVAL_PERCENTILES)
+    if hi - lo > THRUST_LAG_MAX_WIDTH_S:
+        return
+    joint = _outer_fit(p, setup.x0, setup.free, [x])
+    joint_lag = float(joint[0] + joint[1])
+    thrust_lag = float(x[0] + x[1])
+    if joint_lag < lo and thrust_lag - joint_lag >= THRUST_LAG_MIN_GAP_S:
+        p.thrust_lag, p.thrust_x, p.joint_lag = thrust_lag, x, joint_lag
+
+
+def _thrust_optimum(p: _Problem, setup: _Setup) -> np.ndarray:
+    """The outer optimum of the thrust channel alone."""
+    channels, p.channels = p.channels, ["z"]
+    try:
+        return _outer_fit(p, setup.x0, setup.free)
+    finally:
+        p.channels = channels
+
+
+def _thrust_lag_draws(p: _Problem, x: np.ndarray, free: list[int], weights: np.ndarray
+                      ) -> np.ndarray:
+    """The thrust channel's total lag per resample, about its optimum x (x's where a resample
+    has none)."""
+    anchor, channels = p.thrust_lag, p.channels
+    p.thrust_lag, p.channels = None, ["z"]
+    try:
+        draws, _ = _bootstrap(p, x, free, weights, [])
+    finally:
+        p.thrust_lag, p.channels = anchor, channels
+    total = draws["tau_d"] + draws["tau_m"]
+    return np.where(np.isfinite(total), total, x[0] + x[1])
 
 
 def _fit_shares(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate_hz: float,
@@ -2069,6 +2176,8 @@ def _fit_per_log_delay(p: _Problem, x_star: np.ndarray, free: list[int]
         over = np.maximum(0.0, raw_td - hi_d) + np.maximum(0.0, lo_d - raw_td)
         penalty = float(1e4 * np.sum(over * over))
         ref = float(np.median(td_active))
+        if p.thrust_lag is not None:
+            penalty += _ANCHOR * (ref + tm - p.thrust_lag) ** 2
         tds = [ref] * len(p.flights)
         for j, fi in enumerate(active):
             tds[fi] = float(td_active[j])
@@ -2224,6 +2333,8 @@ def _fit_asymmetric_motor(
     p.tau_m_down_offset = None
     if 1 not in free or not p.rotational:
         return None, None, x_star
+    if p.thrust_lag is not None:
+        return None, None, x_star  # the total held is one of a single lag (_anchor_lag)
 
     sol_sym = p.solve(x_star)
     c_sym = float(p.cost(sol_sym))
@@ -2663,8 +2774,11 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
     if bootstrap > 0:
         weights = (_resample_weights(p, bootstrap, np.random.default_rng(seed))
                    if evidence is None else evidence.weights)  # the ones its shares are of
+        total = None
+        if p.thrust_lag is not None and p.thrust_x is not None:
+            total = _thrust_lag_draws(p, p.thrust_x, free, weights)
         draws, cut = _bootstrap(p, x_star, free, weights, linear,
-                                None if evidence is None else evidence.shares)
+                                None if evidence is None else evidence.shares, total)
         if motor_asym and tau_m_up is not None and tau_m_down is not None and "tau_m" in draws:
             draws["tau_m"] = np.asarray(draws["tau_m"], dtype=np.float64) + 0.5 * (
                 tau_m_down - tau_m_up
@@ -2707,7 +2821,7 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
             msg = (f"over {_AT_REACH:.0%} of the resamples' optima reached the bootstrap "
                    "search's edge; the interval is widened to the parameter's bound")
             notes[key] = f"{notes[key]}; {msg}" if key in notes else msg
-        if cut and p.rotational and {"tau_d", "tau_m"} & set(cut):
+        if cut and p.rotational and {"tau_d", "tau_m"} & set(cut) and total is None:
             lo_d, hi_d = intervals["tau_d"]
             lo_m, hi_m = intervals["tau_m"]
             lo, hi = intervals["lag_total"]
@@ -2716,6 +2830,14 @@ def _fit_at(p: _Problem, thr_mdl_fac: float, bootstrap: int, seed: int, fit_rate
         for key in linear if cut else ():
             notes[key] = (f"the bootstrap search's edge cut short {', '.join(sorted(cut))}; "
                           "this interval may be too narrow")
+        if p.thrust_lag is not None and p.joint_lag is not None:
+            # one of the two is biased, and which is not certain: the interval holds both
+            lo, hi = intervals["lag_total"]
+            intervals["lag_total"] = (min(lo, p.joint_lag), max(hi, p.joint_lag))
+            notes["lag_total"] = THRUST_LAG_NOTE.format(
+                thrust=1e3 * values["lag_total"], joint=1e3 * p.joint_lag)
+    if p.thrust_lag is not None:
+        lag_diag.update({"thrust_lag_s": p.thrust_lag, "joint_lag_s": p.joint_lag})
     at_bound = _at_bound(values, intervals, free, p.rotational) if bootstrap > 0 else {}
     # without resamples there is no evidence for the split; also check constant-sum ridge curvature
     if p.rpm_mode and p.esc_motor is not None:

@@ -21,11 +21,12 @@ from spectra_flight.engine.analyzers.model.fit import (
     fit_model,
     predict,
 )
+from spectra_flight.engine.analyzers.model.grade import grade_fit
 from spectra_flight.engine.analyzers.model.samples import model_samples
 from spectra_flight.engine.rotors import rotor_geometry
 from spectra_flight.engine.segments import segment_flight
 from spectra_flight.engine.vehicle import detect_vehicle
-from tests.synth import MODEL_KNOBS, model_flight_log
+from tests.synth import GYRO_FEEDBACK_NOISE, MODEL_KNOBS, model_flight_log
 
 ROTATIONAL = ("eff_x", "eff_y", "eff_z", "damp_x", "damp_y", "damp_z")
 LAGS = ("tau_d", "tau_m", "lag_total")
@@ -383,6 +384,48 @@ def test_without_setpoints_least_squares_with_a_note(default_flight):
     for key in (*ROTATIONAL, *LAGS):
         assert fit_module.NO_SETPOINTS in bare.notes[key], key
     assert "thrust_per_kg" not in bare.notes and "mu_z" not in bare.notes
+
+
+@pytest.fixture(scope="module")
+def noisy_loop():
+    """A flight with twice the gyro noise in the rate loop, with its setpoints and without."""
+    samples, geometry = flight(gyro_feedback_noise=tuple(2.0 * v for v in GYRO_FEEDBACK_NOISE))
+    return (samples, geometry), (dataclasses.replace(samples, w_sp=None), geometry)
+
+
+def test_without_setpoints_the_thrust_channel_fixes_the_lag(noisy_loop, monkeypatch):
+    """Fed-back gyro noise pulls the rotational channels' lag short, and least squares has no
+    instruments against it: the thrust channel, in no rate loop, sets the total."""
+    true = truth()["lag_total"]
+    fit = fit_model([noisy_loop[1]])
+    assert fit.values["lag_total"] == pytest.approx(true, abs=0.001)
+    assert fit.values["tau_d"] + fit.values["tau_m"] == pytest.approx(fit.values["lag_total"])
+    lo, hi = fit.intervals["lag_total"]
+    assert lo <= true <= hi
+    monkeypatch.setattr(fit_module, "THRUST_LAG_MAX_WIDTH_S", -1.0)
+    joint = fit_model([noisy_loop[1]], bootstrap=0)
+    assert joint.values["lag_total"] < true - 0.002
+    # which of the two is biased is not certain: the interval holds both, with a note
+    assert lo <= joint.values["lag_total"] + 1e-4
+    assert "taken from the thrust channel" in fit.notes["lag_total"]
+    assert fit.lag_diagnostics["joint_lag_s"] == pytest.approx(joint.values["lag_total"], abs=5e-4)
+    assert grade_fit(fit)["lag_total"].grade == "C"
+
+
+def test_with_setpoints_the_lag_is_not_held(noisy_loop):
+    fit = fit_model([noisy_loop[0]], bootstrap=0)
+    assert "thrust_lag_s" not in fit.lag_diagnostics
+    assert fit.values["lag_total"] == pytest.approx(truth()["lag_total"], abs=0.001)
+
+
+@pytest.mark.parametrize("limit, value", [("THRUST_LAG_MIN_R2", 1.0),
+                                          ("THRUST_LAG_MAX_WIDTH_S", 0.0),
+                                          ("THRUST_LAG_MIN_TAU_M_S", 1.0)])
+def test_a_thrust_channel_that_does_not_fix_the_lag_leaves_it_to_all(
+        noisy_loop, monkeypatch, limit, value):
+    monkeypatch.setattr(fit_module, limit, value)
+    fit = fit_model([noisy_loop[1]], bootstrap=0)
+    assert "thrust_lag_s" not in fit.lag_diagnostics
 
 
 def test_weak_instruments_fall_back_to_least_squares(default_flight, monkeypatch):

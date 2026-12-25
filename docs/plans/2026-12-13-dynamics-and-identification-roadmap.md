@@ -2,6 +2,8 @@
 
 **Status: updated 2026-12-21.** All software-deliverable milestones (M1–M5, M6.1–6.3, M7.1–7.2, M8.1–8.2/8.4) are implemented and verified on `i9` (including GNU Octave `< 1e-9` equivalence and committed 3-tier M2.5 baseline). On 2026-12-19, root-cause fixes across multicopter and fixed-wing (`SIM_GZ_EC_MIN` normalization, gated `speed_x_vx`/`speed_y_vy`, `gz-x500.yaml` benchmark geometry, mean-preserving asymmetric motor probe + bootstrap CI shift, `damp=0` consistency refit when unconstrained damping is negative, hover-retaining `z` weights, yaw-only exclusion in per-log delay, OE zero-weight trim preservation, PX4 v1.12 `actuator_controls_0` fallback, `CA_SV_CS*_TYPE=15` single-channel aileron mapping, causal `IMU_DGYRO_CUTOFF` matched FW filtering, and `NaN` stopped-motor unpowered glide detection) cut `sitl:gazebo_x500` strict error from `152.9%/132.4%` to `21.9%/34.7%` Level-1 (`21.1%/28.7%` cond) and **`20.3%/17.1%` strict** (`19.7%/16.6%` cond) with `--refine-oe` and thrust bias from `-10.15%` to `+0.01%`, restored `real:eschmann_all4` `tau_m = 19.49 ms`, lowered `real:eschmann_holdout_65` thrust bias from `+10.36%` to `+1.43%`, and enabled high-rate 240 Hz PX4 v1.18 SIH fixed-wing & standard VTOL cross-flight benchmarking. On 2026-12-20, closed-loop 2SLS rate-setpoint IV was added to `fixed_wing.py` (with Cragg-Donald gating, block-sum bootstrap, and `min(R²_iv, R²_rate)` grading), improving `sitl:fw_sih` roll from `19.62% / 15.75%` (C/C) to **`16.23% / 11.17%` (A/A)**, improving `sitl:vtol_sih` roll conditional from `16.38%` (B/B) to **`15.30%` (A/A)**, and newly identifying both `sitl:fw_sih` pitch (`1.65 (C) / 5.60 (C)`) and `sitl:vtol_sih` pitch (`0.42 (A) / 3.54 (A)`) with zero regressions across all 3 standard benchmark tiers. A 21-log real/SITL audit (11 existing real logs + `standardplane_model.ulg` confirmed `PX4_SITL` v1.12 + 9 newly fetched PX4 Flight Review v1.14–v1.17 hardware logs) passed with **zero analyzer crashes**, validating `vtol_transition` across all 3 VTOL subtypes and uncovering 3 real `esc_status >= 50 Hz` logs (`447004e3` 198.2 Hz, `7298cf23` 194.7 Hz, `a41fb90e` 60.9 Hz). M6.3 (`esc_status` rotor-RPM/V/I/T ingestion with `actuator_function` slot mapping and per-ESC fresh timestamp extraction, direct RPM identification of `tau_d` / `tau_m_up` / `tau_m_down` / `u -> omega` curve in `esc_motor.py`, `omega^2` thrust/torque regressors in `fit.py` at `>= 50 Hz` per-motor RPM, and `summary.esc_dropouts` / `summary.esc_rpm_tracking` health checks) is implemented and verified on all 3 real logs (`447004e3` hover `R²=0.9903`, `tau_d=1.7 ms`, `tau_m=31.5 ms`; `7298cf23` `R²=0.9970`, `tau_d=1.4 ms`, `tau_m_up=38.7 ms` / `tau_m_down=56.5 ms`, `1.6%` tracking RMS; `a41fb90e` DroneCAN 8 hover motors `R²=0.9336`, `tau_m_up=112.8 ms` / `tau_m_down=452.2 ms`, `5.4%` tracking RMS). On 2026-12-21, external online verification against UZH RPG NeuroBEM (247 Vicon segments, 13 unseen flights: thrust `+0.70%` / `R²=0.9705`, drag `R²=0.9489` unseen, wind `< 0.32 m/s`), NTNU Babyshark 260 VTOL (published thesis ground truth: all 14 aero derivatives right-signed, `servo_lag` auto-identified `20 ms` vs. `28 ms` truth), and 18 newly fetched real PX4 v1.14–v1.17 logs (`mc_sysid`, `fw_hi_autotune`, `fw_minitalon`, Dragonfly tailsitter) uncovered and resolved five bugs: fixed-wing airframe classification guard (`vehicle.py`), rigid-body coupling `COUPLING_MIN_DR2`/`COUPLING_MAX_UNCONSTRAINED` gates (`coupling.py`), gated first-order `servo_lag` identification (`fixed_wing.py`), `MIN_ESC_RPM_LAG_S = 0.003` guard rejecting un-lagged Gazebo command-echo `esc_status` (`fit.py`), and `R²`-guarded Level-2 output-error refinement enabled by default in `build_model` (cutting `sitl:gazebo_x500` pitch `34.68% -> 17.12%`, `real:eschmann_holdout_65` `128.3/94.3/101.2% -> 70.8/53.5/93.6%`, and `real:mc_sysid` `65.8/85.5% -> 33.9/46.6%` with zero regressions across all 3 tiers). Later on 2026-12-21, OE shooting-segment decimation (`max_rate_hz=100.0`) plus motor-torque/damping caching sped up `refine_output_error` by `3.7–17.4x` (cutting CI wall-clock from `47m29s` to `28m04s`), and M4.5 was resolved via **gated angular-momentum rotor spin-up yaw inertia (`yaw_inertia = J_r * omega_max / I_zz`, rad/s)** integrated without differentiation ($h = r - k_{\text{spin}} M_{\text{spin}}$) across `output_error.py`, `fit.py`, `build.py`, `validation.py`, `dynamics.py`, and MATLAB exports (Octave `< 1e-11` exact): cutting `sitl:gazebo_x500` strict yaw **`8.45% -> 3.24%`** (`2.80%` cond), keeping `sitl:sih_stock` at `5.20%` (zero false positive), improving `real:eschmann_holdout_65` (`93.61% -> 92.93%` strict, `91.40% -> 90.48%` cond) and `real:mc_sysid` (`83.1% -> 82.6%` strict, `82.6% -> 81.2%` cond), and raising excited real yaw acceleration `R²` from `0.37 -> 0.87` (`log_66`). Remaining open gaps (measured mass+inertia replay, rotor polar inertia `J_r` + motor `Kv/R/I0`, VTOL transition with known geometry, sustained high-speed MC drag sweeps, and unpowered FW glides) are itemized under "Real-flight validation audit (2026-12-20)".
 
+**Update 2026-12-25:** `tau_d` and `servo_lag` are now simulated and exported, `not_modelled` follows the fit, the `tau_m = 0` collapse on the Eschmann logs has a cause and a fix, and the output-error refinement has a per-axis over-damping guard. The baseline is regenerated. See "Wiring and estimation fixes (2026-12-25)".
+
 This plan answers an outside review of the v0.2.2 dynamics ("what can we do better?"). Every claim in it that matters here was checked against the code of v0.2.2 plus that fix. The order below follows the code, not the review: some suggestions moved up, some shrank, and some wait for data. Each milestone gets its own design and step-by-step plan before work starts. The target physics is already written in [physics-model.md](../design/physics-model.md) and is not repeated here.
 
 ## The short version
@@ -222,6 +224,8 @@ The logs are in `spike/logs/eschmann2024` (git-ignored), with the vehicle file a
 
 **Not explained: the missing lag in the fit of all four logs.** With the term it is still 38 ms delay and no lag (anything from 37.5 to 40.5 ms fits as well) in the 8 Hz band. Logs 63 and 66 hold little roll and pitch motion and pull the shared fit. With roll and pitch fitted only on logs 64 and 65, the lag comes back (24 ms delay and 20 ms lag), but the held-out error does not fall consistently: pitch improves on both logs, roll improves on log 64 (0.64 to 0.53) and worsens on log 65 (0.62 to 0.75).
 
+**Update 2026-12-25: one cause is the search, not the data.** `_outer_fit` warm-starts Nelder-Mead from a nearby optimum (the fit without speed stability, which sits at `tau_m = 0`) and could stay there. It now also searches from the coarse-grid optimum when the two starts are far apart, and keeps the lower cost. Reported from i9: `[63, 64, 66]` goes from 40.2 ms delay and 0 ms lag to 26.5 ms and 17.3 ms, and all four logs give 23.1 ms and 20.2 ms. Logs 64 and 65 fitted alone agree with that (about 24 ms and 20 ms). Log 66 alone, which is yaw only, still gives 69.2 ms and 0 ms.
+
 Ruled out: yaw pulling the shared time constants (without yaw the result is 42 ms and 1 ms), a search that stops early (a fine grid finds the same optimum), a constant wind (it does not change log 66), and a high-pass filter (the answer moves with the cutoff, and on synthetic flights it does not recover the truth).
 
 **What this adds to the plan, before 4.4 to 4.6:**
@@ -270,10 +274,92 @@ Audited all **21 logs** on `i9` (zero analyzer crashes across all 21):
 4. **Sustained steady-speed drag & glide polars:** Multicopter steady legs across `4–15 m/s` (for `drag.grade` A/B and `power_curve`) and calm-day unpowered straight fixed-wing glides across 3+ airspeeds (for `C_D0`, `k`, `(L/D)_max`).
 5. **High-rate fixed-wing doublets (`>= 100 Hz` `actuator_servos`):** Public PX4 FW autotunes log `actuator_servos` at only 10 Hz; roll/pitch/yaw doublets at `>= 100 Hz` are needed for Grade A/B cross-flight validation on real fixed-wing airframes.
 
+## Wiring and estimation fixes (2026-12-25)
+
+**State:** the code is changed and tested, and `benchmarks/baseline.json` is regenerated from it (2026-12-25).
+
+A review of what `dynamics.py` simulates against what the fit identifies found terms that were fitted and scored but not simulated or exported. Those were wired first. A residual regression on the Eschmann logs then showed where the remaining real-flight error comes from, and two estimation fixes followed.
+
+**Where the figures come from:** the errors and lags in "Results against the baseline" are those of the regenerated baseline. The damping values, the residual analysis and the ablations were reported by separate i9 runs of the same day and were not repeated. Their scripts are not in the repository.
+
+### What changed
+
+| # | Change | Where |
+|---|---|---|
+| 1 | `not_modelled` follows the fit: "rotor inertia" is left out when `yaw_inertia` is identified, "asymmetric motor response" when `tau_m_up` and `tau_m_down` are. "gyroscopic terms" stays | `analyzers/model/build.py` |
+| 2 | `tau_d` is carried through. `Physical` holds `tau_d_s` and `tau_m_s`. The ODE state is the pure motor lag, and `simulate()` delays the motor commands by `tau_d` with linear interpolation, holding `u(0)` until `t = tau_d`. MATLAB writes `p.tau_d` and a Simulink Transport Delay block. Gazebo adds `tau_d` to both time constants when the model has separate up and down lags | `export/physical.py`, `dynamics.py`, `export/matlab.py`, `export/gazebo.py` |
+| 3 | `servo_lag` is simulated: three first-order surface states when `servo_lag > 0` (13 to 16 states for fixed-wing, `13 + N` to `13 + N + 3` for VTOL), through trim, linearization, mode labels and the MATLAB export | `export/fw_physical.py`, `export/vtol_physical.py`, `dynamics.py`, `stability.py`, `export/matlab.py` |
+| 4 | The VTOL export views forward the optional coefficients they used to drop (`tau_m_up`, `tau_m_down`, `yaw_inertia`, `speed_x_vx`, `speed_y_vy`, `servo_lag`) | `export/vtol_physical.py` |
+| 5 | The delay and lag search no longer stays at `tau_m = 0` after a warm start (see the update under "Why roll and pitch fail") | `analyzers/model/fit.py`, `_outer_fit` |
+| 6 | An unresolved split is kept, ungraded. With `lag_total` graded and the split not resolved, the model file keeps the fitted `tau_d` and `tau_m` with `grade: none` and `source: held`, only when `tau_m > 2 ms`, so a pure-delay result is never kept | `analyzers/model/__init__.py`, `coefficient_block` |
+| 7 | Validation records the fallback: with `lag_total` and no split, `nuisance.tau_d.source` reads `split unresolved: lag_total taken as first-order motor lag` | `validation.py`, `_flight_delay` |
+| 8 | Per-axis over-damping guard on the output-error refinement, `MAX_OE_R2_DROP = 0.05`. When an axis's damping rose and its training acceleration R² fell more than 0.05 below Level-1 (while above the 0.15 floor), that axis's damping, effectiveness, speed stability and trims are bisected back toward Level-1. The 0.15 rejection runs first, as before | `analyzers/model/output_error.py`, `apply_refinement` |
+| 9 | Asymmetric lag without a split in the model file: `physical()` takes `tau_d = lag_total - (tau_m_up + tau_m_down) / 2` when that is above 0.1 ms | `export/physical.py` |
+
+Item 6 exists because of one comparison on held-out log 64 (fit on logs 63, 65 and 66), made with a reduced-bootstrap script. With the same refined coefficients, scoring the 54.2 ms total as one first-order lag gave 68.2 % and 105.7 % strict in roll and pitch, with acceleration R² of +0.009 and -0.281. Scoring it as the fitted 21.5 ms delay and 32.7 ms lag gave 58.2 % and 97.7 %, with R² of +0.694 and +0.479. The other coefficients were fitted with the split, so a model scored without it is not the model that was fitted.
+
+### What the Eschmann residuals showed
+
+Candidate terms were fitted on log 64 and scored on held-out log 65, on the residual of the model built from logs 63, 64 and 66.
+
+- **Roll and pitch do not lack a large aerodynamic term.** Level-1 reaches R² of 0.80 and 0.83 out of sample. No candidate adds more than 0.044: body velocity, `v|v|`, vertical speed times moment, Euler cross terms, rotor gyroscopics, ground effect, quadratic damping, individual motors, higher powers of the command, steady wind, specific force.
+- **The 1 s error is mostly trim.** The mean acceleration error on log 65 is +1.78 rad/s² in roll and in pitch, and the fitted trims move between flights (log 64 to log 66: -0.56 to +2.06 in roll, +1.57 to +0.63 in pitch). Removing the mean per 1 s window halves the integrated error (130 % to 63.5 % in roll, 117 % to 65.1 % in pitch).
+- **The refinement bought strict score with damping.** It raised `damp_x` and `damp_y` to 3.30 and 3.58 1/s, which shortens how long a trim error integrates, and lowered the acceleration R² from 0.80 and 0.83 to 0.54 and 0.63. A hybrid objective with an acceleration term was tried and not adopted: it worsened `sitl:gazebo_x500` pitch by 4 to 7 points.
+- **Yaw shows two real signals.** `p*q` coupling adds 0.320 of R² out of sample, with the sign of `I_xx < I_yy`. A per-motor or nonlinear torque curve adds 0.13 to 0.18. Yaw excitation on log 65 is small (0.67 rad/s² RMS).
+
+### Results against the baseline
+
+| Benchmark | Baseline | After | Notes |
+|---|---|---|---|
+| `sitl:sih_stock`, strict | 14.6 / 8.3 / 5.2 % | 14.4 / 8.2 / 5.2 % | The 1.6 ms and 48.5 ms split is kept ungraded. Damping untouched |
+| `sitl:gazebo_x500`, strict | 20.5 / 18.5 / 3.2 % | 20.5 / 18.5 / 3.2 % | Conditional also unchanged (19.8 / 17.4 / 2.8 %) |
+| `real:eschmann_all4` | `lag_total` 42.7 ms, `tau_m` 19.6 ms | 23.1 ms delay, 20.2 ms lag (43.3 ms) | Damping 2.86 / 3.02 / 0.73 to 1.52 / 1.81 / 0.73 1/s |
+| `real:eschmann_holdout_65`, strict | 70.5 / 53.4 / 92.9 % | 83.1 / 61.1 / 92.8 % | **Worse.** Damping 3.39 / 3.67 to 1.96 / 1.82 1/s |
+| `real:eschmann_holdout_65`, conditional | 55.8 / 45.0 / 90.5 % | 57.0 / 42.2 / 90.4 % | Roll 1.2 points worse, pitch 2.8 better |
+| `real:public_0e913883` | pitch 162.4 % | pitch 162.4 % | The 0.15 floor still rejects the refinement |
+| `real:public_fe53b4ce` | pitch 42.3 %, 63.1 ms | pitch 42.3 %, 63.1 ms | Now carries the unresolved-split note |
+
+The "Baseline" column is the file of 2026-12-21 (commit `7a7eae9`), and the "After" column is the regenerated one. Damping is not stored in either. The new file also holds two earlier changes: the `omega^2` thrust curve from RPM (`sitl:vtol_sih` thrust bias -29.6 % to -8.1 %) and the frozen median trim in strict fixed-wing validation (strict roll and pitch from 16.2 / 93.9 % to 11.2 / 60.3 % on `sitl:fw_sih`, from 64.7 / 166.5 % to 15.5 / 50.7 % on `sitl:vtol_sih`).
+
+Interval coverage on `synthetic:short_60s` reads 80.4 % in the new file and 85.7 % in the old one. The code is not the cause: commit `9a10aca` also gives 80.4 % in the same container, and over 48 seeds both versions give identical intervals. Tests reported: `ruff` clean, 611 passed and 8 skipped over the affected modules, including the GNU Octave comparison.
+
+### Motor lag without rate setpoints
+
+**Cause.** Without setpoints there are no instruments, and least squares reads the lag of the rotational axes short, because the rate loop feeds gyro noise back into the commands. All channels share one lag, so the total came out short. The vertical acceleration is in no rate loop.
+
+**Change** (`fit.py`, `_anchor_lag`). The total is held at the thrust channel's own value when an axis is fitted without instruments and all of these hold: the thrust channel has R² of at least 0.8, a motor lag above 2 ms and a 90 % interval of at most 10 ms, and the joint lag is below that interval and at least 1 ms shorter. The other direction is left alone: a motor slower down than up makes a single thrust lag read short (46 ms for a mean of 55 ms). A held fit has one motor lag, not separate up and down lags. The interval of `lag_total` holds both values.
+
+| Case, no setpoints | Before | After | Reference |
+|---|---|---|---|
+| Synthetic, doubled gyro noise, 3 seeds | 48.5 to 50.3 ms | 51.7 to 52.2 ms | 52 ms, true |
+| Synthetic, longer lag, doubled noise | 71.8 ms | 74.8 ms | 77 ms, true |
+| Crazyflie logs, thrust curve held at the bench value | 49.6 ms | 75.2 ms | 64.7 ms, bench, another unit |
+| Crazyflie logs, as shipped (`a` held at 0) | 47.0 ms | 72.6 ms | 64.7 ms |
+
+No benchmark case changes.
+
+**Limits.**
+
+- On the Crazyflie logs the lag goes from 15 ms short to 8 to 10 ms long, with an interval about 30 ms wide. That is closer, not solved.
+- Two errors used to cancel there. As shipped, the roll / pitch inertia goes from 12 / 4 % low to 36 / 28 % low. With the bench thrust curve it goes from 18 / 28 % high to 11 % low / 1 % high. The inertia now says when its curve is assumed.
+- Only the lag is corrected. Effectiveness and damping keep their closed-loop bias, and damping on the Crazyflie logs is still negative.
+- The Eschmann logs are left as they were. Their thrust channel alone gives 44 to 48 ms against the joint 43 ms, but its optimum has no motor lag. The bootstrap's quadratic hardly moves from there (an interval of 0.4 ms), while refitting each resample gives 9 to 12 ms. That is the reason for the 2 ms condition.
+- SIH with changed physics and no setpoints stays at 61 ms for a true 78 ms (thrust R² 0.53).
+
+### Open
+
+1. **90 % intervals cover less than 90 %.** Over 48 synthetic 60 s flights (60 bootstrap draws) the true value is inside the interval 83.0 % of the time, and only 33 of 48 times for `eff_z`. The code before this change gives the same.
+2. **Item 6 does not reach the fold that motivated it.** On logs 63, 65 and 66 with the full bootstrap (200 draws), more than 5 % of the draws hit the search edge of `tau_m`, the interval of `lag_total` widens, and `lag_total` grades "none". Nothing is kept there. That fold (not in the baseline) scores 62.3 / 110.8 / 120.3 % strict and 60.6 / 89.0 / 119.6 % conditional.
+3. **The linear model has no delay.** With a split, `A` and `B` hold the motor lag alone, and `stability.py` has no term for `tau_d`. Before, the whole `lag_total` sat in the lag. Loop analysis on the exported matrices needs `tau_d` added as an input delay, or it overstates the phase margin.
+4. **Scored and exported models can still differ in one case:** asymmetric lag with no split in the model file. `fit._prediction` then uses zero delay with `tau_m_up` and `tau_m_down`, while the exports use the delay of item 9. Item 9 is also a choice (the mean of the two lags), not an identified value.
+5. **Ablation arms without recorded results:** per-segment bias, drift removal and shorter shooting windows were run, and only the hybrid-objective table was reported. They address the trim drift directly.
+6. **Yaw `p*q` coupling** waits for a flight with measured mass and inertia, as before.
+
 ## Decided
 
 - **Order** (Daniel, 2026-12-13): linearization and fixed-wing aerodynamics matter equally, so M3 and M5 share v0.4.0.
 - **v0.2.3** (Daniel, 2026-12-13): release the damping fix alone.
+- **Strict score on log 65** (Daniel, 2026-12-25): the rise of 12.6 points in roll and 7.7 in pitch is accepted, and the baseline is regenerated with it. The old damping absorbed a trim shift between flights that no model can know. Conditional score and acceleration R² support the lower damping.
 
 ## Open decisions
 

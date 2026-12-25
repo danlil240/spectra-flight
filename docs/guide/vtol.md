@@ -155,9 +155,17 @@ spectra-flight export vtol.model.yaml --to matlab --vtol-model component --out e
 ```
 
 Key VTOL model behaviors:
-- **Quadplane lift-rotor separation & dynamic pusher thrust:** Horizontal pusher motors
+- **Quadplane lift-rotor separation, ESC RPM hover ID & dynamic pusher thrust:** Horizontal pusher motors
   (`CA_ROTORi_AX ≈ 1, AZ ≈ 0`) are automatically separated from vertical lift rotors during hover
   identification and preserved in `geometry.pusher_indices` for Gazebo and MATLAB export. When
+  `>= 50 Hz` `esc_status` telemetry is logged, hover motor delay/lag and $\omega^2$ thrust/torque
+  regressors are identified directly from lift-rotor RPM while stopped lift rotors in cruise are
+  ignored by `summary.esc_dropouts`. Cruise rotational identification uses Cragg–Donald-gated
+  2SLS IV + gated `servo_lag`, and strict unseen-flight validation preserves the model's frozen
+  median cruise aerodynamic trim without refitting on scored data. An identified `servo_lag`
+  adds three surface states to the simulated and exported VTOL dynamics, and the hover rotors
+  carry their transport delay `tau_d` and the optional hover terms (`tau_m_up`, `tau_m_down`,
+  `yaw_inertia`) into the export. When
   `vtol.yaml` configures a dynamic pusher propeller (`advance_curve`), `pusher_v_zero_m_s` models
   airspeed-dependent pusher thrust roll-off during transition and cruise.
 - **Cross-phase inertia transfer:** When `inertia_kg_m2` is not measured in `vtol.yaml`, hover

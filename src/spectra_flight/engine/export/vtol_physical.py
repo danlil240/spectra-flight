@@ -13,7 +13,14 @@ import dataclasses
 import math
 from dataclasses import dataclass
 
-from ..model_file import COEFFICIENTS, FW_COEFFICIENTS, Coefficient, ModelFile
+from ..model_file import (
+    COEFFICIENTS,
+    FW_COEFFICIENTS,
+    FW_OPTIONAL_COEFFICIENTS,
+    OPTIONAL_COEFFICIENTS,
+    Coefficient,
+    ModelFile,
+)
 from . import Exported, ExportError, Note
 from .fw_physical import (
     NOMINAL_AIRSPD_TRIM_M_S,
@@ -94,6 +101,9 @@ def _mc_view(model: ModelFile) -> ModelFile:
         "rotors": list(geo["rotors"]),
     }
     mc_co = {k: model.coefficients[k] for k in COEFFICIENTS}
+    for k in OPTIONAL_COEFFICIENTS:
+        if k in model.coefficients:
+            mc_co[k] = model.coefficients[k]
     return dataclasses.replace(model, type="multicopter", geometry=mc_geo, coefficients=mc_co)
 
 
@@ -114,6 +124,9 @@ def _fw_view(
         "airspd_trim_m_s": geo.get("airspd_trim_m_s"),
     }
     fw_co = {k: model.coefficients[k] for k in FW_COEFFICIENTS}
+    for k in FW_OPTIONAL_COEFFICIENTS:
+        if k in model.coefficients:
+            fw_co[k] = model.coefficients[k]
     if mass_override is not None and fw_co["mass"].value is None:
         fw_co["mass"] = Coefficient(float(mass_override), "kg", "n/a", "default", None, "shared")
     if inertia_override is not None:
