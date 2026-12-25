@@ -112,7 +112,8 @@ mixed with a nominal mass.
   agreement.
 - **Transport delay and servo lag:** when the model holds a delay `tau_d`, the export writes
   `p.tau_d`, the dynamics keep the pure motor lag, and `build_<name>_simulink.m` wires a
-  Transport Delay block on the motor commands. A direct `ode45` call to `<name>_dynamics.m`
+  Transport Delay block on the motor commands (for VTOL `p.hover.tau_d`, on the lift rotors only;
+  surface, pusher and tilt commands are not delayed). A direct `ode45` call to `<name>_dynamics.m`
   expects an input that is already delayed by `p.tau_d`. `p.linear.A` and `p.linear.B` hold the
   motor lag without the delay, so add `tau_d` as an input delay in loop analysis. A model with
   asymmetric lag and no split in the file takes `tau_d = lag_total - (tau_m_up + tau_m_down) / 2`.

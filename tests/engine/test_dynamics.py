@@ -284,6 +284,54 @@ def test_fixed_wing_and_vtol_servo_lag_dynamics_trim_linearize_and_matlab():
     assert any(n.what == "servo actuator limits" for n in ml.dropped)
 
 
+def test_vtol_simulink_delays_only_the_lift_rotor_commands():
+    """The VTOL Simulink builder delays the lift rotors by p.hover.tau_d and passes the surface,
+    pusher and tilt commands straight through, as simulate() does."""
+    import dataclasses
+
+    from spectra_flight.engine.export import ExportOptions, matlab
+    from tests.engine.test_octave_consistency import _rich_vtol_model
+
+    base = _rich_vtol_model("standard")
+    split = dataclasses.replace(
+        base,
+        coefficients={
+            **base.coefficients,
+            "tau_d": _ident(0.015, "s"),
+            "tau_m": _ident(0.035, "s"),
+            "lag_total": _ident(0.050, "s"),
+        },
+    )
+    n = dynamics_from_model(split).hover.n_rotors
+    build = matlab.export(split, ExportOptions(name="vt")).files["build_vt_simulink.m"]
+    assert "'DelayTime', 'p.hover.tau_d'" in build
+    assert f"'InitialOutput', 'x0(14:{13 + n})'" in build
+    assert f"'Outputs', '[{n} 5]'" in build
+    assert f"'Inputs', '[{n} 5]'" in build
+    for src, dst in (
+        ("u/1", "SplitInputs/1"),
+        ("SplitInputs/1", "MotorDelay/1"),
+        ("MotorDelay/1", "JoinInputs/1"),
+        ("SplitInputs/2", "JoinInputs/2"),
+        ("JoinInputs/1", "Dynamics/2"),
+    ):
+        assert f"add_line(mdl, '{src}', '{dst}'" in build
+    assert "add_line(mdl, 'u/1', 'Dynamics/2'" not in build
+
+    # lag_total equal to the mean of tau_m_up and tau_m_down leaves no implied delay
+    no_delay = dataclasses.replace(
+        split,
+        coefficients={
+            **split.coefficients,
+            "tau_d": _ident(0.0, "s"),
+            "lag_total": _ident(0.040, "s"),
+        },
+    )
+    plain = matlab.export(no_delay, ExportOptions(name="vt")).files["build_vt_simulink.m"]
+    assert "MotorDelay" not in plain
+    assert "add_line(mdl, 'u/1', 'Dynamics/2'" in plain
+
+
 def test_dynamic_not_modelled_reflects_fitted_coefficients():
     """_mc_not_modelled and _vtol_not_modelled omit items that were actually identified."""
     from spectra_flight.engine.analyzers.model.build import (

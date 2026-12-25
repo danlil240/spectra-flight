@@ -69,6 +69,12 @@ estimation fixes (2026-12-25)".
 - **`tau_d` was dropped when the model had asymmetric motor lag.** `dynamics.py` and the MATLAB
   and Gazebo exports took `tau_m_up` and `tau_m_down` alone. When the split is not in the model
   file, `physical()` now takes `tau_d = lag_total - (tau_m_up + tau_m_down) / 2`.
+- **The core matrices lost the control paths that go through motor or servo states.** `B_core`
+  was zero for those inputs, so `spectra-flight stability` reported a controllable multicopter as
+  rank-deficient, and would have done the same for a fixed-wing model with `servo_lag`. The
+  9-state core now takes these lags at their steady-state gain.
+- **The VTOL Simulink builder left out the motor delay.** `build_<name>_simulink.m` now delays the
+  lift-rotor commands by `p.hover.tau_d`. Surface, pusher and tilt commands are not delayed.
 - **The VTOL export views dropped optional coefficients** (`tau_m_up`, `tau_m_down`,
   `yaw_inertia`, `speed_x_vx`, `speed_y_vy`, `servo_lag`).
 - **The delay and lag search could stay at `tau_m = 0`.** `_outer_fit` warm-starts from a nearby

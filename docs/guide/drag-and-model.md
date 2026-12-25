@@ -213,7 +213,9 @@ differs from the fitted flights: the lower damping no longer absorbs that differ
   **Tools → Trim & stability analysis...**) solves nonlinear 6-DOF equilibrium trim (at a chosen
   `--airspeed`, `--climb-deg`, `--turn-rate-deg-s`, `--heading-deg`, `--wind`, and `--rho`),
   computes the 3-parameter attitude-error linearized `(A, B)` matrices, checks controllability
-  rank, and classifies longitudinal/lateral eigenmodes.
+  rank, and classifies longitudinal/lateral eigenmodes. The 9-state core (`A_core`, `B_core`)
+  used for the controllability check takes motor and servo lags at their steady-state gain; the
+  full `A` and `B` keep them as states.
 
 Every coefficient carries a 90 % block-bootstrap interval, a grade (`A`, `B`, `C`, or `none`
 from interval width and channel R²), and a source. Negative damping or negative body-z drag is
