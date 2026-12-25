@@ -125,6 +125,28 @@ def test_octave_vtol_matches_dynamics_engine(vtol_type: str, vtol_mode: str):
     assert rep.ok, rep.details
 
 
+@pytest.mark.parametrize("vtol_mode", ("blended", "component"))
+def test_octave_servo_lag_fw_and_vtol_matches_dynamics_engine(vtol_mode: str):
+    """Active servo_lag (16-state FW and 16+N-state VTOL) matches GNU Octave to < 1e-9."""
+    fw = _rich_fw_model()
+    fw_sl = dataclasses.replace(
+        fw,
+        coefficients={**fw.coefficients, "servo_lag": _ident(0.035, "s")},
+    )
+    rep_fw = check_octave_consistency(fw_sl, n_samples=100, seed=21, rtol=1e-9)
+    assert rep_fw.ok, rep_fw.details
+
+    vtol = _rich_vtol_model("standard")
+    vtol_sl = dataclasses.replace(
+        vtol,
+        coefficients={**vtol.coefficients, "servo_lag": _ident(0.035, "s")},
+    )
+    rep_vtol = check_octave_consistency(
+        vtol_sl, n_samples=100, seed=22, rtol=1e-9, vtol_mode=vtol_mode
+    )
+    assert rep_vtol.ok, rep_vtol.details
+
+
 def test_octave_catches_reintroduced_damping_sign_bug():
     """Putting the old v0.2.2 fixed-wing damping sign bug back MUST fail the Octave check."""
     old_bug = "- (p.aero.damping_per_pa(:) / V_safe) .* omega"

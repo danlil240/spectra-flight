@@ -1511,6 +1511,7 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
         value = cost(z)
         if value < best_cost:
             best, best_cost = z, value
+    grid_best = best
     steps = np.array([0.5 * (_GRID[_OUTER[i]][1] - _GRID[_OUTER[i]][0]) for i in heavy]) / scale
     from_near = False
     for x in near:
@@ -1522,6 +1523,17 @@ def _outer_fit(p: _Problem, x0: np.ndarray, free: list[int],
         "initial_simplex": simplex, "xatol": _XATOL, "fatol": _FATOL,
         "maxiter": 300 * len(heavy)})
     z_opt, c_opt = np.clip(np.asarray(res.x), lo_z, hi_z), float(res.fun)
+    # When a warm start from `near` (e.g. a no-speed fit trapped at tau_m = 0) beat the
+    # unoptimized coarse grid, also optimize from the coarse-grid basin if it sits elsewhere
+    # and keep the strictly lower-cost minimum so `near` can never trap the search.
+    if from_near and grid_best is not None and float(np.linalg.norm(best - grid_best)) > 0.25:
+        grid_simplex = np.clip(np.vstack([grid_best, grid_best + np.diag(steps)]), lo_z, hi_z)
+        res_g = minimize(cost, grid_best, method="Nelder-Mead", bounds=bounds, options={
+            "initial_simplex": grid_simplex, "xatol": _XATOL, "fatol": _FATOL,
+            "maxiter": 300 * len(heavy)})
+        if float(res_g.fun) < c_opt:
+            z_opt, c_opt = np.clip(np.asarray(res_g.x), lo_z, hi_z), float(res_g.fun)
+            from_near = False
     # Boundary-escape polish: if Nelder-Mead ended at or inside the flat zone near a bound
     # (e.g. tau_m near 0 where exp(-dt / tau_m) is flat), restart once with an inward simplex.
     # For (tau_d, tau_m), step along the constant-lag diagonal so the new vertex stays in the

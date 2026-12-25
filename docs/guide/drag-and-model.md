@@ -142,7 +142,7 @@ Headless CLI equivalent:
 ```bash
 spectra-flight analyze LOG [--vehicle FILE] [--mass-kg KG] [--fit accurate|fast]
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] [--mass-kg KG]
-                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe] [--quiet]
+                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe | --no-refine-oe] [--quiet]
 spectra-flight preflight VEHICLE.yaml --out MODEL.yaml [--mass-kg KG]
 spectra-flight stability MODEL.yaml [--airspeed M_S] [--wind N,E[,D]] [--out stability.json]
 ```
@@ -155,12 +155,25 @@ force:
   battery voltage exponent `c`, and body-z drag `mu_z`. When collective command span is too
   narrow and `a` is held at the flown `THR_MDL_FAC` (rather than fitted from flight),
   `thrust_per_kg` is capped at grade **C** (note: `a held at flown THR_MDL_FAC`).
-- **Motor response:** transport delay `tau_d`, first-order lag `tau_m`, and optional asymmetric
-  spin-up / spin-down lags (`tau_up`, `tau_down`) when excited; always reported as
-  `lag_total = tau_d + tau_m`, and split only when both 90 % intervals are narrower than 10 ms.
-- **Roll, pitch, yaw:** control effectiveness (`eff_x`, `eff_y`, `eff_z`), rate damping
-  (`damp_x`, `damp_y`, `damp_z`), rigid-body cross-coupling (`ω × (I ω)` when inertia ratios are
-  available), and per-flight trims.
+- **Motor response & ESC RPM telemetry (`esc_status`):** transport delay `tau_d`, first-order
+  lag `tau_m`, and optional asymmetric spin-up / spin-down lags (`tau_m_up`, `tau_m_down`) when
+  excited; always reported as `lag_total = tau_d + tau_m`, and split only when both 90 %
+  intervals are narrower than 10 ms. When per-motor `esc_status` RPM telemetry is logged at
+  ≥ 50 Hz (with real motor lag ≥ 3 ms, excluding zero-lag simulator command echoes), the engine
+  directly identifies `tau_d`, `tau_m_up`/`tau_m_down`, and the `u → ω` curve (`omega_max_rad_s`
+  and equivalent `a` via physically consistent $\omega^2$ curve matching), switches thrust and
+  torque regressors to normalized $\omega^2$, and runs `summary.esc_dropouts` and
+  `summary.esc_rpm_tracking` health checks. When the split is not resolved but `lag_total` is
+  graded, the model file still keeps the fitted `tau_d` and `tau_m` with `grade: none` and
+  `source: held` (only when `tau_m > 2 ms`). Validation, simulation and the exports then use the
+  split the fit used. Without it they take `lag_total` as one first-order lag, and validation
+  says so in `nuisance.tau_d.source`.
+- **Roll, pitch, yaw & rotor spin-up reaction:** control effectiveness (`eff_x`, `eff_y`,
+  `eff_z`), rate damping (`damp_x`, `damp_y`, `damp_z`), rigid-body cross-coupling
+  (`ω × (I ω)` when inertia ratios are supported), gated angular-momentum rotor spin-up yaw
+  inertia (`yaw_inertia = J_r ω_max / I_zz`, integrated without differentiation via
+  $h = r - k_{\text{spin}} M_{\text{spin}}$ and carried into `dynamics.py` & MATLAB exports),
+  and per-flight trims.
 - **Speed stability:** the moment of the air flowing across the rotors, `speed_x` (roll per m/s
   of sideways speed) and `speed_y` (pitch per m/s of forward speed), in rad/s² per m/s. With the
   rotors above the centre of mass `speed_x` is negative and `speed_y` positive. Multicopters
@@ -170,13 +183,23 @@ force:
 - **Observability diagnostics:** each model fit inspects parameter collinearity / Fisher
   information and flags under-excited parameters honestly instead of silently extrapolating.
 
-### Level-2 output-error refinement (`--refine-oe`)
+### Level-2 output-error refinement (default on; `--no-refine-oe`)
 
-Passing `--refine-oe` to `spectra-flight model` (or checking **Run Level-2 OE refinement** in
-**Tools → Identify vehicle model...**) runs a multiple-shooting nonlinear output-error pass on
-top of the Level-1 IV/regression seed. It jointly refines effectiveness, damping, lag, thrust,
-and trims by minimizing 6-DOF roll-out error over multi-second windows—accepting the refined
-parameters only when held-out / residual fit improves without violating physical bounds.
+By default (`refine_oe=True`, checked in **Tools → Identify vehicle model...**, `--no-refine-oe`
+to disable), `spectra-flight model` runs a fast decimated multiple-shooting nonlinear
+output-error pass on top of the Level-1 IV/regression seed (skipped on `esc_rpm` fits). It
+jointly refines effectiveness, damping, lag, thrust, speed stability, and trims by minimizing
+rate roll-out error over multi-second windows—with an acceleration $R^2$ collapse guard
+(retaining the Level-1 fit if any valid rotational channel drops below `0.15`) and physical bound
+enforcement.
+
+A second guard works per axis. Over multi-second open-loop windows the refinement can lower the
+rate error by raising rotational damping, which hides a slow wind or trim drift and makes the
+acceleration fit worse. When an axis's damping rose and its acceleration $R^2$ fell more than
+`0.05` below the Level-1 value, that axis's damping, effectiveness, speed stability and trims
+are moved back toward Level-1 until the drop is within `0.05`. The model's warnings name the
+axis and both damping values. Expect a higher strict error on a held-out flight whose trim
+differs from the fitted flights: the lower damping no longer absorbs that difference.
 
 ### Pre-flight assembly (`spectra-flight preflight`) & trim / stability (`spectra-flight stability`)
 
@@ -257,9 +280,10 @@ lag within 4 ms; `mu_z` reads 6–14 % low due to estimator vertical-velocity er
 `gz_x500`: thrust per kg within 0.3 %, roll/pitch/yaw effectiveness within 4 %, `a` within
 0.02 of `1.0`, and lag `23.2–23.7 ms` (between 12.5 ms up and 25 ms down).
 
-Not modelled (listed in every model file): rotor inertia, inflow, ground effect, gyroscopic
-coupling, products of inertia, battery sag dynamics beyond `c`, and rotor aerodynamics beyond
-the reduced form.
+Not modelled (the `not_modelled` list of the model file): inflow, ground effect, gyroscopic
+pitch/roll coupling, products of inertia, battery sag dynamics beyond `c`, and rotor aerodynamics
+beyond the reduced form. The list follows the fit. "rotor inertia" is on it unless `yaw_inertia`
+is identified, and "asymmetric motor response" is on it unless `tau_m_up` and `tau_m_down` are.
 
 ---
 
@@ -276,7 +300,7 @@ Headless CLI equivalent:
 
 ```bash
 spectra-flight model LOG [LOG ...] --out MODEL.yaml [--vehicle FILE] \
-                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe]
+                     [--holdout-every N] [--holdout-log LOG ...] [--no-refine-oe]
 spectra-flight validate MODEL.yaml LOG [LOG ...] [--vehicle FILE] \
                         [--mode conditional|strict] [--wind NORTH,EAST] [--out FILE] [--quiet]
 spectra-flight analyze LOG --model MODEL.yaml [--vehicle FILE]

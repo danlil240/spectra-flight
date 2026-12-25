@@ -336,9 +336,14 @@ def test_a_missing_lag_is_taken_as_zero_and_said(ctx, new_flight_score):
             assert "lag taken as 0: the model has none" in score.regimes[regime][axis].note
     roll, true = score.axes["roll"], new_flight_score.axes["roll"]
     assert roll.windows == true.windows and roll.error > 1.5 * true.error, (roll, true)
-    # the total alone is a lag: nothing to say
+    # the total alone is a lag: nothing on axis.note, but nuisance records the unresolved split
     total = score_log(ctx, changed(true_model(), tau_d=None, tau_m=None), OTHER_SHA)
     assert all(total.axes[axis].note == "" for axis in (*ROTATIONAL, "thrust"))
+    assert "tau_d" in total.nuisance
+    assert (
+        total.nuisance["tau_d"]["source"]
+        == "split unresolved: lag_total taken as first-order motor lag"
+    )
 
 
 @pytest.fixture(scope="module")

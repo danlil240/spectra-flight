@@ -584,10 +584,21 @@ def coefficient_block(data: VehicleData | None, fit: ModelFit,
     flights fitted), `identified` and `measured` the inertia (identified_inertia,
     measured_inertia)."""
     block: dict[str, dict] = {}
+    keep_unsplit_lag = (
+        not fit.lag_split
+        and _ok(grades["lag_total"])
+        and math.isfinite(fit.values.get("tau_d", math.nan))
+        and math.isfinite(fit.values.get("tau_m", math.nan))
+        and fit.values["tau_d"] >= 0.0
+        and fit.values["tau_m"] > 0.002
+    )
     for key in KEYS:
         g, why = grades[key], _reason(fit, grades, key)
         if key in fit.held:
             block[key] = _entry(fit.values[key], None, "none", "held", UNITS[key], why)
+        elif key in ("tau_d", "tau_m") and keep_unsplit_lag:
+            kept_note = f"kept alongside lag_total: {why}" if why else "kept alongside lag_total"
+            block[key] = _entry(fit.values[key], None, "none", "held", UNITS[key], kept_note)
         elif not _ok(g) or not math.isfinite(fit.values[key]):
             block[key] = _entry(None, None, "none", "not_determined", UNITS[key], why)
         else:

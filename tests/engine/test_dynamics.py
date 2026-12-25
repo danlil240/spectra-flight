@@ -166,3 +166,246 @@ def test_linearize_and_matlab_export_consistency():
 
     report = check_matlab_consistency(model)
     assert report.ok, report.mismatches
+
+
+def test_multicopter_tau_d_preserved_and_simulated_with_asymmetric_lag():
+    """Split tau_d is preserved alongside symmetric or asymmetric motor lag (never dropped),
+    delays step inputs cleanly in simulate(), and wires into Gazebo/MATLAB exports."""
+    import math
+
+    from spectra_flight.engine.export import ExportOptions, gazebo, matlab
+
+    # 1. Asymmetric + split tau_d: tau_d must NOT be lost
+    model_asym = _model(
+        tau_d=_ident(0.015, "s"),
+        tau_m=_ident(0.035, "s"),
+        lag_total=_ident(0.050, "s"),
+        tau_m_up=Coefficient(0.020, "s", "B", "identified", (0.017, 0.023)),
+        tau_m_down=Coefficient(0.060, "s", "B", "identified", (0.054, 0.066)),
+    )
+    dyn = dynamics_from_model(model_asym)
+    assert isinstance(dyn, MulticopterDynamics)
+    assert dyn.tau_d == pytest.approx(0.015)
+    assert dyn.tau_m_up == pytest.approx(0.020)
+    assert dyn.tau_m_down == pytest.approx(0.060)
+
+    # Hover equilibrium holds exact despite transport delay
+    x0 = dyn.hover_state(pos_ned=(0.0, 0.0, -10.0))
+    u0 = dyn.hover_command()
+    tr_hov = simulate(dyn, x0, u0, duration_s=0.2, dt=0.002)
+    assert np.allclose(tr_hov.x[-1, 0:3], [0.0, 0.0, -10.0], atol=1e-5)
+
+    # Step command at t = 0.050 s: motor state stays flat until t = 0.065 s, then rises
+    def step_u(t: float, _x: np.ndarray) -> np.ndarray:
+        return u0 + (0.2 if t >= 0.050 else 0.0)
+
+    tr = simulate(dyn, x0, step_u, duration_s=0.12, dt=0.001)
+    idx_before = int(round(0.063 / 0.001))
+    idx_after = int(round(0.085 / 0.001))  # 20 ms (= 1*tau_m_up) after delay expires
+    assert tr.x[idx_before, 13] == pytest.approx(u0[0], abs=1e-6)
+    frac = (tr.x[idx_after, 13] - u0[0]) / 0.2
+    assert frac == pytest.approx(1.0 - math.exp(-1.0), abs=0.04)
+
+    # Gazebo folds tau_d into timeConstantUp/Down since Gazebo has no transport-delay block
+    gz = gazebo.export(model_asym, ExportOptions(name="td_asym"))
+    sdf = gz.files["model/td_asym/model.sdf"]
+    assert "<timeConstantUp>0.035</timeConstantUp>" in sdf
+    assert "<timeConstantDown>0.075</timeConstantDown>" in sdf
+
+    # MATLAB exports p.tau_d and wires a Simulink Transport Delay block
+    ml = matlab.export(model_asym, ExportOptions(name="td_asym"))
+    assert "p.tau_d = 0.015;" in ml.files["td_asym_params.m"]
+    assert "Transport Delay" in ml.files["build_td_asym_simulink.m"]
+    rep = check_matlab_consistency(model_asym)
+    assert rep.ok, rep.mismatches
+
+    # 2. Symmetric split tau_d + tau_m uses pure tau_m for ODE lag and tau_d for delay
+    model_sym = _model(
+        tau_d=_ident(0.012, "s"),
+        tau_m=_ident(0.038, "s"),
+        lag_total=_ident(0.050, "s"),
+    )
+    dyn_sym = dynamics_from_model(model_sym)
+    assert isinstance(dyn_sym, MulticopterDynamics)
+    assert dyn_sym.tau_d == pytest.approx(0.012)
+    assert dyn_sym.tau_m_up == pytest.approx(0.038)
+    assert dyn_sym.tau_m_down == pytest.approx(0.038)
+    assert check_matlab_consistency(model_sym).ok
+
+
+def test_fixed_wing_and_vtol_servo_lag_dynamics_trim_linearize_and_matlab():
+    """Identified servo_lag adds 3 first-order servo states to FixedWingDynamics, VTOLDynamics,
+    stability trim/linearization/modes, and MATLAB export."""
+    import dataclasses
+    import math
+
+    from spectra_flight.engine.export import ExportOptions, matlab
+    from spectra_flight.engine.stability import analyze_modes, linearize_reduced, solve_trim
+    from tests.engine.test_export_matlab import _fw_model
+
+    base_fw = _fw_model()
+    co_fw = dict(base_fw.coefficients)
+    co_fw["servo_lag"] = Coefficient(0.040, "s", "B", "identified", (0.035, 0.045))
+    fw_model = dataclasses.replace(base_fw, coefficients=co_fw)
+
+    dyn = dynamics_from_model(fw_model)
+    assert isinstance(dyn, FixedWingDynamics)
+    assert dyn.tau_servo == pytest.approx(0.040)
+    assert dyn.has_servo_states
+    assert dyn.state_dim == 16
+
+    trim = solve_trim(dyn, airspeed=17.5)
+    assert trim.converged
+    assert len(trim.x) == 16
+    assert np.allclose(trim.x[13:16], trim.u[0:3], atol=1e-9)
+
+    lin = linearize_reduced(dyn, trim.x, trim.u)
+    assert lin.state_names[-3:] == ("delta_a", "delta_e", "delta_r")
+    assert lin.A[-1, -1] == pytest.approx(-1.0 / 0.040, rel=1e-4)
+    modes = analyze_modes(lin, dyn=dyn)
+    act_modes = [m for m in modes.modes if m.kind == "actuator_lag"]
+    assert len(act_modes) == 3
+    for m in act_modes:
+        assert m.eigval.real == pytest.approx(-1.0 / 0.040, rel=1e-3)
+
+    # Step response on elevator matches exact 1 - exp(-t/tau_servo)
+    u_step = trim.u.copy()
+    u_step[1] = trim.u[1] + 0.2
+    tr = simulate(dyn, trim.x, u_step, duration_s=0.040, dt=0.001)
+    frac = (tr.x[-1, 14] - trim.x[14]) / 0.2
+    assert frac == pytest.approx(1.0 - math.exp(-1.0), abs=0.02)
+
+    # MATLAB export consistency & servo_lag_s parameter
+    rep = check_matlab_consistency(fw_model)
+    assert rep.ok, rep.mismatches
+    ml = matlab.export(fw_model, ExportOptions(name="fw_sl"))
+    assert "p.servo_lag_s = 0.04;" in ml.files["fw_sl_params.m"]
+    assert "x(14:16)" in ml.files["fw_sl_dynamics.m"]
+    assert any(n.what == "servo actuator limits" for n in ml.dropped)
+
+
+def test_dynamic_not_modelled_reflects_fitted_coefficients():
+    """_mc_not_modelled and _vtol_not_modelled omit items that were actually identified."""
+    from spectra_flight.engine.analyzers.model.build import (
+        NOT_MODELLED,
+        VTOL_NOT_MODELLED,
+        _mc_not_modelled,
+        _vtol_not_modelled,
+    )
+
+    base_co = _model().coefficients
+    assert _mc_not_modelled(base_co) == list(NOT_MODELLED)
+    assert _vtol_not_modelled(base_co) == list(VTOL_NOT_MODELLED)
+
+    # Fitted yaw_inertia removes "rotor inertia" but keeps "gyroscopic terms"
+    co_yi = {**base_co, "yaw_inertia": _ident(0.18, "rad/s", grade="B")}
+    nm_yi = _mc_not_modelled(co_yi)
+    assert "rotor inertia" not in nm_yi
+    assert "gyroscopic terms" in nm_yi
+    assert "asymmetric motor response" in nm_yi
+    assert "rotor inertia" not in _vtol_not_modelled(co_yi)
+
+    # Fitted asymmetric motor lag removes "asymmetric motor response"
+    co_asym = {
+        **co_yi,
+        "tau_m_up": _ident(0.020, "s", grade="B"),
+        "tau_m_down": _ident(0.060, "s", grade="B"),
+    }
+    nm_asym = _mc_not_modelled(co_asym)
+    assert "asymmetric motor response" not in nm_asym
+    assert "asymmetric motor response" not in _vtol_not_modelled(co_asym)
+
+    # Ungraded (grade="none") coefficients must NOT strip items from not_modelled
+    co_ungraded = {
+        **base_co,
+        "yaw_inertia": Coefficient(0.18, "rad/s", "none", "default"),
+        "tau_m_up": Coefficient(0.020, "s", "none", "default"),
+        "tau_m_down": Coefficient(0.060, "s", "none", "default"),
+    }
+    assert _mc_not_modelled(co_ungraded) == list(NOT_MODELLED)
+
+
+def test_asymmetric_motor_unresolved_split_recovers_implied_tau_d():
+    """When asymmetric tau_m_up/tau_m_down are present without a graded tau_d split,
+    physical() recovers the implied transport delay tau_d = lag_total - 0.5*(up + down)
+    and forwards it through dynamics, Gazebo, and MATLAB exports."""
+    import dataclasses
+
+    from spectra_flight.engine.export import ExportOptions, gazebo, matlab
+    from spectra_flight.engine.export.physical import physical
+
+    base = _model()
+    co = dict(base.coefficients)
+    co["lag_total"] = _ident(0.055, "s")
+    co["tau_m_up"] = _ident(0.020, "s")
+    co["tau_m_down"] = _ident(0.060, "s")
+    co.pop("tau_d", None)
+    co.pop("tau_m", None)
+    model = dataclasses.replace(base, coefficients=co)
+
+    phys = physical(model)[0]
+    assert phys.tau_d_s == pytest.approx(0.015)
+    assert phys.lag_up_s == pytest.approx(0.020)
+    assert phys.lag_down_s == pytest.approx(0.060)
+
+    dyn = dynamics_from_model(model)
+    assert isinstance(dyn, MulticopterDynamics)
+    assert dyn.tau_d == pytest.approx(0.015)
+    assert dyn.tau_m_up == pytest.approx(0.020)
+    assert dyn.tau_m_down == pytest.approx(0.060)
+
+    gz = gazebo.export(model, ExportOptions(name="asym_unsplit"))
+    sdf = gz.files["model/asym_unsplit/model.sdf"]
+    assert "<timeConstantUp>0.035</timeConstantUp>" in sdf
+    assert "<timeConstantDown>0.075</timeConstantDown>" in sdf
+
+    ml = matlab.export(model, ExportOptions(name="asym_unsplit"))
+    assert "p.tau_d = 0.015;" in ml.files["asym_unsplit_params.m"]
+    assert "p.tau_m_up = 0.02;" in ml.files["asym_unsplit_params.m"]
+    assert "p.tau_m_down = 0.06;" in ml.files["asym_unsplit_params.m"]
+
+
+def test_coefficient_block_keeps_ungraded_unsplit_lag_when_nondegenerate():
+    """When lag_split is False but lag_total is graded, coefficient_block keeps (tau_d, tau_m)
+    ungraded (grade='none', source='held') only when tau_m > 0.002 s, and omits degenerate
+    pure-delay collapses (tau_m <= 0.002 s)."""
+    import dataclasses
+
+    from spectra_flight.engine.analyzers.model import coefficient_block
+    from spectra_flight.engine.analyzers.model.fit import fit_model
+    from spectra_flight.engine.analyzers.model.grade import grade_fit
+    from spectra_flight.engine.benchmark import _synth_flight
+
+    samples, geom, _ = _synth_flight(seed=0, duration_s=20.0)
+    fit = fit_model([(samples, geom)], bootstrap=10, seed=0)
+    grades = grade_fit(fit)
+    # Force lag_split=False and lag_total graded B
+    grades_forced = dict(grades)
+    grades_forced["lag_total"] = dataclasses.replace(grades["lag_total"], grade="B", reason="")
+    grades_forced["tau_d"] = dataclasses.replace(grades["tau_d"], grade="none", reason="split")
+    grades_forced["tau_m"] = dataclasses.replace(grades["tau_m"], grade="none", reason="split")
+
+    fit_nondeg = dataclasses.replace(
+        fit,
+        lag_split=False,
+        values={**fit.values, "tau_d": 0.020, "tau_m": 0.030, "lag_total": 0.050},
+    )
+    ident = {"xx": (None, ""), "yy": (None, ""), "zz": (None, "")}
+    blk = coefficient_block(None, fit_nondeg, grades_forced, ident, {})
+    assert blk["tau_d"]["value"] == pytest.approx(0.020)
+    assert blk["tau_m"]["value"] == pytest.approx(0.030)
+    assert blk["tau_d"]["grade"] == "none"
+    assert blk["tau_d"]["source"] == "held"
+    assert "kept alongside lag_total" in blk["tau_d"]["note"]
+
+    # Pure-delay collapse (tau_m <= 0.002) must stay not_determined
+    fit_deg = dataclasses.replace(
+        fit,
+        lag_split=False,
+        values={**fit.values, "tau_d": 0.050, "tau_m": 0.0, "lag_total": 0.050},
+    )
+    blk_deg = coefficient_block(None, fit_deg, grades_forced, ident, {})
+    assert blk_deg["tau_d"]["value"] is None
+    assert blk_deg["tau_d"]["source"] == "not_determined"
+    assert blk_deg["tau_m"]["value"] is None
+    assert blk_deg["tau_m"]["source"] == "not_determined"

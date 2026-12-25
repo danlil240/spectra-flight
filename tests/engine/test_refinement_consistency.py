@@ -189,6 +189,38 @@ def test_refinement_that_collapses_rotational_r2_is_not_taken(refined_pair):
     assert any("degraded rotational" in w for w in warnings)
 
 
+def test_overdamping_guard_bounds_axis_without_discarding_refinement(refined_pair):
+    """Moderate over-damping that stays above the 0.15 floor yet drops a rotational channel's
+    acceleration R² by more than MAX_OE_R2_DROP is bisected back on that axis alone, keeping
+    the refinement on the other axes."""
+    from spectra_flight.engine.analyzers.model.output_error import MAX_OE_R2_DROP
+
+    flight, fit0, res = refined_pair
+    assert fit0.r2["y"] >= 0.5
+    # Find a damp_y that drops r2["y"] by more than MAX_OE_R2_DROP while staying >= 0.15
+    chosen_damp = None
+    for cand in (1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0):
+        trial = dataclasses.replace(
+            res,
+            values={**res.values, "damp_y": cand},
+            cost_after=0.5 * res.cost_before,
+            converged=True,
+        )
+        # Check raw uncapped R² via a quick copy of apply_refinement behavior
+        kept_try, warn_try = apply_refinement(fit0, trial, [flight])
+        if any("output-error damping on y bounded" in w for w in warn_try):
+            chosen_damp = cand
+            kept, warnings = kept_try, warn_try
+            break
+    assert chosen_damp is not None, "could not trigger moderate over-damping regime"
+    assert kept is not fit0
+    assert kept.values["damp_y"] < chosen_damp
+    assert kept.r2["y"] >= fit0.r2["y"] - MAX_OE_R2_DROP - 1e-4
+    # Uninvolved roll axis keeps OE's refined damping
+    assert kept.values["damp_x"] == pytest.approx(res.values["damp_x"])
+    assert any("output-error damping on y bounded" in w for w in warnings)
+
+
 @pytest.mark.slow
 def test_refined_interval_coverage_is_not_overconfident():
     """Over seeded flights, the refined 90 % intervals hold the truth at least 75 % of the time

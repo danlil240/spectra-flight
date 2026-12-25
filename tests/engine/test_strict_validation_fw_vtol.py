@@ -57,13 +57,41 @@ def test_fw_strict_freezes_trims_on_unseen_flight(fw_model):
 
     assert cond.nuisance["trim_roll"]["refitted_on_scored"] is True
     assert strict.mode == "strict"
-    assert strict.trim == (0.0, 0.0, 0.0)
-    assert strict.trim_source == "zero (strict)"
+    assert strict.trim_source == "model file (median)"
     for axis in ("roll", "pitch", "yaw"):
         assert strict.nuisance[f"trim_{axis}"]["refitted_on_scored"] is False
+        assert strict.nuisance[f"trim_{axis}"]["source"] == "model file (median)"
     assert strict.nuisance["v_ref"]["refitted_on_scored"] is False
     # the unseen flight has other trims than the training flight: frozen trims must cost accuracy
     assert strict.axes["pitch"].error > cond.axes["pitch"].error
+
+
+def test_fw_strict_preserves_nonzero_aerodynamic_trim_on_unseen_flight(monkeypatch, tmp_path):
+    """A fixed-wing aircraft's fitted zero-deflection moment (C_m0 / rigging trim) must carry
+    over to unseen flights in strict mode without refitting on the scored flight."""
+    trim_pa = (0.04, 0.08, -0.01)
+    model = _build(monkeypatch, tmp_path, fw_model_log(seed=10, trim_per_pa=trim_pa), _fw_vehicle())
+    ctx = pipeline.build_context(fw_model_log(seed=11, trim_per_pa=trim_pa), _fw_vehicle())
+
+    strict = score_log(ctx, model, "unseen_sha", mode="strict")
+    cond = score_log(ctx, model, "unseen_sha", mode="conditional")
+
+    assert strict.trim_source == "model file (median)"
+    for axis in ("roll", "pitch", "yaw"):
+        assert strict.nuisance[f"trim_{axis}"]["refitted_on_scored"] is False
+    assert strict.axes["roll"].error < 0.15
+    assert strict.axes["pitch"].error < 0.15
+    assert strict.axes["pitch"].error == pytest.approx(cond.axes["pitch"].error, abs=0.05)
+
+
+def test_fw_strict_falls_back_to_zero_when_model_has_no_trims(fw_model):
+    no_trims = dataclasses.replace(
+        fw_model, flights=[{**f, "trim_rad_s2": [None, None, None]} for f in fw_model.flights]
+    )
+    ctx = pipeline.build_context(fw_model_log(seed=2), _fw_vehicle())
+    strict = score_log(ctx, no_trims, "unseen_sha", mode="strict")
+    assert strict.trim == (0.0, 0.0, 0.0)
+    assert strict.trim_source == "zero (strict)"
 
 
 def test_vtol_strict_freezes_hover_and_cruise_trims(vtol_model):

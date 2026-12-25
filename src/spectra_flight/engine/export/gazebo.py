@@ -190,10 +190,20 @@ def export(model: ModelFile, options: ExportOptions) -> Export:
     k_motor = put("motorConstant", p.t_max_n / MAX_ROT_VELOCITY ** 2, "N/(rad/s)^2", "t_max",
                   extra=["maxRotVelocity"])
     put("momentConstant", p.kappa_m, "m", "kappa")
-    lag_up = p.lag_up_s if p.lag_up_s is not None else p.lag_s
-    lag_dn = p.lag_down_s if p.lag_down_s is not None else p.lag_s
-    put("timeConstantUp", lag_up, "s", "lag_up" if p.lag_up_s is not None else "lag")
-    put("timeConstantDown", lag_dn, "s", "lag_down" if p.lag_down_s is not None else "lag")
+    lag_up = (p.lag_up_s + p.tau_d_s) if p.lag_up_s is not None else p.lag_s
+    lag_dn = (p.lag_down_s + p.tau_d_s) if p.lag_down_s is not None else p.lag_s
+    up_src = (
+        ("lag_up", "tau_d")
+        if (p.lag_up_s is not None and p.tau_d_s > 0.0)
+        else (("lag_up",) if p.lag_up_s is not None else ("lag",))
+    )
+    dn_src = (
+        ("lag_down", "tau_d")
+        if (p.lag_down_s is not None and p.tau_d_s > 0.0)
+        else (("lag_down",) if p.lag_down_s is not None else ("lag",))
+    )
+    put("timeConstantUp", lag_up, "s", *up_src)
+    put("timeConstantDown", lag_dn, "s", *dn_src)
     if p.mcoef is not None:
         # the rotors' summed drag at hover speed is m * mcoef per m/s
         w_hover = math.sqrt(p.mass_kg * GRAVITY / (n * k_motor))
@@ -383,8 +393,8 @@ def _sdf(name: str, p: Physical, r: float, j: float, base_mass: float,
             "      </axis>",
             "    </joint>",
         ]
-    lag_up = p.lag_up_s if p.lag_up_s is not None else p.lag_s
-    lag_dn = p.lag_down_s if p.lag_down_s is not None else p.lag_s
+    lag_up = (p.lag_up_s + p.tau_d_s) if p.lag_up_s is not None else p.lag_s
+    lag_dn = (p.lag_down_s + p.tau_d_s) if p.lag_down_s is not None else p.lag_s
     for i, (_, _, spin) in enumerate(p.rotors):
         out += [
             '    <plugin filename="gz-sim-multicopter-motor-model-system" '

@@ -137,10 +137,22 @@ spectra-flight export plane.model.yaml --to matlab --out export-plane-matlab/
 ```
 
 ### What the fixed-wing model identifies
+- **Closed-loop 2SLS IV & gated `servo_lag`:** fits roll, pitch, and yaw using Cragg–Donald-gated
+  two-stage least squares with delayed `vehicle_rates_setpoint` instruments and block-sum
+  bootstrap intervals (falling back honestly to OLS with a diagnostic note when setpoints are
+  absent or weak), plus gated first-order control-surface actuator lag (`servo_lag`). An
+  identified `servo_lag` is also simulated: `dynamics.py`, trim, linearization and the MATLAB
+  export add three surface states (16 states in place of 13). Supports
+  modern PX4 `actuator_servos` (including single-channel aileron `CA_SV_CS*_TYPE=15`) as well as
+  legacy PX4 v1.12 `actuator_controls_0`.
 - **Without `plane.yaml`:** dynamic-pressure-scaled control effectiveness (`roll_ctrl_eff`,
   `pitch_ctrl_eff`, `yaw_ctrl_eff`), rate damping (`roll_damp`, `pitch_damp`, `yaw_damp`),
   static pitch stability (`pitch_alpha`, when angle-of-attack excitation is sufficient and
   non-collinear), and mass-free glide polar (`ld_max`, `v_bg`, `v_ms`).
+- **Strict validation preserves aerodynamic trim:** when validating an unseen flight in
+  `--mode strict`, `spectra-flight` carries over the model's frozen median aerodynamic trim
+  (`model file (median)`, zero refitting on scored data) rather than erasing $C_{m0}$ / rigging
+  trim to zero.
 - **With `plane.yaml` (`mass_kg`, `wing.area_m2`, `wing.span_m`, `inertia_kg_m2`):** adds
   parabolic drag (`cd0`, `induced_k`, `oswald_e`), lift curve (`cl_0`, `cl_alpha`, plus
   `cl_q`, `cl_de` when excited), wind-aware air-relative sideslip & lateral-directional

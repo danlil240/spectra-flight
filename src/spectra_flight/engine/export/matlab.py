@@ -153,6 +153,20 @@ def _voltage_exponent(model: ModelFile) -> tuple[float, Exported | None]:
 # --- multicopter export ----------------------------------------------------------------------
 
 
+def _mc_motor_lags(phys: Physical) -> tuple[float, float]:
+    """Pure motor spin-up/spin-down lags matching MulticopterDynamics.from_physical."""
+    if phys.lag_up_s is not None and phys.lag_down_s is not None:
+        return float(phys.lag_up_s), float(phys.lag_down_s)
+    if phys.tau_d_s > 0.0:
+        tm = (
+            float(phys.tau_m_s)
+            if phys.tau_m_s is not None
+            else max(0.0, float(phys.lag_s) - float(phys.tau_d_s))
+        )
+        return tm, tm
+    return float(phys.lag_s), float(phys.lag_s)
+
+
 def _mc_params_m(name: str, phys: Physical, c_volt: float, flown_fac: float) -> str:
     xs = [r[0] for r in phys.rotors]
     ys = [r[1] for r in phys.rotors]
@@ -164,8 +178,7 @@ def _mc_params_m(name: str, phys: Physical, c_volt: float, flown_fac: float) -> 
     ky = 0.0 if phys.bcoef[1] is None else 1.0 / phys.bcoef[1]
     mcoef = 0.0 if phys.mcoef is None else phys.mcoef
     mu_z = 0.0 if phys.mu_z is None else phys.mu_z
-    lag_up = phys.lag_up_s if phys.lag_up_s is not None else phys.lag_s
-    lag_dn = phys.lag_down_s if phys.lag_down_s is not None else phys.lag_s
+    lag_up, lag_dn = _mc_motor_lags(phys)
     u_hover = _hover_esc_command(phys.t_max_n, phys.a, phys.mass_kg, n)
 
     return f"""function p = {name}_params()
@@ -188,7 +201,8 @@ p.n_rotors = {n};
 p.t_max = {_mnum(phys.t_max_n)};      % max thrust per rotor at u = 1 [N]
 p.a = {_mnum(phys.a)};                % thrust curve f(u) = (1 - a)*u + a*u^2
 p.kappa = {_mnum(phys.kappa_m)};      % rotor reaction torque per thrust [N*m/N]
-p.lag_s = {_mnum(phys.lag_s)};        % first-order motor lag time constant [s]
+p.lag_s = {_mnum(phys.lag_s)};        % total motor lag + transport delay [s]
+p.tau_d = {_mnum(phys.tau_d_s)};      % pure motor transport delay [s]
 p.tau_m_up = {_mnum(lag_up)};     % motor spin-up time constant [s]
 p.tau_m_down = {_mnum(lag_dn)};   % motor spin-down time constant [s]
 p.yaw_inertia = {_mnum(phys.yaw_inertia)};  % rotor spin-up yaw inertia J_r*omega_max/I_zz [rad/s]
@@ -351,8 +365,29 @@ fprintf('{name}: 5 s hover -> pos [%.3f, %.3f, %.3f] m, vel [%.4f, %.4f, %.4f] m
 """
 
 
-def _build_simulink_m(name: str, n_states: int, n_inputs: int, trim_init: str) -> str:
+def _build_simulink_m(
+    name: str,
+    n_states: int,
+    n_inputs: int,
+    trim_init: str,
+    *,
+    tau_d_s: float = 0.0,
+    delay_init_expr: str = "u0",
+) -> str:
     mdl = f"{name}_simulink"
+    if tau_d_s > 1e-9:
+        delay_block = (
+            f"add_block('simulink/Continuous/Transport Delay', [mdl '/MotorDelay'], ...\n"
+            f"    'DelayTime', 'p.tau_d', 'InitialOutput', '{delay_init_expr}', "
+            f"'Position', [110, 58, 145, 82]);\n"
+        )
+        u_wire = (
+            "add_line(mdl, 'u/1', 'MotorDelay/1', 'autorouting', 'on');\n"
+            "add_line(mdl, 'MotorDelay/1', 'Dynamics/2', 'autorouting', 'on');"
+        )
+    else:
+        delay_block = ""
+        u_wire = "add_line(mdl, 'u/1', 'Dynamics/2', 'autorouting', 'on');"
     return f"""% BUILD_{name.upper()}_SIMULINK  Build {mdl}.slx model in Simulink (R2020b+).
 % Run this script inside MATLAB with Simulink installed. It loads `{name}_params()` into the
 % model workspace, wires a MATLAB Function block around `{name}_dynamics`, and saves `{mdl}.slx`.
@@ -371,6 +406,9 @@ open_system(mdl);
 hws = get_param(mdl, 'ModelWorkspace');
 assignin(hws, 'p', p);
 assignin(hws, 'x0', x0);
+if exist('u0', 'var')
+    assignin(hws, 'u0', u0);
+end
 
 % Add blocks
 add_block('simulink/Sources/In1', [mdl '/u'], 'Position', [40, 60, 70, 74]);
@@ -379,7 +417,7 @@ add_block('simulink/Sources/In1', [mdl '/wind_ned'], 'Position', [40, 120, 70, 1
 set_param([mdl '/wind_ned'], 'PortDimensions', '3');
 add_block('simulink/Sources/In1', [mdl '/rho'], 'Position', [40, 180, 70, 194]);
 set_param([mdl '/rho'], 'PortDimensions', '1');
-
+{delay_block}
 add_block('simulink/Continuous/Integrator', [mdl '/StateIntegrator'], ...
     'InitialCondition', 'x0', 'Position', [430, 60, 460, 90]);
 
@@ -405,7 +443,7 @@ end
 
 % Wire connections
 add_line(mdl, 'StateIntegrator/1', 'Dynamics/1', 'autorouting', 'on');
-add_line(mdl, 'u/1', 'Dynamics/2', 'autorouting', 'on');
+{u_wire}
 add_line(mdl, 'wind_ned/1', 'Dynamics/3', 'autorouting', 'on');
 add_line(mdl, 'rho/1', 'Dynamics/4', 'autorouting', 'on');
 add_line(mdl, 'Dynamics/1', 'StateIntegrator/1', 'autorouting', 'on');
@@ -432,13 +470,12 @@ def _export_mc(model: ModelFile, options: ExportOptions) -> Export:
         exported.append(c_exp)
 
     dropped: list[Note] = []
-    tau_d = model.coefficients.get("tau_d")
-    if tau_d is not None and tau_d.value is not None and float(tau_d.value) > 0.0:
+    if phys.tau_d_s > 0.0:
         dropped.append(Note(
             "transport delay",
-            f"motor transport delay ({float(tau_d.value) * 1000:.1f} ms) is folded into "
-            f"first-order lag p.lag_s = {phys.lag_s * 1000:.1f} ms; insert a Simulink Transport "
-            "Delay block on u if separate pure delay is required",
+            f"motor transport delay p.tau_d = {phys.tau_d_s * 1000:.1f} ms is wired via a "
+            f"Simulink Transport Delay block in build_{name}_simulink.m, while standalone "
+            f"ode45 calls to {name}_dynamics.m expect pre-delayed u(t - p.tau_d)",
         ))
     if c_exp is not None:
         dropped.append(Note(
@@ -491,7 +528,9 @@ build_{name}_simulink
         f"{name}_dynamics.m": _mc_dynamics_m(
             name, n, any(v != 0.0 for v in phys.speed_moment_cross)
         ),
-        f"build_{name}_simulink.m": _build_simulink_m(name, 13 + n, n, trim_init),
+        f"build_{name}_simulink.m": _build_simulink_m(
+            name, 13 + n, n, trim_init, tau_d_s=phys.tau_d_s
+        ),
         f"simulate_{name}.m": _mc_simulate_m(name, n),
         "README.md": readme,
     }
@@ -564,6 +603,7 @@ p.aero.damping_per_pa = {_mrow(phys.damping_per_pa)};  % [L_p, M_q, N_r] [m/(Pa*
 p.aero.pitch_alpha = {_mnum(pitch_alpha)};        % longitudinal static stability [rad/s^2/(Pa*rad)]
 
 % Propulsion & trim reference
+p.servo_lag_s = {_mnum(phys.servo_lag_s)};  % first-order servo lag [s] (0 = none)
 p.propulsion = struct('t_max', {_mnum(phys.t_max_n)}, ...
     'v_zero_thrust_m_s', {_mnum(v_zero)});  % max static thrust [N], zero-thrust pitch speed [m/s]
 p.trim = struct();
@@ -577,17 +617,42 @@ p.trim.throttle = {_mnum(thr_trim)};
 """
 
 
-def _fw_dynamics_m(name: str) -> str:
+def _fw_dynamics_m(name: str, has_servo_lag: bool = False) -> str:
+    n_states = 16 if has_servo_lag else 13
+    state_doc = (
+        "%   x(14:16) delta            lagged control surfaces [da; de; dr] in [-1, 1]\n"
+        if has_servo_lag
+        else ""
+    )
+    if has_servo_lag:
+        surf_block = (
+            "delta_cmd = min(max(u(1:3), -1.0), 1.0);\n"
+            "delta_act = min(max(x(14:16), -1.0), 1.0);\n"
+            "delta_dot = (delta_cmd - delta_act) / p.servo_lag_s;\n"
+            "da = delta_act(1);\n"
+            "de = delta_act(2);\n"
+            "dr = delta_act(3);\n"
+            "thr = min(max(u(4), 0.0), 1.0);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot; delta_dot];"
+    else:
+        surf_block = (
+            "da = min(max(u(1), -1.0), 1.0);\n"
+            "de = min(max(u(2), -1.0), 1.0);\n"
+            "dr = min(max(u(3), -1.0), 1.0);\n"
+            "thr = min(max(u(4), 0.0), 1.0);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot];"
     return f"""function [xdot, accel_body, omega_dot] = {name}_dynamics(x, u, wind_ned, rho, p)
 %#codegen
 % {name.upper()}_DYNAMICS  6-DOF rigid-body fixed-wing dynamics (NED / body FRD).
 %
-% State x (13x1):
+% State x ({n_states}x1):
 %   x(1:3)   pos_ned [m]      North, East, Down
 %   x(4:6)   vel_ned [m/s]    North, East, Down
 %   x(7:10)  quat             [w; x; y; z] unit quaternion (body FRD -> NED)
 %   x(11:13) omega [rad/s]    [p; q; r] body angular velocity
-%
+{state_doc}%
 % Inputs:
 %   u (4x1)         [da; de; dr; throttle], surfaces in [-1, 1], throttle in [0, 1]
 %   wind_ned (3x1)  ambient wind in NED [m/s]
@@ -610,10 +675,7 @@ R = [1 - 2*(qy*qy + qz*qz), 2*(qx*qy - qw*qz),     2*(qx*qz + qw*qy);
      2*(qx*qy + qw*qz),     1 - 2*(qx*qx + qz*qz), 2*(qy*qz - qw*qx);
      2*(qx*qz - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx*qx + qy*qy)];
 
-da = min(max(u(1), -1.0), 1.0);
-de = min(max(u(2), -1.0), 1.0);
-dr = min(max(u(3), -1.0), 1.0);
-thr = min(max(u(4), 0.0), 1.0);
+{surf_block}
 
 v_air = R.' * (vel_ned - wind_ned(:));
 V = sqrt(v_air.' * v_air);
@@ -665,19 +727,24 @@ tau_ext = qbar * p.wing.area * [
 tau_aero = I_diag .* alpha_dot_aero + tau_ext;
 omega_dot = p.I_inv * (tau_aero - cross(omega, p.I * omega));
 
-xdot = [vel_ned; vel_dot; qdot; omega_dot];
+{xdot_line}
 end
 """
 
 
-def _fw_simulate_m(name: str) -> str:
+def _fw_simulate_m(name: str, has_servo_lag: bool = False) -> str:
+    x0_line = (
+        "x0 = [0; 0; -50; V0; 0; 0; q0; 0; 0; 0; 0; 0; 0];"
+        if has_servo_lag
+        else "x0 = [0; 0; -50; V0; 0; 0; q0; 0; 0; 0];"
+    )
     return f"""% SIMULATE_{name.upper()}  Standalone 5 s cruise smoke test (MATLAB / GNU Octave).
 p = {name}_params();
 
 V0 = p.trim.airspeed_m_s;
 a0 = p.trim.alpha_rad;
 q0 = [cos(a0/2); 0; sin(a0/2); 0];
-x0 = [0; 0; -50; V0; 0; 0; q0; 0; 0; 0];
+{x0_line}
 u0 = [0; 0; 0; p.trim.throttle];
 wind_ned = [0; 0; 0];
 rho = p.rho0;
@@ -691,14 +758,25 @@ fprintf('{name}: 5 s cruise check (V0=%.1f m/s) -> end altitude %.1f m, speed %.
 def _export_fw(model: ModelFile, options: ExportOptions) -> Export:
     name = _matlab_ident(options.name or model.vehicle)
     phys, exported, assumed = fw_physical(model, options.mass_kg)
+    has_servo_lag = phys.servo_lag_s > 1e-6
+    n_states = 16 if has_servo_lag else 13
     dropped = [
         Note(
             "stall nonlinearity",
             "lift model is linear C_L = C_L0 + C_L_alpha * alpha without post-stall separation",
         ),
-        Note(
-            "servo lag",
-            "control surface actuator lag and rate limits are not modelled in the reference block",
+        (
+            Note(
+                "servo actuator limits",
+                f"first-order servo lag p.servo_lag_s = {phys.servo_lag_s * 1000:.1f} ms is "
+                "modelled; actuator deadband and rate limits are not",
+            )
+            if has_servo_lag
+            else Note(
+                "servo lag",
+                "control surface actuator lag and rate limits are not modelled in the reference "
+                "block",
+            )
         ),
     ]
     if abs(phys.cy_beta) <= 0.0:
@@ -709,11 +787,13 @@ def _export_fw(model: ModelFile, options: ExportOptions) -> Export:
                 "aerodynamic side-force derivative C_Y(beta) is not identified and set to zero",
             ),
         )
+    x0_tail = "; 0; 0; 0" if has_servo_lag else ""
     trim_init = (
         "V0 = p.trim.airspeed_m_s;\n"
         "a0 = p.trim.alpha_rad;\n"
-        "x0 = [0; 0; -50; V0; 0; 0; cos(a0/2); 0; sin(a0/2); 0; 0; 0; 0];"
+        f"x0 = [0; 0; -50; V0; 0; 0; cos(a0/2); 0; sin(a0/2); 0; 0; 0; 0{x0_tail}];"
     )
+    servo_doc = ", `delta(14:16)`" if has_servo_lag else ""
     readme = f"""# {name} — MATLAB / Simulink Export (Fixed-Wing)
 
 Generated by `spectra-flight` (`--to matlab`, {TARGET_VERSION}).
@@ -728,14 +808,15 @@ Generated by `spectra-flight` (`--to matlab`, {TARGET_VERSION}).
 
 ## State & input layout
 
-- **State `x` (13×1):** `pos_ned(1:3)`, `vel_ned(4:6)`, `quat(7:10)` (`[w;x;y;z]`), `omega(11:13)`.
+- **State `x` ({n_states}×1):** `pos_ned(1:3)`, `vel_ned(4:6)`, `quat(7:10)` (`[w;x;y;z]`),
+  `omega(11:13)`{servo_doc}.
 - **Input `u` (4×1):** `[da; de; dr; throttle]` (control surfaces `[-1, 1]`, throttle `[0, 1]`).
 """
     files = {
         f"{name}_params.m": _fw_params_m(name, phys),
-        f"{name}_dynamics.m": _fw_dynamics_m(name),
-        f"build_{name}_simulink.m": _build_simulink_m(name, 13, 4, trim_init),
-        f"simulate_{name}.m": _fw_simulate_m(name),
+        f"{name}_dynamics.m": _fw_dynamics_m(name, has_servo_lag=has_servo_lag),
+        f"build_{name}_simulink.m": _build_simulink_m(name, n_states, 4, trim_init),
+        f"simulate_{name}.m": _fw_simulate_m(name, has_servo_lag=has_servo_lag),
         "README.md": readme,
     }
     return Export(TARGET_VERSION, files, exported, assumed, dropped)
@@ -760,8 +841,7 @@ def _vtol_params_m(
     ky = 0.0 if h.bcoef[1] is None else 1.0 / h.bcoef[1]
     mcoef = 0.0 if h.mcoef is None else h.mcoef
     mu_z = 0.0 if h.mu_z is None else h.mu_z
-    lag_up = h.lag_up_s if h.lag_up_s is not None else h.lag_s
-    lag_dn = h.lag_down_s if h.lag_down_s is not None else h.lag_s
+    lag_up, lag_dn = _mc_motor_lags(h)
     u_hover = _hover_esc_command(h.t_max_n, h.a, h.mass_kg, n)
     pitch_alpha = 0.0 if c.pitch_alpha is None else c.pitch_alpha
     rot_str = (
@@ -811,6 +891,7 @@ p.hover.t_max = {_mnum(h.t_max_n)};
 p.hover.a = {_mnum(h.a)};
 p.hover.kappa = {_mnum(h.kappa_m)};
 p.hover.lag_s = {_mnum(h.lag_s)};
+p.hover.tau_d = {_mnum(h.tau_d_s)};
 p.hover.tau_m_up = {_mnum(lag_up)};
 p.hover.tau_m_down = {_mnum(lag_dn)};
 p.hover.yaw_inertia = {_mnum(h.yaw_inertia)};
@@ -832,6 +913,7 @@ p.hover.voltage_exponent = {_mnum(c_volt)};
 % Cruise (fixed-wing) subsystem (in cruise FW body FRD frame)
 p.cruise = struct();
 p.cruise.I = diag({_mrow(c.inertia)});
+p.cruise.servo_lag_s = {_mnum(c.servo_lag_s)};
 p.cruise.wing = struct('area', {_mnum(c.wing_area_m2)}, 'span', {_mnum(c.wing_span_m)}, ...
     'chord', {_mnum(c.mean_chord_m)}, 'aspect_ratio', {_mnum(c.aspect_ratio)});
 p.cruise.aero = struct( ...
@@ -857,19 +939,43 @@ p.cruise.trim = struct('airspeed_m_s', {_mnum(c.airspd_trim_m_s)}, ...
 """
 
 
-def _vtol_dynamics_m(name: str, n_rotors: int) -> str:
+def _vtol_dynamics_m(name: str, n_rotors: int, has_servo_lag: bool = False) -> str:
     n_inputs = n_rotors + 5
+    n_states = 13 + n_rotors + (3 if has_servo_lag else 0)
+    servo_doc = (
+        f"%   x({14 + n_rotors}:{16 + n_rotors})       delta             "
+        "lagged control surfaces [da; de; dr] in [-1, 1]\n"
+        if has_servo_lag
+        else ""
+    )
+    if has_servo_lag:
+        surf_block = (
+            f"delta_cmd = min(max(u({n_rotors + 1}:{n_rotors + 3}), -1.0), 1.0);\n"
+            f"delta_act = min(max(x({14 + n_rotors}:{16 + n_rotors}), -1.0), 1.0);\n"
+            "delta_dot = (delta_cmd - delta_act) / p.cruise.servo_lag_s;\n"
+            "da = delta_act(1);\n"
+            "de = delta_act(2);\n"
+            "dr = delta_act(3);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot; delta_dot];"
+    else:
+        surf_block = (
+            f"da = min(max(u({n_rotors + 1}), -1.0), 1.0);\n"
+            f"de = min(max(u({n_rotors + 2}), -1.0), 1.0);\n"
+            f"dr = min(max(u({n_rotors + 3}), -1.0), 1.0);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot];"
     return f"""function [xdot, accel_body, omega_dot] = {name}_dynamics(x, u, wind_ned, rho, p)
 %#codegen
 % {name.upper()}_DYNAMICS  6-DOF unified VTOL dynamics (NED / hover MC body FRD).
 %
-% State x ({13 + n_rotors}x1):
+% State x ({n_states}x1):
 %   x(1:3)        pos_ned [m]       North, East, Down
 %   x(4:6)        vel_ned [m/s]     North, East, Down
 %   x(7:10)       quat              [w; x; y; z] unit quaternion (hover MC body FRD -> NED)
 %   x(11:13)      omega [rad/s]     body angular velocity in hover MC FRD
 %   x(14:{13 + n_rotors})      u_mot             lagged lift-rotor ESC commands [0..1]
-%
+{servo_doc}%
 % Inputs u ({n_inputs}x1):
 %   u(1:{n_rotors})        u_lift            lift-rotor ESC commands [0..1]
 %   u({n_rotors + 1}:{n_rotors + 3})       [da; de; dr]      control surfaces [-1, 1]
@@ -894,9 +1000,7 @@ R = [1 - 2*(qy*qy + qz*qz), 2*(qx*qy - qw*qz),     2*(qx*qz + qw*qy);
      2*(qx*qz - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx*qx + qy*qy)];
 
 u_lift_cmd = min(max(u(1:{n_rotors}), 0.0), 1.0);
-da = min(max(u({n_rotors + 1}), -1.0), 1.0);
-de = min(max(u({n_rotors + 2}), -1.0), 1.0);
-dr = min(max(u({n_rotors + 3}), -1.0), 1.0);
+{surf_block}
 thr_p = min(max(u({n_rotors + 4}), 0.0), 1.0);
 blend = min(max(u({n_rotors + 5}), 0.0), 1.0);
 
@@ -991,13 +1095,37 @@ qdot = 0.5 * [-qx*wx - qy*wy - qz*wz;
                qw*wz + qx*wy - qy*wx] + 10.0 * (1.0 - (q.' * q)) * q;
 
 omega_dot = p.I_inv * (tau_total - cross(omega, p.I * omega));
-xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot];
+{xdot_line}
 end
 """
 
 
-def _vtol_component_dynamics_m(name: str, n_rotors: int) -> str:
+def _vtol_component_dynamics_m(name: str, n_rotors: int, has_servo_lag: bool = False) -> str:
     n_inputs = n_rotors + 5
+    n_states = 13 + n_rotors + (3 if has_servo_lag else 0)
+    servo_doc = (
+        f"%   x({14 + n_rotors}:{16 + n_rotors})       delta             "
+        "lagged control surfaces [da; de; dr] in [-1, 1]\n"
+        if has_servo_lag
+        else ""
+    )
+    if has_servo_lag:
+        surf_block = (
+            f"delta_cmd = min(max(u({n_rotors + 1}:{n_rotors + 3}), -1.0), 1.0);\n"
+            f"delta_act = min(max(x({14 + n_rotors}:{16 + n_rotors}), -1.0), 1.0);\n"
+            "delta_dot = (delta_cmd - delta_act) / p.cruise.servo_lag_s;\n"
+            "da = delta_act(1);\n"
+            "de = delta_act(2);\n"
+            "dr = delta_act(3);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot; delta_dot];"
+    else:
+        surf_block = (
+            f"da = min(max(u({n_rotors + 1}), -1.0), 1.0);\n"
+            f"de = min(max(u({n_rotors + 2}), -1.0), 1.0);\n"
+            f"dr = min(max(u({n_rotors + 3}), -1.0), 1.0);"
+        )
+        xdot_line = "xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot];"
     return f"""function [xdot, accel_body, omega_dot] = {name}_dynamics(x, u, wind_ned, rho, p)
 %#codegen
 % {name.upper()}_DYNAMICS  Component-based 6-DOF VTOL dynamics (NED / hover MC body FRD).
@@ -1006,13 +1134,13 @@ def _vtol_component_dynamics_m(name: str, n_rotors: int) -> str:
 % (including omega x r_i, momentum-theory induced slipstream, nacelle tilt vectoring, and
 % post-stall flat-plate blending) without scalar hover/cruise blending.
 %
-% State x ({13 + n_rotors}x1):
+% State x ({n_states}x1):
 %   x(1:3)        pos_ned [m]       North, East, Down
 %   x(4:6)        vel_ned [m/s]     North, East, Down
 %   x(7:10)       quat              [w; x; y; z] unit quaternion (hover MC body FRD -> NED)
 %   x(11:13)      omega [rad/s]     body angular velocity in hover MC FRD
 %   x(14:{13 + n_rotors})      u_mot             lagged lift-rotor ESC commands [0..1]
-%
+{servo_doc}%
 % Inputs u ({n_inputs}x1):
 %   u(1:{n_rotors})        u_lift            lift-rotor ESC commands [0..1]
 %   u({n_rotors + 1}:{n_rotors + 3})       [da; de; dr]      control surfaces [-1, 1]
@@ -1037,9 +1165,7 @@ R = [1 - 2*(qy*qy + qz*qz), 2*(qx*qy - qw*qz),     2*(qx*qz + qw*qy);
      2*(qx*qz - qw*qy),     2*(qy*qz + qw*qx),     1 - 2*(qx*qx + qy*qy)];
 
 u_lift_cmd = min(max(u(1:{n_rotors}), 0.0), 1.0);
-da = min(max(u({n_rotors + 1}), -1.0), 1.0);
-de = min(max(u({n_rotors + 2}), -1.0), 1.0);
-dr = min(max(u({n_rotors + 3}), -1.0), 1.0);
+{surf_block}
 thr_p = min(max(u({n_rotors + 4}), 0.0), 1.0);
 tilt_cmd = min(max(u({n_rotors + 5}), 0.0), 1.0);
 
@@ -1365,7 +1491,7 @@ qdot = 0.5 * [-qx*wx - qy*wy - qz*wz;
                qw*wz + qx*wy - qy*wx] + 10.0 * (1.0 - (q.' * q)) * q;
 
 omega_dot = p.I_inv * (tau_total - cross(omega, p.I * omega));
-xdot = [vel_ned; vel_dot; qdot; omega_dot; u_mot_dot];
+{xdot_line}
 end
 
 function s = local_sigmoid(z)
@@ -1442,13 +1568,14 @@ end
 """
 
 
-def _vtol_simulate_m(name: str, n_rotors: int) -> str:
+def _vtol_simulate_m(name: str, n_rotors: int, has_servo_lag: bool = False) -> str:
+    x0_tail = "; 0; 0; 0" if has_servo_lag else ""
     return f"""% SIMULATE_{name.upper()}  Standalone 5 s hover smoke test (MATLAB / GNU Octave).
 p = {name}_params();
 
 u_lift0 = p.hover.u_hover * ones({n_rotors}, 1);
 u0 = [u_lift0; 0; 0; 0; 0; 0];  % blend = 0 (hover)
-x0 = [0; 0; -15; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; u_lift0];
+x0 = [0; 0; -15; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; u_lift0{x0_tail}];
 wind_ned = [0; 0; 0];
 rho = p.rho0;
 
@@ -1471,6 +1598,11 @@ def _export_vtol(model: ModelFile, options: ExportOptions) -> Export:
     if c_exp is not None:
         exported.append(c_exp)
 
+    has_servo_lag = vp.cruise.servo_lag_s > 1e-6
+    n = len(vp.hover.rotors)
+    n_states = 13 + n + (3 if has_servo_lag else 0)
+    n_inputs = n + 5
+
     if vtol_model == "component":
         dropped = [
             Note(
@@ -1479,7 +1611,7 @@ def _export_vtol(model: ModelFile, options: ExportOptions) -> Export:
                 "(p.component) use nominal geometry until fitted on a real transition log",
             ),
         ]
-        dyn_src = _vtol_component_dynamics_m(name, len(vp.hover.rotors))
+        dyn_src = _vtol_component_dynamics_m(name, n, has_servo_lag=has_servo_lag)
         last_input_desc = "tilt_cmd` (`0` = hover, `1` = cruise nacelle tilt for tiltrotors)"
     else:
         dropped = [
@@ -1506,15 +1638,23 @@ def _export_vtol(model: ModelFile, options: ExportOptions) -> Export:
                 "p.rot_mc_to_fw, while transition pitch-over rotor-wash over the wing is not "
                 "modelled",
             ))
-        dyn_src = _vtol_dynamics_m(name, len(vp.hover.rotors))
+        dyn_src = _vtol_dynamics_m(name, n, has_servo_lag=has_servo_lag)
         last_input_desc = "blend` (`blend` 0 = hover, 1 = cruise)"
 
-    n = len(vp.hover.rotors)
-    n_inputs = n + 5
+    if vp.hover.tau_d_s > 0.0:
+        dropped.append(Note(
+            "transport delay",
+            f"hover motor transport delay p.hover.tau_d = {vp.hover.tau_d_s * 1000:.1f} ms is "
+            f"exported in p.hover.tau_d; standalone ode45 calls to {name}_dynamics.m expect "
+            "pre-delayed lift-rotor commands u_lift(t - p.hover.tau_d)",
+        ))
+
+    x0_tail = "; 0; 0; 0" if has_servo_lag else ""
     trim_init = (
         f"u_lift0 = p.hover.u_hover * ones({n}, 1);\n"
-        "x0 = [0; 0; -15; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; u_lift0];"
+        f"x0 = [0; 0; -15; 0; 0; 0; 1; 0; 0; 0; 0; 0; 0; u_lift0{x0_tail}];"
     )
+    servo_doc = f", `delta({14 + n}:{16 + n})`" if has_servo_lag else ""
     readme = f"""# {name} — MATLAB / Simulink Export (VTOL: {vp.vtol_type}, {vtol_model})
 
 Generated by `spectra-flight` (`--to matlab`, {TARGET_VERSION}).
@@ -1529,15 +1669,15 @@ Generated by `spectra-flight` (`--to matlab`, {TARGET_VERSION}).
 
 ## State & input layout
 
-- **State `x` ({13 + n}×1):** `pos_ned(1:3)`, `vel_ned(4:6)`, `quat(7:10)`,
-  `omega(11:13)`, `u_mot(14:{13 + n})`.
+- **State `x` ({n_states}×1):** `pos_ned(1:3)`, `vel_ned(4:6)`, `quat(7:10)`,
+  `omega(11:13)`, `u_mot(14:{13 + n})`{servo_doc}.
 - **Input `u` ({n_inputs}×1):** `[u_lift(1:{n}); da; de; dr; throttle_pusher; `{last_input_desc}.
 """
     files = {
         f"{name}_params.m": _vtol_params_m(name, vp, c_volt, vtol_model=vtol_model),
         f"{name}_dynamics.m": dyn_src,
-        f"build_{name}_simulink.m": _build_simulink_m(name, 13 + n, n_inputs, trim_init),
-        f"simulate_{name}.m": _vtol_simulate_m(name, n),
+        f"build_{name}_simulink.m": _build_simulink_m(name, n_states, n_inputs, trim_init),
+        f"simulate_{name}.m": _vtol_simulate_m(name, n, has_servo_lag=has_servo_lag),
         "README.md": readme,
     }
     return Export(TARGET_VERSION, files, exported, assumed, dropped)

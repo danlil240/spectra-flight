@@ -966,24 +966,39 @@ def _fw_flow(ctx: AnalysisContext, s, t: np.ndarray) -> Flow:
                 speed_h=speed_h, speed_v=speed_v)
 
 
-def _trim_source(from_file: Sequence[bool], strict: bool) -> str:
-    """Score.trim_source for per-axis trims taken from the file or not."""
+def _trim_source(
+    from_file: Sequence[bool],
+    strict: bool,
+    from_median: Sequence[bool] = (False, False, False),
+) -> str:
+    """Score.trim_source for per-axis trims taken from the file, model median, or not."""
     if all(from_file):
         return "model file"
     if strict:
+        if any(from_median):
+            if not any(from_file) and all(from_median):
+                return "model file (median)"
+            return "model file (median) and zero (strict)" if not any(from_file) else "model file"
         return "zero (strict)" if not any(from_file) else "model file and zero (strict)"
     return "this flight" if not any(from_file) else _BOTH
 
 
-def _trim_nuisance(prefix: str, trim: Sequence[float | None], from_file: Sequence[bool],
-                   strict: bool) -> dict[str, dict[str, object]]:
-    """The nuisance entries of per-axis trims: from the file, zero (strict) or this flight."""
+def _trim_nuisance(
+    prefix: str,
+    trim: Sequence[float | None],
+    from_file: Sequence[bool],
+    strict: bool,
+    from_median: Sequence[bool] = (False, False, False),
+) -> dict[str, dict[str, object]]:
+    """The nuisance entries of per-axis trims: from the file, model median, zero, or this flight."""
     out: dict[str, dict[str, object]] = {}
-    for axis, value, filed in zip(_ROTATIONAL, trim, from_file, strict=True):
+    for axis, value, filed, med in zip(_ROTATIONAL, trim, from_file, from_median, strict=True):
         if filed:
             src, refit = "model file", False
         elif value is None:
             src, refit = "not predicted", False
+        elif med:
+            src, refit = "model file (median)", False
         elif strict:
             src, refit = "zero (strict)", False
         else:
@@ -992,11 +1007,50 @@ def _trim_nuisance(prefix: str, trim: Sequence[float | None], from_file: Sequenc
     return out
 
 
+def _model_fw_trim_median(
+    model: ModelFile,
+    trim_key: str,
+    v_ref_key: str,
+    v_ref_target: float,
+) -> tuple[float | None, float | None, float | None]:
+    """Frozen per-axis median aerodynamic trim (rad/s^2 at ``v_ref_target``) across fitted flights.
+
+    Used by strict fixed-wing / VTOL-cruise validation on unseen flights so an aircraft's
+    identified zero-deflection pitching moment (``C_m0`` / rigging trim) is preserved without
+    refitting anything on the scored flight.
+    """
+    per_axis: list[list[float]] = [[], [], []]
+    for f in model.flights:
+        if not f.get("fitted", True):
+            continue
+        raw = f.get(trim_key)
+        if not isinstance(raw, (list, tuple)) or len(raw) != 3:
+            continue
+        v_f = f.get(v_ref_key)
+        scale = 1.0
+        if (
+            v_f is not None
+            and math.isfinite(float(v_f))
+            and float(v_f) > 0.0
+            and math.isfinite(v_ref_target)
+            and v_ref_target > 0.0
+        ):
+            scale = (v_ref_target / float(v_f)) ** 2
+        for i in range(3):
+            if raw[i] is not None and math.isfinite(float(raw[i])):
+                per_axis[i].append(float(raw[i]) * scale)
+    return (
+        float(np.median(per_axis[0])) if per_axis[0] else None,
+        float(np.median(per_axis[1])) if per_axis[1] else None,
+        float(np.median(per_axis[2])) if per_axis[2] else None,
+    )
+
+
 def _fw_v_ref(entry_v_ref: float | None, model_median: float | None, scored_v_ref: float,
               strict: bool) -> tuple[float, float | None, str, bool]:
-    """The fixed-wing reference airspeed: (used, reported value, source, refitted). V_ref only
-    converts the qbar-scaled trims; in strict mode without one in the file, the trims it would
-    convert are 0, so the scored flight's airspeed is used but nothing is fitted on it."""
+    """The fixed-wing reference airspeed: (used, reported value, source, refitted). V_ref
+    converts the qbar-scaled trims; in strict mode it uses the model file's value (or median
+    across fitted flights) and never fits on the scored flight."""
     if entry_v_ref is not None and entry_v_ref > 0:
         return float(entry_v_ref), float(entry_v_ref), "model file", False
     if strict:
@@ -1006,29 +1060,47 @@ def _fw_v_ref(entry_v_ref: float | None, model_median: float | None, scored_v_re
     return float(scored_v_ref), float(scored_v_ref), "this flight", True
 
 
-def _fw_trims(p0, scored, file_trim: Sequence[float | None], v_ref: float, strict: bool
-              ) -> list[float | None]:
-    """Per-axis fixed-wing trims (rad/s^2 at q_ref(v_ref)): the file's; a missing one is 0 in
-    strict mode, or the qbar-weighted mean residual on the scored flight in conditional mode."""
+def _fw_trims(
+    p0,
+    scored,
+    file_trim: Sequence[float | None],
+    v_ref: float,
+    strict: bool,
+    model_median_trim: Sequence[float | None] = (None, None, None),
+) -> tuple[list[float | None], list[bool]]:
+    """Per-axis fixed-wing trims (rad/s^2 at q_ref(v_ref)): the flight's own when stored;
+    in strict mode falls back to the model's frozen median aerodynamic trim across fitted
+    flights (or 0 when absent); in conditional mode estimates the qbar-weighted mean residual
+    on the scored flight. Returns ``(trims, used_model_median)``."""
     from .analyzers.model import fixed_wing as fw_model
 
     q_ref = 0.5 * fw_model.RHO_SEA_LEVEL * (v_ref ** 2)
     qbar_at = np.interp(p0.t, scored.t, scored.qbar)
     q_denom = float(np.sum(qbar_at * qbar_at))
     trim: list[float | None] = []
-    for ch, raw_tr in zip(("x", "y", "yaw"), file_trim, strict=True):
+    used_median: list[bool] = []
+    for ch, raw_tr, med_tr in zip(("x", "y", "yaw"), file_trim, model_median_trim, strict=True):
         if raw_tr is not None:
             trim.append(float(raw_tr))
+            used_median.append(False)
         elif ch not in p0.measured:
             trim.append(None)
+            used_median.append(False)
         elif strict:
-            trim.append(0.0)
+            if med_tr is not None and math.isfinite(float(med_tr)):
+                trim.append(float(med_tr))
+                used_median.append(True)
+            else:
+                trim.append(0.0)
+                used_median.append(False)
         elif q_denom > 1e-6:
             tau_pa = float(np.sum(qbar_at * (p0.measured[ch] - p0.predicted[ch])) / q_denom)
             trim.append(tau_pa * q_ref)
+            used_median.append(False)
         else:
             trim.append(None)
-    return trim
+            used_median.append(False)
+    return trim, used_median
 
 
 def _score_fw_log(
@@ -1103,13 +1175,20 @@ def _score_fw_log(
     v_ref_used, v_ref_value, v_ref_source, v_ref_refitted = _fw_v_ref(
         v_ref_entry, _model_v_ref_median(model) if strict else None, scored.v_ref, strict)
 
-    # Missing per-flight qbar-scaled trims: estimated on `scored` (conditional) or 0 (strict)
+    # Missing per-flight qbar-scaled trims: estimated on `scored` (conditional) or frozen from
+    # the model's fitted flights' median aerodynamic trim (or 0 if absent) in strict mode.
     from_file = [v is not None for v in file_trim]
+    from_median = [False, False, False]
+    model_med_trim = (
+        _model_fw_trim_median(model, "trim_rad_s2", "v_ref", v_ref_used)
+        if strict
+        else (None, None, None)
+    )
     trim: list[float | None] = []
     why = ""
     try:
         p0 = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=file_trim)
-        trim = _fw_trims(p0, scored, file_trim, v_ref_used, strict)
+        trim, from_median = _fw_trims(p0, scored, file_trim, v_ref_used, strict, model_med_trim)
         fwp = fw_model.predict_fw(scored, values, v_ref=v_ref_used, trim_rad_s2=trim)
     except ValueError as error:
         fwp = None
@@ -1121,7 +1200,7 @@ def _score_fw_log(
             "source": wind_est.source,
             "refitted_on_scored": not wind_est.independent,
         },
-        **_trim_nuisance("trim", trim, from_file, strict),
+        **_trim_nuisance("trim", trim, from_file, strict, from_median),
         "v_ref": {"value": v_ref_value, "source": v_ref_source,
                   "refitted_on_scored": v_ref_refitted},
     }
@@ -1131,7 +1210,7 @@ def _score_fw_log(
             f"({drag_score.note})"
         )
 
-    trim_source = _trim_source(from_file, strict)
+    trim_source = _trim_source(from_file, strict, from_median)
     skip = {"drag": _NO_DRAG, "thrust": _FW_NO_THRUST}
     for axis in _ROTATIONAL:
         if values[_FW_AXIS_EFF[axis]] is None:
@@ -1474,9 +1553,18 @@ def _score_vtol_log(
                 p0 = fw_model.predict_fw(
                     c_scored, fw_vals, v_ref=v_ref_used, trim_rad_s2=fw_file_trim
                 )
-                fw_trim = _fw_trims(p0, c_scored, fw_file_trim, v_ref_used, strict)
+                fw_med_trim = (
+                    _model_fw_trim_median(model, "fw_trim_rad_s2", "fw_v_ref_m_s", v_ref_used)
+                    if strict
+                    else (None, None, None)
+                )
+                fw_trim, fw_from_median = _fw_trims(
+                    p0, c_scored, fw_file_trim, v_ref_used, strict, fw_med_trim
+                )
                 nuisance.update(_trim_nuisance(
-                    "cruise_trim", fw_trim, [v is not None for v in fw_file_trim], strict))
+                    "cruise_trim", fw_trim, [v is not None for v in fw_file_trim], strict,
+                    fw_from_median,
+                ))
                 nuisance["cruise_v_ref"] = {"value": c_v_value, "source": c_v_source,
                                             "refitted_on_scored": c_v_refit}
                 fwp = fw_model.predict_fw(
@@ -1661,6 +1749,14 @@ def _flight_delay(entry: Mapping[str, object] | None, given: dict[str, float]
         given = {**given, "tau_d": own, "lag_total": own + tau_m}
         return given, {"value": own, "source": "model file (this flight)",
                        "refitted_on_scored": False}
+    if not (math.isfinite(tau_d) and math.isfinite(tau_m)) and math.isfinite(
+        _value(given, "lag_total")
+    ):
+        return given, {
+            "value": 0.0,
+            "source": "split unresolved: lag_total taken as first-order motor lag",
+            "refitted_on_scored": False,
+        }
     return given, {"value": tau_d if math.isfinite(tau_d) else None, "source": "model",
                    "refitted_on_scored": False}
 

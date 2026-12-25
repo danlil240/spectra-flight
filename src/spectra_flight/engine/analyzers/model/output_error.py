@@ -1090,6 +1090,9 @@ def refine_output_error(
 _Z90 = 1.645  # half-width of a 90 % normal interval in standard errors
 _REFINED_NOTE = ("the output-error refinement moved it outside the Level-1 interval (Level-1 "
                  "estimate {old:.4g}): the two estimates disagree")
+# Maximum allowed drop in a previously valid rotational channel's acceleration R² before
+# per-axis OE damping is pulled back toward Level-1 to prevent open-loop drift over-damping.
+MAX_OE_R2_DROP = 0.05
 
 
 def _refined_interval(key: str, new: float, old: float, interval: tuple[float, float],
@@ -1239,6 +1242,148 @@ def apply_refinement(
             yaw_inertia_interval = (yaw_inertia, yaw_inertia)
     r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
 
+    # Guard against over-damping collapse on quiet/weakly-excited logs: OE can lower integrated
+    # rate RMS toward ||0 - w|| by pushing damping to its upper bound, which destroys acceleration
+    # R^2. Reject the refinement whenever a previously valid rotational channel drops below the
+    # minimum gradeable R^2 threshold.
+    from .grade import GRADE_C_MIN_R2_ROTATIONAL
+
+    degraded = [
+        ch
+        for ch in ("x", "y", "yaw")
+        if math.isfinite(fit.r2.get(ch, math.nan))
+        and fit.r2[ch] >= GRADE_C_MIN_R2_ROTATIONAL
+        and (
+            not math.isfinite(r2.get(ch, math.nan))
+            or r2[ch] < GRADE_C_MIN_R2_ROTATIONAL
+        )
+    ]
+    if degraded:
+        names = ", ".join(degraded)
+        return fit, [
+            f"output-error refinement not used: it degraded rotational R² on {names} "
+            f"below {GRADE_C_MIN_R2_ROTATIONAL:.2f} (the Level-1 fit is kept)"
+        ]
+
+    # Per-axis over-damping guard: on outdoor/noisy flights with slow wind or trim drift,
+    # 3 s open-loop shooting can suppress drift by inflating rotational damping (e.g. 3-4 1/s),
+    # degrading physical acceleration R² (e.g. 0.80 -> 0.54) while healthy fits stay within
+    # ~0.002. When a valid rotational channel stays above the hard floor (>= 0.15) yet drops
+    # more than MAX_OE_R2_DROP AND OE increased its damping, bisect that axis's refined
+    # parameters back toward Level-1 (with non-negative damping floor) to the largest step
+    # that keeps R² within MAX_OE_R2_DROP.
+    capped_warnings: list[str] = []
+    capped_any = False
+    for ax_i, (ch, ax_s) in enumerate((("x", "x"), ("y", "y"), ("yaw", "z"))):
+        r2_0 = fit.r2.get(ch, math.nan)
+        r2_1 = r2.get(ch, math.nan)
+        dk = f"damp_{ax_s}"
+        d_old = float(old.get(dk, 0.0))
+        d_floor = max(d_old, 0.0) if math.isfinite(d_old) else 0.0
+        d_new = float(values.get(dk, math.nan))
+        if not (
+            math.isfinite(r2_0)
+            and r2_0 >= GRADE_C_MIN_R2_ROTATIONAL
+            and math.isfinite(r2_1)
+            and r2_1 < r2_0 - MAX_OE_R2_DROP
+            and math.isfinite(d_new)
+            and d_new > d_floor + 1e-4
+        ):
+            continue
+        target_r2 = r2_0 - MAX_OE_R2_DROP
+        ek = f"eff_{ax_s}"
+        sk = f"speed_{ax_s}" if ax_s in ("x", "y") and f"speed_{ax_s}" in refined else None
+        e_old = float(old.get(ek, values[ek]))
+        e_new = float(values[ek])
+        s_old = float(old.get(sk, 0.0)) if sk is not None else 0.0
+        s_new = float(values[sk]) if sk is not None else 0.0
+        tr_old = [
+            float(fit.trims[fi][ax_i])
+            if fi < len(fit.trims) and math.isfinite(fit.trims[fi][ax_i])
+            else float(trims[fi][ax_i])
+            for fi in range(len(trims))
+        ]
+        tr_new = [float(trims[fi][ax_i]) for fi in range(len(trims))]
+
+        def _eval_alpha(
+            alpha: float,
+            *,
+            _ch: str = ch,
+            _ax_i: int = ax_i,
+            _dk: str = dk,
+            _ek: str = ek,
+            _sk: str | None = sk,
+            _d_floor: float = d_floor,
+            _d_new: float = d_new,
+            _e_old: float = e_old,
+            _e_new: float = e_new,
+            _s_old: float = s_old,
+            _s_new: float = s_new,
+            _tr_old: list[float] = tr_old,
+            _tr_new: list[float] = tr_new,
+            _trims: list[np.ndarray] = trims,
+        ) -> tuple[float, dict[str, float], list[np.ndarray]]:
+            pv = dict(predict_values)
+            pv[_dk] = _d_floor + alpha * (_d_new - _d_floor)
+            pv[_ek] = _e_old + alpha * (_e_new - _e_old)
+            if _sk is not None:
+                pv[_sk] = _s_old + alpha * (_s_new - _s_old)
+            tr_try = [t.copy() for t in _trims]
+            for fi in range(len(tr_try)):
+                if math.isfinite(_tr_old[fi]) and math.isfinite(_tr_new[fi]):
+                    tr_try[fi][_ax_i] = _tr_old[fi] + alpha * (_tr_new[fi] - _tr_old[fi])
+            r2_try, _, _ = _fit_quality(fit, pv, tr_try, tau_d_per_flight, flights)
+            return float(r2_try.get(_ch, math.nan)), pv, tr_try
+
+        r2_zero, _, _ = _eval_alpha(0.0)
+        if not (math.isfinite(r2_zero) and r2_zero > r2_1):
+            continue
+        lo_a, hi_a = 0.0, 1.0
+        if r2_zero >= target_r2:
+            for _ in range(8):
+                mid = 0.5 * (lo_a + hi_a)
+                r2_m, _, _ = _eval_alpha(mid)
+                if math.isfinite(r2_m) and r2_m >= target_r2:
+                    lo_a = mid
+                else:
+                    hi_a = mid
+            best_a = lo_a
+        else:
+            best_a = 0.0
+
+        r2_best, pv_best, tr_best = _eval_alpha(best_a)
+        for k_adj in (dk, ek, *(() if sk is None else (sk,))):
+            values[k_adj] = pv_best[k_adj]
+            predict_values[k_adj] = pv_best[k_adj]
+            before = old[k_adj]
+            lo1, hi1 = fit.intervals.get(k_adj, (math.nan, math.nan))
+            intervals[k_adj] = _refined_interval(
+                k_adj, values[k_adj], before, (lo1, hi1), std.get(k_adj, math.nan)
+            )
+            base_note = fit.notes.get(k_adj)
+            if values[k_adj] != before and hi1 > lo1 and not lo1 <= values[k_adj] <= hi1:
+                note = _REFINED_NOTE.format(old=before)
+                notes[k_adj] = f"{base_note}; {note}" if base_note else note
+            elif base_note is not None:
+                notes[k_adj] = base_note
+            else:
+                notes.pop(k_adj, None)
+            if k_adj in fit.bootstrap_draws:
+                draws[k_adj] = (
+                    np.asarray(fit.bootstrap_draws[k_adj], dtype=np.float64)
+                    + (values[k_adj] - before)
+                )
+        trims = tr_best
+        capped_any = True
+        capped_warnings.append(
+            f"output-error damping on {ch} bounded from {d_new:.2f} to {values[dk]:.2f} 1/s "
+            f"to keep acceleration R² >= {target_r2:.2f} (Level-1 R² {r2_0:.2f}, uncapped "
+            f"OE R² {r2_1:.2f})"
+        )
+
+    if capped_any:
+        r2, rms, curves = _fit_quality(fit, predict_values, trims, tau_d_per_flight, flights)
+
     # When yaw_inertia explains a substantial share of Level-1's yaw acceleration residual,
     # Level-1's bootstrap half-widths for eff_z/damp_z were inflated by the unmodeled spin-up
     # residual; scale their carried Level-1 half-widths by the yaw RMS reduction (floored at
@@ -1268,33 +1413,10 @@ def apply_refinement(
                 out_lo, out_hi = max(out_lo, BOUNDS[key][0]), min(out_hi, BOUNDS[key][1])
             intervals[key] = (out_lo, out_hi)
 
-    # Guard against over-damping collapse on quiet/weakly-excited logs: OE can lower integrated
-    # rate RMS toward ||0 - w|| by pushing damping to its upper bound, which destroys acceleration
-    # R^2. Reject the refinement whenever a previously valid rotational channel drops below the
-    # minimum gradeable R^2 threshold.
-    from .grade import GRADE_C_MIN_R2_ROTATIONAL
-
-    degraded = [
-        ch
-        for ch in ("x", "y", "yaw")
-        if math.isfinite(fit.r2.get(ch, math.nan))
-        and fit.r2[ch] >= GRADE_C_MIN_R2_ROTATIONAL
-        and (
-            not math.isfinite(r2.get(ch, math.nan))
-            or r2[ch] < GRADE_C_MIN_R2_ROTATIONAL
-        )
-    ]
-    if degraded:
-        names = ", ".join(degraded)
-        return fit, [
-            f"output-error refinement not used: it degraded rotational R² on {names} "
-            f"below {GRADE_C_MIN_R2_ROTATIONAL:.2f} (the Level-1 fit is kept)"
-        ]
-
     return dataclasses.replace(
         fit, values=values, intervals=intervals, notes=notes, bootstrap_draws=draws,
         at_bound=at_bound, trims=trims, r2=r2, residual_rms=rms,
         curves=curves or fit.curves, tau_d_per_flight=tau_d_per_flight,
         tau_m_up=tau_m_up, tau_m_down=tau_m_down,
         yaw_inertia=yaw_inertia, yaw_inertia_interval=yaw_inertia_interval,
-    ), []
+    ), capped_warnings

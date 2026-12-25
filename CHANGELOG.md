@@ -5,6 +5,77 @@ All notable changes to `spectra-flight` are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Changes of 2026-12-25. `benchmarks/baseline.json` and `benchmarks/BASELINE.md` were regenerated
+from this code on the i9 the same day (all three suites, 8 synthetic seeds, 60 bootstrap draws).
+Details and open points are in the
+[roadmap](docs/plans/2026-12-13-dynamics-and-identification-roadmap.md), section "Wiring and
+estimation fixes (2026-12-25)".
+
+### Added
+- **Transport delay `tau_d` in simulation and MATLAB/Simulink export.** `Physical` carries
+  `tau_d_s` and `tau_m_s`. `MulticopterDynamics` and the VTOL hover rotors keep the pure motor
+  lag as the ODE state, and `simulate()` delays the motor commands by `tau_d` with linear
+  interpolation, holding `u(0)` until `t = tau_d`. The MATLAB export writes `p.tau_d` and
+  `build_<name>_simulink.m` wires a Transport Delay block. A direct call to
+  `<name>_dynamics.m` expects an input that is already delayed.
+- **`servo_lag` in simulation, linearization and MATLAB export.** When a fixed-wing or VTOL
+  cruise model holds `servo_lag > 0`, the dynamics add three first-order surface states
+  (`delta_a`, `delta_e`, `delta_r`). The state dimension goes from 13 to 16 for fixed-wing and
+  from `13 + N` to `13 + N + 3` for VTOL. Trim, `linearize_reduced` and `analyze_modes` carry
+  them. With `servo_lag` absent or 0 the dimensions are unchanged.
+- **Per-axis over-damping guard in the output-error refinement** (`MAX_OE_R2_DROP = 0.05`). When
+  the refinement raises an axis's damping and its training acceleration `R²` falls more than
+  0.05 below the Level-1 value while staying above the 0.15 floor, that axis's damping,
+  effectiveness, speed stability and trims are bisected back toward Level-1 until the drop is
+  within 0.05. The model's warnings say which axis was bounded and from what value.
+- **Validation states an unresolved delay split.** When a model file holds `lag_total` without
+  `tau_d` and `tau_m`, `nuisance.tau_d.source` reads
+  `split unresolved: lag_total taken as first-order motor lag`.
+
+### Changed
+- **`not_modelled` follows the fit.** A multicopter or VTOL model file no longer lists "rotor
+  inertia" when `yaw_inertia` is identified, or "asymmetric motor response" when `tau_m_up` and
+  `tau_m_down` are identified. "gyroscopic terms" stays listed.
+- **An unresolved delay split is kept, ungraded.** When `lag_total` is graded and the intervals
+  of `tau_d` and `tau_m` are too wide to split, the model file now keeps the fitted `tau_d` and
+  `tau_m` with `grade: none` and `source: held`, provided `tau_m > 2 ms`. Validation, simulation
+  and the exports then use the same split the fit used. Before, they took `lag_total` as one
+  first-order lag.
+- **The thrust curve from `esc_status` RPM is fitted on `omega^2`.** With a command span wide
+  enough, `omega_max_rad_s` and `a` come from a non-negative fit of
+  `omega^2 = c1 u + c2 u^2`. Before, a concave quadratic in `omega` could be extrapolated to
+  `u = 1` and give a wrong `omega_max`. `sitl:vtol_sih` thrust bias goes from `-29.6 %` to
+  `-8.1 %`.
+- **Strict validation keeps the model's fixed-wing trim on unseen flights.** It uses the median
+  trim of the fitted flights, scaled to the reference airspeed, where it used zero before.
+  Nothing is fitted on the scored flight. The trim source reads `model file (median)`. Strict
+  roll / pitch error goes from `16.2 / 93.9 %` to `11.2 / 60.3 %` on `sitl:fw_sih` and from
+  `64.7 / 166.5 %` to `15.5 / 50.7 %` on `sitl:vtol_sih`.
+- **Gazebo time constants include `tau_d`** when the model has separate spin-up and spin-down
+  lags: `timeConstantUp = tau_m_up + tau_d`, `timeConstantDown = tau_m_down + tau_d`.
+- **Linearized `A` and `B` hold the motor lag without the delay** when the model has a split.
+  The delay is a pure input delay of `tau_d` that the user adds in loop analysis.
+- **Effect of the over-damping guard and the lag fixes on the benchmark.**
+  `real:eschmann_holdout_65` damping goes from `3.39 / 3.67` to `1.96 / 1.82 1/s` (roll /
+  pitch). Its strict error rises from `70.5 / 53.4 / 92.9 %` to `83.1 / 61.1 / 92.8 %`, and its
+  conditional error goes from `55.8 / 45.0 / 90.5 %` to `57.0 / 42.2 / 90.4 %`. The higher strict
+  error is accepted, because the old damping hid a trim shift between flights.
+  `sitl:gazebo_x500` is unchanged, and `sitl:sih_stock` moves from `14.6 / 8.3 / 5.2 %` to
+  `14.4 / 8.2 / 5.2 %`.
+
+### Fixed
+- **`tau_d` was dropped when the model had asymmetric motor lag.** `dynamics.py` and the MATLAB
+  and Gazebo exports took `tau_m_up` and `tau_m_down` alone. When the split is not in the model
+  file, `physical()` now takes `tau_d = lag_total - (tau_m_up + tau_m_down) / 2`.
+- **The VTOL export views dropped optional coefficients** (`tau_m_up`, `tau_m_down`,
+  `yaw_inertia`, `speed_x_vx`, `speed_y_vy`, `servo_lag`).
+- **The delay and lag search could stay at `tau_m = 0`.** `_outer_fit` warm-starts from a nearby
+  optimum. When that start is far from the coarse-grid optimum, it now also searches from the
+  grid optimum and keeps the lower cost. Reported on the Eschmann logs: `[63, 64, 66]` goes from
+  `40.2 ms` delay and `0 ms` lag to `26.5 ms` and `17.3 ms`.
+
 ## [0.3.1] - 2026-12-21
 
 ### Added

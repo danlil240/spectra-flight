@@ -394,3 +394,26 @@ def test_fit_model_ignores_zero_lag_command_echo_esc_status():
     fit = fit_model([(s, g)], bootstrap=30, seed=0)
     assert fit.regressor_source == "command"
     assert fit.values["lag_total"] == pytest.approx(0.045, abs=0.008)
+
+
+def test_esc_rpm_concave_sqrt_curve_recovers_exact_omega_max_and_unbiased_thrust():
+    """Thrust-linearized ESC (a=0, omega = omega_max * sqrt(u)) must not suffer concave-parabola
+    extrapolation collapse of omega_max at u=1, which would bias thrust_per_kg and eff_*."""
+    base = model_flight_log(
+        duration_s=80.0, tau_d=0.005, tau_m=0.045, a=0.0, volt_exp=0.0, gyro_feedback_noise=0.0
+    )
+    log = _attach_esc_status(
+        base, tau_d=0.005, tau_m_up=0.045, a_true=0.0, volt_exp=0.0,
+        omega_max_rad_s=950.0, curve_mode="thrust_matched", esc_rate_hz=200.0,
+    )
+    s = model_samples(_ctx(log))
+    g = rotor_geometry(log.params, None)
+    fit = fit_model([(s, g)], bootstrap=40, seed=0)
+    assert fit.regressor_source == "esc_rpm"
+    assert fit.esc_motor is not None
+    assert fit.esc_motor.omega_max_rad_s == pytest.approx(950.0, rel=0.02)
+    assert fit.values["a"] == pytest.approx(0.0, abs=0.03)
+    t_max, (ixx, iyy, _) = MODEL_KNOBS["t_max_n"], MODEL_KNOBS["inertia"]
+    assert fit.values["thrust_per_kg"] == pytest.approx(t_max / MODEL_KNOBS["mass_kg"], rel=0.03)
+    assert fit.values["eff_x"] == pytest.approx(t_max / ixx, rel=0.04)
+    assert fit.values["eff_y"] == pytest.approx(t_max / iyy, rel=0.04)

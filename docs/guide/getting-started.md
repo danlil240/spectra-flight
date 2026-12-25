@@ -111,9 +111,9 @@ large high-rate logs.
   specification and propulsion catalog before first flight (with optional mass override, ready for
   trim/stability checks and simulator export).
 - **Identify vehicle model...** — fit a physical multicopter, fixed-wing, or VTOL model across
-  one or more logs with optional block or whole-log hold-outs and Level-2 output-error refinement
-  (**Run Level-2 OE refinement (`--refine-oe`)**), inspect identified coefficients and grades in
-  a table, and optionally load the new model straight into the main window.
+  one or more logs with optional block or whole-log hold-outs and `R²`-guarded Level-2 output-error
+  refinement (checked by default; CLI `--no-refine-oe` to disable), inspect identified coefficients
+  and grades in a table, and optionally load the new model straight into the main window.
 - **Validate model...** — score a model file across held-out spans or unseen flights in
   `conditional` or `strict` (frozen-parameter) mode with optional ambient NED wind, and view the
   pooled axis-by-regime table while writing `<model>.validation.json`.
@@ -214,7 +214,7 @@ spectra-flight crash LOG [--model FILE] [--vehicle FILE] [--mass-kg KG] [--out D
 spectra-flight measures [LOG]
 spectra-flight preflight VEHICLE.yaml --out MODEL.yaml [--mass-kg KG]
 spectra-flight model LOG [LOG ...] --out FILE [--vehicle FILE] [--mass-kg KG]
-                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe] [--quiet]
+                     [--holdout-every N] [--holdout-log LOG ...] [--refine-oe | --no-refine-oe] [--quiet]
 spectra-flight validate MODEL LOG [LOG ...] [--vehicle FILE] [--out FILE]
                         [--mode conditional|strict] [--wind NORTH,EAST] [--quiet]
 spectra-flight stability MODEL [--airspeed M_S] [--climb-deg DEG] [--turn-rate-deg-s DEG_S]

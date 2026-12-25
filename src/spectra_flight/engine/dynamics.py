@@ -115,6 +115,7 @@ class MulticopterDynamics:
         default_factory=lambda: np.zeros(2, dtype=np.float64)
     )
     yaw_inertia: float = 0.0
+    tau_d: float = 0.0
 
     @classmethod
     def from_physical(cls, phys: Physical, voltage_exponent: float = 0.0) -> MulticopterDynamics:
@@ -123,8 +124,21 @@ class MulticopterDynamics:
         spins = np.array([float(r[2]) for r in phys.rotors], dtype=np.float64)
         kx = 0.0 if phys.bcoef[0] is None else 1.0 / float(phys.bcoef[0])
         ky = 0.0 if phys.bcoef[1] is None else 1.0 / float(phys.bcoef[1])
-        tau_up = phys.lag_up_s if phys.lag_up_s is not None else phys.lag_s
-        tau_dn = phys.lag_down_s if phys.lag_down_s is not None else phys.lag_s
+        tau_d = float(phys.tau_d_s)
+        if phys.lag_up_s is not None and phys.lag_down_s is not None:
+            tau_up = float(phys.lag_up_s)
+            tau_dn = float(phys.lag_down_s)
+        elif tau_d > 0.0:
+            tau_m_pure = (
+                float(phys.tau_m_s)
+                if phys.tau_m_s is not None
+                else max(0.0, float(phys.lag_s) - tau_d)
+            )
+            tau_up = tau_m_pure
+            tau_dn = tau_m_pure
+        else:
+            tau_up = float(phys.lag_s)
+            tau_dn = float(phys.lag_s)
         return cls(
             mass_kg=float(phys.mass_kg),
             inertia=np.array(phys.inertia, dtype=np.float64),
@@ -144,6 +158,7 @@ class MulticopterDynamics:
             voltage_exponent=float(voltage_exponent),
             speed_moment_cross=np.array(phys.speed_moment_cross, dtype=np.float64),
             yaw_inertia=float(phys.yaw_inertia),
+            tau_d=tau_d,
         )
 
     @property
@@ -299,6 +314,7 @@ class FixedWingDynamics:
     cn_beta: float = 0.0
     cn_p: float = 0.0
     cn_da: float = 0.0
+    tau_servo: float = 0.0
 
     @classmethod
     def from_fw_physical(cls, phys: FWPhysical) -> FixedWingDynamics:
@@ -333,6 +349,7 @@ class FixedWingDynamics:
             cn_beta=float(phys.cn_beta),
             cn_p=float(phys.cn_p),
             cn_da=float(phys.cn_da),
+            tau_servo=float(phys.servo_lag_s),
         )
 
     @classmethod
@@ -370,6 +387,7 @@ class FixedWingDynamics:
         cn_r: float = -0.15,
         cn_da: float = 0.0,
         cn_dr: float = -0.10,
+        tau_servo: float = 0.0,
     ) -> FixedWingDynamics:
         """Construct FixedWingDynamics directly from dimensionless 6-component derivatives."""
         iner = np.asarray(inertia, dtype=np.float64)
@@ -415,11 +433,16 @@ class FixedWingDynamics:
             cn_beta=float(cn_beta),
             cn_p=float(cn_p),
             cn_da=float(cn_da),
+            tau_servo=float(tau_servo),
         )
 
     @property
+    def has_servo_states(self) -> bool:
+        return self.tau_servo > 1e-6
+
+    @property
     def state_dim(self) -> int:
-        return 13
+        return 16 if self.has_servo_states else 13
 
     @property
     def input_dim(self) -> int:
@@ -504,12 +527,27 @@ class FixedWingDynamics:
 
         qn, r_bn = _quat_to_dcm(q)
         v_air = r_bn.T @ (vel_ned - w_ned)
-        f_body, tau_aero = self.aero_wrench(v_air, omega, np.asarray(u, dtype=np.float64), rho)
+        u_arr = np.asarray(u, dtype=np.float64)
+        if self.has_servo_states:
+            delta_cmd = np.clip(u_arr[0:3], -1.0, 1.0)
+            delta_act = np.clip(np.asarray(x[13:16], dtype=np.float64), -1.0, 1.0)
+            delta_dot = (delta_cmd - delta_act) / self.tau_servo
+            u_eff = np.array(
+                [float(delta_act[0]), float(delta_act[1]), float(delta_act[2]), float(u_arr[3])],
+                dtype=np.float64,
+            )
+        else:
+            delta_dot = None
+            u_eff = u_arr
+        f_body, tau_aero = self.aero_wrench(v_air, omega, u_eff, rho)
         accel_body = f_body / self.mass_kg
         vel_dot = r_bn @ accel_body + np.array([0.0, 0.0, G], dtype=np.float64)
         qdot = _quat_dot(qn, omega)
         omega_dot = (tau_aero - np.cross(omega, self.inertia * omega)) / self.inertia
-        xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot])
+        if delta_dot is not None:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, delta_dot])
+        else:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot])
         return xdot, accel_body, omega_dot
 
 
@@ -642,8 +680,12 @@ class VTOLDynamics:
         )
 
     @property
+    def has_servo_states(self) -> bool:
+        return self.cruise.has_servo_states
+
+    @property
     def state_dim(self) -> int:
-        return self.hover.state_dim
+        return self.hover.state_dim + (3 if self.has_servo_states else 0)
 
     @property
     def input_dim(self) -> int:
@@ -683,11 +725,21 @@ class VTOLDynamics:
         n_r = self.hover.n_rotors
         u_arr = np.asarray(u, dtype=np.float64)
         u_lift_cmd = np.clip(u_arr[:n_r], 0.0, 1.0)
-        da = float(np.clip(u_arr[n_r], -1.0, 1.0))
-        de = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
-        dr = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
+        da_cmd = float(np.clip(u_arr[n_r], -1.0, 1.0))
+        de_cmd = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
+        dr_cmd = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
         thr_p = float(np.clip(u_arr[n_r + 3], 0.0, 1.0))
         tilt_cmd = float(np.clip(u_arr[n_r + 4], 0.0, 1.0))
+        if self.has_servo_states:
+            delta_cmd = np.array([da_cmd, de_cmd, dr_cmd], dtype=np.float64)
+            delta_act = np.clip(
+                np.asarray(x[13 + n_r : 16 + n_r], dtype=np.float64), -1.0, 1.0
+            )
+            delta_dot = (delta_cmd - delta_act) / self.cruise.tau_servo
+            da, de, dr = float(delta_act[0]), float(delta_act[1]), float(delta_act[2])
+        else:
+            delta_dot = None
+            da, de, dr = da_cmd, de_cmd, dr_cmd
 
         vel_ned = np.asarray(x[3:6], dtype=np.float64)
         q = np.asarray(x[6:10], dtype=np.float64)
@@ -1052,7 +1104,10 @@ class VTOLDynamics:
         vel_dot = r_bn @ accel_body + np.array([0.0, 0.0, G], dtype=np.float64)
         qdot = _quat_dot(qn, omega)
         omega_dot = (tau_total - np.cross(omega, self.hover.inertia * omega)) / self.hover.inertia
-        xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
+        if delta_dot is not None:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot, delta_dot])
+        else:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
         return xdot, accel_body, omega_dot
 
     def blended_derivatives(
@@ -1070,11 +1125,21 @@ class VTOLDynamics:
         n_r = self.hover.n_rotors
         u_arr = np.asarray(u, dtype=np.float64)
         u_lift_cmd = np.clip(u_arr[:n_r], 0.0, 1.0)
-        da = float(np.clip(u_arr[n_r], -1.0, 1.0))
-        de = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
-        dr = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
+        da_cmd = float(np.clip(u_arr[n_r], -1.0, 1.0))
+        de_cmd = float(np.clip(u_arr[n_r + 1], -1.0, 1.0))
+        dr_cmd = float(np.clip(u_arr[n_r + 2], -1.0, 1.0))
         thr_p = float(np.clip(u_arr[n_r + 3], 0.0, 1.0))
         blend = float(np.clip(u_arr[n_r + 4], 0.0, 1.0))
+        if self.has_servo_states:
+            delta_cmd = np.array([da_cmd, de_cmd, dr_cmd], dtype=np.float64)
+            delta_act = np.clip(
+                np.asarray(x[13 + n_r : 16 + n_r], dtype=np.float64), -1.0, 1.0
+            )
+            delta_dot = (delta_cmd - delta_act) / self.cruise.tau_servo
+            da, de, dr = float(delta_act[0]), float(delta_act[1]), float(delta_act[2])
+        else:
+            delta_dot = None
+            da, de, dr = da_cmd, de_cmd, dr_cmd
 
         vel_ned = np.asarray(x[3:6], dtype=np.float64)
         q = np.asarray(x[6:10], dtype=np.float64)
@@ -1155,7 +1220,10 @@ class VTOLDynamics:
         vel_dot = r_bn @ accel_body + np.array([0.0, 0.0, G], dtype=np.float64)
         qdot = _quat_dot(qn, omega)
         omega_dot = (tau_total - np.cross(omega, self.hover.inertia * omega)) / self.hover.inertia
-        xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
+        if delta_dot is not None:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot, delta_dot])
+        else:
+            xdot = np.concatenate([vel_ned, vel_dot, qdot, omega_dot, u_mot_dot])
         return xdot, accel_body, omega_dot
 
 
@@ -1225,7 +1293,12 @@ def simulate(
     rho: float = RHO_SEA_LEVEL,
     v_ratio: float = 1.0,
 ) -> SimulationTrace:
-    """Integrate `dyn` from `x0` over `[0, duration_s]` using RK4 with fixed step `dt`."""
+    """Integrate `dyn` from `x0` over `[0, duration_s]` using RK4 with fixed step `dt`.
+
+    When the model carries a non-zero motor transport delay ``tau_d`` (multicopter or VTOL
+    hover rotors), motor commands are delayed by ``tau_d`` via linear interpolation of the
+    command history (holding the initial command ``u(0)`` for ``t <= 0`` so trim stays exact).
+    """
     steps = max(1, int(round(duration_s / dt)))
     t_arr = np.arange(steps + 1, dtype=np.float64) * dt
     x_hist = np.empty((steps + 1, len(x0)), dtype=np.float64)
@@ -1234,17 +1307,73 @@ def simulate(
     x_cur = np.array(x0, dtype=np.float64, copy=True)
     x_hist[0] = x_cur
 
+    if isinstance(dyn, MulticopterDynamics):
+        tau_d, n_delay = float(dyn.tau_d), dyn.n_rotors
+    elif isinstance(dyn, VTOLDynamics):
+        tau_d, n_delay = float(dyn.hover.tau_d), dyn.hover.n_rotors
+    else:
+        tau_d, n_delay = 0.0, 0
+
+    use_delay = tau_d > 1e-9 and n_delay > 0
+    u_hist = np.empty((steps + 1, dyn.input_dim), dtype=np.float64) if use_delay else None
+
+    def _delayed_u(t_stage: float, u_now: np.ndarray, k_written: int) -> np.ndarray:
+        assert u_hist is not None
+        t_del = t_stage - tau_d
+        u_eff = np.array(u_now, dtype=np.float64, copy=True)
+        if t_del <= 0.0:
+            u_eff[:n_delay] = u_hist[0, :n_delay]
+            return u_eff
+        pos = t_del / dt
+        if pos >= k_written:
+            u_eff[:n_delay] = u_hist[k_written, :n_delay]
+            return u_eff
+        i0 = int(math.floor(pos))
+        i1 = min(i0 + 1, k_written)
+        frac = pos - i0
+        u_eff[:n_delay] = (1.0 - frac) * u_hist[i0, :n_delay] + frac * u_hist[i1, :n_delay]
+        return u_eff
+
     for k in range(steps):
-        uk = u(float(t_arr[k]), x_cur) if callable(u) else np.asarray(u, dtype=np.float64)
-        x_next, acc_k, wdot_k = step_rk4(
-            dyn, x_cur, uk, dt, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
-        )
+        tk = float(t_arr[k])
+        uk = np.asarray(u(tk, x_cur) if callable(u) else u, dtype=np.float64)
+        if use_delay:
+            assert u_hist is not None
+            u_hist[k] = uk
+            u1 = _delayed_u(tk, uk, k)
+            u_mid = _delayed_u(tk + 0.5 * dt, uk, k)
+            u4 = _delayed_u(tk + dt, uk, k)
+            k1, acc_k, wdot_k = dyn.derivatives(
+                x_cur, u1, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
+            )
+            k2, _, _ = dyn.derivatives(
+                x_cur + 0.5 * dt * k1, u_mid, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
+            )
+            k3, _, _ = dyn.derivatives(
+                x_cur + 0.5 * dt * k2, u_mid, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
+            )
+            k4, _, _ = dyn.derivatives(
+                x_cur + dt * k3, u4, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
+            )
+            x_next = x_cur + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            q_norm = float(np.linalg.norm(x_next[6:10]))
+            if q_norm > 1e-9:
+                x_next[6:10] /= q_norm
+        else:
+            x_next, acc_k, wdot_k = step_rk4(
+                dyn, x_cur, uk, dt, wind_ned=wind_ned, rho=rho, v_ratio=v_ratio
+            )
         acc_hist[k] = acc_k
         wdot_hist[k] = wdot_k
         x_cur = x_next
         x_hist[k + 1] = x_cur
 
-    u_end = u(float(t_arr[-1]), x_cur) if callable(u) else np.asarray(u, dtype=np.float64)
+    t_end = float(t_arr[-1])
+    u_end = np.asarray(u(t_end, x_cur) if callable(u) else u, dtype=np.float64)
+    if use_delay:
+        assert u_hist is not None
+        u_hist[steps] = u_end
+        u_end = _delayed_u(t_end, u_end, steps)
     _, acc_end, wdot_end = dyn.derivatives(x_cur, u_end, wind_ned=wind_ned, rho=rho,
                                            v_ratio=v_ratio)
     acc_hist[-1] = acc_end
@@ -1314,6 +1443,7 @@ def check_matlab_consistency(model: ModelFile, mass_kg: float | None = None) -> 
             ("p.t_max", dyn.t_max_n),
             ("p.a", dyn.a),
             ("p.kappa", dyn.kappa_m),
+            ("p.tau_d", dyn.tau_d),
             ("p.tau_m_up", dyn.tau_m_up),
             ("p.tau_m_down", dyn.tau_m_down),
             ("p.yaw_inertia", dyn.yaw_inertia),
@@ -1330,6 +1460,7 @@ def check_matlab_consistency(model: ModelFile, mass_kg: float | None = None) -> 
             mismatches.append("fixed-wing MATLAB dynamics missing negative damping sign")
         fw_checks = [
             ("p.mass", dyn.mass_kg),
+            ("p.servo_lag_s", dyn.tau_servo),
             ("p.aero.cl_beta", dyn.cl_beta),
             ("p.aero.cn_beta", dyn.cn_beta),
             ("p.aero.cy_beta", dyn.cy_beta),
@@ -1383,11 +1514,15 @@ def _random_test_cases(
         xs[:, 13:] = rng.uniform(0.05, 0.95, size=(n_samples, dyn.n_rotors))
         us[:, :] = rng.uniform(0.05, 0.95, size=(n_samples, dyn.n_rotors))
     elif isinstance(dyn, FixedWingDynamics):
+        if dyn.has_servo_states:
+            xs[:, 13:16] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
         us[:, 0:3] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
         us[:, 3] = rng.uniform(0.0, 1.0, size=n_samples)
     else:
         nr = dyn.hover.n_rotors
-        xs[:, 13:] = rng.uniform(0.05, 0.95, size=(n_samples, nr))
+        xs[:, 13 : 13 + nr] = rng.uniform(0.05, 0.95, size=(n_samples, nr))
+        if dyn.has_servo_states:
+            xs[:, 13 + nr : 16 + nr] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
         us[:, :nr] = rng.uniform(0.05, 0.95, size=(n_samples, nr))
         us[:, nr : nr + 3] = rng.uniform(-0.8, 0.8, size=(n_samples, 3))
         us[:, nr + 3] = rng.uniform(0.0, 1.0, size=n_samples)

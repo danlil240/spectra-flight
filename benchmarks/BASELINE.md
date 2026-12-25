@@ -1,6 +1,6 @@
-## Benchmark Summary (`unknown`, v0.3.0)
+## Benchmark Summary (`unknown`, v0.3.1)
 
-- Created: `2026-12-21T18:18:50Z`
+- Created: `2026-12-25T11:34:41Z`
 - Suites: `synthetic, sitl, real`
 
 | Metric | Value |
@@ -14,7 +14,7 @@
 | `thrust_bias_pct` | -0.01 % |
 | `motor_lag_error_ms` | -0.01 ms |
 | `damping_bias_pct` | -0.69 % |
-| `ci_coverage_pct` | 85.71 % |
+| `ci_coverage_pct` | 80.36 % |
 
 ### Case Details
 
@@ -56,7 +56,7 @@
 | --- | ---: |
 | `damping_bias_pct` | -0.685 |
 | `motor_lag_error_ms` | -0.098 |
-| `ci_coverage_pct` | 85.714 |
+| `ci_coverage_pct` | 80.357 |
 | `n_seeds` | 8.000 |
 
 #### `synthetic:multiflight_quiet_excited`
@@ -81,13 +81,13 @@ Notes: train=flight.ulg, test=flight.ulg
 
 | Metric | Value |
 | --- | ---: |
-| `roll_error_strict_pct` | 14.610 |
-| `pitch_error_strict_pct` | 8.282 |
-| `yaw_error_strict_pct` | 5.198 |
+| `roll_error_strict_pct` | 14.424 |
+| `pitch_error_strict_pct` | 8.210 |
+| `yaw_error_strict_pct` | 5.195 |
 | `thrust_bias_strict_pct` | 1.853 |
-| `roll_error_conditional_pct` | 14.623 |
-| `pitch_error_conditional_pct` | 8.283 |
-| `yaw_error_conditional_pct` | 5.197 |
+| `roll_error_conditional_pct` | 14.437 |
+| `pitch_error_conditional_pct` | 8.212 |
+| `yaw_error_conditional_pct` | 5.194 |
 | `thrust_bias_conditional_pct` | 1.818 |
 | `lag_total_ms` | 50.145 |
 
@@ -97,7 +97,7 @@ Notes: train=flight.ulg, test=flight.ulg, vehicle=gz-x500.yaml
 | Metric | Value |
 | --- | ---: |
 | `roll_error_strict_pct` | 20.460 |
-| `pitch_error_strict_pct` | 18.518 |
+| `pitch_error_strict_pct` | 18.519 |
 | `yaw_error_strict_pct` | 3.237 |
 | `thrust_bias_strict_pct` | 0.012 |
 | `roll_error_conditional_pct` | 19.797 |
@@ -123,8 +123,8 @@ Notes: train=sih-fw-train.ulg, test=sih-fw-test.ulg
 
 | Metric | Value |
 | --- | ---: |
-| `roll_error_strict_pct` | 16.228 |
-| `pitch_error_strict_pct` | 93.950 |
+| `roll_error_strict_pct` | 11.182 |
+| `pitch_error_strict_pct` | 60.301 |
 | `yaw_error_strict_pct` | n/a |
 | `roll_error_conditional_pct` | 11.168 |
 | `pitch_error_conditional_pct` | 59.893 |
@@ -135,36 +135,36 @@ Notes: train=sih-vtol-train.ulg, test=sih-vtol-test.ulg
 
 | Metric | Value |
 | --- | ---: |
-| `roll_error_strict_pct` | 64.677 |
-| `pitch_error_strict_pct` | 166.465 |
+| `roll_error_strict_pct` | 15.505 |
+| `pitch_error_strict_pct` | 50.733 |
 | `yaw_error_strict_pct` | n/a |
-| `thrust_bias_strict_pct` | -29.623 |
-| `roll_error_conditional_pct` | 15.111 |
+| `thrust_bias_strict_pct` | -8.092 |
+| `roll_error_conditional_pct` | 15.049 |
 | `pitch_error_conditional_pct` | 50.632 |
 | `yaw_error_conditional_pct` | n/a |
-| `thrust_bias_conditional_pct` | -29.623 |
+| `thrust_bias_conditional_pct` | -8.092 |
 
 #### `real:eschmann_all4`
 Notes: logs=4
 
 | Metric | Value |
 | --- | ---: |
-| `lag_total_ms` | 42.701 |
-| `tau_m_ms` | 19.620 |
+| `lag_total_ms` | 43.288 |
+| `tau_m_ms` | 20.207 |
 
 #### `real:eschmann_holdout_65`
 Notes: test=log_65_2024-1-8-16-40-52.ulg
 
 | Metric | Value |
 | --- | ---: |
-| `roll_error_strict_pct` | 70.459 |
-| `pitch_error_strict_pct` | 53.410 |
-| `yaw_error_strict_pct` | 92.933 |
-| `thrust_bias_strict_pct` | 1.430 |
-| `roll_error_conditional_pct` | 55.778 |
-| `pitch_error_conditional_pct` | 45.004 |
-| `yaw_error_conditional_pct` | 90.480 |
-| `thrust_bias_conditional_pct` | 1.430 |
+| `roll_error_strict_pct` | 83.098 |
+| `pitch_error_strict_pct` | 61.130 |
+| `yaw_error_strict_pct` | 92.839 |
+| `thrust_bias_strict_pct` | 1.415 |
+| `roll_error_conditional_pct` | 57.042 |
+| `pitch_error_conditional_pct` | 42.250 |
+| `yaw_error_conditional_pct` | 90.388 |
+| `thrust_bias_conditional_pct` | 1.415 |
 
 #### `real:public_0e913883`
 Notes: log=0e913883-de30-43f4-8539-aa82b6da9375.ulg, holdout_every=4

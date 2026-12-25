@@ -42,7 +42,7 @@ import dataclasses
 import datetime as _dt
 import math
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -779,6 +779,32 @@ def _build_fw_model(
     return model, warnings
 
 
+def _is_fitted_coeff(co: Mapping[str, Coefficient], name: str) -> bool:
+    c = co.get(name)
+    return c is not None and c.value is not None and c.grade != "none"
+
+
+def _mc_not_modelled(co: Mapping[str, Coefficient]) -> list[str]:
+    drop: set[str] = set()
+    if _is_fitted_coeff(co, "yaw_inertia"):
+        drop.add("rotor inertia")
+    if _is_fitted_coeff(co, "tau_m_up") and _is_fitted_coeff(co, "tau_m_down"):
+        drop.add("asymmetric motor response")
+    return [item for item in NOT_MODELLED if item not in drop]
+
+
+def _vtol_not_modelled(co: Mapping[str, Coefficient]) -> list[str]:
+    mc = _mc_not_modelled(co)
+    fw = [item for item in fw_model.FW_NOT_MODELLED if item not in NOT_MODELLED]
+    return [
+        *mc,
+        *fw,
+        "transition aerodynamics and lift-to-wing handoff blending",
+        "wing-rotor aerodynamic interference and downwash",
+        "tiltrotor nacelle tilt servo dynamics",
+    ]
+
+
 VTOL_NOT_MODELLED = (
     *NOT_MODELLED,
     *(item for item in fw_model.FW_NOT_MODELLED if item not in NOT_MODELLED),
@@ -1326,7 +1352,7 @@ def _build_vtol_model(
         flights=flight_entries,
         geometry=_vtol_geometry_dict(loaded, vehicle_data),
         coefficients=co,
-        not_modelled=list(VTOL_NOT_MODELLED),
+        not_modelled=_vtol_not_modelled(co),
         excitation=exc,
     )
     report("done", 1.0)
@@ -1449,6 +1475,7 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
     data = vehicle_data
     name = data.vehicle if data is not None and data.vehicle else (
         flights[0].airframe or flights[0].path.stem)
+    co = _coefficients(fit, grades, data, geometry, flights)
     model = ModelFile(
         vehicle=name,
         type="multicopter",
@@ -1457,8 +1484,8 @@ def build_model(paths: Sequence[Path], vehicle_data: VehicleData | None,
         flights=_flights([(f, held, list(f.in_air) if held else spans_of[id(f)])
                           for f, held in zip(loaded, held_flag, strict=True)], fit, data),
         geometry=_geometry(geometry),
-        coefficients=_coefficients(fit, grades, data, geometry, flights),
-        not_modelled=list(NOT_MODELLED),
+        coefficients=co,
+        not_modelled=_mc_not_modelled(co),
         excitation={k: _number(v) for k, v in exc.items()},
     )
     report("done", 1.0)
