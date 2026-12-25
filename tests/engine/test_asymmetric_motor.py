@@ -4,6 +4,7 @@ across effective_command, fit_model, predict, physical, Gazebo SDF, and MATLAB e
 
 from __future__ import annotations
 
+import dataclasses
 import math
 
 import numpy as np
@@ -189,6 +190,18 @@ def test_fit_model_identifies_asymmetric_motor_dynamics():
     assert fit_sym.motor_asymmetric is False
     assert fit_sym.tau_m_up is None and fit_sym.tau_m_down is None
     assert fit_sym.values["tau_m"] == pytest.approx(0.040, abs=0.005)
+
+
+def test_asymmetric_lag_without_setpoints_is_not_held_to_the_thrust_channels():
+    """One lag fitted to the thrust channel reads the mean of a lag up and a lag down 9 ms short
+    here: a thrust lag below the joint one is no closed-loop bias, and does not hold the fit."""
+    s, g = _asym_synth_flight(seed=1, tau_d=0.010, tau_up=0.030, tau_down=0.060)
+    fit = fit_model([(dataclasses.replace(s, w_sp=None), g)], bootstrap=30, seed=0)
+    assert "thrust_lag_s" not in fit.lag_diagnostics
+    assert fit.motor_asymmetric is True
+    assert fit.tau_m_up == pytest.approx(0.030, abs=0.006)
+    assert fit.tau_m_down == pytest.approx(0.060, abs=0.008)
+    assert fit.values["lag_total"] == pytest.approx(0.055, abs=0.003)
 
 
 def test_asymmetric_motor_flows_to_physical_gazebo_and_matlab_export():

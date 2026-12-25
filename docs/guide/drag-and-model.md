@@ -179,7 +179,9 @@ force:
   rotors above the centre of mass `speed_x` is negative and `speed_y` positive. Multicopters
   only; a VTOL's hover model leaves it out.
 - **Physical values:** `thrust_max`, `inertia_xx`, `inertia_yy`, `inertia_zz` when `mass_kg`
-  (and `torque_to_thrust_m` for `zz`) are supplied.
+  (and `torque_to_thrust_m` for `zz`) are supplied. The inertia depends on the thrust curve. When
+  `a` is held instead of fitted, each inertia carries a note that it can be 25 % or more off, and
+  so does the warning about a difference from the measured `inertia_kg_m2`.
 - **Observability diagnostics:** each model fit inspects parameter collinearity / Fisher
   information and flags under-excited parameters honestly instead of silently extrapolating.
 
@@ -237,6 +239,17 @@ roll, pitch, and yaw by two-stage least squares using delayed `vehicle_rates_set
 (Cragg–Donald first-stage F < 100, typical of gentle Position-mode flights without stick
 doublets), that axis falls back to least squares, notes `closed-loop bias possible`, and caps
 at grade C.
+
+Least squares also reads the lag of those axes short, and the lag is shared by all channels. The
+vertical acceleration is in no rate loop, so the thrust channel does not have this bias. When an
+axis has no usable setpoints, the total lag is taken from the thrust channel alone if all of these
+hold: its R² is at least 0.8, it shows a motor lag above 2 ms, its 90 % interval is at most 10 ms
+wide, and the lag that all channels fit together is below that interval and at least 1 ms shorter
+than the thrust channel's. All channels still place the split between
+`tau_d` and `tau_m`, and one motor lag is fitted for speeding up and slowing down. The interval of
+`lag_total` then holds both values, and its note gives them. A flight without hard climbs and
+descents usually fails these conditions and keeps the shorter lag. Effectiveness and
+damping keep their own closed-loop bias either way: log the setpoints to remove it.
 
 ### What it needs
 

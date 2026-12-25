@@ -34,6 +34,10 @@ estimation fixes (2026-12-25)".
   `tau_d` and `tau_m`, `nuisance.tau_d.source` reads
   `split unresolved: lag_total taken as first-order motor lag`.
 
+- **An inertia from an assumed thrust curve says so.** When `a` is held (not fitted), every derived
+  inertia in the findings and the model file notes that it can be 25 % or more off, and the
+  warning about a difference from `inertia_kg_m2` names the assumed curve as a possible cause.
+
 ### Changed
 - **`not_modelled` follows the fit.** A multicopter or VTOL model file no longer lists "rotor
   inertia" when `yaw_inertia` is identified, or "asymmetric motor response" when `tau_m_up` and
@@ -81,6 +85,12 @@ estimation fixes (2026-12-25)".
   optimum. When that start is far from the coarse-grid optimum, it now also searches from the
   grid optimum and keeps the lower cost. Reported on the Eschmann logs: `[63, 64, 66]` goes from
   `40.2 ms` delay and `0 ms` lag to `26.5 ms` and `17.3 ms`.
+- **The motor lag read short on flights without rate setpoints.** The rate loop feeds gyro noise
+  back into the commands, which biases the lag of the axes fitted by least squares, and they share
+  one lag with the thrust. The total lag now comes from the thrust channel, which is in no rate
+  loop, when that channel fixes it well and all channels together fit a shorter one. Synthetic
+  flights with a true lag of `52 ms` go from `48.5-50.3 ms` to `51.7-52.2 ms`. Fits with usable
+  setpoints are unchanged, and so is every benchmark case.
 
 ## [0.3.1] - 2026-12-21
 

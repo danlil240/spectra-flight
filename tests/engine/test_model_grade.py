@@ -6,8 +6,14 @@ import math
 import numpy as np
 import pytest
 
+from spectra_flight.engine.analyzers.model import (
+    _inertia_check,
+    coefficient_block,
+    identified_inertia,
+)
 from spectra_flight.engine.analyzers.model.fit import CHANNELS, KEYS, fit_model
 from spectra_flight.engine.analyzers.model.grade import (
+    INERTIA_CURVE_HELD_REASON,
     LAG_SPLIT_REASON,
     NEGATIVE_DAMPING,
     NEGATIVE_DRAG,
@@ -22,6 +28,7 @@ from spectra_flight.engine.analyzers.model.grade import (
     inertia,
 )
 from spectra_flight.engine.rotors import RotorGeometry
+from spectra_flight.engine.vehicle_file import VehicleData
 from tests.engine.test_model_fit import flight
 from tests.synth import MODEL_KNOBS
 
@@ -312,6 +319,41 @@ def test_inertia_reasons(default_flight, default_fit):
     assert "allocation parameters" not in inertia(default_fit, 1.0, geometry, 0.016)["xx"][1]
     none = inertia(default_fit, None, geometry, 0.016)
     assert all(v is None and "mass" in why for v, why in none.values())
+
+
+def test_an_inertia_from_an_assumed_thrust_curve_says_so(default_flight, default_fit):
+    """The effectiveness and the thrust per kg are both slopes of the assumed curve: on the
+    Crazyflie 2.0 logs, a held at 0 against the bench's 0.56 put the inertia about 25 % low
+    while the entry named only its formula."""
+    geometry = dataclasses.replace(default_flight[1], source="vehicle_file")
+    data = VehicleData(mass_kg=1.0, torque_to_thrust_m=0.016)
+    held = _with(default_fit, held={**default_fit.held, "a": "held at the autopilot's value"})
+    for fit, expected in ((default_fit, False), (held, True)):
+        grades = grade_fit(fit)
+        found = identified_inertia(fit, grades, 1.0, geometry, 0.016)
+        block = coefficient_block(data, fit, grades, found, {})
+        for ii in ("xx", "yy", "zz"):
+            assert found[ii][0] is not None
+            assert (INERTIA_CURVE_HELD_REASON in found[ii][1]) is expected, ii
+            entry = block[f"inertia_{ii}"]
+            assert (INERTIA_CURVE_HELD_REASON in entry["note"]) is expected, ii
+            assert (entry["grade"] == "C") is expected, ii
+
+
+def test_the_inertia_check_names_an_assumed_thrust_curve(default_flight, default_fit):
+    geometry = dataclasses.replace(default_flight[1], source="vehicle_file")
+    held = _with(default_fit, held={**default_fit.held, "a": "held at the autopilot's value"})
+    for fit, expected in ((default_fit, False), (held, True)):
+        found = identified_inertia(fit, grade_fit(fit), 1.0, geometry, 0.016)
+        check = _inertia_check(found, {"xx": 2.0 * found["xx"][0]}, None)
+        assert check.level == "warning"
+        assert ("assumed thrust curve" in check.detail) is expected
+
+
+def test_an_inertia_that_is_not_identified_gives_only_its_own_reason(default_flight, default_fit):
+    held = _with(default_fit, held={**default_fit.held, "a": "held at the autopilot's value"})
+    found = identified_inertia(held, grade_fit(held), None, default_flight[1], 0.016)
+    assert all(v is None and INERTIA_CURVE_HELD_REASON not in why for v, why in found.values())
 
 
 def test_channels_are_known():

@@ -323,6 +323,29 @@ The "Baseline" column is the file of 2026-12-21 (commit `7a7eae9`), and the "Aft
 
 Interval coverage on `synthetic:short_60s` reads 80.4 % in the new file and 85.7 % in the old one. The code is not the cause: commit `9a10aca` also gives 80.4 % in the same container, and over 48 seeds both versions give identical intervals. Tests reported: `ruff` clean, 611 passed and 8 skipped over the affected modules, including the GNU Octave comparison.
 
+### Motor lag without rate setpoints
+
+**Cause.** Without setpoints there are no instruments, and least squares reads the lag of the rotational axes short, because the rate loop feeds gyro noise back into the commands. All channels share one lag, so the total came out short. The vertical acceleration is in no rate loop.
+
+**Change** (`fit.py`, `_anchor_lag`). The total is held at the thrust channel's own value when an axis is fitted without instruments and all of these hold: the thrust channel has R² of at least 0.8, a motor lag above 2 ms and a 90 % interval of at most 10 ms, and the joint lag is below that interval and at least 1 ms shorter. The other direction is left alone: a motor slower down than up makes a single thrust lag read short (46 ms for a mean of 55 ms). A held fit has one motor lag, not separate up and down lags. The interval of `lag_total` holds both values.
+
+| Case, no setpoints | Before | After | Reference |
+|---|---|---|---|
+| Synthetic, doubled gyro noise, 3 seeds | 48.5 to 50.3 ms | 51.7 to 52.2 ms | 52 ms, true |
+| Synthetic, longer lag, doubled noise | 71.8 ms | 74.8 ms | 77 ms, true |
+| Crazyflie logs, thrust curve held at the bench value | 49.6 ms | 75.2 ms | 64.7 ms, bench, another unit |
+| Crazyflie logs, as shipped (`a` held at 0) | 47.0 ms | 72.6 ms | 64.7 ms |
+
+No benchmark case changes.
+
+**Limits.**
+
+- On the Crazyflie logs the lag goes from 15 ms short to 8 to 10 ms long, with an interval about 30 ms wide. That is closer, not solved.
+- Two errors used to cancel there. As shipped, the roll / pitch inertia goes from 12 / 4 % low to 36 / 28 % low. With the bench thrust curve it goes from 18 / 28 % high to 11 % low / 1 % high. The inertia now says when its curve is assumed.
+- Only the lag is corrected. Effectiveness and damping keep their closed-loop bias, and damping on the Crazyflie logs is still negative.
+- The Eschmann logs are left as they were. Their thrust channel alone gives 44 to 48 ms against the joint 43 ms, but its optimum has no motor lag. The bootstrap's quadratic hardly moves from there (an interval of 0.4 ms), while refitting each resample gives 9 to 12 ms. That is the reason for the 2 ms condition.
+- SIH with changed physics and no setpoints stays at 61 ms for a true 78 ms (thrust R² 0.53).
+
 ### Open
 
 1. **90 % intervals cover less than 90 %.** Over 48 synthetic 60 s flights (60 bootstrap draws) the true value is inside the interval 83.0 % of the time, and only 33 of 48 times for `eff_z`. The code before this change gives the same.
