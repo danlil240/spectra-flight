@@ -648,9 +648,14 @@ neither model explains.
 
 Open:
 
-- **A flight of about a minute or less gives a damping that is too low**, moment or not, and with
-  either rule: without a moment, by 0.13 of 0.8 1/s at 60 s and 0.21 at 45 s on average, and 0.03 at 75 s. Of
-  the 48 dampings 36 and 16 are still graded, with an RMS error of 0.10 and 0.08. Not looked into.
+- **Closed (2026-12-15, `1cc9151`; confirmed 2026-12-26): a flight of about a minute or less gave a
+  damping that was too low.** With few doublets the first-stage F stayed below the limit of 100, so
+  the axis was fitted by least squares, which closed-loop bias pulls low. At 45 s that was 35 of 48
+  axes. The limit is now 20. Without a moment, 24 seeds, both axes, the damping's mean and RMS error
+  go from -0.207 and 0.263 to -0.016 and 0.093 at 45 s, from -0.129 and 0.193 to -0.003 and 0.037 at
+  60 s, and from -0.028 and 0.095 to -0.004 and 0.028 at 75 s. The old code with its limit at 0 gives
+  the same as the new one at 60 and 75 s. The 45, 60 and 75 s rows of the table above are from before
+  the change. A log without rate setpoints (Eschmann 2024) is still fitted by least squares.
 - **A small moment on a slow flight still biases the damping, and the grade does not show it**
   (the last row of the table above).
 - **A moment written with its value and graded none** is used by the export and by validation like
